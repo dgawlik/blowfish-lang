@@ -1,0 +1,52 @@
+
+
+# Blowfish Repository Rules 
+
+This repository is for Blowfish language. Closest match is Rust programming language with several key distinctions:
+
+- Perceus Reference Counting instead of Rust's ownership
+- inspired by Koka, but with effects inferred from the body -> single keyword effects in method body, without it function is pure
+- written in Rust
+- easy for LLM to generate
+    - flat operators
+    - minimal grammar
+    - orthogonal and minimal set of primitives
+- uses Cranelift
+- custom IR with Preceus RC
+- Hindley-Milner type inference
+- slightly higher-level and easier to use than rust, with full Rust FFI compatibility
+- immutable by default with opt in `mut`
+- encapsulation via Interfaces
+- no rust enums, algebraic datatypes
+- static typing row polymorphism
+
+## Rules for generating code
+
+0. Before implementing spec generate full plan with tasks how it will be implemented.
+1. Work in evolutional, concentric manner (sprints), starting with the core and adding more functionality.
+2. Maintain parity between generated code and documentation in comments
+    - major and semi-major decisions, algorithms should be covered
+    - don't generate comments for obvious, easy to infer things
+3. After finished sprint implement documented tests and run them
+4. After sprint summarize progress and ask for feedback
+
+## Rules for writing spec 
+
+1. Work in iterative manner in a loop user writes -> ai asks questions -> user responds -> ai extends spec -> user provides feedback -> ai corrects -> user starts new round
+
+2. When discussing syntax generate samples how it would look like
+
+3. Consider and tell user all implications of taken paths
+
+4. Hypothesise and present alternatives
+
+5. Alongside spec write examples in code or anything else
+
+## Commandline use
+
+You are working in Windows machine with Powershell cmd. Don't format commands like bash.
+
+
+
+
+
