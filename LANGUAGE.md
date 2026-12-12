@@ -187,7 +187,7 @@ Blowfish keeps its primitive set minimal, orthogonal, and 1:1 compatible with Ru
 | **Unsigned Integers** | `u8`, `u16`, `u32`, `u64`, `u128`, `usize` | Full Rust unsigned integer set |
 | **Floating Point** | `f32`, `f64` | IEEE-754 single and double precision |
 | **Core Scalars** | `Bool`, `Char`, `Unit` (`()`), `Null` (`null`) | `Char` is a 4-byte Unicode scalar value (matches Rust `char`); `Null` forms the nullable supertype `T?` |
-| **Strings & Bytes** | `Str`, `Bytes` | Immutable UTF-8 string and raw byte buffer (Perceus RC) |
+| **Strings & Bytes** | `Str`, `Bytes` | Immutable UTF-8 string (`Str`, Perceus RC) and zero-copy sliceable, CoW-mutable raw byte buffer (`Bytes`, 24-byte view over `RawBuf[u8]`) |
 | **Fixed-Size Arrays** | `[T; N]` | Stack/inline fixed-size homogeneous array with **const-generic** compile-time length `N` (`const N: usize`). Directly iterable in `for` loops. **No built-in `List` or borrowed slice lifetime primitive** (growable collections live in stdlib). |
 | **Tuples & Ranges** | `(A, B, ...)`, `a..b`, `a..=b` | Positional fixed-arity product tuples (e.g., `let (tx, rx) = Channel.new()`) and half-open / inclusive integer ranges for `for` loops. |
 | **Low-Level Heap Primitives** | `RawVal[T]`, `RawBuf[T]` | Minimal runtime-managed, Perceus-RC heap primitives (`std::mem`): single-value heap box (`RawVal[T]`) and contiguous heap buffer (`RawBuf[T]`) used to build recursive structures and growable collections (`Vec[T]`, `Map[K, V]`). |
@@ -331,6 +331,46 @@ pub fn get[T](self: Vec[T], idx: usize) -> T? {
     } else {
         null
     }
+}
+```
+
+#### `Bytes`: Zero-Copy Sliceable, CoW-Mutable Binary Buffers
+`Bytes` is a first-class 24-byte value handle `{ buf: RawBuf[u8], offset: usize, len: usize }` (unboxed on stack/registers; `Bytes?` uses the `buf == 0x0` null-pointer niche with zero overhead). Built directly on `RawBuf[u8]`, it combines **$O(1)$ zero-copy slicing** for parsers/networking with **Perceus Copy-on-Write (CoW) mutation** when bound as `mut`:
+
+- **Creation & Literals:**
+  - `b"\x89PNG\r\n"` — static `.rodata` buffer (`rc = u64::MAX`, zero heap allocation).
+  - `Bytes.new()` / `Bytes.with_capacity(cap: usize)` — empty unique buffer (`rc == 1`, `offset == 0`).
+  - `Bytes.from(s: Str)` / `s.to[Bytes]()` — explicit conversion from UTF-8 `Str`.
+  - `Bytes.from(arr: [u8; N])` / `Bytes.from(v: Vec[u8])` — explicit conversion from byte arrays/vectors (`Vec[u8]` transfers zero-copy when `rc == 1`).
+- **Reading, Iteration & Endian Decoding:**
+  - `b.len() -> usize`, `b.is_empty() -> Bool`.
+  - `b.get(idx: usize) -> u8?` (safe nullable access) and `b[idx] -> u8` (bounds-checked; traps on out-of-bounds).
+  - `for byte in b { ... }` — implements `Iterable` (`Item = u8`).
+  - Typed binary readers (bounds-checked): `b.read_u16_be(off)` / `read_u16_le`, `read_u32_be` / `read_u32_le`, `read_u64_be` / `read_u64_le`, `read_f32_be` / `read_f64_be`, returning `[#Ok(T) | #OutOfBounds]`.
+- **$O(1)$ Zero-Copy Slicing & Compaction:**
+  - `b.slice(lo..hi) -> [#Ok(Bytes) | #OutOfBounds]` — returns a new `Bytes` sharing the same `RawBuf[u8]` (single non-atomic `dup`, adjusted `offset` and `len`; zero memory copy).
+  - `b.compact() -> Bytes` — copies `[offset .. offset + len]` into an exact-size `rc == 1` buffer (useful before storing a tiny slice long-term or before cross-thread `move` on a shared slice).
+- **Value-Semantic CoW Mutation (on `mut Bytes`):**
+  - `b[idx] = byte`, `b.push(byte: u8)`, `b.append(other: Bytes)`, `b.write_u16_be(v)`, `b.write_u32_be(v)`, `b.write_u64_be(v)`, `b.clear()`, `b.truncate(new_len)`.
+  - **In-Place vs. CoW Rule:** If `b.buf.rc == 1` and `b.offset == 0 && b.len == b.buf.init_len`, mutation executes **in-place** (with 1.5x `RawBuf.grow_unique` when growing). If `b.buf.rc > 1` (shared with another slice/binding) or `b` is a sub-slice (`offset > 0` or `len < init_len`), Perceus automatically **CoW-clones** only `[offset .. offset + len]` into a fresh `rc == 1`, `offset == 0` buffer before mutating—preventing aliasing bugs across sibling slices.
+- **String Conversion & Thread Transfer:**
+  - `Str.from_utf8(b: Bytes) -> [#Ok(Str) | #InvalidUtf8(usize)]` — validates UTF-8 explicitly (returns failing byte index on error).
+  - Cross-thread `move b` succeeds in $O(1)$ when `b.buf.rc == 1`, and fails fast with `MoveAliasedError` if sibling slices share `b.buf` (use `move b.compact()` or `copy b`).
+
+```blowfish
+effect fn parse_and_build_packet(raw: Bytes) -> [#Ok(Bytes) | #OutOfBounds | #InvalidUtf8(usize)] {
+    // O(1) zero-copy slicing over incoming socket/file bytes
+    let magic = raw.slice(0..4)?
+    let payload_len = raw.read_u32_be(4)?
+    let body = raw.slice(8..(8 + payload_len))?
+    let title = Str.from_utf8(body)?
+
+    // In-place CoW building on a unique `mut Bytes` (zero extra allocations)
+    let mut out = Bytes.with_capacity(64)
+    out.append(magic)
+    out.write_u32_be(title.len().trunc_to_u32())
+    out.append(Bytes.from(title))
+    #Ok(out)
 }
 ```
 
@@ -978,13 +1018,14 @@ Blowfish uses a **hybrid unboxed / Perceus-boxed representation** to avoid unnec
 | Scalars (`Int`, `Float`, `Bool`, `Char`, `Unit`) | Unboxed CPU register / stack | No | `{ tag: u8, val: T }` |
 | Small flat records & non-recursive variants (`<= 32` bytes) | Unboxed stack/register struct (or `{ tag, payload }`) | No | `{ tag: u8, val: T }` |
 | Small fixed arrays `[T; N]` (`<= 32` bytes) | Inline stack array | No | `{ tag: u8, val: T }` |
-| `Str`, `Bytes`, `RawVal[T]`, `RawBuf[T]` | Perceus heap pointer (`mimalloc`) | Yes (`{ rc: u64, ... }`) | **`0x0` null-pointer niche** (0 overhead) |
+| `Str`, `RawVal[T]`, `RawBuf[T]` | Perceus heap pointer (`mimalloc`) | Yes (`{ rc: u64, ... }`) | **`0x0` null-pointer niche** (0 overhead) |
+| `Bytes` | Unboxed 24-byte view `{ buf: RawBuf[u8], offset: usize, len: usize }` | Yes (on `buf`) | **`buf == 0x0` null-pointer niche** (0 overhead) |
 | Recursive ADTs, large records/arrays (`> 32` bytes), closures with captures | Perceus heap pointer (`mimalloc`) | Yes (`{ rc: u64, ... }`) | **`0x0` null-pointer niche** (0 overhead) |
 | `dyn Interface` | Fat pointer `{ data_ptr, vtable_ptr }` | Yes (on `data_ptr`) | `data_ptr == 0x0` niche |
 
 **Perceus Heap Header Formats:**
-- **Standard Boxed Node (`RawVal[T]` / Record / Variant / Closure):** `[ rc: u64 | payload... ]` (8-byte header; `rc` is **non-atomic**, starts at `1`; `rc == u64::MAX` marks **immortal static `.rodata` constants** such as string literals and `///` doc metadata, skipped by `dup`/`drop`).
-- **`RawBuf[T]` / `Str` / `Bytes` Flexible Buffer:** `[ rc: u64 | cap: usize | init_len: usize | data: T[cap] ]`.
+- **Standard Boxed Node (`RawVal[T]` / Record / Variant / Closure):** `[ rc: u64 | payload... ]` (8-byte header; `rc` is **non-atomic**, starts at `1`; `rc == u64::MAX` marks **immortal static `.rodata` constants** such as string/byte literals and `///` doc metadata, skipped by `dup`/`drop`).
+- **`RawBuf[T]` / `Str` Flexible Buffer:** `[ rc: u64 | cap: usize | init_len: usize | data: T[cap] ]`. (`Bytes` holds `{ buf: RawBuf[u8], offset, len }` and marshals to FFI `BfBytes { ptr: buf.data + offset, len }`.)
 - **`dyn Interface` Vtable:** Contains function pointers for interface methods, a type drop/clone hook, and a static pointer to the concrete type's `DocMeta` descriptor.
 - **Null Sentinel:** `0x0` pointer (`rc` is never dereferenced on `null`; `dup(null)` and `drop(null)` are fast branch/no-op checks, and setting `x = null` drops the old value and writes `0x0`).
 - **Default Allocator:** `mimalloc` (thread-local size-class slabs; zero lock contention under Blowfish's thread-isolated heaps).
@@ -1188,4 +1229,4 @@ effect fn main() {
 - [x] **Round 2:** Primitives (`Int`/`Float` + all Rust numerics, automatic widening + explicit checked/truncating downcasting, const-generic `[T; N]` arrays, `RawBuf[T]` primitive + `mimalloc` anti-fragmentation, built-in `hash`), nullability (`T?` supertype, `null` decrements RC, `0x0` niche), optional structural record fields (`field?: T`), pure variant errors + `?`, `#Tag` sigil variants, `opaque type` + `interface`, higher-order effect polymorphism, OS threads + `Channel[T]` + isolated stackful `Fiber[Y, R]` + `Poller` (strictly `move`/`copy`, zero atomic RC).
 - [x] **Round 3:** File = Module & `use` visibility, immutable value-capture closures (`fn`/`effect fn`), in-out `mut self` desugaring, UFCS for row-polymorphic records, full `match` patterns & open-variant row narrowing, Interface coherence (orphan rule) & default methods.
 - [x] **Round 4:** Hybrid unboxed/Perceus-boxed memory layout, custom SSA block-parameter Perceus IR (borrow inference, `dup`/`drop`, FBIP reuse tokens, monomorphized `assert_unique` & `deep_clone`), Cranelift ABI & runtime safety, `extern "C"` / `repr(C)` / `extern "rust"` (`blowfish-ffi`) bridge, and formal EBNF core grammar.
-- [x] **Round 5:** Nominal `type` declarations (records, newtypes, named ADTs) with explicit `From[S]` / `.to[T]()` conversions and `.inner()` unwrap, transparent `alias` declarations, row-polymorphic read access across non-opaque nominal records, most-specific-to-least row-polymorphic method & UFCS dispatch (monomorphized concrete dispatch + compile-time ambiguity errors on incomparable rows), and `proc` + `bundle.json` sync with [RUNTIME.md](./RUNTIME.md).
+- [x] **Round 5:** Nominal `type` declarations (records, newtypes, named ADTs) with explicit `From[S]` / `.to[T]()` conversions and `.inner()` unwrap, transparent `alias` declarations, row-polymorphic read access across non-opaque nominal records, most-specific-to-least row-polymorphic method & UFCS dispatch (monomorphized concrete dispatch + compile-time ambiguity errors on incomparable rows), zero-copy sliceable CoW `Bytes` specification, and `proc` + `bundle.json` sync with [RUNTIME.md](./RUNTIME.md).
