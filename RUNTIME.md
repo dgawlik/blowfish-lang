@@ -255,7 +255,7 @@ The runtime aligns 1:1 with Blowfish's 8 built-in effect tags ([LANGUAGE.md §5.
 
 | Effect Tag | Scope | `$caller` Supported? | Default if Omitted |
 | :--- | :--- | :--- | :--- |
-| `io` | Process stdio (`stdin`, `stdout`, `stderr`) & environment variables | `env` | Denied |
+| `io` | Process stdio (`stdin`, `stdout`, `stderr`), process `exit`, & environment variables | `env` | Denied |
 | `fs` | Filesystem directories and file operations | `rules` | Denied |
 | `net` | DNS resolution, outbound connections (`connect`), inbound sockets (`bind`) | `dns`, `connect`, `bind` | Denied |
 | `proc` | Spawning child OS processes and configuring `stdin`/`stdout`/`stderr` | `allow` | Denied |
@@ -264,16 +264,17 @@ The runtime aligns 1:1 with Blowfish's 8 built-in effect tags ([LANGUAGE.md §5.
 | `rand` | OS cryptographic/non-deterministic entropy | No (boolean) | Denied |
 | `ffi` | `extern "C"` and `extern "rust"` foreign calls | No (must be concrete & explicit) | **Denied (explicit opt-in required)** |
 
-### 4.1 `io` — Standard I/O & Environment Variables
+### 4.1 `io` — Standard I/O, Process Exit & Environment Variables
 ```json
 "io": {
   "stdin": false,
   "stdout": true,
   "stderr": true,
+  "exit": false,
   "env": ["APP_ENV", "PORT"]
 }
 ```
-- `stdin`, `stdout`, `stderr`: booleans (default `false`). Checked **statically at audit time** against stdlib stdio intrinsics (e.g., calling `io.println` when `stdout: false`, `io.eprintln` when `stderr: false`, or `io.read_line` when `stdin: false` fails static audit with `E_IO_STREAM_DENIED`, avoiding non-fallible runtime violation mismatches).
+- `stdin`, `stdout`, `stderr`, `exit`: booleans (default `false`). Checked **statically at audit time** against stdlib intrinsics (`io.println` requires `stdout: true`, `io.eprintln` requires `stderr: true`, `io.read_line` requires `stdin: true`, and `io.exit(code)` requires `exit: true`; violations fail static audit with `E_IO_STREAM_DENIED`). Because `exit` defaults to `false`, untrusted libraries with `stdout: true` can never abruptly terminate the host `app` process.
 - `env`: explicit allowlist of readable environment variable names (`[]` by default, or `"$caller"` in a `lib`), enforced dynamically on `io.env_get(key)`.
 
 ### 4.2 `fs` — Filesystem Access
@@ -366,7 +367,7 @@ Because native C/Rust code called through `extern "C"` or `extern "rust"` execut
   "c_libs": []
 }
 ```
-- **Declaring Bundle:** Any bundle containing `extern "C"` or `extern "rust"` blocks **must** declare `"ffi": { "allow": true, ... }` in its own `bundle.json`, specifying exact Cargo crate versions/features under `rust_crates` and any native C libraries under `c_libs`.
+- **Declaring Bundle:** Any bundle **importing** foreign functions via `extern "C" { ... }` or `extern "rust" { ... }` blocks **must** declare `"ffi": { "allow": true, ... }` in its own `bundle.json`, specifying exact Cargo crate versions/features under `rust_crates` and any native C libraries under `c_libs`. *(Exporting a pure Blowfish function via `pub extern "C" fn` does not escape the sandbox and does not require `ffi` opt-in.)*
 - **Downstream Approval:** Every downstream bundle in the import chain up to the root `app` **must** explicitly approve `extern_c`, `c_libs`, and `rust_crates` (either as a crate-name allowlist `["flate2"]` or pinned version constraints `{"flate2": "^1.0"}`) in its `allow_effects.ffi`.
 - **Synthesized Cargo Bridge & Caching (`blowfish-ffi`):**
   1. Blowfish bundles using `extern "rust"` do **not** ship separate `Cargo.toml` files. During `bf build` / `bf run`, `bf` synthesizes an isolated Cargo shim crate in `~/.blowfish/cache/ffi/<ffi_hash>/` from all audited `extern "rust"` blocks and `rust_crates` entries.
@@ -384,7 +385,7 @@ Before compiling or executing a bundle graph, `bf audit` (automatically invoked 
 For every bundle `B` in the dependency graph:
 1. The type & effect checker computes `DirectEffects(B)` across **all** functions defined in `B` (whole-bundle audit—not dead-code pruned—matching sparse index `declared_effects` and preventing hidden backdoors in uncalled functions), excluding effects originating solely inside imported libraries' implementations.
    - **Higher-Order Effect-Polymorphic Functions:** A function whose inferred effect row contains *only* caller-supplied effect variables `e` (e.g., `for_each_row(csv, cb)` with zero concrete effect tags) contributes `{}` to `DirectEffects(B)` and is fully legal inside a pure `"effects": {}` library.
-2. Every concrete tag in `DirectEffects(B)` **must** be enabled in `B`'s own `bundle.json` `"effects"` section, and stdio intrinsics (`io.println`, `io.eprintln`, `io.read_line`) must match `io.{stdout,stderr,stdin}`.
+2. Every concrete tag in `DirectEffects(B)` **must** be enabled in `B`'s own `bundle.json` `"effects"` section, and static `io` intrinsics (`io.println`, `io.eprintln`, `io.read_line`, `io.exit`) must match `io.{stdout,stderr,stdin,exit}`.
    - Missing tag or disallowed stdio stream → **Compile/Audit Error** (`E_EFFECT_UNDECLARED` / `E_IO_STREAM_DENIED`).
    - Unused declared effect → **Audit Warning** (encouraging least privilege).
 
@@ -495,7 +496,7 @@ Each bundle policy carries an `on_violation` mode configured in the root `app`'s
 - **`"on_violation": "panic"` (Hardened / Per-Dependency Override):**
   - Can be enabled globally (`"policy": { "on_violation": "panic" }`) or selectively on a specific dependency (`dependencies.<dep>.on_violation: "panic"`).
   - Any runtime policy violation immediately prints a structured `PolicyViolationError` diagnostic and executes a **process-wide** non-unwinding fail-fast abort (consistent with [LANGUAGE.md §8.4](./LANGUAGE.md#L1080)).
-- **Note on Convenience `spawn` / `Fiber.new`:** Infallible `spawn(...) { ... }` and `Fiber.new(...) { ... }` expressions abort on `#QuotaExceeded` (similar to OOM / `MoveAliasedError`), while `conc.try_spawn` and `Fiber.try_new` return `[#Ok(...) | #QuotaExceeded(...)]` when `"on_violation": "error"`.
+- **Note on Convenience `spawn` / `Fiber.new` & Recursive Fiber Frame Quotas:** Infallible `spawn(...) { ... }` and `Fiber.new(...) { ... }` expressions abort on `#QuotaExceeded` (similar to OOM / `MoveAliasedError`), while `conc.try_spawn` and `Fiber.try_new` return `[#Ok(...) | #QuotaExceeded(...)]` when `"on_violation": "error"`. If a **recursive yielding call** inside a running `Fiber` exceeds `max_fiber_frame_kb` under `"on_violation": "error"`, the fiber trampoline runs its iterative `drop` chain to free all frames/handles and returns `#QuotaExceeded(QuotaError)` directly from `fiber.resume()` (`[#Yielded(Y) | #Done(R) | #QuotaExceeded(QuotaError)]`) without aborting the process.
 
 ---
 
@@ -552,13 +553,23 @@ Both `app` and `lib` bundles may include a `"test"` block in `bundle.json` gover
       "bind": []
     }
   },
+  "dependencies_allow_effects": {
+    "acme/http-client": {
+      "net": {
+        "dns": ["localhost"],
+        "connect": [{ "host": "localhost", "ports": [18080], "proto": ["tcp"], "deny_private_ips": false }],
+        "bind": []
+      },
+      "time": true
+    }
+  },
   "dev_dependencies": {
     "acme/assert": { "source": { "registry": "default", "version": "^1.0.0" }, "allow_effects": {} }
   }
 }
 ```
-- **Test Discovery:** `bf test` compiles files under `test.dir` (default `"tests"`, matching `*_test.bf`) and executes all top-level `fn test_*()` and `effect fn test_*()` functions. Pure tests run with `<>` empty capabilities; effectful tests run under `test.effects`.
-- **Binding `$caller` in Library Tests (`test.bind_caller`):** Generic `lib` bundles using `"$caller"` slots provide concrete test bindings via `test.bind_caller` so `bf test` can audit and execute their own test suite without needing a separate wrapper `app`.
+- **Test Discovery & Subprocess Isolation:** `bf test` compiles files under `test.dir` (default `"tests"`, matching `*_test.bf`) and executes all top-level `fn test_*()` and `effect fn test_*()` functions. Pure tests run with `<>` empty capabilities; effectful tests run under `test.effects`. Normal test assertions return `[#Ok(()) | #Fail(Str)]` (composable with `?`), and `bf test` isolates execution in worker subprocesses so a process-wide panic (`101`) or policy abort (`102`) in one test never prevents remaining tests from running (enabling `expect_exit` tests for `MoveAliasedError` and `"on_violation": "panic"`).
+- **Binding `$caller` & Overriding Dependency Policies in Tests:** Generic `lib` bundles bind their own `$caller` slots via `test.bind_caller`, and `app` integration tests may override imported dependencies' policies via `test.dependencies_allow_effects` (or run `bf test --profile <P>`).
 - **Zero Production Leakage:** The `"test"` block, `tests/` files, and `dev_dependencies` are **completely stripped** from `bf build`, `bf run`, and `bf pack`.
 
 ### 7.3 CLI Commands
@@ -566,8 +577,8 @@ Both `app` and `lib` bundles may include a `"test"` block in `bundle.json` gover
 | Command | Behavior |
 | :--- | :--- |
 | `bf run [path\|.bfz] [--profile P] [-- args...]` | Resolves graph → audits policies → compiles (reusing cache) → links (loading FFI `cdylib` if needed) → executes via **Cranelift JIT** |
-| `bf build [path] [--profile P] [--release] [--locked] [-o out]` | Resolves graph → audits policies → AOT compiles via `cranelift-object` + links `libbf_rt`, `mimalloc`, FFI `staticlib`, and `.rodata` `POLICY_TABLE` into a standalone native executable |
-| `bf test [path] [--filter pat] [--locked]` | Audits & compiles `test.dir` using `test.effects`, `test.bind_caller`, and `dev_dependencies`, then executes test functions |
+| `bf build [path] [--profile P] [--staticlib] [--release] [--locked] [-o out]` | Resolves graph → audits policies → AOT compiles via `cranelift-object` + links `libbf_rt`, `mimalloc`, FFI `staticlib`, and `.rodata` `POLICY_TABLE` into a standalone executable (or Rust/C-linkable `.a`/`.lib` exporting `bf_rt_init` with `--staticlib`) |
+| `bf test [path] [--profile P] [--filter pat] [--locked]` | Audits & compiles `test.dir` using `test.effects`, `test.bind_caller`, `test.dependencies_allow_effects`, and `dev_dependencies`, executing tests with subprocess panic/exit isolation |
 | `bf audit [path] [--profile P \| --all-profiles] [--locked] [--json]` | Resolves graph, infers whole-bundle effects, verifies `$caller` bindings, strict-match & additive `conc` ceilings, and flags `ffi`/`proc` OS-boundary bundles without executing code |
 | `bf lock [path]` | Resolves Blowfish + Cargo FFI dependencies and writes/updates deterministic `bundle.lock` |
 | `bf pack [path] [-o out.bfz]` | Validates manifest & source tree (stripping `tests/`), produces a reproducible `.bfz` archive and prints its SHA-256 hash |
@@ -602,12 +613,19 @@ pub struct BfSlice<T> { pub ptr: *const T, pub len: usize }
 pub struct BfFsRule {
     pub path: BfSlice<u8>,       // UTF-8 normalized root path
     pub ops_mask: u32,           // bitmask: READ|WRITE|APPEND|CREATE|DELETE|LIST|MKDIR|STAT
+    pub handle_index: u32,       // O(1) index into startup-opened FS_ROOT_HANDLES
     pub is_absolute: u8,
 }
 
+#[repr(u8)]
+pub enum BfNetRuleKind { ExactHost = 0, WildcardSubdomain = 1, CidrV4 = 2, CidrV6 = 3 }
+
 #[repr(C)]
 pub struct BfNetRule {
-    pub host_or_cidr: BfSlice<u8>,
+    pub kind: BfNetRuleKind,
+    pub host: BfSlice<u8>,       // used when ExactHost / WildcardSubdomain
+    pub ip_bytes: [u8; 16],      // pre-parsed IPv4 (first 4B) or IPv6 network bytes
+    pub prefix_len: u8,          // CIDR prefix length (0..=32 for v4, 0..=128 for v6)
     pub ports: BfSlice<u16>,
     pub proto_mask: u8,          // bit0=TCP, bit1=UDP
     pub deny_private_ips: u8,    // 1 = block loopback/RFC1918/link-local
@@ -626,7 +644,7 @@ pub struct BfBundlePolicy {
     pub bundle_id: u32,
     pub bundle_name: BfSlice<u8>,
     pub violation_mode: BfViolationMode,
-    pub flags: u32,              // bitmask: STDIN|STDOUT|STDERR|TIME|RAND|FFI
+    pub flags: u32,              // bitmask: STDIN|STDOUT|STDERR|EXIT|TIME|RAND|FFI
     pub env_allow: BfSlice<BfSlice<u8>>,
     pub fs_rules: BfSlice<BfFsRule>,
     pub net_dns: BfSlice<BfSlice<u8>>,
@@ -657,8 +675,10 @@ Stage 4 (Perceus IR) lowers effectful stdlib operations directly to these `exter
 | `bf_rt_net_bind(bundle_id, addr, port, proto)` | Checks `net_bind` rule before binding socket |
 | `bf_rt_proc_spawn(bundle_id, cmd, args, stdio, env)` | Checks `proc_allow`, clears env (`env_clear`), verifies forwarded env ⊆ `env_allow` |
 | `bf_rt_conc_spawn(bundle_id, fn_ptr, env_ptr)` | Atomically increments `ACTIVE_THREADS[bundle_id]` vs `max_threads` (decrements on exit) |
-| `bf_rt_fiber_alloc(bundle_id, frame_size)` | Atomically increments `ACTIVE_FIBERS[bundle_id]` vs `max_fibers`, checks `max_fiber_frame_kb`, writes `owner_bundle_id` |
-| `bf_rt_fiber_drop(owner_bundle_id)` | Atomically decrements `ACTIVE_FIBERS[owner_bundle_id]` when a fiber completes or is dropped unfinished |
+| `bf_rt_fiber_new(bundle_id, root_size)` | Atomically increments `ACTIVE_FIBERS[bundle_id]` vs `max_fibers`, checks `root_size <= max_fiber_frame_kb * 1024`, initializes `Fiber` header (`owner_bundle_id`, `frame_bytes = root_size`) |
+| `bf_rt_fiber_frame_alloc(fiber_ptr, size)` / `bf_rt_fiber_frame_free(fiber_ptr, frame_ptr, size)` | Allocates/frees a recursive yielding child frame via `mimalloc`, updating `fiber.frame_bytes` against `POLICY_TABLE[owner_bundle_id].max_fiber_frame_kb` (without double-counting `ACTIVE_FIBERS`) |
+| `bf_rt_fiber_drop(owner_bundle_id)` | Atomically decrements `ACTIVE_FIBERS[owner_bundle_id]` after the iterative frame-chain `drop` loop finishes |
+| `bf_rt_io_exit(bundle_id, code)` | Verifies `EXIT` bit in `flags` (also statically audited) and terminates the process with `code` (`1..=99`) |
 | `bf_rt_time_now(bundle_id)` / `bf_rt_rand_fill(bundle_id, buf)` | Verifies `TIME` / `RAND` bit in `flags` |
 | `bf_alloc_str(ptr, len)` / `bf_alloc_bytes(ptr, len)` | Allocates fresh `rc = 1` Perceus `RawBuf[u8]` buffers for runtime & `blowfish-ffi` returns |
 | `bf_rt_policy_panic(bundle_id, effect, detail)` | Prints `PolicyViolationError` diagnostic and aborts process with exit code `102` |
@@ -668,7 +688,7 @@ Stage 4 (Perceus IR) lowers effectful stdlib operations directly to these `exter
 | Exit Code | Meaning |
 | :--- | :--- |
 | `0` | Normal completion |
-| `1`–`99` | Application-returned exit code (`main() -> i32` or `io.exit(code)`—does not require `proc` permission) |
+| `1`–`99` | Application-returned exit code (`main() -> i32`, or `io.exit(code)` when `io.exit: true` is statically granted—does not require `proc`) |
 | `101` | Unrecoverable runtime panic (`panic(msg)`, `MoveAliasedError`, bounds/overflow/div-by-zero trap) |
 | `102` | Security policy abort (`PolicyViolationError` under `"on_violation": "panic"`) |
 | `103` | Runtime bootstrap failure (unreadable CWD or unopenable startup `fs` root handle) |
@@ -680,7 +700,7 @@ Stage 4 (Perceus IR) lowers effectful stdlib operations directly to these `exter
 | Key | Applies To | Required | Type / Values |
 | :--- | :--- | :--- | :--- |
 | `schema_version` | `app`, `lib` | Yes | Integer (`1`) |
-| `name` | `app`, `lib` | Yes | Scoped string `"<scope>/<name>"` (lowercase ASCII, digits, `-`) |
+| `name` | `app`, `lib` | Yes | Scoped string `"<scope>/<name>"` (2–64 chars per segment, starting with lowercase ASCII letter, containing `a-z`, `0-9`, `-`; excludes Windows reserved device names `con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`) |
 | `version` | `app`, `lib` | Yes | SemVer string (`"MAJOR.MINOR.PATCH"`) |
 | `kind` | `app`, `lib` | Yes | `"app"` \| `"lib"` |
 | `main` | `app` | Yes (`app`) | Relative path to entry `.bf` file (e.g., `"src/main.bf"`) |
@@ -690,7 +710,7 @@ Stage 4 (Perceus IR) lowers effectful stdlib operations directly to these `exter
 | `dependencies` | `app`, `lib` | No | Map `"<scope>/<name>" -> { source, alias?, on_violation?, allow_effects }` |
 | `registries` | `app`, `lib` | No | Map `"<name>" -> "<github-sparse-index-url>"` |
 | `profiles` | `app` only | No | Map `"<profile>" -> { policy?, effects?, dependencies_allow_effects? }` |
-| `test` | `app`, `lib` | No | `{ dir?, effects?, bind_caller?, dev_dependencies? }` |
+| `test` | `app`, `lib` | No | `{ dir?, effects?, bind_caller?, dependencies_allow_effects?, dev_dependencies? }` |
 
 ---
 
@@ -769,4 +789,4 @@ Audit passed (4 bundle instances, 0 FFI bundles).
 
 - [x] **Round 1:** Bundle packaging (`app` vs `lib`, `bundle.json`, source-only `.bfz`), distribution channels (`path`, `.bfz`, GitHub sparse index, deterministic `bundle.lock`), 8-effect taxonomy (`io`, `fs`, `net`, `proc`, `time`, `rand`, `conc`, `ffi` deny-by-default), strict-match static audit, compiler-injected `BundleId` in-process capability guard, single-tool `bf` CLI.
 - [x] **Round 2 (Stress-Test Hardened):** Caller-parameterized `$caller` capability slots + diamond dependency policy specialization, formal transitive ceiling rules (with additive `conc` thread/fiber budgeting) & root FFI/proc visibility, configurable runtime violation semantics (`#PermissionDenied`/`#QuotaExceeded` vs `"on_violation": "panic"`), lexical defining-bundle `BundleId` + cross-thread `Fiber` `owner_bundle_id` attribution, stackless `Fiber` frame budgets (`max_fiber_frame_kb`), static stdio stream checks (`stdout`/`stderr`/`stdin`), TOCTOU-safe `fs` root-handle traversal + relative/absolute path containment rules, `net` single-resolve DNS + IPv4-mapped IPv6 + `deny_private_ips` SSRF guard, `proc` `env_clear`, whole-bundle `DirectEffects` with pure effect-polymorphic HOFs, `path` lockfile/cycle/alias rules, and [LANGUAGE.md](./LANGUAGE.md) sync.
-- [x] **Round 3:** Named `app` policy `profiles` (explicit replacement, `--profile`, `--all-profiles`), `bf test` + `test.bind_caller` + stripped `dev_dependencies`, `bundle.json`-driven `blowfish-ffi` Cargo bridge synthesis & `bundle.lock` pinning (AOT `staticlib` / JIT `cdylib`), SemVer major-version coexistence with distinct nominal types, 4-step runtime startup lifecycle, `.rodata` `POLICY_TABLE` `repr(C)` layout, `libbf_rt` C-ABI hooks, standard exit codes, and formal `bundle.json` schema summary.
+- [x] **Round 3 (Stress-Test Hardened):** Named `app` policy `profiles` (explicit replacement, `--profile`, `--all-profiles`), `bf test` + `test.bind_caller` + `test.dependencies_allow_effects` + subprocess panic/exit isolation + stripped `dev_dependencies`, `bundle.json`-driven `blowfish-ffi` Cargo bridge synthesis & `bundle.lock` pinning (AOT `staticlib` / JIT `cdylib`, pure `pub extern "C" fn` non-FFI exemption, `--staticlib` `bf_rt_init`), SemVer major-version coexistence with distinct nominal types, `io.exit` static boolean guard, split `bf_rt_fiber_new` vs `bf_rt_fiber_frame_alloc`/`free` + `fiber.resume()` `#QuotaExceeded` trampoline unwinding, pre-parsed `BfNetRule` CIDR layout & `BfFsRule.handle_index`, Windows reserved bundle-name exclusions, standard exit codes, and formal `bundle.json` schema summary.
