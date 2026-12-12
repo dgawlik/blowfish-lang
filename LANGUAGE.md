@@ -722,12 +722,13 @@ Side effects are tracked as an inferred effect row `<e1, e2, ...>` over a compac
 | `io` | Standard input/output, environment variables |
 | `fs` | Filesystem reads/writes/metadata |
 | `net` | Network sockets, HTTP, DNS |
+| `proc` | Spawning child OS processes and configuring stdio (`stdin`/`stdout`/`stderr`) |
 | `time` | Wall-clock time, monotonic timers, sleep |
 | `rand` | Non-deterministic randomness / OS entropy |
-| `conc` | Spawning OS threads, blocking channel/sync operations |
+| `conc` | Spawning OS threads, blocking channel/sync operations, stackful `Fiber`s |
 | `ffi` | Calling `extern "C"` / Rust FFI functions |
 
-*(Optional explicit effect constraints on public APIs, e.g., `pub effect<io, fs> fn load(...)`, restrict the inferred row to at most the listed effects; bare `effect fn` accepts and infers any subset.)*
+*(Optional explicit effect constraints on public APIs, e.g., `pub effect<io, fs> fn load(...)`, restrict the inferred row to at most the listed effects; bare `effect fn` accepts and infers any subset. Fine-grained capability restrictions for all 8 effects are enforced by the Blowfish Runtime via `bundle.json`; see [RUNTIME.md](./RUNTIME.md).)*
 
 ```blowfish
 // Pure function — inferred: fn(Int) -> Int
@@ -805,7 +806,7 @@ Blowfish follows a **File = Module** rule with zero `mod.rs` boilerplate:
   use net::http::{Client, get}
   use math::vector as vec
   ```
-- **Packages:** A project contains a `blowfish.toml` manifest declaring package metadata, Blowfish dependencies, and optional Rust/Cargo FFI dependencies.
+- **Bundles & Manifests:** A project is packaged as an `app` or `lib` **bundle** with a `bundle.json` manifest (declaring bundle metadata, effect restrictions, Blowfish dependencies, and optional Rust/Cargo FFI dependencies) and a deterministic `bundle.lock`. See [RUNTIME.md](./RUNTIME.md) for the full bundle, audit, and capability model.
 
 ---
 
@@ -838,7 +839,7 @@ extern "rust" from "flate2" {
 ```
 
 **How `blowfish-ffi` works:**
-1. Reads `extern "rust"` signatures and `blowfish.toml` Cargo dependencies.
+1. Reads `extern "rust"` signatures and audited Cargo dependencies declared in `bundle.json` (requires explicit `ffi` opt-in; see [RUNTIME.md](./RUNTIME.md)).
 2. Emits a thin Rust shim crate (`#[no_mangle] pub extern "C" fn __bf_ffi_...`) that marshals between standard Blowfish C-ABI descriptors (`BfStr { ptr, len }`, `BfBytes { ptr, len }`, `BfResult { tag, ok, err }`) and native Rust types (`&str`/`String`, `&[u8]`/`Vec<u8>`, `Result<T, E>`).
 3. Allocates returned buffers through Blowfish's `bf_alloc_bytes` / `bf_alloc_str` runtime entry points (giving them fresh `rc = 1` Perceus headers) so Blowfish frees them deterministically with zero leaks.
 4. **Effect Safety:** Every `extern "C"` and `extern "rust"` call automatically carries the `ffi` effect—foreign code can never silently run inside a pure `fn`.
