@@ -1,6 +1,6 @@
 # Blowfish Language Specification
 
-> **Status:** v1.0 Draft — Complete Specification (Rounds 1–4)
+> **Status:** v1.0 Draft — Complete Specification (Rounds 1–5)
 > **Implementation Language:** Rust
 > **Backend:** Custom Perceus RC IR → Cranelift
 
@@ -14,7 +14,7 @@ Core pillars:
 1. **Perceus Reference Counting (No Borrow Checker, No Tracing GC, Zero Atomic RC):** Deterministic memory management via compile-time Perceus RC insertion and Functional-But-In-Place (FBIP) reuse analysis. All Perceus RC operations are **100% non-atomic**.
 2. **Pure by Default, Signature-Marked Inferred Effects:** Every function without `effect` in its signature is guaranteed pure. Functions marked `effect fn` automatically infer their exact effect row from the body and inherit effects from callees.
 3. **LLM-Friendly Minimal Grammar:** Flat, non-ambiguous operators, brace-delimited newline-separated statements, and a small orthogonal set of primitives.
-4. **Expressive Static Typing:** Hindley-Milner type inference, static row polymorphism for both records and sigil-prefixed algebraic variants (`#Tag`), const generics for fixed-size arrays, and encapsulation via `opaque type` + static Interfaces (with opt-in `dyn`).
+4. **Expressive Static Typing:** Hindley-Milner type inference, **nominal `type` declarations with explicit conversions** (`From` / `.to[T]()`), transparent `alias`es, static row polymorphism for record field reads and sigil-prefixed open variants (`#Tag`), const generics for fixed-size arrays, and encapsulation via `opaque type` + static Interfaces (with opt-in `dyn`).
 5. **Immutable by Default with Value-Semantic `mut`:** Safe opt-in mutation backed by Copy-on-Write (CoW) and Perceus uniqueness checks—making reference cycles impossible in safe code.
 6. **Strict `move` / `copy` OS-Thread & Fiber Concurrency:** OS threads, typed channels, and isolated stackful `Fiber`s never share Perceus heaps; cross-thread transfer is directed explicitly via `move` (fail-fast zero-copy) or `copy` (isolated deep clone), enabling full M:N green-thread reactors as pure libraries with zero `async`/`await` coloring.
 7. **Practical Systems Interop & Fast Builds:** Compiles via a custom Perceus IR to **Cranelift**, with full Rust FFI compatibility over `extern "C"` and automated Rust bridge generation.
@@ -35,7 +35,7 @@ Core pillars:
     - **Unicode scalar escape:** `\u{H...}` (1 to 6 hex digits; must be a valid Unicode scalar value `U+0000..=U+D7FF` or `U+E000..=U+10FFFF`—surrogate code points are a compile-time error, matching Rust `char`).
 - **Comments & Doc Comments:**
   - Regular comments: line comments `// ...` and nestable block comments `/* ... */` (discarded by lexer).
-  - **Doc comments (`/// ...`):** Consecutive `///` lines immediately preceding a `fn`, `type`, `opaque type`, `interface`, interface method, or record field are parsed into the AST and **retained in static runtime metadata** (see Section 3.8). Module-level doc comments use `//! ...` at the top of a file.
+  - **Doc comments (`/// ...`):** Consecutive `///` lines immediately preceding a `fn`, `type`, `opaque type`, `alias`, `interface`, interface method, or record field are parsed into the AST and **retained in static runtime metadata** (see Section 3.8). Module-level doc comments use `//! ...` at the top of a file.
 - **Identifiers:** `snake_case` for values, functions, modules, and record fields; `PascalCase` for types and interfaces; `#PascalCase` for structural variant tags.
 
 ```blowfish
@@ -236,8 +236,8 @@ Blowfish provides two compiler-intrinsic structural operations that work out of 
    - **Every value of every type is printable** via `to_str(x)` / `x.to_str()`, `io.println(x)`, and `"{x}"` string interpolation:
      - **Primitives & `null`:** Formatted naturally (`42`, `3.14`, `true`, `'❤'`, `()`, `null`).
      - **Fixed-Size Arrays:** `"[1, 2, 3]"`.
-     - **Structural Records:** `"{ name: \"Ada\", score: 100 }"`.
-     - **Structural `#Tag` Variants:** `"#Ok(42)"`, `"#Empty"`.
+     - **Nominal & Structural Records:** `"User { name: \"Ada\", score: 100 }"` (nominal) / `"{ name: \"Ada\", score: 100 }"` (anonymous structural).
+     - **Nominal Newtypes / ADTs & Structural `#Tag` Variants:** `"UserId(42)"`, `"Shape(#Circle(3.0))"`, `"#Ok(42)"`, `"#Empty"`.
      - **Functions / Closures:** `"<fn parse_bonus>"` / `"<closure>"` (via runtime `DocMeta`).
      - **`opaque type`:** Defaults to `"<module::TypeName>"` to preserve encapsulation; implementing the standard `Display` interface (`fn to_str(self) -> Str`) provides custom formatting.
 
@@ -270,7 +270,7 @@ type TreeNode[T] = {
 }
 
 fn leaf[T](v: T) -> RawVal[TreeNode[T]] {
-    RawVal.alloc({ value: v })
+    RawVal.alloc(TreeNode { value: v })
 }
 ```
 
@@ -301,11 +301,11 @@ pub opaque type Vec[T] = {
 }
 
 pub fn new[T]() -> Vec[T] {
-    { buf: RawBuf.alloc(0), len: 0 }
+    Vec { buf: RawBuf.alloc(0), len: 0 }
 }
 
 pub fn with_capacity[T](cap: usize) -> Vec[T] {
-    { buf: RawBuf.alloc(cap), len: 0 }
+    Vec { buf: RawBuf.alloc(cap), len: 0 }
 }
 
 pub fn push[T](mut self: Vec[T], item: T) {
@@ -353,16 +353,55 @@ if cached != null {
 }
 ```
 
-### 3.3 Algebraic Data Types via Row-Polymorphic Records & Sigil Variants
-Blowfish intentionally omits Rust-style nominal `enum` and `struct` declarations in favor of unified **structural records** (with optional fields) and **sigil-prefixed structural algebraic sum types (polymorphic variants)** with static row polymorphism.
+### 3.3 Nominal Types, Explicit Conversions & Row-Polymorphic Records/Variants
 
-#### Row-Polymorphic Records (Product Types) & Optional Fields
-Records are structurally typed collections of named fields. Functions can accept any record containing *at least* the required fields using a row variable `..r`.
+Blowfish combines **nominal named types** (for strong domain safety, unambiguous interface coherence, and zero accidental type conflation) with **static row polymorphism** (for flexible field reads across records and zero-boilerplate `#Tag` open errors).
 
-Record types also support **optional fields (`field?: T`)**:
+#### Three Orthogonal Type Declarations (`type`, `opaque type`, `alias`)
+1. **`type Name = ...` (Nominal Type — Public Representation):**
+   - Always creates a **distinct nominal type**—whether wrapping a record (`type ServerConfig = { ... }`), a primitive/newtype (`type UserId = u64`), or a closed ADT (`type Shape = [#Circle(Float) | #Rect(Float, Float)]`).
+   - Two nominal types are **never implicitly interchangeable**, even if they have identical underlying layouts (`UserId` ≠ `OrderId`, `User` ≠ `Admin`, and raw `{ host: "a" }` ≠ `ServerConfig`).
+   - **Explicit Construction & Functional Update:** Nominal records are constructed with `Name { ... }` and updated in-place (via Perceus FBIP) with `Name { ..old, field: val }`. Nominal newtypes and named ADTs are constructed with `Name(val)` and unwrapped explicitly via `.inner()` (when non-opaque).
+2. **`opaque type Name = ...` (Encapsulated Nominal Type):**
+   - Identical nominal identity, except its fields, constructor, and `.inner()` are **private to the defining module** (Section 3.4).
+3. **`alias Name = ...` (Transparent Type Alias):**
+   - Creates a pure synonym that is 100% interchangeable with its target type (e.g., `alias Int = i64`, `alias Result[T, E] = [#Ok(T) | #Err(E)]`).
+
+#### Explicit Conversions (`From[S]` & `.to[T]()`)
+Conversions between distinct nominal types are always explicit via the standard `From` interface and its built-in `.to[T]()` helper:
+
+```blowfish
+pub interface From[S] {
+    fn from(src: S) -> Self
+}
+
+// Nominal newtypes & nominal records (all distinct types!)
+type UserId  = u64
+type OrderId = u64
+type User    = { id: UserId, name: Str }
+type Admin   = { id: UserId, name: Str }
+
+impl From[User] for Admin {
+    fn from(u: User) -> Admin {
+        Admin { id: u.id, name: u.name }
+    }
+}
+
+let uid = UserId(42)
+let u   = User { id: uid, name: "Ada" }
+// let a: Admin = u             // COMPILE ERROR: nominal mismatch (`User` vs `Admin`)
+// let oid: OrderId = uid       // COMPILE ERROR: nominal mismatch (`UserId` vs `OrderId`)
+
+let a1  = Admin.from(u)         // OK: explicit conversion via `From`
+let a2  = u.to[Admin]()         // OK: ergonomic method form (`Target.from(x)`)
+let raw: u64 = uid.inner()      // OK: explicit newtype unwrap
+```
+
+#### Nominal Records, Optional Fields & Row-Polymorphic Reads
+Record types support **optional fields (`field?: T`)**:
 - An optional field `port?: Int` has type `Int?` and may be omitted in record literals.
 - **Unified absence:** Omitting an optional field is identical to providing `port: null` (no separate `undefined` concept).
-- Optional fields compose naturally with row polymorphism (`..r`) and lower to `T?` in Cranelift (zero overhead for heap-allocated optional fields via the `0x0` niche).
+- **Row-Polymorphic Read Access:** While nominal types never implicitly convert to one another, a row-polymorphic function accepting `{ host: Str, port?: Int, ..r }` can **read the public fields of any non-opaque nominal record** as well as anonymous records `{ host: "localhost" }`. (`opaque type` blocks external row-polymorphic field reads to preserve encapsulation.)
 
 ```blowfish
 type ServerConfig = {
@@ -371,30 +410,38 @@ type ServerConfig = {
     tls_cert?: Str,
 }
 
-let dev: ServerConfig  = { host: "127.0.0.1" }
-let prod: ServerConfig = { host: "0.0.0.0", port: 443, tls_cert: "/etc/cert.pem" }
+let dev  = ServerConfig { host: "127.0.0.1" }
+let prod = ServerConfig { host: "0.0.0.0", port: 443, tls_cert: "/etc/cert.pem" }
 
-// Row-polymorphic function accepting optional fields + any extra fields `..r`
+// Row-polymorphic function reading public fields of any nominal OR anonymous record
 fn endpoint(cfg: { host: Str, port?: Int, ..r }) -> Str {
     let p = cfg.port ?? 8080
     cfg.host + ":" + p.to_str()
 }
 
-endpoint({ host: "localhost" })                          // OK -> "localhost:8080"
+endpoint(dev)                                            // OK -> "127.0.0.1:8080"
+endpoint(prod)                                           // OK -> "0.0.0.0:443"
 endpoint({ host: "localhost", port: 9000, debug: true }) // OK -> "localhost:9000"
 
-// Functional record update (reuses allocation in-place via Perceus when rc == 1)
-let updated = { ..dev, port: 3000 }
+// Functional nominal record update (reuses allocation in-place via Perceus when rc == 1)
+let updated = ServerConfig { ..dev, port: 3000 }
 ```
 
-#### Sigil-Prefixed Row-Polymorphic Variants (Sum Types / ADTs)
-Variant tags are prefixed with `#` (`#PascalCase`), unambiguously distinguishing structural variant constructors from types, interfaces, variables, and `.` field/method chains in the lexer and parser:
+#### Nominal ADTs & Sigil-Prefixed Row-Polymorphic Variants (`#Tag`)
+Variant tags are prefixed with `#` (`#PascalCase`), unambiguously distinguishing variant constructors from types, interfaces, variables, and `.` field/method chains in the lexer and parser:
+- **Open Structural Variants (`[#Tag(...) | ..r]`):** Used for composable, zero-boilerplate error propagation (`?`) and anonymous sum types. Transparent names use `alias`.
+- **Closed Nominal ADTs (`type Name = [#A(...) | #B(...)]`):** Create a distinct nominal sum type wrapped with `Name(#A(...))` for domain models and interface implementations.
 
 ```blowfish
-// Type aliases give readable names to closed structural ADTs
-type Result[T, E] = [#Ok(T) | #Err(E)]
+// Transparent alias for open/closed structural Result
+alias Result[T, E] = [#Ok(T) | #Err(E)]
 
-// Inferred return type: fn(Str) -> [#Ok(Int) | #Empty | #InvalidInt(Str)]
+// Nominal ADT (distinct nominal type; supports `impl Interface for Shape`)
+type Shape = [ #Circle(Float) | #Rect({ w: Float, h: Float }) ]
+
+let c = Shape(#Circle(3.0))
+
+// Open structural variant return (inferred: fn(Str) -> [#Ok(Int) | #Empty | #InvalidInt(Str)])
 fn parse_port(raw) {
     if raw == "" {
         #Empty
@@ -418,12 +465,12 @@ fn describe(res) {
 
 **Typo Safety:** The compiler warns (error under strict mode) if a structural variant tag is constructed in a module and never matched anywhere, and `pub fn` may annotate a closed return type to seal the variant set explicitly.
 
-**Compilation Strategy:** Row-polymorphic functions are **monomorphized** per concrete record/variant layout (zero runtime dictionary lookup overhead in generated Cranelift code).
+**Compilation Strategy:** Row-polymorphic functions are **monomorphized** per concrete nominal or anonymous record/variant layout (zero runtime dictionary lookup overhead in generated Cranelift code).
 
 ### 3.4 Encapsulation via `opaque type` + `interface`
-Because records are structural, Blowfish uses **`opaque type`** together with **`interface`** as the single, clean encapsulation mechanism:
-- Inside the defining module, an `opaque type` behaves like its underlying record (direct field access and record updates).
-- Outside the defining module, the underlying record layout is completely hidden—external code can only interact through public functions and `interface` implementations.
+Unlike a regular nominal `type` (whose fields, constructor, and `.inner()` are visible wherever the type is public), Blowfish uses **`opaque type`** together with **`interface`** for module-level encapsulation:
+- Inside the defining module, an `opaque type` behaves like a regular nominal type (direct field access, nominal construction `Account { ... }`, and functional updates).
+- Outside the defining module, the underlying representation is completely hidden—external code cannot read fields (not even via row-polymorphic `{ id: u64, ..r }`), cannot construct it directly, and can only interact through public functions and `interface` implementations.
 - Interfaces use **static dispatch (monomorphized)** by default, with opt-in dynamic dispatch via `dyn Interface`.
 - **Coherence (Orphan Rule):** An `impl Interface for Type` must reside in either the package defining `Interface` or the package defining `Type` (and impls for an `opaque type` must reside in its defining module if accessing private fields). This guarantees globally unambiguous static dispatch across dependencies.
 - **Default Methods:** Interfaces may supply default method implementations that implementors inherit or override.
@@ -446,7 +493,7 @@ pub interface Hashable {
 }
 
 pub fn new_account(id: u64) -> Account {
-    { id: id, balance: 0 }
+    Account { id: id, balance: 0 }
 }
 
 impl Ledger for Account {
@@ -478,7 +525,8 @@ effect fn log_all[const N: usize](items: [dyn Hashable; N]) {
 - **Literals & `null`:** `0`, `"hi"`, `true`, `null`
 - **Bindings & Wildcard:** `x`, `_`
 - **Sigil Variants:** `#Ok(v)`, `#InvalidInt(s)`, `#Empty`
-- **Structural Records:** `{ host, port: p, .. }` (`..` ignores unspecified fields in row-polymorphic records)
+- **Nominal Records, Newtypes & ADTs:** `ServerConfig { host, port: p, .. }`, `UserId(raw)`, `Shape(#Circle(r))`
+- **Structural Records:** `{ host, port: p, .. }` (`..` ignores unspecified fields in row-polymorphic records and matches public fields of non-opaque nominal records)
 - **Fixed-Size Arrays:** `[first, second, ..rest]`
 - **Or-Patterns:** `#Empty | #Timeout => ...`
 - **Guards:** `#Ok(n) if n > 0 => ...` (guarded arms do not count toward exhaustiveness by themselves)
@@ -541,14 +589,14 @@ let log_val = effect fn(x) { io.println(x) }   // Effectful closure (<io>)
 ### 3.8 Runtime Doc Metadata (`///`)
 Doc comments (`///`) are first-class metadata preserved past compilation into the binary's static read-only data (`.rodata`), enabling runtime introspection, self-documenting CLIs, REPL `:doc`, and automated tool/schema generation without duplicating docstrings:
 
-- **Attached Targets:** Functions (`fn`, `effect fn`), type aliases (`type`), `opaque type`, `interface`, interface methods, record fields, and modules (`//!`).
+- **Attached Targets:** Functions (`fn`, `effect fn`), nominal types (`type`, `opaque type`), transparent aliases (`alias`), `interface`, interface methods, record fields, and modules (`//!`).
 - **Static Zero-Cost Storage:** Doc strings are emitted as **immortal static `Str` constants** in `.rodata` (no heap allocation, no startup cost; `dup`/`drop` skip immortal RC sentinels).
 - **Introspection API (`std::meta`):**
   ```blowfish
   type DocMeta = {
       name: Str,
       module: Str,
-      kind: [#Fn | #Type | #OpaqueType | #Interface | #Field | #Module],
+      kind: [#Fn | #Type | #OpaqueType | #Alias | #Interface | #Field | #Module],
       doc: Str?,          // null if no `///` doc comment was written
   }
 
@@ -952,10 +1000,11 @@ fn set_active(owned %r: ptr, borrowed %flag: i8) -> ptr:
 Program        := ModuleDoc* Item*
 ModuleDoc      := "//!" Text Newline
 DocComment     := "///" Text Newline
-Item           := DocComment* ( UseDecl | TypeDecl | InterfaceDecl | ImplDecl | ExternBlock | FnDecl )
+Item           := DocComment* ( UseDecl | TypeDecl | AliasDecl | InterfaceDecl | ImplDecl | ExternBlock | FnDecl )
 
 UseDecl        := "use" Path ( "::" "{" Ident ( "," Ident )* "}" | "as" Ident )?
 TypeDecl       := "pub"? ( "repr(C)" )? "opaque"? "type" PascalIdent TypeParams? "=" TypeExpr
+AliasDecl      := "pub"? "alias" PascalIdent TypeParams? "=" TypeExpr
 InterfaceDecl  := "pub"? "interface" PascalIdent TypeParams? "{" ( AssocType | FnSig )* "}"
 AssocType      := "type" PascalIdent ( ":" BoundList )?
 ImplDecl       := "impl" TypeParams? PascalIdent TypeArgs? "for" TypeExpr "{" ( AssocTypeBind | FnDecl )* "}"
@@ -988,8 +1037,9 @@ UnaryExpr      := ( "-" | "not" | "move" | "copy" ) UnaryExpr | PostfixExpr
 PostfixExpr    := Primary ( "." Ident | "?." Ident | "(" ArgList? ")" | "[" Expr "]" | "?" )*
 
 Primary        := Literal | "null" | Ident | "#" PascalIdent ( "(" ArgList? ")" )?
-                | RecordLit | ArrayLit | TupleOrParen | IfExpr | MatchExpr | LoopExpr
+                | NominalCtor | RecordLit | ArrayLit | TupleOrParen | IfExpr | MatchExpr | LoopExpr
                 | ClosureExpr | SpawnExpr | FiberExpr
+NominalCtor    := PascalIdent ( RecordLit | "(" ArgList? ")" )
 
 IfExpr         := "if" ( "let" Pattern "=" Expr | Expr ) Block
                   ( "else" ( IfExpr | Block ) )?
@@ -1037,7 +1087,7 @@ pub interface Formatter {
 }
 
 pub fn new_player(name: Str, score: Int, nickname: Str?) -> Player {
-    { name: name, score: score, nickname: nickname }
+    Player { name: name, score: score, nickname: nickname }
 }
 
 impl Formatter for Player {
@@ -1092,3 +1142,4 @@ effect fn main() {
 - [x] **Round 2:** Primitives (`Int`/`Float` + all Rust numerics, automatic widening + explicit checked/truncating downcasting, const-generic `[T; N]` arrays, `RawBuf[T]` primitive + `mimalloc` anti-fragmentation, built-in `hash`), nullability (`T?` supertype, `null` decrements RC, `0x0` niche), optional structural record fields (`field?: T`), pure variant errors + `?`, `#Tag` sigil variants, `opaque type` + `interface`, higher-order effect polymorphism, OS threads + `Channel[T]` + isolated stackful `Fiber[Y, R]` + `Poller` (strictly `move`/`copy`, zero atomic RC).
 - [x] **Round 3:** File = Module & `use` visibility, immutable value-capture closures (`fn`/`effect fn`), in-out `mut self` desugaring, UFCS for row-polymorphic records, full `match` patterns & open-variant row narrowing, Interface coherence (orphan rule) & default methods.
 - [x] **Round 4:** Hybrid unboxed/Perceus-boxed memory layout, custom SSA block-parameter Perceus IR (borrow inference, `dup`/`drop`, FBIP reuse tokens, monomorphized `assert_unique` & `deep_clone`), Cranelift ABI & runtime safety, `extern "C"` / `repr(C)` / `extern "rust"` (`blowfish-ffi`) bridge, and formal EBNF core grammar.
+- [x] **Round 5:** Nominal `type` declarations (records, newtypes, named ADTs) with explicit `From[S]` / `.to[T]()` conversions and `.inner()` unwrap, transparent `alias` declarations, row-polymorphic read access across non-opaque nominal records, and `proc` + `bundle.json` sync with [RUNTIME.md](./RUNTIME.md).

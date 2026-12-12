@@ -464,13 +464,16 @@ effect fn export_rows(raw_csv: Str) {
 ### 6.3 Runtime Violation Behavior (`"error"` vs `"panic"`)
 Each bundle policy carries an `on_violation` mode configured in the root `app`'s `bundle.json`:
 - **`"policy": { "on_violation": "error" }` (Default):**
-  - Fallible stdlib operations (`fs.*`, `net.*`, `proc.spawn`, `io.env_get`, `conc.try_spawn`, `Fiber.try_new`) block the OS syscall and return a typed structural variant:
+  - Fallible stdlib operations (`fs.*`, `net.*`, `proc.spawn`, `io.env_get`, `conc.try_spawn`, `Fiber.try_new`) block the OS syscall and return an open structural variant carrying a nominal error type (`std::policy`):
     ```blowfish
+    pub type PolicyError = { effect: Str, bundle: Str, detail: Str }
+    pub type QuotaError  = { resource: [#Thread | #Fiber | #FiberStack], limit: usize, bundle: Str }
+
     // Returned on capability policy violation:
-    #PermissionDenied({ effect: Str, bundle: Str, detail: Str })
+    #PermissionDenied(PolicyError)
 
     // Returned on conc thread/fiber/stack quota violation:
-    #QuotaExceeded({ resource: [#Thread | #Fiber | #FiberStack], limit: usize, bundle: Str })
+    #QuotaExceeded(QuotaError)
     ```
   - This integrates seamlessly with Blowfish's pure variant error model (`?` propagation), allowing services to reject untrusted user inputs (like path traversal) without crashing the server.
 - **`"on_violation": "panic"` (Hardened / Per-Dependency Override):**
