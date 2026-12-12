@@ -1,6 +1,6 @@
 # Blowfish Language Specification
 
-> **Status:** v1.0 Draft — Complete Specification (Rounds 1–5)
+> **Status:** v1.0 Draft — Complete Specification (Rounds 1–6)
 > **Implementation Language:** Rust
 > **Backend:** Custom Perceus RC IR → Cranelift
 
@@ -16,7 +16,7 @@ Core pillars:
 3. **LLM-Friendly Minimal Grammar:** Flat, non-ambiguous operators, brace-delimited newline-separated statements, and a small orthogonal set of primitives.
 4. **Expressive Static Typing:** Hindley-Milner type inference, **nominal `type` declarations with explicit conversions** (`From` / `.to[T]()`), transparent `alias`es, static row polymorphism for record field reads and sigil-prefixed open variants (`#Tag`), const generics for fixed-size arrays, and encapsulation via `opaque type` + static Interfaces (with opt-in `dyn`).
 5. **Immutable by Default with Value-Semantic `mut`:** Safe opt-in mutation backed by Copy-on-Write (CoW) and Perceus uniqueness checks—making reference cycles impossible in safe code.
-6. **Strict `move` / `copy` OS-Thread & Fiber Concurrency:** OS threads, typed channels, and isolated stackful `Fiber`s never share Perceus heaps; cross-thread transfer is directed explicitly via `move` (fail-fast zero-copy) or `copy` (isolated deep clone), enabling full M:N green-thread reactors as pure libraries with zero `async`/`await` coloring.
+6. **Strict `move` / `copy` OS-Thread & Stackless Fiber Concurrency:** OS threads, typed MPSC channels, and isolated **stackless `Fiber`s** (compiler-transformed Perceus state machines with inferred `yield(Y)` effects) never share Perceus heaps; cross-thread transfer is directed explicitly via `move` (fail-fast zero-copy) or `copy` (isolated deep clone), enabling full M:N green-thread reactors as pure libraries with zero `async`/`await` coloring, zero platform assembly, and deterministic Perceus cleanup on cancellation.
 7. **Practical Systems Interop & Fast Builds:** Compiles via a custom Perceus IR to **Cranelift**, with full Rust FFI compatibility over `extern "C"` and automated Rust bridge generation.
 
 ---
@@ -27,7 +27,7 @@ Core pillars:
 - **UTF-8 Source Files:** All `.bf` source files are encoded as **UTF-8** (invalid UTF-8 sequences are a compile-time error; an optional leading UTF-8 BOM is stripped). Full UTF-8 characters are permitted in comments, `Str`/`Char` literals, and identifiers (Unicode XID per UAX #31).
 - **Character, String & Bytes Literals:**
   - **`'...'` (`Char`):** Single Unicode scalar value (e.g., `'a'`, `'ą'`, `'\n'`, `'\u{2764}'`).
-  - **`"..."` (`Str`):** UTF-8 string literals supporting **multiline content directly** (literal newlines preserved) and **inline string interpolation (`{expr}`)**—any expression can be interpolated because every type is printable (Section 3.1). Escape a literal `{` with `\{`.
+  - **`"..."` (`Str`):** UTF-8 string literals supporting **multiline content directly** (literal newlines preserved) and **inline string interpolation (`{expr}`)**—any expression can be interpolated because every type is printable (Section 3.1). Escape a literal `{` with `\{`. The lexer operates with an explicit **mode stack** inside string interpolation, so nested `{ ... }` expressions may freely contain record literals and nested `"..."` string literals without ambiguity.
   - **`b"..."` (`Bytes`):** Raw byte buffer literal (no interpolation).
   - **Escape sequences:**
     - Standard escapes: `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\{`, `\0`
@@ -53,7 +53,7 @@ let raw: Bytes = b"\xDE\xAD\xBE\xEF"
 ### 2.2 Blocks, Statements, and Line Continuation
 Blowfish uses **curly braces `{ ... }`** for blocks and **newlines** to separate statements (no mandatory semicolons). Semicolons `;` are optional and only needed to place multiple statements on one line.
 
-Every block is an expression whose value is its final expression (or `Unit` `()` if the last item is a statement like `let` or assignment).
+Every block is an expression whose value is its final expression (or `Unit` `()` if the last item is a statement like `let` or assignment). An empty `{}` in expression position always parses as an empty block evaluating to `Unit` `()` (zero-field anonymous record literals are disallowed; use `Unit`).
 
 **Line continuation rules** (a newline does **not** end a statement when):
 1. Inside grouping delimiters: `(...)`, `[...]`, or `{...}` (when parsing array/record literals or call arguments).
@@ -332,6 +332,15 @@ pub fn get[T](self: Vec[T], idx: usize) -> T? {
         null
     }
 }
+
+/// Unambiguous bounds-checked lookup for containers holding nullable elements (`Vec[Int?]`).
+pub fn try_get[T](self: Vec[T], idx: usize) -> [#Ok(T) | #OutOfBounds] {
+    if idx < self.len {
+        #Ok(self.buf.read(idx))
+    } else {
+        #OutOfBounds
+    }
+}
 ```
 
 #### `Bytes`: Zero-Copy Sliceable, CoW-Mutable Binary Buffers
@@ -377,8 +386,8 @@ effect fn parse_and_build_packet(raw: Bytes) -> [#Ok(Bytes) | #OutOfBounds | #In
 ### 3.2 Nullability (`T?` & `null`) and Perceus RC
 Blowfish eliminates null-pointer crashes while keeping absence ergonomic and orthogonal:
 - **Non-Null by Default:** Every type `T` is non-null.
-- **Nullable Supertype `T?`:** For every type `T`, `T?` is the supertype of both `T` and `Null` (`T <: T?` and `Null <: T?`). Any `T` automatically widens to `T?`, and `null` is a valid value for any `T?`.
-- **Replaces `Option[T]`:** Standard APIs return `T?` instead of `[#Some(T) | #None]`, reserving `#Tag` variants for multi-case ADTs and rich typed errors (`[#Ok(T) | #Overflow]`).
+- **Nullable Supertype `T?` & Idempotent Flattening (`T?? == T?`):** For every type `T`, `T?` is the flat union supertype of `T` and `Null` (`T <: T?`, `Null <: T?`, and `(T?)? == T?`). Any `T` automatically widens to `T?`, and `null` is a valid value for any `T?`.
+- **Replaces `Option[T]`:** Standard APIs return `T?` instead of `[#Some(T) | #None]`, reserving `#Tag` variants for multi-case ADTs, typed errors (`[#Ok(T) | #Overflow]`), and unambiguous container lookups when `T` may itself be nullable (e.g., `Vec.try_get(idx) -> [#Ok(T) | #OutOfBounds]` alongside convenient `Vec.get(idx) -> T?`).
 - **Perceus RC Semantics:** Assigning `x = null` **decrements `x`'s old reference count** (freeing the allocation immediately if `rc` reaches `0`) and stores the `null` sentinel (`0x0`, no heap allocation / effective `rc == 0`).
 - **Zero-Overhead Representation:** Perceus-managed heap types (`Str?`, `Bytes?`, `RawVal[T]?`, `RawBuf[T]?`, heap records) use the **`0x0` null-pointer niche** (zero extra tag bytes). Plain stack scalars (`Int`, `Float`) remain raw unboxed Cranelift values, while nullable scalars (`Int?`, `Float?`) use a compact `{ tag: u8, value: T }` layout.
 - **Safe Narrowing:** Accessing the inner `T` requires handling `null` via `??` (null-coalescing), `?.` (optional chaining), `if x != null { ... }` (flow-sensitive smart-cast), or `match`.
@@ -466,6 +475,7 @@ endpoint({ host: "localhost", port: 9000, debug: true }) // OK -> "localhost:900
 // Functional nominal record update (reuses allocation in-place via Perceus when rc == 1)
 let updated = ServerConfig { ..dev, port: 3000 }
 ```
+*(Note on functional updates in row-polymorphic functions: `{ ..x, host: "new" }` on a row-polymorphic `{ host: Str, ..r }` parameter produces an **anonymous structural record**—it never silently mints or bypasses invariants of a nominal type. Updating a nominal record always requires its explicit nominal constructor `ServerConfig { ..dev, ... }`.)*
 
 #### Nominal ADTs & Sigil-Prefixed Row-Polymorphic Variants (`#Tag`)
 Variant tags are prefixed with `#` (`#PascalCase`), unambiguously distinguishing variant constructors from types, interfaces, variables, and `.` field/method chains in the lexer and parser:
@@ -512,7 +522,8 @@ Unlike a regular nominal `type` (whose fields, constructor, and `.inner()` are v
 - Inside the defining module, an `opaque type` behaves like a regular nominal type (direct field access, nominal construction `Account { ... }`, and functional updates).
 - Outside the defining module, the underlying representation is completely hidden—external code cannot read fields (not even via row-polymorphic `{ id: u64, ..r }`), cannot construct it directly, and can only interact through public functions and `interface` implementations.
 - Interfaces use **static dispatch (monomorphized)** by default, with opt-in dynamic dispatch via `dyn Interface`.
-- **Coherence (Orphan Rule) & Row-Polymorphic `impl`s:** An `impl Interface for Type` must reside in either the bundle defining `Interface` or the bundle defining `Type` (and impls for an `opaque type` must reside in its defining module if accessing private fields). Row-polymorphic impls (`impl[r] Interface for { name: Str, ..r }`) must reside in the bundle defining `Interface`. Overlapping nominal and row-polymorphic impls are permitted and dispatched **most-specific-first** (Section 3.6); incomparable ties are a compile-time ambiguity error.
+- **Coherence (Orphan Rule) & Row-Polymorphic `impl`s:** An `impl Interface for Type` must reside in either the bundle defining `Interface` or the bundle defining `Type` (and impls for an `opaque type` must reside in its defining module if accessing private fields). Row-polymorphic impls (`impl[r] Interface for { name: Str, ..r }`) must reside in the bundle defining `Interface`. Overlapping nominal and row-polymorphic impls are permitted and dispatched **most-specific-first** (Section 3.6); incomparable ties are a compile-time ambiguity error. To preserve global coherence across module boundaries, an **`opaque type` never matches row-polymorphic `impl[r] Interface for { ... }`**, even inside its own defining module—it only satisfies an interface via an explicit `impl Interface for MyOpaqueType`.
+- **Interface Method Effects:** A pure `fn` method in an `interface` requires strictly pure `impl`s. An `effect fn` method in an `interface` accepts either pure or effectful `impl`s (effect-polymorphic per concrete `impl` under static dispatch); for `dyn Interface` object safety, effectful methods must declare a closed effect ceiling (e.g., `effect<io, fs> fn`) so callers know the static upper bound.
 - **Default Methods:** Interfaces may supply default method implementations that implementors inherit or override.
 
 ```blowfish
@@ -757,20 +768,25 @@ fn set_first(mut arr: [Int; 4], val: Int) -> [Int; 4] {
 
 **Key Guarantee — Cycle Freedom:** Because safe Blowfish has value-semantic `mut` and no shared mutable heap references, **safe code cannot construct reference cycles**. Pure Perceus RC therefore guarantees zero memory leaks without needing a backup cycle collector or tracing GC.
 
-### 4.1 Concurrency: OS Threads, Channels & Strict `move` / `copy` Keywords
-Blowfish uses **OS threads** and **typed channels (`Channel[T]`)** (with both blocking `send`/`recv` and non-blocking `try_send`/`try_recv`) with **strict heap isolation**—there is **no** `Shared[T]` or atomic-RC sharing of regular values across threads.
+### 4.1 Concurrency: OS Threads, MPSC Channels & Strict `move` / `copy` Keywords
+Blowfish uses **OS threads** and **typed MPSC channels (`Channel[T]`)** (with blocking `send`/`recv` and non-blocking `try_send`/`try_recv`) with **strict heap isolation**—there is **no** `Shared[T]` or atomic-RC sharing of regular user values across threads.
+
+- **Channel Semantics & Runtime-Internal Atomics:** `Channel[T]` is a runtime-internal synchronization primitive (its internal queue and endpoint refcounts use atomics inside the Rust runtime, while **all user-space Perceus RC remains 100% non-atomic**). `Sender[T]` is cloneable (`tx.clone()`) for multi-producer single-consumer (MPSC) fan-in; `Receiver[T]` is single-consumer (`move`-only).
+  - `tx.send(move v) -> [#Ok(()) | #Closed(T)]` (returns unsent `T` if the receiver has dropped).
+  - `rx.recv() -> [#Ok(T) | #Closed]` (returns `#Closed` once all senders are dropped and the queue is drained).
+  - `rx.try_recv() -> [#Ok(T) | #Empty | #Closed]`.
 
 Crossing a thread boundary (`spawn`, `Channel.send`) is **explicitly directed** by two first-class keywords—**`move`** and **`copy`**:
 
 1. **`move <expr>` (Strict Zero-Copy Transfer — Fail Fast):**
    - **Compile-time consumption & alias rejection:** Consumes the binding in the sending scope; using it afterward is a compile-time error. Obvious same-scope aliases that remain live after `move` are rejected at compile time by Perceus liveness analysis.
-   - **Runtime fail-fast uniqueness guarantee:** At the thread boundary, `move` guarantees **zero-copy $O(1)$ transfer** for unique values (`rc == 1` across the transferred heap graph). If any reachable Perceus allocation in the moved graph is still aliased (`rc > 1`), `move` **fails fast** (terminates the thread/task with `MoveAliasedError` rather than silently performing an unexpected deep copy). Callers expecting sharing must explicitly write `copy <expr>` (or check `is_unique(x)` first).
+   - **Runtime fail-fast uniqueness guarantee:** At the thread boundary, `move` guarantees **zero-copy $O(1)$ transfer** for unique values (`rc == 1` across mutable/heap-allocated nodes in the transferred graph; immortal read-only `.rodata` constants with `rc == u64::MAX`, such as string/byte literals, are **trivially transferable**). If any mutable/heap Perceus allocation in the moved graph is still aliased (`1 < rc < u64::MAX`), `move` **fails fast** (`MoveAliasedError` process abort rather than silently deep-copying). Callers expecting sharing must explicitly write `copy <expr>` (or check `is_unique(x)` / call `.compact()` on sliced `Bytes` first).
 2. **`copy <expr>` (Explicit Isolated Deep Clone):**
    - **Non-consuming:** The original binding remains valid in the sending thread.
-   - **Runtime transfer:** Explicitly deep-copies the value graph with fresh non-atomic RC headers (`rc == 1`) for the receiving thread, ensuring complete heap isolation.
+   - **Runtime transfer:** Explicitly deep-copies the value graph with fresh non-atomic RC headers (`rc == 1`) for the receiving thread, ensuring complete heap isolation (immortal `.rodata` constants with `rc == u64::MAX` may be shared as-is without copying).
 3. **Thread-Boundary Enforcement & Zero Data Races:**
    - Every heap-allocated value captured by `spawn` or sent over a `Channel[T]` must specify `move` or `copy` (trivial scalar primitives like `Int`, `Float`, `Bool`, `Unit` are copied by value automatically).
-   - Because no two OS threads ever hold pointers to the same Perceus RC header, data races on regular values are impossible by construction and blocking C/Rust FFI calls work naturally without stalling a green-thread scheduler.
+   - Because no two OS threads ever hold pointers to the same mutable Perceus RC header, data races on regular values are impossible by construction and blocking C/Rust FFI calls work naturally without stalling a green-thread scheduler.
 
 ```blowfish
 effect fn process_in_background(payload: Bytes, config: { retries: Int }) {
@@ -779,62 +795,79 @@ effect fn process_in_background(payload: Bytes, config: { retries: Int }) {
     // Explicit capture list directs thread transfer per variable:
     // - `move payload`: consumed here; O(1) pointer transfer (fails fast if rc > 1)
     // - `copy config`: kept usable here; isolated clone sent to worker
-    // - `move tx`: channel sender moved to worker
+    // - `move tx`: channel sender moved to worker (or `tx.clone()` for MPSC)
     let worker = spawn(move payload, copy config, move tx) {
         let h = hash(payload)
-        tx.send(move h)
+        let _ = tx.send(move h)
     }
 
     // `config` is still valid here; using `payload` or `tx` here is a compile error.
     io.println("Retries: " + config.retries.to_str())
-    let digest = rx.recv()
+    if let #Ok(digest) = rx.recv() {
+        io.println("Hash: " + digest.to_str())
+    }
     worker.join()
-    io.println("Hash: " + digest.to_str())
 }
 ```
 
-### 4.2 Isolated Stackful `Fiber` & Non-Blocking I/O (Library-Level M:N Reactors)
-Rather than baking an opinionated green-thread runtime or `async`/`await` function coloring into the compiler, Blowfish provides two minimal orthogonal primitives that allow full **M:N work-stealing green-thread reactors** to be built cleanly as libraries:
+### 4.2 Isolated Stackless `Fiber` & Inferred `yield(Y)` Effect (Library-Level M:N Reactors)
+Rather than baking an opinionated green-thread runtime or `async`/`await` function coloring into the compiler, Blowfish combines its **automatic effect inference** with **compiler-transformed stackless coroutines** (`std::conc::Fiber`) and OS readiness polling (`std::io::Poller`) so full **M:N work-stealing green-thread reactors** can be written cleanly as libraries:
 
 1. **Non-Blocking Channel & OS I/O Poller (`std::io::Poller`):**
    - `Channel.try_send` / `Channel.try_recv` return immediately without blocking the OS thread.
-   - `Poller` wraps OS readiness APIs (`epoll` on Linux, `kqueue` on macOS, `IOCP`/Wepoll on Windows, easily backed by Rust FFI) for multiplexing non-blocking sockets/file descriptors.
-2. **Isolated Stackful `Fiber[Y, R]` (`std::conc::Fiber`):**
-   - A lightweight one-shot stackful coroutine (backed by a minimal register/stack context switch) parameterized by yield type `Y` and return type `R`.
-   - **Same `move` / `copy` Isolation as `spawn`:** Creating a fiber with `Fiber.new(move ..., copy ...) { ... }` enforces identical fail-fast `move` / explicit `copy` isolation on all captured heap values.
-   - **Zero-Cost Work Stealing Across OS Threads:** Because a `Fiber` owns its own isolated stack and Perceus heap subgraph with zero outside aliases (`rc == 1`), a suspended `Fiber` can be **`move`d between OS worker threads in $O(1)$** over a `Channel` with **zero data races and zero atomic RC**.
-   - **Zero Function Coloring:** Regular `effect fn` functions suspend transparently by calling `Fiber.yield(...)` anywhere in the call stack—no `async` / `.await` split required.
+   - `Poller` wraps OS readiness APIs (`epoll` on Linux, `kqueue` on macOS, `IOCP`/Wepoll on Windows) for multiplexing non-blocking sockets/file descriptors.
+2. **Isolated Stackless `Fiber[Y, R]` (`std::conc::Fiber`) with Inferred `yield(Y)`:**
+   - Calling `Fiber.yield(val)` introduces a compiler-inferred **`yield(Y)`** effect (part of `conc`, row-polymorphic over `#Tag` variants).
+   - **Zero `async`/`await` Coloring:** Any `effect fn` calling `Fiber.yield(...)` (directly or transitively, including through monomorphized higher-order functions like `map` or `for_each`) automatically infers `yield(Y)` and compiles in Stage 4 (Perceus IR) into a **Perceus-managed state-machine frame** (`{ rc, owner_bundle_id, state, saved_locals..., child_frame }`). Pure `fn`s and non-yielding `effect fn`s remain zero-overhead OS-stack functions.
+   - **Static Yield Type Safety & Effect Discharge:** `Fiber.new(move ..., copy ...) { ... }` enforces identical `move` / `copy` isolation as `spawn`, **discharges** the `yield(Y)` effect, and produces a concretely typed `Fiber[Y, R]` where `Y` is the inferred union of all yielded values (statically preventing mismatched yield types!).
+   - **Deterministic Perceus Cleanup on Cancellation / Drop:** Dropping an unfinished suspended `Fiber` (e.g., on request timeout) invokes its compiler-generated `state`-indexed `drop` switch—deterministically freeing all live Perceus allocations, closing handles, and decrementing `active_fibers[owner_bundle_id]` with **zero memory leaks and zero stack unwinding**.
+   - **Compact Footprint, Portable Codegen & $O(1)$ Work Stealing:** Each suspended `Fiber` stores only its live locals across yield points (~64–512 bytes, scaling to millions of fibers) using **100% portable Cranelift IR** (zero platform-specific stack-swap assembly). Because the frame chain is uniquely owned (`rc == 1`), a suspended `Fiber` can be **`move`d between OS worker threads in $O(1)$** over a `Channel` with zero atomic RC.
+   - **Non-Recursive vs. Recursive Yielding:** Non-recursive yielding call chains flatten into a single state-machine frame; recursive yielding functions allocate linked frames via `mimalloc` (reused by Perceus FBIP).
 
 ```blowfish
-// Minimal M:N green-thread step using isolated Fiber + Poller + Channels
+// Inferred: effect<yield(#WaitRead(Int))> fn(Int) -> Bytes
+effect fn nonblocking_read(fd: Int) -> Bytes {
+    Fiber.yield(#WaitRead(fd))
+    socket_read_ready(fd)
+}
+
+// Inferred: effect<yield(#WaitWrite(Int))> fn(Int, Bytes) -> Unit
+effect fn nonblocking_write(fd: Int, data: Bytes) {
+    Fiber.yield(#WaitWrite(fd))
+    socket_write_ready(fd, data)
+}
+
+// Inferred automatically via row polymorphism:
+// effect<yield([#WaitRead(Int) | #WaitWrite(Int)])> fn(Int) -> Unit
+effect fn handle_connection(fd: Int) {
+    let req  = nonblocking_read(fd)
+    let resp = build_response(req)      // pure fn: normal OS-stack call, 0 frame overhead
+    nonblocking_write(fd, resp)
+}
+
+// Discharges `yield(...)` into a stackless Fiber[[#WaitRead(Int) | #WaitWrite(Int)], Unit]
+effect fn enqueue_connection(fd: Int, reactor_tx: Sender[Fiber[WaitOp, Unit]]) {
+    let fiber = Fiber.new(fd) {
+        handle_connection(fd)
+    }
+    let _ = reactor_tx.send(move fiber)
+}
+
+// Minimal M:N green-thread worker step
 effect fn run_worker(rx: Receiver[Fiber[WaitOp, Unit]], poller: Poller) {
-    loop {
-        let mut fiber = rx.recv()          // Receives suspended Fiber via O(1) move
+    while let #Ok(mut fiber) = rx.recv() {     // Receives suspended Fiber via O(1) move
         match fiber.resume() {
-            #Yielded(#WaitRead(fd)) => {
-                // Hand suspended fiber to OS poller; when fd is ready,
-                // reactor sends `move fiber` back into any free worker's queue!
-                poller.register_read(fd, move fiber)
-            }
-            #Done(()) => {
-                // Fiber completed; its stack & local Perceus allocations are freed
-            }
+            #Yielded(#WaitRead(fd))  => poller.register_read(fd, move fiber)
+            #Yielded(#WaitWrite(fd)) => poller.register_write(fd, move fiber)
+            #Done(())                => ()     // Frame chain & quota cleanly released
         }
     }
 }
-
-effect fn handle_connection(fd: Int) {
-    let fiber = Fiber.new(fd) {
-        // Inside normal `effect fn` — suspends via Fiber.yield(#WaitRead(fd))
-        let req = nonblocking_read(fd)
-        let resp = build_response(req)
-        nonblocking_write(fd, resp)
-    }
-    reactor_tx.send(move fiber)
-}
 ```
 
-**Trade-off Note:** Each live `Fiber` occupies a small pooled stack (e.g., 16–64 KB virtual memory). Deeply recursive C/Rust FFI calls that require a full OS thread stack should be dispatched to a regular OS worker thread via `spawn` or a dedicated FFI pool.
+**Stackless Fiber Constraints:**
+- **No yielding across foreign FFI frames:** `Fiber.yield` cannot suspend through an `extern "C"` or `extern "rust"` stack frame; blocking FFI work should be dispatched to an OS thread via `spawn`.
+- **`dyn Interface` suspension:** Because `dyn Interface` calls are not monomorphized, an interface method intended to yield through `dyn` must declare `effect<..., yield(Y)>` in its signature so its vtable uses the suspendable frame ABI.
 
 ---
 
@@ -859,7 +892,7 @@ Side effects are tracked as an inferred effect row `<e1, e2, ...>` over a compac
 | `proc` | Spawning child OS processes and configuring stdio (`stdin`/`stdout`/`stderr`) |
 | `time` | Wall-clock time, monotonic timers, sleep |
 | `rand` | Non-deterministic randomness / OS entropy |
-| `conc` | Spawning OS threads, blocking channel/sync operations, stackful `Fiber`s |
+| `conc` | Spawning OS threads, blocking channel/sync operations, stackless `Fiber`s (including compiler-inferred `yield(Y)` discharged by `Fiber.new`) |
 | `ffi` | Calling `extern "C"` / Rust FFI functions |
 
 *(Optional explicit effect constraints on public APIs, e.g., `pub effect<io, fs> fn load(...)`, restrict the inferred row to at most the listed effects; bare `effect fn` accepts and infers any subset. Fine-grained capability restrictions for all 8 effects are enforced by the Blowfish Runtime via `bundle.json`; see [RUNTIME.md](./RUNTIME.md).)*
@@ -950,8 +983,40 @@ Because Rust does not guarantee a stable native ABI across compiler versions, Bl
 
 ### 7.1 Direct `extern "C"` & `repr(C)` Layer
 - All Blowfish numeric and scalar primitives (`i8..i128`, `u8..u128`, `isize`, `usize`, `f32`, `f64`, `Bool`, `Char`) match Rust's exact byte size and alignment.
-- `repr(C)` fixes field ordering and alignment of flat records and fixed-size arrays `[T; N]` to C/Rust `#[repr(C)]` layout, enabling zero-copy struct passing directly through Cranelift's C calling convention (`SystemV` on Unix, `WindowsFastcall` on Windows).
-- Functions declared `pub extern "C" fn` export standard C-ABI symbols callable from Rust/C.
+- `repr(C)` fixes field ordering and alignment of flat nominal records and fixed-size arrays `[T; N]` to C/Rust `#[repr(C)]` layout. To prevent ABI and RC corruption, `repr(C)` records may only contain C-ABI scalars, fixed arrays of `repr(C)` types, `RawPtr[T]`/`RawPtr[T]?`, and other `repr(C)` records—never Perceus-managed heap pointers (`Str`, `Bytes`, `RawVal`, `RawBuf`, closures); use `extern "rust"` (`BfStr` / `BfBytes`) for heap-managed buffers.
+- **Passing `repr(C)` Structs in `extern "C"`:**
+  1. **By Value (`a: Point` → C `Point`):** Lowered in Stage 5 (Cranelift) to each target's exact C ABI (`SystemV` x86_64 register splitting/`sarg`/`sret`; `WindowsFastcall` 1/2/4/8-byte scalar register vs hidden stack pointer + `sret`; `AAPCS64` HFA/`sret`). For Perceus-boxed `> 32`-byte `repr(C)` structs, the compiler reads from `payload_ptr` (`ptr + 8`, stripping the 8-byte Perceus `rc` header) before passing per C ABI.
+  2. **By Read-Only Pointer (`ref m: Matrix4` → C `const Matrix4*`):** Zero-copy call-scoped pointer directly to the struct payload (`ptr + 8` if Perceus-boxed, or stack-slot address if unboxed; valid strictly for the duration of the FFI call).
+  3. **By Mutable In-Out Pointer (`mut p: Point` → C `Point*`):** Integrates directly with Blowfish's value-semantic in-out `mut` CoW—Perceus guarantees `rc == 1` (CoW-cloning first if shared) before handing `&mut payload` to C, and writes the updated value back on return.
+- **Opaque & Nullable C Handles (`std::ffi::RawPtr[T]`):** `RawPtr[T]` represents a non-RC machine pointer for opaque C handles (e.g., `sqlite3*`, `FILE*`), with `RawPtr[T]?` using the `0x0` null-pointer niche. `RawPtr[T]` cannot be dereferenced or subjected to pointer arithmetic in safe Blowfish code—it is strictly passed back to `extern "C"` / `extern "rust"` functions.
+- Functions declared `pub extern "C" fn` export standard C-ABI symbols callable from Rust/C (also supporting `ref` / `mut` parameters for C pointer interop).
+
+```blowfish
+use std::ffi::RawPtr
+
+repr(C) type Point   = { x: f64, y: f64 }
+repr(C) type Matrix4 = { m: [f64; 16] }
+opaque type DbHandle = Unit
+
+extern "C" {
+    // 1. By value (C: `Point midpoint(Point a, Point b)`)
+    effect fn midpoint(a: Point, b: Point) -> Point
+
+    // 2. Read-only pointer (C: `void draw_mesh(const Matrix4* m)`) — zero-copy!
+    effect fn draw_mesh(ref m: Matrix4)
+
+    // 3. Mutable in-out pointer (C: `void translate(Point* p, double dx, double dy)`)
+    effect fn translate(mut p: Point, dx: f64, dy: f64)
+
+    // 4. Opaque nullable C handle (C: `DbHandle* db_open(uint16_t port)`)
+    effect fn db_open(port: u16) -> RawPtr[DbHandle]?
+}
+
+effect fn move_point() {
+    let mut p = Point { x: 1.0, y: 2.0 }
+    translate(mut p, 3.0, 4.0)      // Perceus ensures unique payload, passes &mut p
+}
+```
 
 ### 7.2 Automated `extern "rust"` Bridge (`blowfish-ffi`)
 For ergonomic interop with Rust crates (using `String`, `Vec<u8>`, slices, `Result<T, E>`), Blowfish supports declarative `extern "rust"` blocks backed by an auto-generated Cargo bridge crate (`blowfish-ffi`):
@@ -1021,6 +1086,7 @@ Blowfish uses a **hybrid unboxed / Perceus-boxed representation** to avoid unnec
 | `Str`, `RawVal[T]`, `RawBuf[T]` | Perceus heap pointer (`mimalloc`) | Yes (`{ rc: u64, ... }`) | **`0x0` null-pointer niche** (0 overhead) |
 | `Bytes` | Unboxed 24-byte view `{ buf: RawBuf[u8], offset: usize, len: usize }` | Yes (on `buf`) | **`buf == 0x0` null-pointer niche** (0 overhead) |
 | Recursive ADTs, large records/arrays (`> 32` bytes), closures with captures | Perceus heap pointer (`mimalloc`) | Yes (`{ rc: u64, ... }`) | **`0x0` null-pointer niche** (0 overhead) |
+| `RawPtr[T]` (`std::ffi`) | Unboxed machine pointer (opaque C handle) | No | **`0x0` null-pointer niche** (0 overhead) |
 | `dyn Interface` | Fat pointer `{ data_ptr, vtable_ptr }` | Yes (on `data_ptr`) | `data_ptr == 0x0` niche |
 
 **Perceus Heap Header Formats:**
@@ -1042,14 +1108,14 @@ Before inserting RC operations, a **borrow inference pass** (Koka / Lean 4 style
 #### Core Perceus IR Instruction Set
 | Instruction | Semantics |
 | :--- | :--- |
-| `dup %x` | Non-atomic `if %x != 0 { %x->rc += 1 }` (no-op for unboxed POD types) |
-| `drop %x, TypeId` | Non-atomic `if %x != 0 { if --%x->rc == 0 { drop_fields(%x); mi_free(%x) } }` |
-| `is_unique %x -> %b` | `%b = (%x != 0) && (%x->rc == 1)` |
-| `drop_reuse %x -> %tok` | If `%x->rc == 1`, drops child fields and returns `%x` as a reuse token `%tok`; else decrements `rc` and returns `null` token |
+| `dup %x` | Non-atomic `if %x != 0 && %x->rc != u64::MAX { %x->rc += 1 }` (no-op for unboxed POD types and immortal `.rodata` constants) |
+| `drop %x, TypeId` | Non-atomic `if %x != 0 && %x->rc != u64::MAX { if --%x->rc == 0 { drop_fields(%x); mi_free(%x) } }` |
+| `is_unique %x -> %b` | `%b = (%x != 0) && (%x->rc == 1)` (`u64::MAX` returns `false`, triggering CoW on `.rodata` buffers without mutating `.rodata`) |
+| `drop_reuse %x -> %tok` | If `%x != 0 && %x->rc == 1`, drops child fields and returns `%x` as reuse token `%tok`; else if `%x != 0 && %x->rc != u64::MAX`, decrements `rc` and returns `null` token; else returns `null` token |
 | `alloc_reuse %tok, Size -> %p` | If `%tok != 0`, reuses `%tok` in-place (`rc = 1`); else calls `mi_malloc(Size)` (`rc = 1`) |
-| `assert_unique %x, TypeId` | Monomorphized fail-fast check for `move`: single $O(1)$ `rc == 1` check for flat/POD types; short-circuit pointer walk for nested heap types. Traps with `MoveAliasedError` on first `rc > 1` |
-| `deep_clone %x, TypeId -> %y` | Monomorphized recursive clone for cross-thread `copy`: produces an isolated graph where every reachable heap node has fresh `rc = 1` |
-| `fiber_new / fiber_resume / fiber_yield` | Context-switch runtime calls for isolated stackful `Fiber[Y, R]` |
+| `assert_unique %x, TypeId` | Monomorphized fail-fast check for `move`: treats `rc == u64::MAX` (immortal read-only `.rodata` literals) as trivially transferable; requires `rc == 1` on all mutable heap nodes (short-circuit pointer walk for nested heap types). Traps with `MoveAliasedError` on first `1 < rc < u64::MAX` |
+| `deep_clone %x, TypeId -> %y` | Monomorphized recursive clone for cross-thread `copy`: produces an isolated graph where every mutable heap node has fresh `rc = 1` (immortal `.rodata` constants with `rc == u64::MAX` are shared as-is) |
+| `coro_alloc / fiber_resume / fiber_drop` | Stackless state-machine lowering for `Fiber[Y, R]`: splits yielding `effect fn` CFGs at `Fiber.yield`, packs live locals into `{ rc, owner_bundle_id, state, locals..., child }`, and generates `state`-indexed `resume` & deterministic `drop` switches (100% portable Cranelift IR, zero platform assembly) |
 | `br_if`, `jump`, `switch_tag`, `call`, `call_indirect`, `return` | Standard Cranelift-aligned CFG control flow |
 
 #### Example — Perceus IR with FBIP Reuse & Borrow Inference
@@ -1077,7 +1143,7 @@ fn set_active(owned %r: ptr, borrowed %flag: i8) -> ptr:
 - **Runtime Safety & Panics:**
   - **Integer overflow:** Checked in debug builds (traps on overflow), wrapping in release builds; `--checked-overflow` compiler flag enables checked arithmetic in release builds too.
   - **Bounds checking:** Fixed arrays `[T; N]` and `RawBuf[T]` are bounds-checked at runtime (with obvious constant/loop-bound checks elided where provable).
-  - **Non-Unwinding Fail-Fast Panics:** Unrecoverable faults (`MoveAliasedError`, index out-of-bounds, division by zero, explicit `panic(msg)`) print a diagnostic and cleanly abort the faulting thread/process without C++/DWARF stack unwinding—keeping Cranelift codegen simple and binaries small while recoverable errors use `#Tag` variants + `?`.
+  - **Non-Unwinding Process-Wide Fail-Fast Panics:** Unrecoverable faults (`MoveAliasedError`, index out-of-bounds, division by zero, explicit `panic(msg)`, or `"on_violation": "panic"` runtime policy faults) print a diagnostic and immediately abort the **entire process** without C++/DWARF stack unwinding—eliminating leaked heaps/FDs/quotas while keeping Cranelift codegen simple and binaries small. All recoverable failures use pure `#Tag` variants + `?`.
 
 ---
 
@@ -1087,21 +1153,25 @@ fn set_active(owned %r: ptr, borrowed %flag: i8) -> ptr:
 Program        := ModuleDoc* Item*
 ModuleDoc      := "//!" Text Newline
 DocComment     := "///" Text Newline
-Item           := DocComment* ( UseDecl | TypeDecl | AliasDecl | InterfaceDecl | ImplDecl | ExternBlock | FnDecl )
+Item           := DocComment* ( UseDecl | ConstDecl | TypeDecl | AliasDecl | InterfaceDecl | ImplDecl | ExternBlock | FnDecl )
 
 UseDecl        := "use" Path ( "::" "{" Ident ( "," Ident )* "}" | "as" Ident )?
+ConstDecl      := "pub"? "const" Ident ":" TypeExpr "=" Expr
 TypeDecl       := "pub"? ( "repr(C)" )? "opaque"? "type" PascalIdent TypeParams? "=" TypeExpr
 AliasDecl      := "pub"? "alias" PascalIdent TypeParams? "=" TypeExpr
-InterfaceDecl  := "pub"? "interface" PascalIdent TypeParams? "{" ( AssocType | FnSig )* "}"
+InterfaceDecl  := "pub"? "interface" PascalIdent TypeParams? "{" ( AssocType | FnDecl | FnSig )* "}"
 AssocType      := "type" PascalIdent ( ":" BoundList )?
 ImplDecl       := "impl" TypeParams? PascalIdent TypeArgs? "for" TypeExpr "{" ( AssocTypeBind | FnDecl )* "}"
 AssocTypeBind  := "type" PascalIdent "=" TypeExpr
-ExternBlock    := "extern" ( "\"C\"" | "\"rust\"" "from" StringLit ) "{" FnSig* "}"
+ExternBlock    := "extern" ( "\"C\"" | "\"rust\"" "from" StringLit ) "{" ExternFnSig* "}"
+ExternFnSig    := EffectPrefix? "fn" Ident "(" ExternParamList? ")" ( "->" TypeExpr )?
+ExternParam    := ( "mut" | "ref" )? Ident ":" TypeExpr
 
 FnDecl         := "pub"? ( "extern" "\"C\"" )? EffectPrefix? "fn" Ident TypeParams?
                   "(" ParamList? ")" ( "->" TypeExpr )? Block
-EffectPrefix   := "effect" ( "<" Ident ( "," Ident )* ">" )?
-Param          := "mut"? Ident ( ":" TypeExpr )?
+EffectPrefix   := "effect" ( "<" EffectItem ( "," EffectItem )* ">" )?
+EffectItem     := Ident ( "(" TypeExpr ")" )?
+Param          := ( "mut" | "ref" )? Ident ( ":" TypeExpr )?    (* `ref` permitted only on `extern "C"` fn *)
 
 Block          := "{" Stmt* Expr? "}"
 Stmt           := LetStmt | AssignStmt | WhileStmt | ForStmt | BreakStmt | ContinueStmt | ReturnStmt | ExprStmt
@@ -1121,18 +1191,36 @@ CmpExpr        := AddExpr ( CmpOp AddExpr )?               (* non-associative *)
 AddExpr        := MulExpr ( ( "+" | "-" ) MulExpr )*
 MulExpr        := UnaryExpr ( ( "*" | "/" | "%" ) UnaryExpr )*
 UnaryExpr      := ( "-" | "not" | "move" | "copy" ) UnaryExpr | PostfixExpr
-PostfixExpr    := Primary ( "." Ident | "?." Ident | "(" ArgList? ")" | "[" Expr "]" | "?" )*
+PostfixExpr    := Primary ( "." Ident TypeArgs? "(" ArgList? ")"
+                          | "." Ident
+                          | "?." Ident
+                          | TypeArgs "(" ArgList? ")"      (* disambiguated from index by trailing `(`; call array element via `(arr[i])(x)` *)
+                          | "(" ArgList? ")"
+                          | "[" Expr "]"
+                          | "?" )*
 
 Primary        := Literal | "null" | Ident | "#" PascalIdent ( "(" ArgList? ")" )?
                 | NominalCtor | RecordLit | ArrayLit | TupleOrParen | IfExpr | MatchExpr | LoopExpr
                 | ClosureExpr | SpawnExpr | FiberExpr
-NominalCtor    := PascalIdent ( RecordLit | "(" ArgList? ")" )
+NominalCtor    := TypePath TypeArgs? ( RecordLit | "(" ArgList? ")" )
 
 IfExpr         := "if" ( "let" Pattern "=" Expr | Expr ) Block
                   ( "else" ( IfExpr | Block ) )?
+MatchExpr      := "match" Expr "{" MatchArm* "}"
+MatchArm       := Pattern ( "if" Expr )? "=>" Expr
+Pattern        := OrPattern
+OrPattern      := AtomPattern ( "|" AtomPattern )*
+AtomPattern    := Literal | "null" | "_" | Ident
+                | "#" PascalIdent ( "(" PatternList? ")" )?
+                | TypePath "(" PatternList? ")"
+                | TypePath "{" RecordPatFields? ( ".." )? "}"
+                | "{" RecordPatFields? ( ".." )? "}"
+                | "[" ( Pattern ( "," Pattern )* ( "," ".." Ident? )? )? "]"
+                | "(" PatternList? ")"
+RecordPatField := Ident ( ":" Pattern )?
 LoopExpr       := "loop" Block
 TupleOrParen   := "(" ( Expr ( "," Expr )* ","? )? ")"
-RecordLit      := "{" ( ".." Expr ","? )? ( Ident ":" Expr ( "," Ident ":" Expr )* ","? )? "}"
+RecordLit      := "{" ( ".." Expr ","? )? Ident ":" Expr ( "," Ident ":" Expr )* ","? "}"  (* empty `{}` is a Block -> Unit *)
 ArrayLit       := "[" ( Expr ( "," Expr )* ","? )? "]"
 ClosureExpr    := EffectPrefix? "fn" "(" ParamList? ")" ( "->" TypeExpr )? Block
 SpawnExpr      := "spawn" "(" CaptureList? ")" Block
@@ -1140,16 +1228,17 @@ FiberExpr      := "Fiber.new" "(" CaptureList? ")" Block
 Capture        := ( "move" | "copy" )? Ident
 
 TypeParams     := "[" TypeParam ( "," TypeParam )* "]"
-TypeParam      := PascalIdent ( ":" BoundList )? | "const" PascalIdent ":" TypeExpr
-BoundList      := PascalIdent TypeArgs? ( "+" PascalIdent TypeArgs? )*
+TypeParam      := PascalIdent ( ":" BoundList )? | Ident | "const" PascalIdent ":" TypeExpr
+BoundList      := TypePath TypeArgs? ( "+" TypePath TypeArgs? )*
 TypeArgs       := "[" ( TypeExpr | ConstExpr ) ( "," ( TypeExpr | ConstExpr ) )* "]"
+TypePath       := ( Ident "::" )* PascalIdent | "Self" "::" PascalIdent
 TypeExpr       := BaseType "?"?
-BaseType       := PascalIdent TypeArgs?
+BaseType       := TypePath TypeArgs?
                 | "(" ( TypeExpr ( "," TypeExpr )* ","? )? ")"
                 | "[" TypeExpr ";" ConstExpr "]"
                 | "{" RecordTypeFields? ( ".." Ident )? "}"
                 | "[" VariantArm ( "|" VariantArm )* ( "|" ".." Ident )? "]"
-                | "dyn" PascalIdent TypeArgs?
+                | "dyn" TypePath TypeArgs?
                 | EffectPrefix? "fn" "(" TypeList? ")" "->" TypeExpr
 RecordTypeField:= Ident "?"? ":" TypeExpr
 VariantArm     := "#" PascalIdent ( "(" TypeList ")" )?
@@ -1206,18 +1295,18 @@ effect fn main() {
     // Explicit `move` transfers fixed array & sender to OS thread (O(1) fail-fast)
     let worker = spawn(move raw_bonuses, move tx) {
         let results = raw_bonuses.map(fn(s) { s.parse_bonus().clamp_negative() })
-        tx.send(move results)
+        let _ = tx.send(move results)
     }
 
-    let computed = rx.recv()
-    worker.join()
-
-    for res in computed {
-        match res {
-            #Ok(b)         => io.println("Bonus: {b} hash={hash(b)}")
-            #InvalidInt(s) => io.println("Not an int: {s}")
+    if let #Ok(computed) = rx.recv() {
+        for res in computed {
+            match res {
+                #Ok(b)         => io.println("Bonus: {b} hash={hash(b)}")
+                #InvalidInt(s) => io.println("Not an int: {s}")
+            }
         }
     }
+    worker.join()
 }
 ```
 
@@ -1230,3 +1319,4 @@ effect fn main() {
 - [x] **Round 3:** File = Module & `use` visibility, immutable value-capture closures (`fn`/`effect fn`), in-out `mut self` desugaring, UFCS for row-polymorphic records, full `match` patterns & open-variant row narrowing, Interface coherence (orphan rule) & default methods.
 - [x] **Round 4:** Hybrid unboxed/Perceus-boxed memory layout, custom SSA block-parameter Perceus IR (borrow inference, `dup`/`drop`, FBIP reuse tokens, monomorphized `assert_unique` & `deep_clone`), Cranelift ABI & runtime safety, `extern "C"` / `repr(C)` / `extern "rust"` (`blowfish-ffi`) bridge, and formal EBNF core grammar.
 - [x] **Round 5:** Nominal `type` declarations (records, newtypes, named ADTs) with explicit `From[S]` / `.to[T]()` conversions and `.inner()` unwrap, transparent `alias` declarations, row-polymorphic read access across non-opaque nominal records, most-specific-to-least row-polymorphic method & UFCS dispatch (monomorphized concrete dispatch + compile-time ambiguity errors on incomparable rows), zero-copy sliceable CoW `Bytes` specification, and `proc` + `bundle.json` sync with [RUNTIME.md](./RUNTIME.md).
+- [x] **Round 6 (Stress-Test Hardening & Stackless Fibers):** Migrated `Fiber[Y, R]` to **stackless Perceus state machines** with inferred `yield(Y)` effects (zero platform assembly, deterministic Perceus `drop` on cancellation, static yield type safety); guarded Perceus IR (`dup`/`drop`/`drop_reuse`/`assert_unique`) for immortal `.rodata` constants (`rc == u64::MAX`); specified MPSC `Channel[T]` close semantics (`[#Ok(T) | #Closed]`), flat `T?? == T?` + `Vec.try_get`, `opaque type` coherence against row `impl`s, interface method effect rules, `repr(C)` by-value / `ref` (`const T*`) / `mut` (`T*`) C-ABI lowering + opaque `RawPtr[T]`, process-wide fail-fast panics, mode-stack interpolation lexing, empty `{}` = `Unit`, and repaired all missing/ambiguous EBNF productions (`ConstDecl`, `MatchExpr`, `Pattern`, `TypePath`, `NominalCtor`, generic calls, row `TypeParam`).
