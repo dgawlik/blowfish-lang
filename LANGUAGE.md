@@ -249,7 +249,7 @@ Blowfish provides three compiler-intrinsic structural operations that work out o
      - **Fixed-Size Arrays:** `"[1, 2, 3]"`.
      - **Nominal & Structural Records:** `"User { name: \"Ada\", score: 100 }"` (nominal) / `"{ name: \"Ada\", score: 100 }"` (anonymous structural).
      - **Nominal Newtypes / ADTs & Structural `#Tag` Variants:** `"UserId(42)"`, `"Shape(#Circle(3.0))"`, `"#Ok(42)"`, `"#Empty"`.
-     - **Functions / Closures:** `"<fn parse_bonus>"` / `"<closure>"` (via runtime `DocMeta`).
+     - **Functions / Closures:** `"<fn parse_bonus>"` / `"<closure>"` (via runtime `Meta`).
      - **Custom Override (`Display`):** Any nominal `type` or `opaque type` implementing `Display` (`fn to_str(self) -> Str`) overrides the default representation everywhere (`to_str(x)` and `"{x}"`). An `opaque type` without `Display` defaults to `"<module::TypeName>"` to preserve encapsulation.
 
 ```blowfish
@@ -677,16 +677,17 @@ let mul = fn(x) { x * scale }                  // Pure closure capturing `scale`
 let log_val = effect fn(x) { io.println(x) }   // Effectful closure (<io>)
 ```
 
-### 3.8 Runtime Doc Metadata (`///`)
-Doc comments (`///`) are first-class metadata preserved past compilation into the binary's static read-only data (`.rodata`), enabling runtime introspection, self-documenting CLIs, REPL `:doc`, and automated tool/schema generation without duplicating docstrings:
+### 3.8 Runtime Metadata (`std::meta` — Type, Name & `///` Docs)
+Type names, item names, and doc comments (`///`) are preserved past compilation into the binary's static read-only data (`.rodata`), enabling lightweight runtime type/name inspection, diagnostics, self-documenting CLIs, and REPL `:doc` with zero reflection boilerplate:
 
-- **Attached Targets:** Functions (`fn`, `effect fn`), nominal types (`type`, `opaque type`), transparent aliases (`alias`), `interface`, interface methods, record fields, and modules (`//!`).
-- **Static Zero-Cost Storage:** Doc strings are emitted as **immortal static `Str` constants** in `.rodata` (no heap allocation, no startup cost; `dup`/`drop` skip immortal RC sentinels).
+- **Attached Targets:** Values (including `dyn Interface` concrete types), functions (`fn`, `effect fn`), nominal types (`type`, `opaque type`), transparent aliases (`alias`), `interface`, interface methods, record fields, and modules (`//!`).
+- **Static Zero-Cost Storage:** Metadata strings and `Meta` records are emitted lazily (only for items inspected via `meta.*` or `dyn` vtables) as **immortal static `.rodata` constants** (`header == 0`, zero heap allocation, zero startup cost; `dup`/`drop` skip immortal sentinels).
 - **Introspection API (`std::meta`):**
   ```blowfish
-  type DocMeta = {
-      name: Str,
-      module: Str,
+  pub type Meta = {
+      name: Str,          // short name: "User", "parse_bonus", "name"
+      module: Str,        // defining module: "app::models"
+      type_name: Str,     // canonical type: "User", "Int", "fn(Str) -> [#Ok(Int) | ...]"
       kind: [#Fn | #Type | #OpaqueType | #Alias | #Interface | #Field | #Module],
       doc: Str?,          // null if no `///` doc comment was written
   }
@@ -694,20 +695,25 @@ Doc comments (`///`) are first-class metadata preserved past compilation into th
   /// Parses a positive bonus score from text.
   fn parse_bonus(raw: Str) { ... }
 
-  effect fn show_help() {
-      // Functions & `dyn Interface` values pass by value:
-      let d: Str? = meta.doc(parse_bonus)
-      let info: DocMeta = meta.info(parse_bonus)
-      // Types, opaque types, aliases, interfaces & fields pass via generic type argument:
-      let user_info: DocMeta = meta.info[User]()
-      let field_info: DocMeta? = meta.field_info[User]("name")
-      let mod_info: DocMeta = meta.module_info()
-      io.println(info.name + ": " + (d ?? "(undocumented)"))
+  effect fn show_help(item: dyn Hashable) {
+      // Value-level & function-level inspection (resolves concrete type through `dyn Interface`!):
+      let t:  Str  = meta.type_name(item)        // e.g. "Account"
+      let n:  Str  = meta.name(parse_bonus)      // "parse_bonus"
+      let d:  Str? = meta.doc(parse_bonus)
+      let f:  Meta = meta.info(parse_bonus)      // { name, module, type_name, kind, doc }
+      let v:  Meta = meta.info(item)             // Concrete runtime Meta for `item`
+
+      // Compile-time type, alias, interface & field inspection via `[T]`:
+      let user_type:  Str   = meta.type_name[User]()
+      let user_info:  Meta  = meta.info[User]()
+      let field_info: Meta? = meta.field_info[User]("name")
+      let mod_info:   Meta  = meta.module_info()
+      io.println("{f.name} ({f.type_name}): {d ?? \"(undocumented)\"}")
   }
   ```
 - **Encapsulation & Transparent Aliases:** `meta.field_info[OpaqueType](...)` returns `null` outside `OpaqueType`'s defining module (preserving encapsulation). `meta.info[MyAlias]()` resolves the syntactic `alias` declaration before transparent alias expansion so `kind == #Alias` is preserved; passing a generic/row-polymorphic function (`meta.info(greet)`) inspects its unmonomorphized static descriptor.
-- **Dynamic Dispatch Support:** Each `dyn Interface` vtable includes a pointer to the concrete type's static `DocMeta` descriptor so runtime inspection also works across trait objects.
-- **Release Size Escape Hatch:** Doc metadata is **retained by default**; an optional `--strip-docs` compiler flag can drop `.rodata` doc strings (making `doc` return `null`) for minimal-size embedded builds.
+- **Dynamic Dispatch Support:** Each `dyn Interface` vtable includes a pointer to the concrete type's static `Meta` descriptor so `meta.type_name(val)`, `meta.name(val)`, and `meta.info(val)` always report the concrete runtime type.
+- **Release Size Escape Hatch:** Doc comments are **retained by default**; `--strip-docs` strips **only** `doc: Str?` strings (making `doc` return `null`) while keeping `name` and `type_name` intact so runtime inspection never breaks in stripped builds.
 
 ### 3.9 Generics & Polymorphism
 Blowfish combines **Hindley-Milner automatic generalization**, **unambiguous square-bracket `[...]` generic syntax** (eliminating Rust's `<...>` turbofish ambiguity), and **zero-cost compile-time monomorphization**.
@@ -739,7 +745,7 @@ let mut xs = Vec.new[Int]()
 ```
 
 #### Inference vs. Explicit Annotations
-- **Full HM Inference:** Local and private functions generalize automatically without annotations; explicit `[...]` and type signatures are optional on `pub fn` (though recommended on public boundaries for API stability and clear `DocMeta`).
+- **Full HM Inference:** Local and private functions generalize automatically without annotations; explicit `[...]` and type signatures are optional on `pub fn` (though recommended on public boundaries for API stability and clear `Meta`).
 - **Monomorphization & Perceus RC Synergy:** Stage 3 specializes every generic function, const-generic `[T; N]`, and row-polymorphic `{ name: Str, ..r }` per concrete call site. Field offsets become fixed byte offsets, and Perceus RC elides `dup`/`drop` completely for unboxed scalar `T` while emitting precise biased RC & `mark_shared` for heap `T`.
 - **Opt-In Dynamic Dispatch:** Use `dyn Interface` whenever heterogeneous containers or a single non-monomorphized code path is preferred.
 - **Compile-Time Restrictions:**
@@ -1064,7 +1070,7 @@ Blowfish uses a **hybrid unboxed / Perceus-boxed representation** to avoid unnec
 - **Standard Boxed Node (`RawVal[T]` / Large `[T; N]` / Record / Variant / Closure / OS Handle):** `[ header: i64 | payload... ]` (8-byte signed biased header: `header > 0` = thread-local inline non-atomic RC starting at `1`; `header == 0` = immortal `.rodata`; `header < 0 && (header & 1) == 0` = shared-immutable inline atomic RC `-2, -4, ...` stepped by `2`; `header < 0 && (header & 1) == 1` = tagged pointer `(side_ptr | (1 << 63) | 1)` to a lazily allocated `SideTableEntry`). Large fixed arrays (`sizeof(T) * N > 32` bytes) store `[ header: i64 | data: T[N] ]` with no `len`/`cap` overhead (`N` is statically known), giving $O(1)$ passing, in-place CoW mutation when `header == 1`, CoW snapshot iteration, and zero-copy cross-thread `mark_shared` broadcast.
 - **Sidecar Entry (`SideTableEntry`, 24 bytes, `mimalloc`):** `{ obj_ptr: ptr, strong_rc: i64, weak_rc: i64 }` (where `strong_rc` and `weak_rc` are signed biased counts: `> 0` thread-local non-atomic, `< 0` shared-immutable atomic, `0` = dead). The live object holds `+1` implicit weak count (so `weak_rc` starts at `2` on the first `Weak.new`: `1` for the new `Weak[T]` + `1` for the live object). When `strong_rc` reaches `0`, `obj_ptr`'s fields drop and `mi_free(obj_ptr)` runs immediately (`obj_ptr = 0x0`), followed by releasing the object's implicit weak count; whichever `weak_drop` or `bf_rt_side_drop` transitions `weak_rc` to `0` (`AcqRel` when atomic) frees `SideTableEntry` race-free. Taking `Weak.new` on an immortal `.rodata` object (`header == 0`) encodes `(obj_ptr | 1)` directly in `Weak[T]` with zero allocation and zero `.rodata` writes.
 - **Internal Flexible Buffer (`Str`, `Vec[T]`, `Bytes` backing buffer):** `[ header: i64 | cap: usize | init_len: usize | data: T[cap] ]`. (`Bytes` holds `{ buf, offset, len }` and marshals to FFI `BfBytes { ptr: buf.data + offset, len }`.)
-- **`dyn Interface` Vtable:** Contains function pointers for interface methods, a type `drop` hook, a `mark_shared` hook (for cross-thread CoW transfer, enforcing unique-only on concrete types containing OS handles), and a static pointer to the concrete type's `DocMeta` descriptor.
+- **`dyn Interface` Vtable:** Contains function pointers for interface methods, a type `drop` hook, a `mark_shared` hook (for cross-thread CoW transfer, enforcing unique-only on concrete types containing OS handles), and a static pointer to the concrete type's `Meta` descriptor.
 - **Null Sentinel:** `0x0` pointer (`header` is never dereferenced on `null`; `dup(null)` and `drop(null)` are fast branch/no-op checks, and setting `x = null` drops the old value and writes `0x0`).
 - **Default Allocator:** `mimalloc` (thread-local size-class slabs with safe cross-thread free support when a shared-immutable `header < 0` object or `SideTableEntry` drops to `0` on another thread).
 
