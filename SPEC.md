@@ -23,10 +23,32 @@ Core pillars:
 
 ## 2. Lexical Structure & Core Syntax
 
-### 2.1 Comments & Identifiers
-- Line comments: `// ...`
-- Block comments (nestable): `/* ... */`
-- Identifiers: `snake_case` for values, functions, modules, and record fields; `PascalCase` for types and interfaces; `#PascalCase` for structural variant tags.
+### 2.1 Source Encoding, Literals, Comments & Identifiers
+- **UTF-8 Source Files:** All `.bf` source files are encoded as **UTF-8** (invalid UTF-8 sequences are a compile-time error; an optional leading UTF-8 BOM is stripped). Full UTF-8 characters are permitted in comments, `Str`/`Char` literals, and identifiers (Unicode XID per UAX #31).
+- **Character, String & Bytes Literals:**
+  - **`'...'` (`Char`):** Single Unicode scalar value (e.g., `'a'`, `'ą'`, `'\n'`, `'\u{2764}'`).
+  - **`"..."` (`Str`):** UTF-8 string literals supporting **multiline content directly** (literal newlines preserved) and **inline string interpolation (`{expr}`)**—any expression can be interpolated because every type is printable (Section 3.1). Escape a literal `{` with `\{`.
+  - **`b"..."` (`Bytes`):** Raw byte buffer literal (no interpolation).
+  - **Escape sequences:**
+    - Standard escapes: `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\{`, `\0`
+    - Hex escape: `\xHH` (`0x00`–`0x7F` in `Str`/`Char`; `0x00`–`0xFF` in `Bytes`)
+    - **Unicode scalar escape:** `\u{H...}` (1 to 6 hex digits; must be a valid Unicode scalar value `U+0000..=U+D7FF` or `U+E000..=U+10FFFF`—surrogate code points are a compile-time error, matching Rust `char`).
+- **Comments & Doc Comments:**
+  - Regular comments: line comments `// ...` and nestable block comments `/* ... */` (discarded by lexer).
+  - **Doc comments (`/// ...`):** Consecutive `///` lines immediately preceding a `fn`, `type`, `opaque type`, `interface`, interface method, or record field are parsed into the AST and **retained in static runtime metadata** (see Section 3.8). Module-level doc comments use `//! ...` at the top of a file.
+- **Identifiers:** `snake_case` for values, functions, modules, and record fields; `PascalCase` for types and interfaces; `#PascalCase` for structural variant tags.
+
+```blowfish
+/// Computes a player's display greeting with UTF-8 and interpolation.
+fn greet_player(name: Str, level: Int) -> Str {
+    "Cześć {name} \u{1F421}!
+Level: {level}"
+}
+
+let heart: Char = '\u{2764}'           // '❤'
+let brace: Str = "literal \{brace}"    // "literal {brace}"
+let raw: Bytes = b"\xDE\xAD\xBE\xEF"
+```
 
 ### 2.2 Blocks, Statements, and Line Continuation
 Blowfish uses **curly braces `{ ... }`** for blocks and **newlines** to separate statements (no mandatory semicolons). Semicolons `;` are optional and only needed to place multiple statements on one line.
@@ -52,7 +74,7 @@ let result = items
 ```
 
 ### 2.3 Flat & Minimal Operator Precedence
-To eliminate precedence traps for humans and LLMs, Blowfish keeps a **small, flat 5-level precedence hierarchy** and removes exotic infix operators:
+To eliminate precedence traps for humans and LLMs, Blowfish keeps a **small, flat 6-level precedence hierarchy** and removes exotic infix operators:
 
 | Precedence (High → Low) | Category | Operators | Associativity |
 | :--- | :--- | :--- | :--- |
@@ -74,12 +96,19 @@ let valid = (a > 0 and b > 0) or force   // OK: explicit parens when mixing and/
 let mask = bit_and(flags, 0xFF)          // OK: explicit bitwise function
 ```
 
-### 2.4 Bindings, Functions, and Control Flow
+### 2.4 Bindings, Shadowing, Functions, and Control Flow
+- **Shadowing (`let`):** Local `let` bindings may shadow an earlier binding of the same name in either the **same block** or an **inner block**, including changing type or mutability. Because the shadowed binding becomes unreachable immediately, Perceus RC drops (or FBIP-reuses) the previous value right away.
+  - **Guardrails:** The compiler warns if an inner block shadows an outer `mut` variable that remains live after the inner block (catching accidental `let count = ...` instead of `count = ...`). Top-level module items (`fn`, `type`, `interface`) and duplicate bindings within a single pattern (`{ a, a }`) cannot shadow each other.
+
 ```blowfish
 // Immutable by default; opt-in mut
 let pi = 3.14159        // Inferred: Float (f64)
 let mut counter = 0     // Inferred: Int (i64)
 counter = counter + 1
+
+// Shadowing in immutable pipelines (old Str dropped/reused immediately by Perceus)
+let port = "8080"
+let port = Int.parse(port)?   // Now Int
 
 // Functions (types inferred via Hindley-Milner; annotations optional)
 fn clamp(x, lo, hi) {
@@ -92,18 +121,52 @@ fn clamp(x, lo, hi) {
     }
 }
 
-// Explicit type annotations when desired (e.g., public APIs)
-fn clamp_int(x: Int, lo: Int, hi: Int) -> Int {
-    if x < lo { lo } else if x > hi { hi } else { x }
+// `if` and `match` are expressions supporting full pattern matching (`if let`)
+let parsed = if let #Ok(n) = Int.parse(raw) {
+    n
+} else {
+    8080
 }
 
-// Loops
-for item in arr {
-    counter = counter + item
+// `loop` is an expression (can `break` with a value)
+let found = loop {
+    if counter == 10 { break counter }
+    counter = counter + 1
 }
 
+// `while` and `while let`
 while counter > 0 {
     counter = counter - 1
+}
+
+// `for` iterates ranges (`0..n`, `0..=n`), fixed arrays `[T; N]`,
+// and any type implementing the `Iterable` interface
+for i in 0..10 {               // 0 through 9 (half-open range)
+    counter = counter + i
+}
+for i in 1..=5 {               // 1 through 5 (inclusive range)
+    counter = counter + i
+}
+for item in arr {              // Fixed-size array [T; N]
+    counter = counter + item
+}
+for item in my_vec {           // Any `impl Iterable`
+    counter = counter + item
+}
+```
+
+#### Iteration Interfaces (`Iterable` & `Iterator`)
+`for pat in expr { ... }` lowers directly to zero-overhead counter loops for integer ranges (`a..b`, `a..=b`) and fixed arrays `[T; N]`, and desugars via `Iterable` for all other types:
+
+```blowfish
+pub interface Iterator {
+    type Item
+    fn next(mut self) -> Self::Item?   // Returns `null` when exhausted
+}
+
+pub interface Iterable {
+    type Iter: Iterator
+    fn iter(self) -> Self::Iter
 }
 ```
 
@@ -125,8 +188,9 @@ Blowfish keeps its primitive set minimal, orthogonal, and 1:1 compatible with Ru
 | **Floating Point** | `f32`, `f64` | IEEE-754 single and double precision |
 | **Core Scalars** | `Bool`, `Char`, `Unit` (`()`), `Null` (`null`) | `Char` is a 4-byte Unicode scalar value (matches Rust `char`); `Null` forms the nullable supertype `T?` |
 | **Strings & Bytes** | `Str`, `Bytes` | Immutable UTF-8 string and raw byte buffer (Perceus RC) |
-| **Fixed-Size Arrays** | `[T; N]` | Stack/inline fixed-size homogeneous array with **const-generic** compile-time length `N` (`const N: usize`). **No built-in `List` or borrowed slice lifetime primitive** (growable collections live in stdlib). |
-| **Low-Level Heap Buffer** | `RawBuf[T]` | Single runtime-managed, Perceus-RC contiguous heap buffer (`std::mem`) used to build growable stdlib collections (`Vec[T]`, `Map[K, V]`) without baking `List` into the core language. |
+| **Fixed-Size Arrays** | `[T; N]` | Stack/inline fixed-size homogeneous array with **const-generic** compile-time length `N` (`const N: usize`). Directly iterable in `for` loops. **No built-in `List` or borrowed slice lifetime primitive** (growable collections live in stdlib). |
+| **Tuples & Ranges** | `(A, B, ...)`, `a..b`, `a..=b` | Positional fixed-arity product tuples (e.g., `let (tx, rx) = Channel.new()`) and half-open / inclusive integer ranges for `for` loops. |
+| **Low-Level Heap Primitives** | `RawVal[T]`, `RawBuf[T]` | Minimal runtime-managed, Perceus-RC heap primitives (`std::mem`): single-value heap box (`RawVal[T]`) and contiguous heap buffer (`RawBuf[T]`) used to build recursive structures and growable collections (`Vec[T]`, `Map[K, V]`). |
 
 #### Numeric Conversions (Automatic Widening & Explicit Downcasting)
 To eliminate numeric cast friction while preserving static safety and Rust FFI precision:
@@ -160,22 +224,58 @@ let grid: [Int; 4] = [10, 20, 30, 40]
 let total = sum(grid)             // N inferred as 4; monomorphized for [Int; 4]
 ```
 
-#### Built-in `hash` Function
-Blowfish provides a compiler-intrinsic **`hash(value) -> u64`** function that works structurally on all built-in primitives, fixed-size arrays, records, and variants without boilerplate derive macros:
-- **Primitives:** Fast non-cryptographic hash (e.g., SipHash/FxHash-style, deterministic within process).
-- **Records, Variants, Fixed-Size Arrays:** Compiler automatically derives structural hashing field-by-field / tag+payload.
-- **`opaque type`:** Can opt in or override via the `Hashable` interface; otherwise respects module encapsulation.
+#### Built-in `hash` and Universal `to_str` (Every Type Is Printable)
+Blowfish provides two compiler-intrinsic structural operations that work out of the box on **every type** without boilerplate `#[derive(...)]` macros:
+
+1. **`hash(value) -> u64`:**
+   - **Primitives:** Fast non-cryptographic hash (SipHash/FxHash-style, deterministic within process).
+   - **Records, Variants, Fixed-Size Arrays:** Compiler automatically derives structural hashing field-by-field / tag+payload.
+   - **`opaque type`:** Can opt in or override via the `Hashable` interface; otherwise respects module encapsulation.
+
+2. **`to_str(value) -> Str` (Universal Printability & Interpolation):**
+   - **Every value of every type is printable** via `to_str(x)` / `x.to_str()`, `io.println(x)`, and `"{x}"` string interpolation:
+     - **Primitives & `null`:** Formatted naturally (`42`, `3.14`, `true`, `'❤'`, `()`, `null`).
+     - **Fixed-Size Arrays:** `"[1, 2, 3]"`.
+     - **Structural Records:** `"{ name: \"Ada\", score: 100 }"`.
+     - **Structural `#Tag` Variants:** `"#Ok(42)"`, `"#Empty"`.
+     - **Functions / Closures:** `"<fn parse_bonus>"` / `"<closure>"` (via runtime `DocMeta`).
+     - **`opaque type`:** Defaults to `"<module::TypeName>"` to preserve encapsulation; implementing the standard `Display` interface (`fn to_str(self) -> Str`) provides custom formatting.
 
 ```blowfish
 let h1 = hash(42)
 let h2 = hash({ name: "Ada", coords: [1, 2, 3] })
 let h3 = hash(#Ok("ready"))
+
+let msg = "User={ { name: "Ada", ok: true } }, res={#Ok(42)}, none={null}"
 ```
 
-#### Low-Level Heap Buffer Primitive (`RawBuf[T]`)
-Rather than hard-coding growable lists into the grammar, Blowfish provides one orthogonal runtime primitive in `std::mem`: **`RawBuf[T]`**—a Perceus-refcounted contiguous heap allocation with header `{ rc: u64, cap: usize, init_len: usize, data: T[cap] }`.
+#### Low-Level Heap Primitives (`RawVal[T]` & `RawBuf[T]`)
+Rather than hard-coding growable lists or separate `Box`/`Rc` types into the grammar, Blowfish provides two orthogonal runtime primitives in `std::mem`:
 
-Because `RawBuf[T]` tracks its initialized prefix (`init_len`), Perceus automatically handles `dup`/`drop` of stored `T` elements when cloning or freeing the buffer (zero manual destructors required):
+1. **`RawVal[T]` (Single-Value Perceus Heap Box):**
+   A single heap-allocated Perceus-refcounted cell with header `{ rc: u64, value: T }`. Ideal for explicit heap boxing of large values, recursive data structures (trees, linked nodes), and explicit single-cell CoW mutation (`RawVal[T]?` uses the `0x0` null-pointer niche with zero overhead):
+   - `RawVal.alloc(val: T) -> RawVal[T]` — allocates a unique (`rc == 1`) heap cell containing `val`.
+   - `cell.read() -> T` — reads the stored value (`dup`s `T` if heap-managed).
+   - `cell.ensure_unique() -> RawVal[T]` — $O(1)$ no-op if `rc == 1`; otherwise allocates a fresh `rc == 1` cell copying/`dup`ing `val`.
+   - `cell.write(mut self, val: T)` — replaces `val` in-place (dropping the old value; requires unique `rc == 1`; updates `self` in-out).
+   - `cell.into_inner(move self) -> T` — unwraps `T` in $O(1)$ and frees the cell shell when `rc == 1`; otherwise `dup`s `T` and decrements the cell's `rc`.
+   - `cell.clone() -> RawVal[T]` — allocates a fresh `rc == 1` cell copying/Perceus-`dup`ing `val` *(cross-thread `copy cell` performs a recursive deep clone)*.
+
+```blowfish
+// Recursive binary tree node using `RawVal` + optional fields (`0x0` niche!)
+type TreeNode[T] = {
+    value: T,
+    left?: RawVal[TreeNode[T]],
+    right?: RawVal[TreeNode[T]],
+}
+
+fn leaf[T](v: T) -> RawVal[TreeNode[T]] {
+    RawVal.alloc({ value: v })
+}
+```
+
+2. **`RawBuf[T]` (Contiguous Multi-Element Perceus Heap Buffer):**
+   A Perceus-refcounted contiguous heap allocation with header `{ rc: u64, cap: usize, init_len: usize, data: T[cap] }`. Because `RawBuf[T]` tracks its initialized prefix (`init_len`), Perceus automatically handles `dup`/`drop` of stored `T` elements when cloning or freeing the buffer (zero manual destructors required):
 
 - `RawBuf.alloc(cap: usize) -> RawBuf[T]` — allocates a unique (`rc == 1`) uninitialized buffer of capacity `cap` (`init_len = 0`), quantized to allocator size classes.
 - `buf.cap() -> usize` — returns allocated element capacity.
@@ -240,7 +340,7 @@ Blowfish eliminates null-pointer crashes while keeping absence ergonomic and ort
 - **Nullable Supertype `T?`:** For every type `T`, `T?` is the supertype of both `T` and `Null` (`T <: T?` and `Null <: T?`). Any `T` automatically widens to `T?`, and `null` is a valid value for any `T?`.
 - **Replaces `Option[T]`:** Standard APIs return `T?` instead of `[#Some(T) | #None]`, reserving `#Tag` variants for multi-case ADTs and rich typed errors (`[#Ok(T) | #Overflow]`).
 - **Perceus RC Semantics:** Assigning `x = null` **decrements `x`'s old reference count** (freeing the allocation immediately if `rc` reaches `0`) and stores the `null` sentinel (`0x0`, no heap allocation / effective `rc == 0`).
-- **Zero-Overhead Representation:** Perceus-managed heap types (`Str?`, `Bytes?`, `RawBuf[T]?`, heap records) use the **`0x0` null-pointer niche** (zero extra tag bytes). Plain stack scalars (`Int`, `Float`) remain raw unboxed Cranelift values, while nullable scalars (`Int?`, `Float?`) use a compact `{ tag: u8, value: T }` layout.
+- **Zero-Overhead Representation:** Perceus-managed heap types (`Str?`, `Bytes?`, `RawVal[T]?`, `RawBuf[T]?`, heap records) use the **`0x0` null-pointer niche** (zero extra tag bytes). Plain stack scalars (`Int`, `Float`) remain raw unboxed Cranelift values, while nullable scalars (`Int?`, `Float?`) use a compact `{ tag: u8, value: T }` layout.
 - **Safe Narrowing:** Accessing the inner `T` requires handling `null` via `??` (null-coalescing), `?.` (optional chaining), `if x != null { ... }` (flow-sensitive smart-cast), or `match`.
 
 ```blowfish
@@ -438,6 +538,69 @@ let mul = fn(x) { x * scale }                  // Pure closure capturing `scale`
 let log_val = effect fn(x) { io.println(x) }   // Effectful closure (<io>)
 ```
 
+### 3.8 Runtime Doc Metadata (`///`)
+Doc comments (`///`) are first-class metadata preserved past compilation into the binary's static read-only data (`.rodata`), enabling runtime introspection, self-documenting CLIs, REPL `:doc`, and automated tool/schema generation without duplicating docstrings:
+
+- **Attached Targets:** Functions (`fn`, `effect fn`), type aliases (`type`), `opaque type`, `interface`, interface methods, record fields, and modules (`//!`).
+- **Static Zero-Cost Storage:** Doc strings are emitted as **immortal static `Str` constants** in `.rodata` (no heap allocation, no startup cost; `dup`/`drop` skip immortal RC sentinels).
+- **Introspection API (`std::meta`):**
+  ```blowfish
+  type DocMeta = {
+      name: Str,
+      module: Str,
+      kind: [#Fn | #Type | #OpaqueType | #Interface | #Field | #Module],
+      doc: Str?,          // null if no `///` doc comment was written
+  }
+
+  /// Parses a positive bonus score from text.
+  fn parse_bonus(raw: Str) { ... }
+
+  effect fn show_help() {
+      let d: Str? = meta.doc(parse_bonus)
+      let info: DocMeta = meta.info(parse_bonus)
+      io.println(info.name + ": " + (d ?? "(undocumented)"))
+  }
+  ```
+- **Dynamic Dispatch Support:** Each `dyn Interface` vtable includes a pointer to the concrete type's static `DocMeta` descriptor so runtime inspection also works across trait objects.
+- **Release Size Escape Hatch:** Doc metadata is **retained by default**; an optional `--strip-docs` compiler flag can drop `.rodata` doc strings (making `doc` return `null`) for minimal-size embedded builds.
+
+### 3.9 Generics & Polymorphism
+Blowfish combines **Hindley-Milner automatic generalization**, **unambiguous square-bracket `[...]` generic syntax** (eliminating Rust's `<...>` turbofish ambiguity), and **zero-cost compile-time monomorphization**.
+
+#### Unified `[...]` Generic Parameters
+A single `[...]` parameter list handles all forms of static polymorphism:
+- **Type parameters:** `fn swap[A, B](a: A, b: B)`
+- **Interface bounds (`+` for multiple bounds):** `fn bucket[T: Hashable + Display](item: T, size: u64) -> u64`
+- **Const generics (`const N: usize`):** Compile-time integer constants for fixed-size arrays `[T; N]` and basic constant expressions (e.g., `[T; N + 1]`) evaluated at monomorphization time.
+- **Row & effect variables:** Record rows (`..r`), variant rows (`| ..r`), and higher-order effect rows are generalized automatically by Hindley-Milner inference.
+
+```blowfish
+// Explicit type & interface bounds
+fn bucket[T: Hashable + Display](item: T, size: u64) -> u64 {
+    item.hash() % size
+}
+
+// Const-generic fixed-size array function with compile-time length arithmetic
+fn prepend[T, const N: usize](head: T, tail: [T; N]) -> [T; N + 1] { ... }
+
+// Full HM automatic generalization (annotations optional!)
+// Inferred: fn[r](entity: { name: Str, ..r }) -> Str
+fn greet(entity) {
+    "Hello, {entity.name}"
+}
+
+// Call-site inference; explicit type args use `[T]` (no `::<>` turbofish)
+let mut xs = Vec.new[Int]()
+```
+
+#### Inference vs. Explicit Annotations
+- **Full HM Inference:** Local and private functions generalize automatically without annotations; explicit `[...]` and type signatures are optional on `pub fn` (though recommended on public boundaries for API stability and clear `DocMeta`).
+- **Monomorphization & Perceus RC Synergy:** Stage 3 specializes every generic function, const-generic `[T; N]`, and row-polymorphic `{ name: Str, ..r }` per concrete call site. Field offsets become fixed byte offsets, and Perceus RC elides `dup`/`drop` completely for unboxed scalar `T` while emitting precise RC & `assert_unique` for heap `T`.
+- **Opt-In Dynamic Dispatch:** Use `dyn Interface` whenever heterogeneous containers or a single non-monomorphized code path is preferred.
+- **Compile-Time Restrictions:**
+  - **No polymorphic recursion:** Recursive calls that construct infinitely growing type arguments (e.g., `fn f[T](x: T) { f(RawVal.alloc(x)) }`) are rejected at compile time because monomorphization would not terminate.
+  - **Concrete FFI exports:** `extern "C"` functions cannot be generic and must export concrete monomorphized signatures.
+
 ---
 
 ## 4. Memory Model, Mutability & Concurrency (Perceus RC)
@@ -511,7 +674,7 @@ Rather than baking an opinionated green-thread runtime or `async`/`await` functi
 ```blowfish
 // Minimal M:N green-thread step using isolated Fiber + Poller + Channels
 effect fn run_worker(rx: Receiver[Fiber[WaitOp, Unit]], poller: Poller) {
-    while true {
+    loop {
         let mut fiber = rx.recv()          // Receives suspended Fiber via O(1) move
         match fiber.resume() {
             #Yielded(#WaitRead(fd)) => {
@@ -720,13 +883,14 @@ Blowfish uses a **hybrid unboxed / Perceus-boxed representation** to avoid unnec
 | Scalars (`Int`, `Float`, `Bool`, `Char`, `Unit`) | Unboxed CPU register / stack | No | `{ tag: u8, val: T }` |
 | Small flat records & non-recursive variants (`<= 32` bytes) | Unboxed stack/register struct (or `{ tag, payload }`) | No | `{ tag: u8, val: T }` |
 | Small fixed arrays `[T; N]` (`<= 32` bytes) | Inline stack array | No | `{ tag: u8, val: T }` |
-| `Str`, `Bytes`, `RawBuf[T]` | Perceus heap pointer (`mimalloc`) | Yes (`{ rc: u64, ... }`) | **`0x0` null-pointer niche** (0 overhead) |
+| `Str`, `Bytes`, `RawVal[T]`, `RawBuf[T]` | Perceus heap pointer (`mimalloc`) | Yes (`{ rc: u64, ... }`) | **`0x0` null-pointer niche** (0 overhead) |
 | Recursive ADTs, large records/arrays (`> 32` bytes), closures with captures | Perceus heap pointer (`mimalloc`) | Yes (`{ rc: u64, ... }`) | **`0x0` null-pointer niche** (0 overhead) |
 | `dyn Interface` | Fat pointer `{ data_ptr, vtable_ptr }` | Yes (on `data_ptr`) | `data_ptr == 0x0` niche |
 
 **Perceus Heap Header Formats:**
-- **Standard Boxed Node (Record / Variant / Closure):** `[ rc: u64 | payload... ]` (8-byte header; `rc` is **non-atomic**, starts at `1`).
+- **Standard Boxed Node (`RawVal[T]` / Record / Variant / Closure):** `[ rc: u64 | payload... ]` (8-byte header; `rc` is **non-atomic**, starts at `1`; `rc == u64::MAX` marks **immortal static `.rodata` constants** such as string literals and `///` doc metadata, skipped by `dup`/`drop`).
 - **`RawBuf[T]` / `Str` / `Bytes` Flexible Buffer:** `[ rc: u64 | cap: usize | init_len: usize | data: T[cap] ]`.
+- **`dyn Interface` Vtable:** Contains function pointers for interface methods, a type drop/clone hook, and a static pointer to the concrete type's `DocMeta` descriptor.
 - **Null Sentinel:** `0x0` pointer (`rc` is never dereferenced on `null`; `dup(null)` and `drop(null)` are fast branch/no-op checks, and setting `x = null` drops the old value and writes `0x0`).
 - **Default Allocator:** `mimalloc` (thread-local size-class slabs; zero lock contention under Blowfish's thread-isolated heaps).
 
@@ -784,13 +948,17 @@ fn set_active(owned %r: ptr, borrowed %flag: i8) -> ptr:
 ## 9. Formal Core Grammar (EBNF Summary)
 
 ```ebnf
-Program        := Item*
-Item           := UseDecl | TypeDecl | InterfaceDecl | ImplDecl | ExternBlock | FnDecl
+Program        := ModuleDoc* Item*
+ModuleDoc      := "//!" Text Newline
+DocComment     := "///" Text Newline
+Item           := DocComment* ( UseDecl | TypeDecl | InterfaceDecl | ImplDecl | ExternBlock | FnDecl )
 
 UseDecl        := "use" Path ( "::" "{" Ident ( "," Ident )* "}" | "as" Ident )?
 TypeDecl       := "pub"? ( "repr(C)" )? "opaque"? "type" PascalIdent TypeParams? "=" TypeExpr
-InterfaceDecl  := "pub"? "interface" PascalIdent TypeParams? "{" FnSig* "}"
-ImplDecl       := "impl" TypeParams? PascalIdent TypeArgs? "for" TypeExpr "{" FnDecl* "}"
+InterfaceDecl  := "pub"? "interface" PascalIdent TypeParams? "{" ( AssocType | FnSig )* "}"
+AssocType      := "type" PascalIdent ( ":" BoundList )?
+ImplDecl       := "impl" TypeParams? PascalIdent TypeArgs? "for" TypeExpr "{" ( AssocTypeBind | FnDecl )* "}"
+AssocTypeBind  := "type" PascalIdent "=" TypeExpr
 ExternBlock    := "extern" ( "\"C\"" | "\"rust\"" "from" StringLit ) "{" FnSig* "}"
 
 FnDecl         := "pub"? ( "extern" "\"C\"" )? EffectPrefix? "fn" Ident TypeParams?
@@ -799,14 +967,17 @@ EffectPrefix   := "effect" ( "<" Ident ( "," Ident )* ">" )?
 Param          := "mut"? Ident ( ":" TypeExpr )?
 
 Block          := "{" Stmt* Expr? "}"
-Stmt           := LetStmt | AssignStmt | WhileStmt | ForStmt | ReturnStmt | ExprStmt
+Stmt           := LetStmt | AssignStmt | WhileStmt | ForStmt | BreakStmt | ContinueStmt | ReturnStmt | ExprStmt
 LetStmt        := "let" "mut"? Pattern ( ":" TypeExpr )? "=" Expr
 AssignStmt     := Place "=" Expr
-WhileStmt      := "while" Expr Block
+WhileStmt      := "while" ( "let" Pattern "=" Expr | Expr ) Block
 ForStmt        := "for" Pattern "in" Expr Block
+BreakStmt      := "break" Expr?
+ContinueStmt   := "continue"
 ReturnStmt     := "return" Expr?
 
-Expr           := CoalesceExpr
+Expr           := RangeExpr
+RangeExpr      := CoalesceExpr ( ( ".." | "..=" ) CoalesceExpr )?
 CoalesceExpr   := LogicExpr ( "??" CoalesceExpr )?
 LogicExpr      := CmpExpr ( ( "and" | "or" ) CmpExpr )*    (* mixing and/or requires parens *)
 CmpExpr        := AddExpr ( CmpOp AddExpr )?               (* non-associative *)
@@ -816,9 +987,13 @@ UnaryExpr      := ( "-" | "not" | "move" | "copy" ) UnaryExpr | PostfixExpr
 PostfixExpr    := Primary ( "." Ident | "?." Ident | "(" ArgList? ")" | "[" Expr "]" | "?" )*
 
 Primary        := Literal | "null" | Ident | "#" PascalIdent ( "(" ArgList? ")" )?
-                | RecordLit | ArrayLit | IfExpr | MatchExpr | ClosureExpr
-                | SpawnExpr | FiberExpr | "(" Expr ")"
+                | RecordLit | ArrayLit | TupleOrParen | IfExpr | MatchExpr | LoopExpr
+                | ClosureExpr | SpawnExpr | FiberExpr
 
+IfExpr         := "if" ( "let" Pattern "=" Expr | Expr ) Block
+                  ( "else" ( IfExpr | Block ) )?
+LoopExpr       := "loop" Block
+TupleOrParen   := "(" ( Expr ( "," Expr )* ","? )? ")"
 RecordLit      := "{" ( ".." Expr ","? )? ( Ident ":" Expr ( "," Ident ":" Expr )* ","? )? "}"
 ArrayLit       := "[" ( Expr ( "," Expr )* ","? )? "]"
 ClosureExpr    := EffectPrefix? "fn" "(" ParamList? ")" ( "->" TypeExpr )? Block
@@ -826,8 +1001,13 @@ SpawnExpr      := "spawn" "(" CaptureList? ")" Block
 FiberExpr      := "Fiber.new" "(" CaptureList? ")" Block
 Capture        := ( "move" | "copy" )? Ident
 
+TypeParams     := "[" TypeParam ( "," TypeParam )* "]"
+TypeParam      := PascalIdent ( ":" BoundList )? | "const" PascalIdent ":" TypeExpr
+BoundList      := PascalIdent TypeArgs? ( "+" PascalIdent TypeArgs? )*
+TypeArgs       := "[" ( TypeExpr | ConstExpr ) ( "," ( TypeExpr | ConstExpr ) )* "]"
 TypeExpr       := BaseType "?"?
 BaseType       := PascalIdent TypeArgs?
+                | "(" ( TypeExpr ( "," TypeExpr )* ","? )? ")"
                 | "[" TypeExpr ";" ConstExpr "]"
                 | "{" RecordTypeFields? ( ".." Ident )? "}"
                 | "[" VariantArm ( "|" VariantArm )* ( "|" ".." Ident )? "]"
@@ -862,17 +1042,17 @@ pub fn new_player(name: Str, score: Int, nickname: Str?) -> Player {
 impl Formatter for Player {
     fn format(self) -> Str {
         let display = self.nickname ?? self.name
-        display + " (" + self.score.to_str() + ")"
+        "{display} ({self.score})"
     }
 }
 
-// Pure, polymorphic variant return + `?` propagation
+/// Pure, polymorphic variant return + `?` propagation.
 fn parse_bonus(raw: Str) {
     let b = Int.parse(raw)?
     if b < 0 { #NegativeBonus(b) } else { #Ok(b) }
 }
 
-// Pure row-narrowing helper: statically eliminates #NegativeBonus
+/// Pure row-narrowing helper: statically eliminates `#NegativeBonus`.
 fn clamp_negative(res) {
     match res {
         #NegativeBonus(_) => #Ok(0)
@@ -896,8 +1076,8 @@ effect fn main() {
 
     for res in computed {
         match res {
-            #Ok(b)         => io.println("Bonus: " + b.to_str() + " hash=" + hash(b).to_str())
-            #InvalidInt(s) => io.println("Not an int: " + s)
+            #Ok(b)         => io.println("Bonus: {b} hash={hash(b)}")
+            #InvalidInt(s) => io.println("Not an int: {s}")
         }
     }
 }
