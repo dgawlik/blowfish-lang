@@ -98,7 +98,7 @@ let mask = bit_and(flags, 0xFF)          // OK: explicit bitwise function
 
 ### 2.4 Bindings, Shadowing, Functions, and Control Flow
 - **Shadowing (`let`):** Local `let` bindings may shadow an earlier binding of the same name in either the **same block** or an **inner block**, including changing type or mutability. Because the shadowed binding becomes unreachable immediately, Perceus RC drops (or FBIP-reuses) the previous value right away.
-  - **Guardrails:** The compiler warns if an inner block shadows an outer `mut` variable that remains live after the inner block (catching accidental `let count = ...` instead of `count = ...`). Top-level module items (`fn`, `type`, `interface`) and duplicate bindings within a single pattern (`{ a, a }`) cannot shadow each other.
+  - **Guardrails:** The compiler warns if an inner block shadows an outer `mut` variable that remains live after the inner block (catching accidental `let count = ...` instead of `count = ...`). Top-level `type`, `alias`, and `interface` items and duplicate bindings within a single pattern (`{ a, a }`) cannot shadow each other. Top-level `fn` items may overload on distinct receiver (first-parameter) nominal/row signatures (resolved most-specific-first in Section 3.6); duplicate identical receiver signatures are a compile-time error.
 
 ```blowfish
 // Immutable by default; opt-in mut
@@ -472,7 +472,7 @@ Unlike a regular nominal `type` (whose fields, constructor, and `.inner()` are v
 - Inside the defining module, an `opaque type` behaves like a regular nominal type (direct field access, nominal construction `Account { ... }`, and functional updates).
 - Outside the defining module, the underlying representation is completely hidden—external code cannot read fields (not even via row-polymorphic `{ id: u64, ..r }`), cannot construct it directly, and can only interact through public functions and `interface` implementations.
 - Interfaces use **static dispatch (monomorphized)** by default, with opt-in dynamic dispatch via `dyn Interface`.
-- **Coherence (Orphan Rule):** An `impl Interface for Type` must reside in either the package defining `Interface` or the package defining `Type` (and impls for an `opaque type` must reside in its defining module if accessing private fields). This guarantees globally unambiguous static dispatch across dependencies.
+- **Coherence (Orphan Rule) & Row-Polymorphic `impl`s:** An `impl Interface for Type` must reside in either the bundle defining `Interface` or the bundle defining `Type` (and impls for an `opaque type` must reside in its defining module if accessing private fields). Row-polymorphic impls (`impl[r] Interface for { name: Str, ..r }`) must reside in the bundle defining `Interface`. Overlapping nominal and row-polymorphic impls are permitted and dispatched **most-specific-first** (Section 3.6); incomparable ties are a compile-time ambiguity error.
 - **Default Methods:** Interfaces may supply default method implementations that implementors inherit or override.
 
 ```blowfish
@@ -551,26 +551,72 @@ fn inspect_cfg(cfg: { host: Str, port?: Int, ..r }) -> Str {
 }
 ```
 
-### 3.6 Method Calls, In-Out `mut self` Desugaring & UFCS
+### 3.6 Method Calls, In-Out `mut self` Desugaring, UFCS & Most-Specific Row Dispatch
 1. **In-Out `mut self` Desugaring (Value-Semantic Ergonomics):**
    - A function or interface method with a `mut self` parameter (e.g., `fn push[T](mut self: Vec[T], item: T)`) can only be invoked on a `mut` binding/place (`let mut v = Vec.new(); v.push(1)`).
    - At lowering time, `v.push(1)` desugars into an **in-out transfer**: `v` is moved into `push` (preserving `rc == 1` so Perceus FBIP/CoW mutates in-place without cloning), and the updated `Self` value is written back to `v` alongside the return value (`(v, ret) = push(v, 1)`).
    - Because there are never shared mutable pointers, in-out `mut self` stays 100% cycle-free and data-race-free.
-2. **Uniform Function Call Syntax (UFCS):**
-   - When resolving `x.foo(a, b)`, the compiler checks in strict order:
-     1. Record field `x.foo` (if `x` is a record containing a callable field `foo`).
-     2. In-scope `interface` method `foo` implemented for `x`'s type.
-     3. In-scope free function `foo(x, a, b)` (UFCS).
-   - UFCS makes row-polymorphic records first-class citizens in fluent chains without needing nominal `impl` blocks:
+2. **Uniform Function Call Syntax (UFCS) & Tier Order:**
+   - When resolving `x.foo(a, b)`, the compiler checks in strict tier order:
+     1. Record field `x.foo` (if `x` is a non-opaque record containing a callable field `foo`).
+     2. In-scope `interface` method `foo` implemented for `x`'s concrete type (resolved **most-specific to least-specific**).
+     3. In-scope free function `foo(x, a, b)` via UFCS, including overloaded `fn foo` definitions (resolved **most-specific to least-specific** by receiver / first-parameter signature).
+3. **Most-Specific-to-Least Row Dispatch (Strict Subsumption Partial Order):**
+   - Both `impl Interface for ...` specializations and overloaded free functions (`fn foo(self, ...)`) are ordered by **strict type subsumption** (`A` is more specific than `B` iff every concrete type accepted by `A` is also accepted by `B`, and not vice versa):
+     1. **Exact nominal type** (`Admin`)
+     2. **Closed structural record** (`{ name: Str, role: Str }`)
+     3. **More-specific open row** (`{ name: Str, role: Str, ..r }` beats `{ name: Str, ..r }`; required field `port: Int` beats optional `port?: Int`; concrete field type `Int` beats generic `T`)
+     4. **Less-specific open row** (`{ name: Str, ..r }`)
+     5. **Unconstrained generic / blanket** (`[T]`)
+   - **Compile-Time Ambiguity Error on Incomparable Ties:** Because specificity is a partial order, if two matching candidates are incomparable (e.g., `{ name: Str, age: Int, ..r }` vs `{ name: Str, role: Str, ..r }` called with `{ name: "Ada", age: 30, role: "admin" }`), the compiler **always rejects the call with an ambiguity error** rather than silently breaking ties by declaration order or field count. Resolve by adding a more specific signature (`{ name, age, role, ..r }`) or calling explicitly via qualified path/interface.
+   - **Monomorphized Concrete Dispatch:** Inside a row-polymorphic function `fn log(x: { name: Str, ..r }) { x.describe() }`, Stage 3 monomorphizes `log` per concrete caller type (`Admin`, `{ name, role, id }`, etc.) and dispatches `x.describe()` to the **most specific** candidate for that concrete type—guaranteeing identical dispatch whether called directly, through a row-polymorphic helper, or via a `dyn Interface` vtable.
+   - **HM Type-Inference Integration:** Stage 2 records receiver/row constraints for overloaded calls and defers final overload selection to Stage 3 once concrete monomorphized types are known. (Referencing an overloaded free function as a standalone first-class value without a receiver, e.g., `let f = greet`, requires an explicit type annotation when ambiguous.)
 
 ```blowfish
-// Free row-polymorphic function
+pub interface Describable {
+    fn describe(self) -> Str
+}
+
+// 1. Most specific: exact nominal type
+impl Describable for Admin {
+    fn describe(self) -> Str { "Admin: " + self.name + " (" + self.role + ")" }
+}
+
+// 2. More-specific open row (requires `name` and `role`)
+impl[r] Describable for { name: Str, role: Str, ..r } {
+    fn describe(self) -> Str { self.name + " [" + self.role + "]" }
+}
+
+// 3. Least-specific open row (requires `name` only)
+impl[r] Describable for { name: Str, ..r } {
+    fn describe(self) -> Str { self.name }
+}
+
+// Overloaded free UFCS functions follow the exact same specificity order:
+fn greet(entity: { name: Str, role: Str, ..r }) -> Str {
+    "Hello, " + entity.role + " " + entity.name
+}
 fn greet(entity: { name: Str, ..r }) -> Str {
     "Hello, " + entity.name
 }
 
-let user = { name: "Ada", role: "admin" }
-let msg = user.greet()    // Resolved via UFCS -> greet(user)
+// Monomorphized concrete dispatch inside a row-polymorphic helper:
+fn log_entity(x: { name: Str, ..r }) -> Str {
+    x.describe() + " | " + x.greet()
+}
+
+let a  = Admin { name: "Ada", role: "root" }
+let r1 = { name: "Bob", role: "editor", active: true }
+let r2 = { name: "Eve", score: 10 }
+
+log_entity(a)    // describe -> Admin (#1);          greet -> { name, role, ..r }
+log_entity(r1)   // describe -> { name, role, ..r }; greet -> { name, role, ..r }
+log_entity(r2)   // describe -> { name, ..r };       greet -> { name, ..r }
+
+// Ambiguity error example (incomparable rows):
+// fn tag(x: { name: Str, age: Int, ..r }) -> Str { ... }
+// fn tag(x: { name: Str, role: Str, ..r }) -> Str { ... }
+// { name: "Ada", age: 30, role: "root" }.tag()  // COMPILE ERROR: ambiguous row dispatch
 ```
 
 ### 3.7 Closures & Capture Semantics
@@ -911,7 +957,7 @@ Source (.bf)
    ▼
 [3. Monomorphizer & Lowering]  (Specialize generics, const array sizes `[T; N]`,
    │                            row-polymorphic records/variants, in-out `mut self`,
-   │                            UFCS, static interface dispatch -> Typed HIR)
+   │                            most-specific interface & UFCS dispatch -> Typed HIR)
    ▼
 [4. Custom Perceus IR]         (SSA block-parameter IR, borrow inference, non-atomic
    │                            `dup`/`drop`, FBIP reuse tokens, CoW lowering,
@@ -1142,4 +1188,4 @@ effect fn main() {
 - [x] **Round 2:** Primitives (`Int`/`Float` + all Rust numerics, automatic widening + explicit checked/truncating downcasting, const-generic `[T; N]` arrays, `RawBuf[T]` primitive + `mimalloc` anti-fragmentation, built-in `hash`), nullability (`T?` supertype, `null` decrements RC, `0x0` niche), optional structural record fields (`field?: T`), pure variant errors + `?`, `#Tag` sigil variants, `opaque type` + `interface`, higher-order effect polymorphism, OS threads + `Channel[T]` + isolated stackful `Fiber[Y, R]` + `Poller` (strictly `move`/`copy`, zero atomic RC).
 - [x] **Round 3:** File = Module & `use` visibility, immutable value-capture closures (`fn`/`effect fn`), in-out `mut self` desugaring, UFCS for row-polymorphic records, full `match` patterns & open-variant row narrowing, Interface coherence (orphan rule) & default methods.
 - [x] **Round 4:** Hybrid unboxed/Perceus-boxed memory layout, custom SSA block-parameter Perceus IR (borrow inference, `dup`/`drop`, FBIP reuse tokens, monomorphized `assert_unique` & `deep_clone`), Cranelift ABI & runtime safety, `extern "C"` / `repr(C)` / `extern "rust"` (`blowfish-ffi`) bridge, and formal EBNF core grammar.
-- [x] **Round 5:** Nominal `type` declarations (records, newtypes, named ADTs) with explicit `From[S]` / `.to[T]()` conversions and `.inner()` unwrap, transparent `alias` declarations, row-polymorphic read access across non-opaque nominal records, and `proc` + `bundle.json` sync with [RUNTIME.md](./RUNTIME.md).
+- [x] **Round 5:** Nominal `type` declarations (records, newtypes, named ADTs) with explicit `From[S]` / `.to[T]()` conversions and `.inner()` unwrap, transparent `alias` declarations, row-polymorphic read access across non-opaque nominal records, most-specific-to-least row-polymorphic method & UFCS dispatch (monomorphized concrete dispatch + compile-time ambiguity errors on incomparable rows), and `proc` + `bundle.json` sync with [RUNTIME.md](./RUNTIME.md).
