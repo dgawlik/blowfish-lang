@@ -1,6 +1,6 @@
 # Blowfish Implementation Plan (`SPRINTS.md`)
 
-> **Specs Covered:** [LANGUAGE.md](./LANGUAGE.md) (Round 11) & [RUNTIME.md](./RUNTIME.md) (Round 8)
+> **Specs Covered:** [LANGUAGE.md](./LANGUAGE.md) (Round 12) & [RUNTIME.md](./RUNTIME.md) (Round 10)
 > **Toolchain:** Rust (`rustc 1.100.1` / `cargo 1.100.1`), Cranelift (`cranelift-jit`, `cranelift-object`), `mimalloc`
 > **Methodology:** Concentric vertical sprints ([AGENTS.md](./AGENTS.md)) — Sprint 1 executes real Blowfish code on Cranelift JIT; every sprint ends with documented unit/integration/stress tests and a summary checkpoint.
 
@@ -16,20 +16,20 @@ blowfish/
 │   ├── bf-syntax/              # UTF-8 Lexer (mode-stack interp, nestable comments, line-cont) + RD/Pratt Parser + AST
 │   ├── bf-types/               # HM Type & Effect Inference, Row Unification, Nominal/Opaque/Alias, Coherence, Smart-Casts
 │   ├── bf-hir/                 # Stage 3 Monomorphizer, Const-Generic Eval, Specificity Dispatch, In-Out `mut` Lowering
-│   ├── bf-ir/                  # Stage 4 SSA Block-Parameter Perceus IR, Borrow Inference, Biased RC, FBIP, `Weak`, `mark_shared`
-│   ├── bf-codegen/             # Stage 5 Cranelift Backend (JIT + AOT Object), `.rodata` `POLICY_TABLE` & `Meta`, C-ABI Linker
-│   ├── bf-rt/                  # `libbf_rt` (`mimalloc`, biased RC + 24B SideTable, Str/Bytes/Vec/Map/RawVal/Weak, Threads, Guards)
-│   ├── bf-bundle/              # `bundle.json`/`bundle.lock`, Resolver (`path`/`.bfz`/GitHub sparse), 3-Phase Auditor, `blowfish-ffi`
-│   └── bf-cli/                 # Single `bf` binary (`run`, `build`, `test`, `audit`, `lock`, `pack`) + build cache
-├── std/                        # Standard library `.bf` interfaces & wrappers
-└── tests/                      # End-to-end `.bf` integration & adversarial security/stress test suites
+│   ├── bf-ir/                  # Stage 4 SSA Block-Parameter Perceus IR, Verifier, Pretty-Printer, Borrow Inference, Biased RC, FBIP, `Weak`, `mark_shared`
+│   ├── bf-codegen/             # Stage 5 Cranelift Backend (JIT + AOT Object), CLIF/ASM Dump, `.rodata` `Meta` emission, C-ABI Linker
+│   ├── bf-rt/                  # `libbf_rt` (`mimalloc`, biased RC + 24B SideTable, RC/Leak stats hook, Str/Bytes/Vec/Map/RawVal/Weak, Threads, OS stdlib)
+│   ├── bf-bundle/              # `bundle.json`/`bundle.lock`, Resolver (`path`/`.bfz`/GitHub sparse), `bf audit` JSON Reporter, `blowfish-ffi`
+│   └── bf-cli/                 # Single `bf` binary (`run`, `build`, `test`, `dump`, `audit`, `lock`, `pack`) + build cache
+├── std/                        # Standard library `.bf` interfaces & wrappers (`std::testing`, `std::io`, ...)
+└── tests/                      # End-to-end `.bf` integration, IR golden snapshots, `// @error` compile-fail & stress test suites
 ```
 
 ```mermaid
 flowchart LR
     Src[".bf + bundle.json"] --> Syntax["bf-syntax (Lexer/Parser)"]
     Syntax --> Types["bf-types (HM + Effects)"]
-    Types --> Audit["bf-bundle (3-Phase Audit)"]
+    Types --> Audit["bf-bundle (bf audit JSON)"]
     Audit --> Hir["bf-hir (Monomorphizer)"]
     Hir --> Ir["bf-ir (Perceus SSA IR)"]
     Ir --> Codegen["bf-codegen (Cranelift JIT/AOT)"]
@@ -40,41 +40,43 @@ flowchart LR
 
 ## Sprint Progress Tracker
 
-- [ ] **Sprint 1:** Core Vertical Slice (Scalars, Control Flow & Cranelift JIT)
-- [ ] **Sprint 2:** Biased Perceus RC, Strings, Bytes, Collections & CoW `mut`
+- [ ] **Sprint 1:** Core Vertical Slice (Scalars, Control Flow, Cranelift JIT & `bf dump` IR Tooling)
+- [ ] **Sprint 2:** Biased Perceus RC, Strings, Bytes, Collections, CoW `mut` & `std::testing` / Leak Checks
 - [ ] **Sprint 3:** Nullability (`T?`), Nominal Types, Row Records & `#Tag` Open Variants
 - [ ] **Sprint 4:** Const Generics `[T; N]`, Heap-Backed Large Arrays, Modules & Closures
 - [ ] **Sprint 5:** Interfaces, Ordered Coherence, Specificity Dispatch, `dyn` & `std::meta`
 - [ ] **Sprint 6:** Swift-Style Sidecar Weak Pointers (`Weak[T]`)
 - [ ] **Sprint 7:** CoW Message-Passing Concurrency (`spawn`, `Thread`, `Inbox`, `Reply`, `mark_shared`)
-- [ ] **Sprint 8:** Bundles, 3-Phase Static Auditor & Capability Sandbox (`RUNTIME.md`)
+- [ ] **Sprint 8:** Bundles, OS Stdlib & `bf audit` JSON Capability Reporting (`RUNTIME.md`)
 - [ ] **Sprint 9:** Rust FFI (`extern "C"`, `repr(C)`, `blowfish-ffi`) & AOT Compilation
-- [ ] **Sprint 10:** Full `bf` CLI (`test`, `audit`, `lock`, `pack`), Profiles, Build Cache & End-to-End Verification
+- [ ] **Sprint 10:** Full `bf` CLI (`test`, `audit --check`, `lock`, `pack`), Build Cache & End-to-End Verification
 
 ---
 
 ## Concentric Sprint Roadmap
 
-### Sprint 1 — Core Vertical Slice (Scalars, Control Flow & Cranelift JIT)
-**Goal:** Compile and execute a pure/effectful Blowfish `.bf` program end-to-end via `bf run` on Cranelift JIT.
+### Sprint 1 — Core Vertical Slice (Scalars, Control Flow, Cranelift JIT & `bf dump` IR Tooling)
+**Goal:** Compile and execute a pure/effectful Blowfish `.bf` program end-to-end via `bf run` on Cranelift JIT, with immediate Perceus IR & Cranelift IR inspection and automated compiler test harnesses.
 - **Tasks:**
   1. Initialize Cargo workspace (`bf-diagnostics`, `bf-syntax`, `bf-types`, `bf-hir`, `bf-ir`, `bf-codegen`, `bf-rt`, `bf-cli`).
   2. `bf-syntax`: UTF-8 validation/BOM stripping, `Ident` / `PascalIdent` / `#PascalIdent` lexing, `//` and nestable `/* */` comments, §2.2 line-continuation token filter, recursive-descent + Pratt parser for `fn` / `effect fn`, `let` / `mut`, assignments, blocks, flat 7-level operators (forbidding mixed `and`/`or` without parens, non-assoc comparisons), `if`/`else`, `while`, `loop`/`break`/`continue`, `return`.
   3. `bf-types`: HM inference for numeric/core scalars (`Int`, `Float`, `i8..i128`, `u8..u128`, `isize`, `usize`, `f32`, `f64`, `Bool`, `Char`, `Unit`, `Never`), site-local lossless numeric widening + integer-first join, checked (`try_to_*`) & truncating (`trunc_to_*`) downcasts, pure `fn` vs `effect fn` enforcement (`io` tag).
-  4. `bf-hir` & `bf-ir`: Minimal Typed HIR → SSA block-parameter Perceus IR (CFG control flow, scalar ops, left-to-right eval order).
-  5. `bf-codegen` & `bf-rt`: `cranelift-jit` backend (`Fast` calling convention), `bf_rt_init`, `io.println` / `io.eprintln`, checked overflow/div-by-zero traps (exit `101`), `main` entry point (`Unit` / `i32` / `Int`), `bf run <file.bf>`.
-- **Verification:** Lexer/parser unit tests (line-continuation, ASI before `(`/`[`, precedence traps), HM widening/purity tests, JIT execution tests (arithmetic, recursion, `loop`/`break` value, `Never` divergence, exit `101` on overflow/div-by-zero).
+  4. `bf-hir` & `bf-ir`: Minimal Typed HIR → SSA block-parameter Perceus IR (CFG control flow, scalar ops, left-to-right eval order), canonical Perceus IR pretty-printer, and **Perceus IR Verifier** (SSA dominance, block-param arity/types).
+  5. `bf-codegen`, `bf-rt` & `bf-cli`: `cranelift-jit` backend (`Fast` calling convention, `verify_function`), `bf_rt_init`, `io.println` / `io.eprintln`, checked overflow/div-by-zero traps (exit `101`), `main` entry point (`Unit` / `i32` / `Int`), `bf run <file.bf>`, and **`bf dump <ast|hir|perceus|clif> [--fn glob] [--pass pre-opt|post-opt] [--json]`** + `--emit=...`.
+  6. Test harness (`tests/`): Golden `.perceus` / `.clif` IR snapshot runner + `// @error` compile-fail directive runner.
+- **Verification:** Lexer/parser unit tests (line-continuation, ASI before `(`/`[`, precedence traps), HM widening/purity `// @error` tests, golden Perceus IR & CLIF dump tests, JIT execution tests (arithmetic, recursion, `loop`/`break` value, `Never` divergence, exit `101` on overflow/div-by-zero).
 
 ---
 
-### Sprint 2 — Biased Perceus RC, Strings, Bytes, Collections & CoW `mut`
-**Goal:** Introduce heap memory management (`mimalloc`), core runtime data types, FBIP reuse, and value-semantic `mut`.
+### Sprint 2 — Biased Perceus RC, Strings, Bytes, Collections, CoW `mut` & `std::testing` / Leak Checks
+**Goal:** Introduce heap memory management (`mimalloc`), core runtime data types, FBIP reuse, value-semantic `mut`, pass-by-pass Perceus IR inspection, and Blowfish's `std::testing` / RC-stats test runner.
 - **Tasks:**
   1. `bf-syntax`: Mode-stack string interpolation (`"{expr}"`, `\r\n` → `\n` normalization, `\{`, `\u{...}` scalar validation), `b"..."` literals, `///`/`//!` doc comment attachment, `for` loops & first-class ranges (`a..b`, `a..=b`, `a..`, `..b`, `..=b`, `..`).
-  2. `bf-rt`: `mimalloc` allocator integration, 8-byte signed biased header (`header: i64`: `> 0` thread-local non-atomic, `== 0` immortal `.rodata`), `Str` (UTF-8, `.len()` bytes), `Bytes` (24B view, $O(1)$ slicing, endian readers, CoW mutation with in-place `truncate`/`clear`), `Vec[T]` (1.5x growth, `push`/`pop`/`get`/`try_get`/`shrink_to_fit`), `Map[K, V]` (SipHash-1-3 seeded at `bf_rt_init`, Float `-0.0`/`NaN` canonicalization), `RawVal[T]`.
-  3. `bf-ir`: Borrow inference pass (`owned` vs `borrowed`), Perceus `dup`/`drop` insertion, `is_unique`, FBIP `drop_reuse`/`alloc_reuse`, in-out `mut` multi-value Cranelift returns, disjoint-place & sibling-mutation aliasing checks, CoW snapshot iteration.
+  2. `bf-rt`: `mimalloc` allocator integration, 8-byte signed biased header (`header: i64`: `> 0` thread-local non-atomic, `== 0` immortal `.rodata`), `bf_rt_rc_stats_snapshot` debug/test counter hook (`allocs`, `frees`, `live_bytes`, `fbip_reuses`, `sidecars_*`), `Str` (UTF-8, `.len()` bytes), `Bytes` (24B view, $O(1)$ slicing, endian readers, CoW mutation with in-place `truncate`/`clear`), `Vec[T]` (1.5x growth, `push`/`pop`/`get`/`try_get`/`shrink_to_fit`), `Map[K, V]` (SipHash-1-3 seeded at `bf_rt_init`, Float `-0.0`/`NaN` canonicalization), `RawVal[T]`.
+  3. `bf-ir`: Borrow inference pass (`owned` vs `borrowed`), Perceus `dup`/`drop` insertion, `is_unique`, FBIP `drop_reuse`/`alloc_reuse`, RC-balance & token-pairing rules in **Perceus IR Verifier**, **`bf dump perceus --pass=pre-rc|post-borrow|post-rc|post-fbip --json`** (emitting per-fn `dup`/`drop`/`fbip_reuse` counts), in-out `mut` multi-value Cranelift returns, disjoint-place & sibling-mutation aliasing checks, CoW snapshot iteration.
   4. Built-in structural `hash`, `==`/`!=`, and universal `to_str` (every type printable + string interpolation).
-- **Verification:** RC balance/zero-leak debug allocator tests, FBIP reuse zero-allocation checks, CoW mutation-during-iteration tests, `Bytes` sub-slice CoW isolation tests, interpolation nesting & UTF-8 tests.
+  5. Testing framework (`std::testing` + `bf test` core): `testing.assert`, `assert_eq`, `assert_ne`, `fail`, `expect_exit`, `rc_stats`, `assert_no_leaks`, and `bf test [path] [--filter pat] [--check-leaks] [--json] [--nocapture]` with worker subprocess isolation.
+- **Verification:** `bf dump perceus` pass-by-pass golden IR tests (`pre-rc` → `post-fbip`), `bf test --check-leaks` RC balance & FBIP zero-alloc tests (`testing.rc_stats`), CoW mutation-during-iteration tests, `Bytes` sub-slice CoW isolation tests, interpolation nesting & UTF-8 tests.
 
 ---
 
@@ -133,19 +135,14 @@ flowchart LR
 
 ---
 
-### Sprint 8 — Bundles, 3-Phase Static Auditor & Capability Sandbox (`RUNTIME.md`)
-**Goal:** Build the bundle resolver, static effect auditor, `.rodata` `POLICY_TABLE`, and all runtime capability guards.
+### Sprint 8 — Bundles, OS Stdlib & `bf audit` JSON Capability Reporting (`RUNTIME.md`)
+**Goal:** Build the bundle resolver, OS standard library (`io`/`fs`/`net`/`proc`/`time`/`rand`), and source-verified `bf audit` JSON capability reporter.
 - **Tasks:**
-  1. `bf-bundle`: `bundle.json` schema validation (Windows reserved names, `app`/`lib`, `effects`, `dependencies`, `alias`, `profiles`, `test`), `bundle.lock` (including `dev_bundles`), resolver (`path`, `.bfz` ZIP, GitHub sparse index + SHA-256, SemVer major-version coexistence, `E_DEP_CYCLE`).
-  2. 3-Phase Static Effect Auditor: Phase 1 whole-bundle `DirectEffects` + static `io.{stdin,stdout,stderr,exit}`; Phase 2 `$caller` binding & diamond specialization (forbidding `$caller`-dependent effectful `impl`s); Phase 3 strict-match & transitive ceiling lattice (`io`, `fs`, `net`, `proc`, `conc` tree-additive `max_threads` + `max_mailbox_len`, `time`, `rand`, `ffi`).
-  3. Stage 4/5: Lexical `BundleId` injection + immutable `.rodata` `POLICY_TABLE` (`BfPolicyTable`, `BfBundlePolicy`, `BfFsRule`, `BfNetRule`, `BfProcRule`) + `bf_rt_init` (`STARTUP_CWD`, `FS_ROOT_HANDLES`, `ACTIVE_THREADS`).
-  4. `bf-rt` guards:
-     - `io`: `env_get`, `exit(0..=99)` + `InvalidExitCode`, explicit `main(args: Vec[Str])`.
-     - `fs`: `kind: dir|file`, TOCTOU-safe `openat`/`O_NOFOLLOW` (Unix) & `GetFinalPathNameByHandleW` (Windows), root-delete/rename guard, `"optional": true`, symlink/hardlink ban, Windows ADS/UNC/device-name/trailing-dot-space/`\` rejection.
-     - `net`: RFC-6125 single-label wildcard DNS, single-resolve + IPv4-mapped IPv6 + full `deny_private_ips` SSRF ranges, `connect` vs `bind` separation, port `0`, UDP `send_to`.
-     - `proc`: `PATH` excluding Windows CWD, `env_clear`, forwarded env allowlist, stdio modes.
-     - `conc`/`time`/`rand`: `#PermissionDenied`/`#QuotaExceeded` vs `"on_violation": "panic"` (exit `102`, downward subtree propagation).
-- **Verification:** Adversarial security test suite (path traversal, symlink escape, Windows `CON`/`NUL`/ADS, SSRF loopback/`0.0.0.0`/ULA/CGNAT/IPv4-mapped IPv6, diamond `$caller` isolation, transitive ceiling escalation rejection, `on_violation: "panic"` exit `102`, startup exit `103`).
+  1. `bf-bundle`: Minimal `bundle.json` parser & validator (Windows reserved names, `app`/`lib`, `dependencies`, `alias`, `ffi`, `test`), `bundle.lock` (with `inferred_effects`, `dev_bundles`, `ffi_lock`), resolver (`path`, `.bfz` ZIP, GitHub sparse index + SHA-256, SemVer major-version coexistence, `E_DEP_CYCLE`).
+  2. Whole-bundle `bf audit` analyzer: infer `direct_effects` (including uncalled functions, closures inside pure functions, first-class stdlib refs, excluding pure effect-polymorphic HOFs and pure `pub extern "C" fn`), `transitive_effects`, per-effect stdlib `ops`, statically-known literal targets (or `"<dynamic>"`), call sites (`file:line`, `fn`), and `ffi` (`extern_c`, `rust_bridge` SHA-256, `rust_crates`, `c_libs`, `build.rs` surface) / `proc` summary flags.
+  3. Deterministic JSON report emitter (`bf audit [-o audit.json]`) + optional baseline drift check (`bf audit --check baseline.json`, ignoring line-number shifts in `sites`).
+  4. `bf-rt` & `std` OS wrappers: `std::io` (`stdin`/`stdout`/`stderr`, `env_get`, `exit(0..=99)` + `InvalidExitCode`, `main(args: Vec[Str])`), `std::fs`, `std::net` (DNS, TCP/UDP), `std::proc`, `std::time`, `std::rand` returning clean Blowfish variant errors (`#IoError`, `#NotFound`, `#Timeout`, etc.).
+- **Verification:** Resolver & SemVer diamond/major-coexistence/cycle tests, `bf audit` JSON determinism & hidden-closure detection tests, `bf audit --check` drift-detection tests (pure dep gaining `net`/`ffi`), and `io`/`fs`/`net`/`proc`/`time`/`rand` runtime integration tests.
 
 ---
 
@@ -159,11 +156,11 @@ flowchart LR
 
 ---
 
-### Sprint 10 — Full `bf` CLI (`test`, `audit`, `lock`, `pack`), Profiles, Build Cache & End-to-End Verification
+### Sprint 10 — Full `bf` CLI (`test`, `dump asm`, `audit --check`, `lock`, `pack`), Build Cache & End-to-End Verification
 **Goal:** Complete the developer toolchain and verify both reference programs end-to-end.
 - **Tasks:**
-  1. `bf test`: `tests/*_test.bf` discovery (`pub`-only visibility), `test.effects` / `test.bind_caller` / `test.dependencies_allow_effects` / `dev_dependencies`, `--profile` overlay precedence, subprocess isolation + `std::testing::expect_exit`.
-  2. `bf audit [--profile P | --all-profiles] [--locked] [--json]` (with `ffi`/`proc`/`build.rs` warnings), `bf lock`, `bf pack` (reproducible `.bfz` stripping `tests/`).
-  3. Content-addressed build cache (`~/.blowfish/cache/`, pure function deduplication across `policy_hash`).
-  4. Compile, audit, test, pack, and run the complete [LANGUAGE.md §10](./LANGUAGE.md) and [RUNTIME.md §10](./RUNTIME.md) reference examples + final stress-test sweep.
-- **Verification:** Full `cargo test --workspace`, `bf test --locked`, `bf audit --all-profiles`, `bf pack` + `.bfz` run, and standalone AOT binary execution tests on Windows.
+  1. `bf test` bundle integration: `dev_dependencies`, `--locked`, `tests/*_test.bf` `pub`-only enforcement across multi-bundle graphs.
+  2. `bf dump asm` (Cranelift native disassembly output), `bf lock`, `bf pack` (reproducible `.bfz` stripping `tests/`), `--locked` lockfile enforcement on `build` / `audit` / `test`.
+  3. Content-addressed build cache (`~/.blowfish/cache/`).
+  4. Compile, inspect (`bf dump perceus` / `clif`), audit (`bf audit --check`), test (`bf test --check-leaks --json`), pack, and run the complete [LANGUAGE.md §10](./LANGUAGE.md) and [RUNTIME.md §9](./RUNTIME.md) reference examples + final stress-test sweep.
+- **Verification:** Full `cargo test --workspace`, `bf test --check-leaks --locked`, `bf dump perceus --json` regression assertions, `bf audit --check`, `bf pack` + `.bfz` run, and standalone AOT binary execution tests on Windows.

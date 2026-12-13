@@ -1,6 +1,6 @@
 # Blowfish Language Specification
 
-> **Status:** v1.0 Draft — Simplified & Hardened Specification (Round 11)
+> **Status:** v1.0 Draft — Simplified & Hardened Specification (Round 12)
 > **Implementation Language:** Rust
 > **Backend:** Custom Perceus RC IR → Cranelift
 
@@ -510,7 +510,7 @@ Unlike a regular nominal `type` (whose fields, constructor, and `.inner()` are v
   ```
 - **Interface Method Effects:** A pure `fn` method in an `interface` requires strictly pure `impl`s. An `effect fn` method in an `interface` accepts either pure or effectful `impl`s (effect-polymorphic per concrete `impl` under static dispatch); when invoked on a generic `T` or open row `{ ..., ..r }`, Stage 2 always assigns a fresh effect variable `e` (never collapsing it to a general blanket/row `impl`'s effect row) and verifies concrete effect ceilings after Stage 3 specialization. For `dyn Interface` object safety, effectful methods must declare a closed effect ceiling (e.g., `effect<io, fs> fn`) so callers know the static upper bound.
 - **Super-Interface Bounds:** An interface may require one or more super-interfaces (`pub interface IndexMut[Idx]: Index[Idx]`). Implementing a sub-interface requires the type to also implement all of its super-interfaces, and a generic bound `T: IndexMut[usize]` automatically implies `T: Index[usize]`.
-- **Default Methods & `$caller` Bundles:** Interfaces may supply default method implementations that implementors inherit or override (an effectful default method stamps its `BundleId` from the interface's defining bundle). To preserve shared nominal type identities across diamond `$caller` dependencies, `$caller` bundles cannot implement `$caller`-dependent effectful `interface` methods or default methods (see [RUNTIME.md §5.2](./RUNTIME.md)).
+- **Default Methods:** Interfaces may supply default method implementations that implementors inherit or override (effectful default methods attribute their direct effects to the interface's defining bundle in `bf audit`).
 
 ```blowfish
 pub opaque type Account = { id: u64, balance: Int }
@@ -785,9 +785,9 @@ fn set_first(mut arr: [Int; 4], val: Int) -> [Int; 4] {
 Blowfish uses **OS threads with typed bounded mailboxes** and **true lazy Copy-on-Write message passing**—there are **no** separate `Channel` types, fibers, locks, `move`/`copy` keywords, or shared mutable memory:
 
 #### 1. Spawning Threads (`spawn` & `try_spawn`)
-- **Mailbox Worker (`spawn(inbox) { ... }` / `spawn(inbox, cap: N) { ... } -> Thread[Msg, Ret]`):** Launches an OS thread with a **bounded** typed mailbox (default capacity `64`, capped by `bundle.json`'s `conc.max_mailbox_len`). The message type `Msg` is **inferred automatically** by Hindley-Milner row polymorphism from `inbox.recv()`'s `match` arms—no boilerplate `enum Msg` required!
+- **Mailbox Worker (`spawn(inbox) { ... }` / `spawn(inbox, cap: N) { ... } -> Thread[Msg, Ret]`):** Launches an OS thread with a **bounded** typed mailbox (default capacity `64`). The message type `Msg` is **inferred automatically** by Hindley-Milner row polymorphism from `inbox.recv()`'s `match` arms—no boilerplate `enum Msg` required!
 - **Fork-Join Shorthand (`spawn { expr } -> Thread[Never, Ret]`):** Launches a compute OS thread without a mailbox (zero mailbox allocation).
-- **Fallible Quota-Checked Spawn:** `try_spawn { ... }` and `try_spawn(inbox, cap: N) { ... }` return `[#Ok(Thread[Msg, Ret]) | #QuotaExceeded(QuotaError)]`.
+- **Fallible Spawn:** `try_spawn { ... }` and `try_spawn(inbox, cap: N) { ... }` return `[#Ok(Thread[Msg, Ret]) | #SpawnFailed(Str)]`.
 
 #### 2. Mailbox & Request-Reply Operations
 - **`Thread[Msg, Ret]` (Send & Join Handle — Shareable Across Threads):**
@@ -868,7 +868,7 @@ Side effects are tracked as an inferred effect row `<e1, e2, ...>` over a compac
 | `conc` | Spawning OS threads & bounded-mailbox message passing (`spawn`, `try_spawn`, `Thread`, `Inbox`, `Reply`) |
 | `ffi` | Calling `extern "C"` / Rust FFI functions |
 
-*(Optional explicit effect constraints on public APIs, e.g., `pub effect<io, fs> fn load(...)`, restrict the inferred row to at most the listed effects; bare `effect fn` accepts and infers any subset. Fine-grained capability restrictions for all 8 effects are enforced by the Blowfish Runtime via `bundle.json`; see [RUNTIME.md](./RUNTIME.md).)*
+*(Optional explicit effect constraints on public APIs, e.g., `pub effect<io, fs> fn load(...)`, restrict the inferred row to at most the listed effects; bare `effect fn` accepts and infers any subset. Whole-bundle and transitive capabilities across all 8 effects are automatically reported as JSON by `bf audit`; see [RUNTIME.md](./RUNTIME.md).)*
 
 ```blowfish
 // Pure function — inferred: fn(Int) -> Int
@@ -882,7 +882,7 @@ effect fn log_info(msg) {
 }
 
 // Inherits <io> from log_info and adds <fs> from fs.read_text
-// Inferred: effect<io, fs> fn(Str) -> [#Ok(Str) | #IoError(Str) | #PermissionDenied(PolicyError)]
+// Inferred: effect<io, fs> fn(Str) -> [#Ok(Str) | #IoError(Str)]
 effect fn read_required(path) {
     log_info("Reading " + path)
     fs.read_text(path)
@@ -948,7 +948,7 @@ Blowfish follows a **File = Module** rule with zero `mod.rs` boilerplate:
   use net::http::{Client, get}
   use math::vector as vec
   ```
-- **Bundles & Manifests:** A project is packaged as an `app` or `lib` **bundle** with a `bundle.json` manifest (declaring bundle metadata, effect restrictions, Blowfish dependencies, and optional Rust/Cargo FFI dependencies) and a deterministic `bundle.lock`. See [RUNTIME.md](./RUNTIME.md) for the full bundle, audit, and capability model.
+- **Bundles & Manifests:** A project is packaged as an `app` or `lib` **bundle** with a minimal `bundle.json` manifest (declaring bundle metadata, Blowfish dependencies, and optional Rust/Cargo FFI build inputs) and a deterministic `bundle.lock`. Running `bf audit` generates a source-verified JSON report of exact direct & transitive capabilities; see [RUNTIME.md](./RUNTIME.md).
 
 ---
 
@@ -1013,7 +1013,7 @@ extern "rust" from "flate2" {
 ```
 
 **How `blowfish-ffi` works:**
-1. Reads `extern "rust"` signatures and audited Cargo dependencies declared in `bundle.json` (requires explicit `ffi` opt-in; see [RUNTIME.md](./RUNTIME.md)). For real-world crates whose public API uses builders/traits/structs rather than flat free functions (such as `flate2`), the bundle may declare an audited Rust glue file under `ffi.rust_bridge` (e.g., `"rust_bridge": "ffi/bridge.rs"`), referenced via `extern "rust" from "bridge" { ... }` and compiled into an isolated per-bundle module (`mod bf_bridge_<bundle_hash>`) inside the synthesized shim crate to prevent cross-bundle symbol collisions.
+1. Reads `extern "rust"` signatures and Cargo dependencies declared in `bundle.json` (reported automatically under `ffi` by `bf audit`; see [RUNTIME.md](./RUNTIME.md)). For real-world crates whose public API uses builders/traits/structs rather than flat free functions (such as `flate2`), the bundle may declare a Rust glue file under `ffi.rust_bridge` (e.g., `"rust_bridge": "ffi/bridge.rs"`), referenced via `extern "rust" from "bridge" { ... }` and compiled into an isolated per-bundle module (`mod bf_bridge_<bundle_hash>`) inside the synthesized shim crate to prevent cross-bundle symbol collisions.
 2. Emits a thin Rust shim crate (`#[no_mangle] pub extern "C" fn __bf_ffi_<bundle_hash>_...`) that marshals between standard Blowfish C-ABI descriptors (scalars, `repr(C)` structs, `RawPtr[T]`, `T?`, `BfStr { ptr, len }`, `BfBytes { ptr, len }`, `BfResult { tag, ok, err }`) and native Rust types (`&str`/`String`, `&[u8]`/`Vec<u8>`, `Option<T>`, `Result<T, E>`). Every generated shim wraps its Rust call in `std::panic::catch_unwind`, routing any Rust panic cleanly into `bf_rt_panic` (exit `101`) instead of unwinding across `extern "C"`.
 3. Allocates returned buffers through Blowfish's `bf_alloc_bytes` / `bf_alloc_str` runtime entry points (giving them fresh `rc = 1` Perceus headers; under JIT `cdylib` mode, these hooks and `bf_rt_panic` are supplied via an initialized `BfRtVtable` pointer for cross-platform Windows/Linux/macOS DLL compatibility) so Blowfish frees them deterministically with zero leaks.
 4. **Effect Safety:** Every `extern "C"` and `extern "rust"` call automatically carries the `ffi` effect—foreign code can never silently run inside a pure `fn`.
@@ -1111,6 +1111,9 @@ fn set_active(owned %r: ptr, borrowed %flag: i8) -> ptr:
     return %out
 ```
 
+#### IR Verification & Inspection (`bf dump`)
+Every Stage 4 function passes a built-in **Perceus IR Verifier** (validating SSA dominance, block-parameter types/arity, RC balance / no use-after-drop, and valid `drop_reuse`/`alloc_reuse` token pairing) before Stage 5 runs Cranelift's `verify_function`. Developers and tests can inspect canonical text or `--json` IR & RC stats at any stage via `bf dump perceus [--pass=pre-rc|post-borrow|post-rc|post-fbip] [--fn glob]` and `bf dump clif [--pass=pre-opt|post-opt]` (see [RUNTIME.md §6.2](./RUNTIME.md)).
+
 ### 8.4 Cranelift Codegen, ABI & Runtime Safety
 
 - **Backend Targets:**
@@ -1122,7 +1125,7 @@ fn set_active(owned %r: ptr, borrowed %flag: i8) -> ptr:
 - **Runtime Safety & Panics:**
   - **Integer overflow:** Checked in debug builds (traps on overflow), wrapping in release builds; `--checked-overflow` compiler flag enables checked arithmetic in release builds too.
   - **Bounds checking:** Fixed arrays `[T; N]`, `Vec[T]`, and `Bytes` are bounds-checked at runtime (with obvious constant/loop-bound checks elided where provable).
-  - **Non-Unwinding Process-Wide Fail-Fast Panics:** Unrecoverable faults (`AliasedHandleError`, `AlreadyJoinedError`, `DeadlockError` on self-join/self-ask, `InvalidExitCode`, index out-of-bounds, division by zero, explicit `panic(msg)`, or `"on_violation": "panic"` runtime policy faults) print a diagnostic and immediately abort the **entire process** without C++/DWARF stack unwinding—eliminating leaked heaps/FDs/quotas while keeping Cranelift codegen simple and binaries small. All recoverable failures use pure `#Tag` variants + `?`.
+  - **Non-Unwinding Process-Wide Fail-Fast Panics:** Unrecoverable faults (`AliasedHandleError`, `AlreadyJoinedError`, `DeadlockError` on self-join/self-ask, `InvalidExitCode`, index out-of-bounds, division by zero, or explicit `panic(msg)`) print a diagnostic and immediately abort the **entire process** without C++/DWARF stack unwinding—eliminating leaked heaps/FDs while keeping Cranelift codegen simple and binaries small. All recoverable failures use pure `#Tag` variants + `?`.
 
 ---
 
@@ -1340,3 +1343,4 @@ effect fn main() {
 - [x] **Round 9 (Major Simplification & Pass-3 Hardening):** Abandoned channels, stackless fibers (`yield`/`Poller`), `RawBuf[T]`, and affine (`move`-only) types—unifying Blowfish around pure Perceus RC, runtime-backed `Vec[T]`/`Map[K, V]`/`Bytes`, and deterministic Perceus-refcounted OS handles. Added `Never` diverging type + `return`/`break`/`continue` expressions, built-in structural `==`/`!=` (`Eq`) & `Ord`, `IndexMut::index_modify`, Stage 2 effect-polymorphism for open-row `effect fn` interface calls, multi-parameter specificity tuple order, non-opaque row `mut`/`Self` updates, sibling-mutation disjoint-place checks, left-to-right eval order, `mut` smart-cast invalidation, bare `null` `?T?` inference, `pub use` re-exports, `main` signature rules, Windows JIT `cdylib` `BfRtVtable` + `extern "rust" from "bridge"`, multiline `Str` `\r\n` normalization, `Str.len()` UTF-8 bytes, `meta.field_info` opaque guard + pre-expansion `meta.info[Alias]()`, and repaired all 10 EBNF grammar bugs.
 - [x] **Round 10 (Biased-RC Shared-Immutable CoW Message Passing):** Upgraded Perceus RC to **Lean 4 / Koka-style signed biased RC (`rc: i64`)** (`rc > 0` thread-local non-atomic, `rc < 0` cross-thread shared-immutable atomic, `rc == 0` immortal `.rodata`), replacing `assert_unique`/`deep_clone` and eliminating `move`/`copy` keywords from the language completely (`SpawnExpr := ("spawn" | "try_spawn") ( "(" Ident ( "," "cap" ":" Expr )? ")" )? Block`). Added **typed bounded-mailbox message passing** (`Thread[Msg, Ret]`, thread-confined `Inbox[Msg]`, one-shot `ask` / `ask_timeout` / `Reply[R]`, `send` / `try_send` / `recv` / `try_recv` / `recv_timeout`, plus fork-join `spawn { ... }`) with true lazy zero-copy CoW broadcast (`mark_shared`) for pure data and exclusive unique-only transfer (`AliasedHandleError`) for OS handles (`File`/`Socket`/`ChildProcess`/`RawPtr`).
 - [x] **Round 11 (Swift-Style Sidecar Weak Pointers `Weak[T]`):** Added explicit `std::mem::Weak[T]` (`Weak.new`, `upgrade() -> T?`, `is_alive() -> Bool`) targeting non-null guaranteed heap-boxed types (`RawVal[U]`, `Str`, `Bytes`, `Vec[U]`, `Map[K, V]`, `dyn Interface`, `Thread[Msg, Ret]`, excluding OS handles/`RawPtr`) with zero new grammar keywords and **zero single-thread fast-path overhead** (`header > 0` remains inline non-atomic `+1`/`-1`, `header < 0 && (header & 1) == 0` is shared-immutable atomic `-2, -4, ...`, `header < 0 && (header & 1) == 1` is a lazily allocated 24-byte `SideTableEntry { obj_ptr, strong_rc, weak_rc }` freeing object memory immediately on `strong_rc == 0`). Handled immortal `.rodata` weak refs via zero-alloc bit-0 tag `(obj_ptr | 1)`, `Weak[Bytes]`/`Weak[dyn Interface]` view/fat-pointer layouts, thread-local `strong_rc == +1` in-place `RawVal.write` observer mutation (auto-CoW when aliased or cross-thread shared), race-free cross-thread `mark_shared` promotion of `Weak[T]`, and separate Perceus IR instructions (`weak_new`, `weak_dup`, `weak_drop`, `weak_upgrade`).
+- [x] **Round 12 (Large Heap Arrays, `Meta` Type/Name & Audit-Only Sync):** Clarified Perceus RC heap backing for large `[T; N]` (`> 32`B) + `[val; N]` repeat literals + inline `repr(C)` array fields; upgraded `DocMeta` → `Meta` (`name`, `module`, `type_name`, `kind`, `doc` + `meta.type_name`/`meta.name`/`meta.info` resolving concrete `dyn` types); synced with [RUNTIME.md](./RUNTIME.md) Round 9 audit-only capability reporting (removing `$caller`, `BundleId`, `#PermissionDenied(PolicyError)`, `#QuotaExceeded(QuotaError)`, and `"on_violation": "panic"`, updating `try_spawn` to `[#Ok(Thread[Msg, Ret]) | #SpawnFailed(Str)]`).
