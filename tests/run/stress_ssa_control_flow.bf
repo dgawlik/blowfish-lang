@@ -1,5 +1,12 @@
 //! Stress test for Stage 4 SSA block-parameter construction across nested loops,
 //! multiple `mut` variables, `break` values, `continue`, `match`, and local shadowing.
+// @exit 0
+// @stdout 125
+// @stdout 288
+// @stdout 100
+// @stdout 200
+// @stdout 300
+// @stdout 70
 
 fn ackermann(m: Int, n: Int) -> Int {
     if m == 0 {

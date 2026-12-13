@@ -1,5 +1,33 @@
 //! End-to-end Sprint 1 core test: arithmetic, recursion, HM inference, widening,
 //! bitwise intrinsics, loops, break values, continue, short-circuiting, and casts.
+// @exit 0
+// @stdout 10
+// @stdout 0
+// @stdout 144
+// @stdout 28
+// @stdout 25
+// @stdout 77
+// @stdout 42
+// @stdout 42
+// @stdout true
+// @stdout 59900
+// @stdout -128
+// @stdout 2
+// @stdout 255
+// @stdout 99
+// @stdout 42
+// @stdout -999
+// @stdout 1234567890123456789012345
+// @stdout 15
+// @stdout 255
+// @stdout 85
+// @stdout 32
+// @stdout 8
+// @stdout ❤
+// @stdout L1
+// @stdout L2
+// @stdout L3
+// @stdout 6
 
 use std::io
 

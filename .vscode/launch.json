@@ -1,0 +1,46 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug bf run",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--bin=bf"
+                ],
+                "filter": {
+                    "name": "bf",
+                    "kind": "bin"
+                }
+            },
+            "args": [
+                "run",
+                "tests/run/core_vertical_slice.bf"
+            ],
+            "cwd": "${workspaceFolder}"
+        },
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug sprint1_harness tests",
+            "cargo": {
+                "args": [
+                    "test",
+                    "--no-run",
+                    "--test",
+                    "sprint1_harness"
+                ],
+                "filter": {
+                    "name": "sprint1_harness",
+                    "kind": "test"
+                }
+            },
+            "args": [
+                "--nocapture"
+            ],
+            "cwd": "${workspaceFolder}"
+        }
+    ]
+}
