@@ -1,0 +1,10 @@
+[package]
+name = "bf-types"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bf-diagnostics.workspace = true
+bf-syntax.workspace = true
+bf-hir.workspace = true
+serde.workspace = true

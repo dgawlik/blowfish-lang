@@ -40,7 +40,7 @@ flowchart LR
 
 ## Sprint Progress Tracker
 
-- [ ] **Sprint 1:** Core Vertical Slice (Scalars, Control Flow, Cranelift JIT & `bf dump` IR Tooling)
+- [x] **Sprint 1:** Core Vertical Slice (Scalars, Control Flow, Cranelift JIT & `bf dump` IR Tooling)
 - [ ] **Sprint 2:** Biased Perceus RC, Strings, Bytes, Collections, CoW `mut` & `std::testing` / Leak Checks
 - [ ] **Sprint 3:** Nullability (`T?`), Nominal Types, Row Records & `#Tag` Open Variants
 - [ ] **Sprint 4:** Const Generics `[T; N]`, Heap-Backed Large Arrays, Modules & Closures

@@ -1,0 +1,19 @@
+[package]
+name = "bf-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "bf"
+path = "src/main.rs"
+
+[dependencies]
+bf-diagnostics.workspace = true
+bf-syntax.workspace = true
+bf-types.workspace = true
+bf-hir.workspace = true
+bf-ir.workspace = true
+bf-rt.workspace = true
+bf-codegen.workspace = true
+serde.workspace = true
+serde_json.workspace = true

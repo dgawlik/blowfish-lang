@@ -1,0 +1,16 @@
+[package]
+name = "bf-codegen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bf-diagnostics.workspace = true
+bf-hir.workspace = true
+bf-ir.workspace = true
+bf-rt.workspace = true
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-jit.workspace = true
+cranelift-module.workspace = true
+cranelift-native.workspace = true
+serde.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "bf-syntax"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bf-diagnostics.workspace = true
+serde.workspace = true
+unicode-ident.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "bf-ir"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bf-diagnostics.workspace = true
+bf-hir.workspace = true
+serde.workspace = true

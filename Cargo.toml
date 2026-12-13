@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/bf-diagnostics",
+    "crates/bf-syntax",
+    "crates/bf-types",
+    "crates/bf-hir",
+    "crates/bf-ir",
+    "crates/bf-rt",
+    "crates/bf-codegen",
+    "crates/bf-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-ident = "1.0"
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
+bf-diagnostics = { path = "crates/bf-diagnostics" }
+bf-syntax = { path = "crates/bf-syntax" }
+bf-types = { path = "crates/bf-types" }
+bf-hir = { path = "crates/bf-hir" }
+bf-ir = { path = "crates/bf-ir" }
+bf-rt = { path = "crates/bf-rt" }
+bf-codegen = { path = "crates/bf-codegen" }
