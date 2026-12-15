@@ -1,14 +1,18 @@
-//! Built-in Perceus SSA IR Verifier (LANGUAGE.md §8.3, RUNTIME.md §6.2).
+//! Built-in Perceus SSA IR Verifier (`LANGUAGE.md §8.3`, `RUNTIME.md §6.2`).
 //!
 //! Verifies:
 //! 1. Structural integrity (entry block `bb0`, contiguous block IDs, valid jump targets).
 //! 2. Unique SSA value definitions.
 //! 3. Exact block-parameter arity and type matching on every `jump` and `br_if` edge.
-//! 4. Instruction operand and return type soundness.
+//! 4. Instruction operand and multi-value `mut_outs` return type soundness.
 //! 5. Strict SSA dominance computed via the Cooper-Harvey-Kennedy iterative dominator algorithm.
+//! 6. Perceus RC balance (`post-rc` & `post-fbip`): no use-after-drop, no double-drop, no drop of
+//!    `borrowed` parameters, no leaked `owned` values on return, and balanced RC across CFG joins.
+//! 7. Linear `drop_reuse` / `alloc_reuse` token pairing: every reuse token is consumed exactly once
+//!    within its block by an `alloc_reuse` of matching boxed type.
 
 use crate::ir::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,14 +23,28 @@ pub struct VerifyError {
 
 impl fmt::Display for VerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Perceus IR verifier error in `{}`: {}", self.fn_name, self.message)
+        write!(
+            f,
+            "Perceus IR verifier error in `{}`: {}",
+            self.fn_name, self.message
+        )
     }
 }
 
+/// Verifies a full post-FBIP module (all SSA checks + Perceus RC balance + token pairing).
 pub fn verify_module(module: &IrModule) -> Result<(), Vec<VerifyError>> {
+    verify_module_at_pass(module, PerceusPass::PostFbip)
+}
+
+/// Verifies a module at a specific pipeline pass (`PreRc`/`PostBorrow` check SSA & types;
+/// `PostRc`/`PostFbip` additionally check RC balance and linear FBIP token pairing).
+pub fn verify_module_at_pass(
+    module: &IrModule,
+    pass: PerceusPass,
+) -> Result<(), Vec<VerifyError>> {
     let mut errors = Vec::new();
     for f in &module.functions {
-        if let Err(mut fn_errs) = verify_function(f, module) {
+        if let Err(mut fn_errs) = verify_function_at_pass(f, module, pass) {
             errors.append(&mut fn_errs);
         }
     }
@@ -38,6 +56,14 @@ pub fn verify_module(module: &IrModule) -> Result<(), Vec<VerifyError>> {
 }
 
 pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<VerifyError>> {
+    verify_function_at_pass(f, module, PerceusPass::PostFbip)
+}
+
+pub fn verify_function_at_pass(
+    f: &IrFunction,
+    module: &IrModule,
+    pass: PerceusPass,
+) -> Result<(), Vec<VerifyError>> {
     let mut errors = Vec::new();
     let mut err = |msg: String| {
         errors.push(VerifyError {
@@ -76,7 +102,6 @@ pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<Veri
     }
 
     // 2. Collect all SSA definitions and detect duplicate ValueId definitions.
-    // ValueDef records `(block_idx, inst_index_or_None_for_block_param, IrType)`.
     let mut defs: HashMap<ValueId, (usize, Option<usize>, IrType)> = HashMap::new();
     for (b_idx, bb) in f.blocks.iter().enumerate() {
         for (v, ty) in &bb.params {
@@ -85,10 +110,10 @@ pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<Veri
             }
         }
         for (i_idx, inst) in bb.insts.iter().enumerate() {
-            let v = inst.dst();
-            let ty = inst.result_ty();
-            if defs.insert(v, (b_idx, Some(i_idx), ty)).is_some() {
-                err(format!("duplicate SSA definition of {v} in {}", bb.id));
+            for (v, ty) in inst.defs() {
+                if defs.insert(v, (b_idx, Some(i_idx), ty)).is_some() {
+                    err(format!("duplicate SSA definition of {v} in {}", bb.id));
+                }
             }
         }
     }
@@ -151,7 +176,7 @@ pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<Veri
                 }
             }
 
-            // Type-check instruction operands.
+            // Type-check key instruction operands.
             match inst {
                 IrInst::Unary {
                     op, ty, operand, ..
@@ -165,19 +190,22 @@ pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<Veri
                         ));
                     }
                 }
-                IrInst::Binary {
-                    ty, lhs, rhs, ..
-                }
-                | IrInst::Cmp { ty, lhs, rhs, .. } => {
+                IrInst::Binary { ty, lhs, rhs, .. } | IrInst::Cmp { ty, lhs, rhs, .. } => {
                     if let Some((_, _, lty)) = defs.get(lhs)
                         && lty != ty
                     {
-                        err(format!("binary/cmp lhs in {} expects {ty}, found {lty}", bb.id));
+                        err(format!(
+                            "binary/cmp lhs in {} expects {ty}, found {lty}",
+                            bb.id
+                        ));
                     }
                     if let Some((_, _, rty)) = defs.get(rhs)
                         && rty != ty
                     {
-                        err(format!("binary/cmp rhs in {} expects {ty}, found {rty}", bb.id));
+                        err(format!(
+                            "binary/cmp rhs in {} expects {ty}, found {rty}",
+                            bb.id
+                        ));
                     }
                 }
                 IrInst::Widen { from_ty, val, .. }
@@ -210,9 +238,25 @@ pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<Veri
                         }
                     }
                 }
+                IrInst::AllocReuse {
+                    token, elem_ty, ..
+                } => {
+                    if let Some((_, _, tty)) = defs.get(token) {
+                        let expected = IrType::ReuseToken(Box::new(IrType::RawVal(Box::new(
+                            elem_ty.clone(),
+                        ))));
+                        if *tty != expected {
+                            err(format!(
+                                "alloc_reuse token in {} has type {tty}, expected {expected}",
+                                bb.id
+                            ));
+                        }
+                    }
+                }
                 IrInst::Call {
                     callee_idx,
                     args,
+                    mut_outs,
                     ret_ty,
                     ..
                 } => {
@@ -237,6 +281,15 @@ pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<Veri
                                 }
                             }
                         }
+                        if mut_outs.len() != callee.mut_param_indices.len() {
+                            err(format!(
+                                "call to `{}` in {} expects {} mut_outs, found {}",
+                                callee.name,
+                                bb.id,
+                                callee.mut_param_indices.len(),
+                                mut_outs.len()
+                            ));
+                        }
                         if *ret_ty != callee.ret_ty {
                             err(format!(
                                 "call to `{}` in {} has return type {ret_ty}, callee returns {}",
@@ -244,7 +297,10 @@ pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<Veri
                             ));
                         }
                     } else {
-                        err(format!("call in {} references invalid callee index {callee_idx}", bb.id));
+                        err(format!(
+                            "call in {} references invalid callee index {callee_idx}",
+                            bb.id
+                        ));
                     }
                 }
                 _ => {}
@@ -269,7 +325,6 @@ pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<Veri
             }
         }
 
-        // Verify terminator edge arity, argument types, and return type.
         if let IrTerminator::BrIf { cond, .. } = &bb.terminator
             && let Some((_, _, cty)) = defs.get(cond)
             && *cty != IrType::Bool
@@ -318,8 +373,27 @@ pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<Veri
                 check_edge(*then_bb, then_args);
                 check_edge(*else_bb, else_args);
             }
-            IrTerminator::Return { val } => {
+            IrTerminator::Return { val, mut_outs } => {
                 drop(check_edge);
+                if mut_outs.len() != f.mut_param_indices.len() {
+                    err(format!(
+                        "return in {} supplies {} mut_outs, function has {} mut params",
+                        bb.id,
+                        mut_outs.len(),
+                        f.mut_param_indices.len()
+                    ));
+                } else {
+                    for (mv, &p_idx) in mut_outs.iter().zip(&f.mut_param_indices) {
+                        if let Some((_, _, mty)) = defs.get(mv)
+                            && *mty != f.params[p_idx].ty
+                        {
+                            err(format!(
+                                "return mut_out {mv} in {} has type {mty}, expected {}",
+                                bb.id, f.params[p_idx].ty
+                            ));
+                        }
+                    }
+                }
                 match (&f.ret_ty, val) {
                     (IrType::Unit, None) => {}
                     (IrType::Unit, Some(v)) => {
@@ -354,10 +428,243 @@ pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<Veri
         }
     }
 
+    // 5. Perceus RC balance & linear FBIP reuse token verification (`post-rc` & `post-fbip`).
+    if errors.is_empty() && matches!(pass, PerceusPass::PostRc | PerceusPass::PostFbip) {
+        verify_rc_and_tokens(f, module, &defs, &mut errors);
+    }
+
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+/// Abstract ownership interpreter verifying exact Perceus RC balance and linear reuse-token pairing.
+fn verify_rc_and_tokens(
+    f: &IrFunction,
+    module: &IrModule,
+    defs: &HashMap<ValueId, (usize, Option<usize>, IrType)>,
+    errors: &mut Vec<VerifyError>,
+) {
+    let mut err = |msg: String| {
+        errors.push(VerifyError {
+            fn_name: f.name.clone(),
+            message: msg,
+        });
+    };
+
+    let borrowed_params: HashSet<ValueId> = f
+        .params
+        .iter()
+        .filter(|p| p.ty.is_rc() && p.mode == ParamMode::Borrowed)
+        .map(|p| p.value)
+        .collect();
+
+    let is_rc = |v: ValueId| defs.get(&v).is_some_and(|(_, _, t)| t.is_rc());
+
+    // Abstract state entering each block: map of `ValueId -> owned_count` (entries with 0 omitted).
+    let mut entry_states: Vec<Option<BTreeMap<ValueId, i32>>> = vec![None; f.blocks.len()];
+    let mut init_state = BTreeMap::new();
+    for p in &f.params {
+        if p.ty.is_rc() && p.mode == ParamMode::Owned {
+            init_state.insert(p.value, 1);
+        }
+    }
+    entry_states[0] = Some(init_state);
+
+    let mut worklist = VecDeque::new();
+    worklist.push_back(0usize);
+
+    while let Some(b_idx) = worklist.pop_front() {
+        let mut owned = entry_states[b_idx].clone().unwrap();
+        let mut live_tokens: HashSet<ValueId> = HashSet::new();
+        let bb = &f.blocks[b_idx];
+
+        let dec_owned = |owned: &mut BTreeMap<ValueId, i32>, v: ValueId| -> Result<(), String> {
+            let cur = owned.get(&v).copied().unwrap_or(0);
+            if cur <= 0 {
+                return Err(format!("use-after-drop or move of unowned/borrowed value {v}"));
+            }
+            if cur == 1 {
+                owned.remove(&v);
+            } else {
+                owned.insert(v, cur - 1);
+            }
+            Ok(())
+        };
+
+        let check_readable = |owned: &BTreeMap<ValueId, i32>, v: ValueId| -> Result<(), String> {
+            if borrowed_params.contains(&v) {
+                return Ok(());
+            }
+            if owned.get(&v).copied().unwrap_or(0) <= 0 {
+                return Err(format!("use-after-drop of RC value {v}"));
+            }
+            Ok(())
+        };
+
+        for inst in &bb.insts {
+            match inst {
+                IrInst::Dup { val, .. } => {
+                    if is_rc(*val) {
+                        if let Err(e) = check_readable(&owned, *val) {
+                            err(format!("{} in {}", e, bb.id));
+                        } else {
+                            *owned.entry(*val).or_insert(0) += 1;
+                        }
+                    }
+                }
+                IrInst::Drop { val, .. } => {
+                    if is_rc(*val) {
+                        if borrowed_params.contains(val) && owned.get(val).copied().unwrap_or(0) == 0
+                        {
+                            err(format!(
+                                "RC error in {}: cannot drop borrowed parameter {val}",
+                                bb.id
+                            ));
+                        } else if let Err(e) = dec_owned(&mut owned, *val) {
+                            err(format!("RC error in {} (double-drop / drop after move): {e}", bb.id));
+                        }
+                    }
+                }
+                IrInst::DropReuse { dst, val, .. } => {
+                    if is_rc(*val) {
+                        if borrowed_params.contains(val) && owned.get(val).copied().unwrap_or(0) == 0
+                        {
+                            err(format!(
+                                "RC error in {}: cannot drop_reuse borrowed parameter {val}",
+                                bb.id
+                            ));
+                        } else if let Err(e) = dec_owned(&mut owned, *val) {
+                            err(format!("RC error in {} (drop_reuse): {e}", bb.id));
+                        }
+                    }
+                    live_tokens.insert(*dst);
+                }
+                IrInst::AllocReuse { dst, token, val, .. } => {
+                    if !live_tokens.remove(token) {
+                        err(format!(
+                            "FBIP token error in {}: alloc_reuse consumes invalid or already-used token {token}",
+                            bb.id
+                        ));
+                    }
+                    if is_rc(*val)
+                        && let Err(e) = dec_owned(&mut owned, *val)
+                    {
+                        err(format!("RC error in {} (alloc_reuse val): {e}", bb.id));
+                    }
+                    *owned.entry(*dst).or_insert(0) += 1;
+                }
+                _ => {
+                    // Check all operand uses according to single-source-of-truth `operand_uses`.
+                    for (u, mode) in inst.operand_uses(module) {
+                        if !is_rc(u) {
+                            continue;
+                        }
+                        match mode {
+                            ParamMode::Borrowed => {
+                                if let Err(e) = check_readable(&owned, u) {
+                                    err(format!("RC error in {}: {e}", bb.id));
+                                }
+                            }
+                            ParamMode::Owned => {
+                                if let Err(e) = dec_owned(&mut owned, u) {
+                                    err(format!("RC error in {}: {e}", bb.id));
+                                }
+                            }
+                        }
+                    }
+                    // Newly defined RC values start with owned count +1.
+                    for (d, dty) in inst.defs() {
+                        if dty.is_rc() {
+                            *owned.entry(d).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !live_tokens.is_empty() {
+            err(format!(
+                "FBIP token leak in {}: unconsumed reuse token(s) {:?}",
+                bb.id, live_tokens
+            ));
+        }
+
+        // Verify terminator consumption & propagate state to successors.
+        let mut propagate_edge = |target: BlockId, args: &[ValueId], state: BTreeMap<ValueId, i32>| {
+            let mut edge_state = state;
+            for &a in args {
+                if is_rc(a)
+                    && let Err(e) = dec_owned(&mut edge_state, a)
+                {
+                    err(format!(
+                        "RC error on edge {} -> {target}: {e}",
+                        bb.id
+                    ));
+                }
+            }
+            let t_idx = target.0 as usize;
+            for &(pv, ref pty) in &f.blocks[t_idx].params {
+                if pty.is_rc() {
+                    *edge_state.entry(pv).or_insert(0) += 1;
+                }
+            }
+            match &entry_states[t_idx] {
+                None => {
+                    entry_states[t_idx] = Some(edge_state);
+                    worklist.push_back(t_idx);
+                }
+                Some(prev) => {
+                    if *prev != edge_state {
+                        err(format!(
+                            "unbalanced RC state across CFG join at {target} from {}: expected {:?}, got {:?}",
+                            bb.id, prev, edge_state
+                        ));
+                    }
+                }
+            }
+        };
+
+        match &bb.terminator {
+            IrTerminator::Jump { target, args } => {
+                propagate_edge(*target, args, owned);
+            }
+            IrTerminator::BrIf {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                propagate_edge(*then_bb, then_args, owned.clone());
+                propagate_edge(*else_bb, else_args, owned);
+            }
+            IrTerminator::Return { val, mut_outs } => {
+                drop(propagate_edge);
+                if let Some(rv) = val
+                    && is_rc(*rv)
+                    && let Err(e) = dec_owned(&mut owned, *rv)
+                {
+                    err(format!("RC error in {} return: {e}", bb.id));
+                }
+                for &mv in mut_outs {
+                    if is_rc(mv)
+                        && let Err(e) = dec_owned(&mut owned, mv)
+                    {
+                        err(format!("RC error in {} return mut_out: {e}", bb.id));
+                    }
+                }
+                if !owned.is_empty() {
+                    err(format!(
+                        "RC leak at return in {}: unconsumed owned value(s) {:?}",
+                        bb.id, owned
+                    ));
+                }
+            }
+            IrTerminator::Unreachable => {}
+        }
     }
 }
 

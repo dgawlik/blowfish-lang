@@ -1,0 +1,101 @@
+//! Stage 4 Pass 1: Koka / Lean 4 style inter-procedural Borrow Inference (`LANGUAGE.md §8.3`).
+//!
+//! Refines each monomorphized function's RC-typed parameters:
+//! - Parameters that are only read (never returned, never stored in an escaping structure, never
+//!   passed to an `owned` parameter or block parameter, and never `mut`) are marked `borrowed`.
+//! - Callers pass `borrowed` parameters without emitting `dup`/`drop`.
+//! - Parameters that are stored, returned, merged into owned block parameters, or `mut` remain `owned`.
+
+use crate::ir::*;
+use std::collections::HashMap;
+
+pub fn infer_borrows(module: &mut IrModule) {
+    // Initialize every non-mut RC parameter optimistically to `Borrowed`; `mut` RC params must stay `Owned`.
+    for f in &mut module.functions {
+        for p in &mut f.params {
+            if p.ty.is_rc() && p.is_mut {
+                p.mode = ParamMode::Owned;
+            } else {
+                p.mode = ParamMode::Borrowed;
+            }
+        }
+    }
+
+    // Fixed-point propagation: promote a parameter from `Borrowed` to `Owned` whenever it flows
+    // into an owned operand, return value, or owned block-parameter edge.
+    loop {
+        let mut changed = false;
+        let num_fns = module.functions.len();
+        for fn_idx in 0..num_fns {
+            let mut borrowed_param_idx: HashMap<ValueId, usize> = HashMap::new();
+            for (p_idx, p) in module.functions[fn_idx].params.iter().enumerate() {
+                if p.ty.is_rc() && p.mode == ParamMode::Borrowed {
+                    borrowed_param_idx.insert(p.value, p_idx);
+                }
+            }
+            if borrowed_param_idx.is_empty() {
+                continue;
+            }
+
+            let mut to_promote: Vec<usize> = Vec::new();
+            {
+                let f = &module.functions[fn_idx];
+                for bb in &f.blocks {
+                    for inst in &bb.insts {
+                        for (val, mode) in inst.operand_uses(module) {
+                            if mode == ParamMode::Owned
+                                && let Some(&p_idx) = borrowed_param_idx.get(&val)
+                            {
+                                to_promote.push(p_idx);
+                            }
+                        }
+                    }
+                    match &bb.terminator {
+                        IrTerminator::Return { val, mut_outs } => {
+                            if let Some(v) = val
+                                && let Some(&p_idx) = borrowed_param_idx.get(v)
+                            {
+                                to_promote.push(p_idx);
+                            }
+                            for v in mut_outs {
+                                if let Some(&p_idx) = borrowed_param_idx.get(v) {
+                                    to_promote.push(p_idx);
+                                }
+                            }
+                        }
+                        IrTerminator::Jump { args, .. } => {
+                            for v in args {
+                                if let Some(&p_idx) = borrowed_param_idx.get(v) {
+                                    to_promote.push(p_idx);
+                                }
+                            }
+                        }
+                        IrTerminator::BrIf {
+                            then_args,
+                            else_args,
+                            ..
+                        } => {
+                            for v in then_args.iter().chain(else_args.iter()) {
+                                if let Some(&p_idx) = borrowed_param_idx.get(v) {
+                                    to_promote.push(p_idx);
+                                }
+                            }
+                        }
+                        IrTerminator::Unreachable => {}
+                    }
+                }
+            }
+
+            for p_idx in to_promote {
+                if module.functions[fn_idx].params[p_idx].mode != ParamMode::Owned {
+                    module.functions[fn_idx].params[p_idx].mode = ParamMode::Owned;
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+}

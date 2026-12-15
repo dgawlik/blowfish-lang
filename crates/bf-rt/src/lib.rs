@@ -1,24 +1,37 @@
-//! Blowfish Runtime Support Library (`libbf_rt`) — Sprint 1 core hooks.
-//!
-//! Provides C-ABI runtime entry points linked into Cranelift JIT (and later AOT binaries):
-//! - `bf_rt_init`: process runtime bootstrap (idempotent).
-//! - `bf_rt_panic`, `bf_rt_trap_overflow`, `bf_rt_trap_div_zero`, `bf_rt_trap_invalid_exit`:
-//!   non-unwinding fail-fast process-wide traps exiting with code `101` (RUNTIME.md §7.3).
-//! - `bf_rt_io_exit`: exits with `0..=99` or traps with `101` on out-of-range code.
-//! - `bf_rt_print_*` / `bf_rt_eprint_*`: `io.println` / `io.eprintln` for Sprint 1 scalars & `Str`.
-//! - `bf_rt_i128_*` / `bf_rt_u128_*` & `bf_rt_try_f*_to_*`: exact 128-bit checked arithmetic
-//!   and IEEE-754 float-to-integer checked downcasts avoiding Windows MSVC `__int128` ABI pitfalls.
+//! Blowfish Runtime Support Library (`libbf_rt`) — Sprint 2 (`mimalloc`, Biased Perceus RC,
+//! RC/Leak stats, SipHash-1-3, `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `RawVal[T]`, `std::testing`).
+
+pub mod bytes_rt;
+pub mod hash;
+pub mod map_rt;
+pub mod mem;
+pub mod rawval_rt;
+pub mod str_rt;
+pub mod testing_rt;
+pub mod type_ops;
+pub mod vec_rt;
+
+pub use bytes_rt::*;
+pub use hash::*;
+pub use map_rt::*;
+pub use mem::*;
+pub use rawval_rt::*;
+pub use str_rt::*;
+pub use testing_rt::*;
+pub use type_ops::*;
+pub use vec_rt::*;
 
 use std::io::{self, Write};
 use std::sync::Once;
 
 static INIT: Once = Once::new();
 
-/// Process startup runtime bootstrap (RUNTIME.md §7.1).
+/// Process startup runtime bootstrap (RUNTIME.md §7.1): initializes `mimalloc` and per-process
+/// random SipHash-1-3 seed.
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_init() {
     INIT.call_once(|| {
-        // Sprint 2 will initialize mimalloc & SipHash-1-3 process seed here.
+        hash::init_hash_seed();
     });
 }
 
@@ -40,7 +53,7 @@ pub unsafe extern "C" fn bf_rt_panic(ptr: *const u8, len: usize) -> ! {
     std::process::exit(101);
 }
 
-fn panic_str(msg: &str) -> ! {
+pub(crate) fn panic_str(msg: &str) -> ! {
     let _ = writeln!(io::stderr(), "panic: {msg}");
     let _ = io::stderr().flush();
     let _ = io::stdout().flush();
@@ -478,5 +491,185 @@ pub unsafe extern "C" fn bf_rt_try_int_to_int(
             *out_hi = 0;
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    // Serialize RC-stats tests since `STAT_*` counters are process-global.
+    static STATS_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn float_hash_canonicalization_and_siphash() {
+        bf_rt_init();
+        assert_eq!(bf_rt_hash_f64(0.0), bf_rt_hash_f64(-0.0));
+        assert_eq!(bf_rt_hash_f32(0.0), bf_rt_hash_f32(-0.0));
+        let nan1 = f64::from_bits(0x7ff8_0000_0000_0001);
+        let nan2 = f64::from_bits(0x7ff8_0000_0000_1234);
+        assert_eq!(bf_rt_hash_f64(nan1), bf_rt_hash_f64(nan2));
+        assert_ne!(bf_rt_hash_u64(1), bf_rt_hash_u64(2));
+    }
+
+    #[test]
+    fn bytes_cow_subslice_and_in_place_truncate() {
+        let _guard = STATS_LOCK.lock().unwrap();
+        bf_rt_init();
+        let before = take_raw_snapshot();
+        unsafe {
+            let mut b = BfBytes {
+                buf: empty_buf_ptr(),
+                offset: 0,
+                len: 0,
+            };
+            bf_rt_bytes_with_capacity(16, &mut b);
+            bf_rt_bytes_write_u32_be(&mut b, 0xDEAD_BEEF);
+            bf_rt_bytes_push(&mut b, 0x42);
+            assert_eq!(b.len, 5);
+            let mut v = 0u32;
+            assert_eq!(bf_rt_bytes_read_u32_be(&b, 0, &mut v), 1);
+            assert_eq!(v, 0xDEAD_BEEF);
+
+            // Sub-slice shares backing buffer (zero copy).
+            let mut sub = BfBytes {
+                buf: empty_buf_ptr(),
+                offset: 0,
+                len: 0,
+            };
+            assert_eq!(bf_rt_bytes_slice(&b, 1, 1, 1, 4, 0, &mut sub), 1);
+            assert_eq!(sub.len, 3);
+            assert_eq!(sub.buf, b.buf);
+            assert_eq!((*b.buf).header, 2);
+
+            // Mutating `sub` CoW-clones without affecting `b`.
+            bf_rt_bytes_set(&mut sub, 0, 0x99);
+            assert_ne!(sub.buf, b.buf);
+            assert_eq!(bf_rt_bytes_index(&b, 1), 0xAD);
+            assert_eq!(bf_rt_bytes_index(&sub, 0), 0x99);
+
+            // `b` is now unique again (`header == 1`); truncate & push stay in-place!
+            assert_eq!((*b.buf).header, 1);
+            let orig_ptr = b.buf;
+            bf_rt_bytes_truncate(&mut b, 2);
+            bf_rt_bytes_push(&mut b, 0x77);
+            assert_eq!(b.buf, orig_ptr);
+            assert_eq!(b.len, 3);
+            assert_eq!(bf_rt_bytes_index(&b, 2), 0x77);
+
+            bf_rt_str_drop(b.buf);
+            bf_rt_str_drop(sub.buf);
+        }
+        let delta = diff_snapshots(before, take_raw_snapshot());
+        assert_eq!(delta.allocs, delta.frees);
+        assert_eq!(delta.live_bytes, 0);
+    }
+
+    #[test]
+    fn vec_cow_nested_strings_and_zero_leaks() {
+        let _guard = STATS_LOCK.lock().unwrap();
+        bf_rt_init();
+        let before = take_raw_snapshot();
+        unsafe {
+            let ops = &OPS_STR as *const TypeOps;
+            let mut v = bf_rt_vec_with_capacity(4, ops);
+            for i in 0..10 {
+                let s = alloc_str_from_rust(&format!("item-{i}"));
+                v = bf_rt_vec_push(v, (&s as *const *mut BfBufHeader) as *const u8, ops);
+            }
+            assert_eq!(bf_rt_vec_len(v), 10);
+
+            // Alias `v` -> mutating `v2` triggers CoW clone while `v` stays intact.
+            bf_rt_rc_dup(v as *mut BfHeader);
+            let mut v2 = v;
+            let extra = alloc_str_from_rust("cow-item");
+            v2 = bf_rt_vec_push(v2, (&extra as *const *mut BfBufHeader) as *const u8, ops);
+            assert_eq!(bf_rt_vec_len(v), 10);
+            assert_eq!(bf_rt_vec_len(v2), 11);
+
+            bf_rt_vec_drop(v, ops);
+            bf_rt_vec_drop(v2, ops);
+        }
+        let delta = diff_snapshots(before, take_raw_snapshot());
+        assert_eq!(delta.allocs, delta.frees);
+        assert_eq!(delta.live_bytes, 0);
+    }
+
+    #[test]
+    fn map_insert_remove_cow_and_zero_leaks() {
+        let _guard = STATS_LOCK.lock().unwrap();
+        bf_rt_init();
+        let before = take_raw_snapshot();
+        unsafe {
+            let k_ops = &OPS_STR as *const TypeOps;
+            let v_ops = OPS_I64 as *const TypeOps;
+            let mut m = bf_rt_map_new();
+            for i in 0..32i64 {
+                let k = alloc_str_from_rust(&format!("key_{i}"));
+                m = bf_rt_map_insert(
+                    m,
+                    (&k as *const *mut BfBufHeader) as *const u8,
+                    (&i as *const i64) as *const u8,
+                    k_ops,
+                    v_ops,
+                );
+            }
+            assert_eq!(bf_rt_map_len(m), 32);
+
+            // Alias and remove half the keys on `m2`.
+            bf_rt_rc_dup(m as *mut BfHeader);
+            let mut m2 = m;
+            for i in 0..16i64 {
+                let k = alloc_str_from_rust(&format!("key_{i}"));
+                let mut out_v = 0i64;
+                let removed = bf_rt_map_remove(
+                    &mut m2,
+                    (&k as *const *mut BfBufHeader) as *const u8,
+                    (&mut out_v as *mut i64) as *mut u8,
+                    k_ops,
+                    v_ops,
+                );
+                assert_eq!(removed, 1);
+                assert_eq!(out_v, i);
+                bf_rt_str_drop(k);
+            }
+            assert_eq!(bf_rt_map_len(m), 32);
+            assert_eq!(bf_rt_map_len(m2), 16);
+
+            bf_rt_map_drop(m, k_ops, v_ops);
+            bf_rt_map_drop(m2, k_ops, v_ops);
+        }
+        let delta = diff_snapshots(before, take_raw_snapshot());
+        assert_eq!(delta.allocs, delta.frees);
+        assert_eq!(delta.live_bytes, 0);
+    }
+
+    #[test]
+    fn rawval_fbip_reuse_zero_extra_allocs() {
+        let _guard = STATS_LOCK.lock().unwrap();
+        bf_rt_init();
+        let ops = OPS_I64 as *const TypeOps;
+        let before = take_raw_snapshot();
+        unsafe {
+            let v1 = 10i64;
+            let cell = bf_rt_rawval_alloc((&v1 as *const i64) as *const u8, ops);
+            let mid = take_raw_snapshot();
+            let tok = bf_rt_rawval_drop_reuse(cell, ops);
+            assert!(!tok.is_null());
+            let v2 = 99i64;
+            let cell2 = bf_rt_rawval_alloc_reuse(tok, (&v2 as *const i64) as *const u8, ops);
+            assert_eq!(cell2, cell);
+            let after_reuse = diff_snapshots(mid, take_raw_snapshot());
+            assert_eq!(after_reuse.allocs, 0);
+            assert_eq!(after_reuse.fbip_reuses, 1);
+
+            let mut out = 0i64;
+            bf_rt_rawval_into_inner(cell2, (&mut out as *mut i64) as *mut u8, ops);
+            assert_eq!(out, 99);
+        }
+        let delta = diff_snapshots(before, take_raw_snapshot());
+        assert_eq!(delta.allocs, delta.frees);
+        assert_eq!(delta.live_bytes, 0);
     }
 }

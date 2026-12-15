@@ -189,4 +189,140 @@ fn f() {
             })
         ));
     }
+
+    #[test]
+    fn mode_stack_string_interpolation_and_escapes() {
+        // Nested interpolated strings, nested `{ ... }` blocks, literal `\{`, bare `}`, CRLF -> LF.
+        let prog = parse_ok(
+            "fn demo(name: Str, x: Int) -> Str {\r\n\
+             let a = \"hello {name} and {\"nested {x + 1}\"}!\"\r\n\
+             let b = \"block={ { let t = 2\r\n t * 3 } }\"\r\n\
+             let c = \"literal \\{brace} and bare }\"\r\n\
+             let d = \"line1\r\nline2 \\u{1F421}\"\r\n\
+             a\r\n\
+             }",
+        );
+        let Item::Fn(f) = &prog.items[0] else {
+            panic!("expected fn");
+        };
+        assert_eq!(f.body.stmts.len(), 4);
+        assert!(matches!(
+            &f.body.stmts[0].kind,
+            StmtKind::Let {
+                value: Expr {
+                    kind: ExprKind::InterpStr(parts),
+                    ..
+                },
+                ..
+            } if parts.len() == 5
+        ));
+        assert!(matches!(
+            &f.body.stmts[2].kind,
+            StmtKind::Let {
+                value: Expr {
+                    kind: ExprKind::StrLit(s),
+                    ..
+                },
+                ..
+            } if s == "literal {brace} and bare }"
+        ));
+        assert!(matches!(
+            &f.body.stmts[3].kind,
+            StmtKind::Let {
+                value: Expr {
+                    kind: ExprKind::StrLit(s),
+                    ..
+                },
+                ..
+            } if s == "line1\nline2 \u{1F421}"
+        ));
+
+        // Empty interpolation `{}` and surrogate `\u{D800}` must be rejected.
+        let empty_codes = parse_err_codes("fn f() -> Str { \"bad {}\" }");
+        assert!(empty_codes.contains(&"E_PARSE_INTERP".to_string()));
+
+        let surr_codes = parse_err_codes("fn f() -> Str { \"\\u{D800}\" }");
+        assert!(surr_codes.contains(&"E_INVALID_UNICODE_SCALAR".to_string()));
+    }
+
+    #[test]
+    fn bytes_literals_and_validation() {
+        let prog = parse_ok(r#"fn f() -> Bytes { b"\xDE\xAD\xBE\xEF{not_interp}" }"#);
+        let Item::Fn(f) = &prog.items[0] else {
+            panic!("expected fn");
+        };
+        assert!(matches!(
+            f.body.tail_expr.as_deref().map(|e| &e.kind),
+            Some(ExprKind::BytesLit(b)) if b == b"\xDE\xAD\xBE\xEF{not_interp}"
+        ));
+
+        // Non-ASCII raw char and `\u{...}` inside `b"..."` must fail.
+        let non_ascii = parse_err_codes("fn f() -> Bytes { b\"ą\" }");
+        assert!(non_ascii.contains(&"E_INVALID_BYTES_CHAR".to_string()));
+
+        let uni_err = parse_err_codes(r#"fn f() -> Bytes { b"\u{2764}" }"#);
+        assert!(uni_err.contains(&"E_INVALID_ESCAPE".to_string()));
+    }
+
+    #[test]
+    fn ranges_and_for_loops() {
+        let prog = parse_ok(
+            r#"
+fn ranges(b: Bytes) {
+    let r1 = 0..10
+    let r2 = 1..=5
+    let r3 = 3..
+    let r4 = ..8
+    let r5 = ..=8
+    let r6 = ..
+    for i in 0..10 {
+        let _ = b.slice(r1)
+    }
+    for i in 1..=5 {
+        let _ = b.slice(..)
+    }
+}
+"#,
+        );
+        let Item::Fn(f) = &prog.items[0] else {
+            panic!("expected fn");
+        };
+        assert_eq!(f.body.stmts.len(), 8);
+
+        // Non-associative ranges and missing RHS for `..=` must fail.
+        let chained = parse_err_codes("fn f() { let x = 0..5..10 }");
+        assert!(chained.contains(&"E_NON_ASSOC_RANGE".to_string()));
+
+        let bad_incl = parse_err_codes("fn f() { let x = 0..= }");
+        assert!(bad_incl.contains(&"E_PARSE_RANGE".to_string()));
+    }
+
+    #[test]
+    fn doc_comments_and_use_groups_and_mut_args() {
+        let prog = parse_ok(
+            r#"
+//! Module header doc
+//! Second line
+
+use std::collections::{Vec, Map}
+
+//// Regular comment (not a doc)
+/// Function doc line 1
+/// Function doc line 2
+fn demo(mut xs: Vec[Int]) {
+    xs[0] = 42
+    helper(mut xs, xs.len())
+}
+"#,
+        );
+        assert_eq!(prog.module_docs, vec!["Module header doc", "Second line"]);
+        let Item::Use(u) = &prog.items[0] else {
+            panic!("expected use");
+        };
+        assert_eq!(u.group.len(), 2);
+        let Item::Fn(f) = &prog.items[1] else {
+            panic!("expected fn");
+        };
+        assert_eq!(f.docs, vec!["Function doc line 1", "Function doc line 2"]);
+    }
 }

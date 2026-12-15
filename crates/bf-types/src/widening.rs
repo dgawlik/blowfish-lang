@@ -20,16 +20,16 @@ pub fn can_widen(from: &HirType, to: &HirType) -> bool {
     use FloatKind::*;
     use IntKind::*;
     match (from, to) {
-        // Signed widening chain
-        (HirType::Int(I8), HirType::Int(I16 | I32 | I64 | I128)) => true,
-        (HirType::Int(I16), HirType::Int(I32 | I64 | I128)) => true,
-        (HirType::Int(I32), HirType::Int(I64 | I128)) => true,
+        // Signed widening chain (including lossless 8/16/32-bit -> isize on 32/64-bit targets)
+        (HirType::Int(I8), HirType::Int(I16 | I32 | I64 | I128 | Isize)) => true,
+        (HirType::Int(I16), HirType::Int(I32 | I64 | I128 | Isize)) => true,
+        (HirType::Int(I32), HirType::Int(I64 | I128 | Isize)) => true,
         (HirType::Int(I64), HirType::Int(I128)) => true,
 
-        // Unsigned widening chain
-        (HirType::Int(U8), HirType::Int(U16 | U32 | U64 | U128)) => true,
-        (HirType::Int(U16), HirType::Int(U32 | U64 | U128)) => true,
-        (HirType::Int(U32), HirType::Int(U64 | U128)) => true,
+        // Unsigned widening chain (including lossless 8/16/32-bit -> usize on 32/64-bit targets)
+        (HirType::Int(U8), HirType::Int(U16 | U32 | U64 | U128 | Usize)) => true,
+        (HirType::Int(U16), HirType::Int(U32 | U64 | U128 | Usize)) => true,
+        (HirType::Int(U32), HirType::Int(U64 | U128 | Usize)) => true,
         (HirType::Int(U64), HirType::Int(U128)) => true,
 
         // Unsigned -> strictly wider signed

@@ -19,6 +19,13 @@ pub enum TokenKind {
     FloatLit(f64),
     CharLit(char),
     StrLit(String),
+    BytesLit(Vec<u8>),
+    /// First literal segment of an interpolated string, ending at an unescaped `{`.
+    InterpStart(String),
+    /// Middle literal segment between `}` and the next unescaped `{`.
+    InterpMid(String),
+    /// Final literal segment between the last `}` and closing `"`.
+    InterpEnd(String),
 
     // Doc comments
     ModuleDoc(String),
@@ -118,7 +125,6 @@ impl TokenKind {
                 | TokenKind::KwAnd
                 | TokenKind::KwOr
                 | TokenKind::QQ
-                | TokenKind::DotDot
                 | TokenKind::DotDotEq
                 | TokenKind::Comma
                 | TokenKind::Eq
@@ -148,6 +154,10 @@ impl fmt::Display for TokenKind {
             TokenKind::FloatLit(x) => write!(f, "{x}"),
             TokenKind::CharLit(c) => write!(f, "{c:?}"),
             TokenKind::StrLit(s) => write!(f, "{s:?}"),
+            TokenKind::BytesLit(b) => write!(f, "b\"({} bytes)\"", b.len()),
+            TokenKind::InterpStart(s) => write!(f, "interp_start({s:?})"),
+            TokenKind::InterpMid(s) => write!(f, "interp_mid({s:?})"),
+            TokenKind::InterpEnd(s) => write!(f, "interp_end({s:?})"),
             TokenKind::ModuleDoc(_) => write!(f, "//!"),
             TokenKind::DocComment(_) => write!(f, "///"),
             TokenKind::KwFn => write!(f, "fn"),

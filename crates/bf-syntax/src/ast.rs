@@ -18,10 +18,18 @@ pub enum Item {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UseImportItem {
+    pub name: Spanned<String>,
+    pub alias: Option<Spanned<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UseDecl {
     pub is_pub: bool,
     pub path: Vec<Spanned<String>>,
     pub alias: Option<Spanned<String>>,
+    /// Non-empty for grouped imports such as `use std::collections::{Vec, Map}`.
+    pub group: Vec<UseImportItem>,
     pub span: Span,
 }
 
@@ -65,8 +73,14 @@ pub enum TypeExprKind {
         args: Vec<TypeExpr>,
     },
     Unit,
+    Nullable(Box<TypeExpr>),
     Variant {
         arms: Vec<VariantTypeArm>,
+    },
+    Fn {
+        effect: Option<EffectSpec>,
+        params: Vec<TypeExpr>,
+        ret: Option<Box<TypeExpr>>,
     },
 }
 
@@ -90,6 +104,20 @@ pub struct Stmt {
     pub span: Span,
 }
 
+/// Assignable place path (`ident`, `a[i]`, `a.b`, etc.).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Place {
+    pub base: Spanned<String>,
+    pub projections: Vec<PlaceProj>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum PlaceProj {
+    Field(Spanned<String>),
+    Index(Expr),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum StmtKind {
     Let {
@@ -99,11 +127,16 @@ pub enum StmtKind {
         value: Expr,
     },
     Assign {
-        target: Spanned<String>,
+        target: Place,
         value: Expr,
     },
     While {
         cond: Expr,
+        body: Block,
+    },
+    For {
+        pattern: Pattern,
+        iter: Expr,
         body: Block,
     },
     Expr(Expr),
@@ -138,6 +171,21 @@ pub struct Expr {
     pub span: Span,
 }
 
+/// Single segment of an interpolated string literal (`LANGUAGE.md §2.1`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum InterpPart {
+    Literal(String),
+    Expr(Expr),
+}
+
+/// Argument passed to a function, method, or tag constructor; supports explicit call-site `mut`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CallArg {
+    pub is_mut: bool,
+    pub expr: Expr,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum ExprKind {
     IntLit(u128),
@@ -145,9 +193,17 @@ pub enum ExprKind {
     BoolLit(bool),
     CharLit(char),
     StrLit(String),
+    BytesLit(Vec<u8>),
+    InterpStr(Vec<InterpPart>),
+    NullLit,
     UnitLit,
     Ident(String),
     Path(Vec<String>),
+    /// Type reference expression for associated functions (`Vec.new[Int]()`, `Bytes.from(s)`).
+    TypeRef {
+        path: Vec<String>,
+        type_args: Vec<TypeExpr>,
+    },
     Tag {
         name: String,
         args: Vec<Expr>,
@@ -161,18 +217,43 @@ pub enum ExprKind {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
+    /// Right-associative null-coalescing (`a ?? b`).
+    Coalesce {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    /// First-class range expression (`a..b`, `a..=b`, `a..`, `..b`, `..=b`, `..`).
+    Range {
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        inclusive: bool,
+    },
+    Index {
+        receiver: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// Postfix error propagation (`expr?`).
+    Try(Box<Expr>),
     Call {
         callee: Box<Expr>,
-        args: Vec<Expr>,
+        type_args: Vec<TypeExpr>,
+        args: Vec<CallArg>,
     },
     MethodCall {
         receiver: Box<Expr>,
         method: Spanned<String>,
-        args: Vec<Expr>,
+        type_args: Vec<TypeExpr>,
+        args: Vec<CallArg>,
     },
     FieldAccess {
         receiver: Box<Expr>,
         field: Spanned<String>,
+    },
+    Closure {
+        effect: Option<EffectSpec>,
+        params: Vec<Param>,
+        ret_type: Option<TypeExpr>,
+        body: Block,
     },
     Block(Block),
     If {
@@ -228,6 +309,9 @@ pub enum PatternKind {
     },
     BoolLit(bool),
     CharLit(char),
+    StrLit(String),
+    NullLit,
+    UnitLit,
     Tag {
         name: String,
         args: Vec<Pattern>,
@@ -249,7 +333,19 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
                 let vis = if u.is_pub { "pub " } else { "" };
                 let path: Vec<&str> = u.path.iter().map(|s| s.node.as_str()).collect();
                 let _ = write!(out, "{vis}use {}", path.join("::"));
-                if let Some(alias) = &u.alias {
+                if !u.group.is_empty() {
+                    out.push_str("::{");
+                    for (i, item) in u.group.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(&item.name.node);
+                        if let Some(a) = &item.alias {
+                            let _ = write!(out, " as {}", a.node);
+                        }
+                    }
+                    out.push('}');
+                } else if let Some(alias) = &u.alias {
                     let _ = write!(out, " as {}", alias.node);
                 }
                 out.push('\n');
@@ -305,6 +401,33 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
 fn fmt_type(ty: &TypeExpr, out: &mut String) {
     match &ty.kind {
         TypeExprKind::Unit => out.push_str("()"),
+        TypeExprKind::Nullable(inner) => {
+            fmt_type(inner, out);
+            out.push('?');
+        }
+        TypeExprKind::Fn { effect, params, ret } => {
+            if let Some(e) = effect {
+                match &e.explicit_tags {
+                    None => out.push_str("effect "),
+                    Some(tags) => {
+                        let names: Vec<&str> = tags.iter().map(|t| t.node.as_str()).collect();
+                        let _ = write!(out, "effect<{}> ", names.join(", "));
+                    }
+                }
+            }
+            out.push_str("fn(");
+            for (i, p) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_type(p, out);
+            }
+            out.push(')');
+            if let Some(r) = ret {
+                out.push_str(" -> ");
+                fmt_type(r, out);
+            }
+        }
         TypeExprKind::Named { path, args } => {
             out.push_str(&path.join("::"));
             if !args.is_empty() {
@@ -366,13 +489,21 @@ fn fmt_block(block: &Block, indent: usize, out: &mut String) {
                 fmt_expr(value, indent + 1, out);
             }
             StmtKind::Assign { target, value } => {
-                out.push_str(&target.node);
+                fmt_place(target, indent + 1, out);
                 out.push_str(" = ");
                 fmt_expr(value, indent + 1, out);
             }
             StmtKind::While { cond, body } => {
                 out.push_str("while ");
                 fmt_expr(cond, indent + 1, out);
+                out.push(' ');
+                fmt_block(body, indent + 1, out);
+            }
+            StmtKind::For { pattern, iter, body } => {
+                out.push_str("for ");
+                fmt_pattern(pattern, out);
+                out.push_str(" in ");
+                fmt_expr(iter, indent + 1, out);
                 out.push(' ');
                 fmt_block(body, indent + 1, out);
             }
@@ -387,6 +518,23 @@ fn fmt_block(block: &Block, indent: usize, out: &mut String) {
     }
     out.push_str(&"  ".repeat(indent));
     out.push('}');
+}
+
+fn fmt_place(place: &Place, indent: usize, out: &mut String) {
+    out.push_str(&place.base.node);
+    for proj in &place.projections {
+        match proj {
+            PlaceProj::Field(f) => {
+                out.push('.');
+                out.push_str(&f.node);
+            }
+            PlaceProj::Index(idx) => {
+                out.push('[');
+                fmt_expr(idx, indent, out);
+                out.push(']');
+            }
+        }
+    }
 }
 
 fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
@@ -406,9 +554,48 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
         ExprKind::StrLit(s) => {
             let _ = write!(out, "{s:?}");
         }
+        ExprKind::BytesLit(b) => {
+            out.push_str("b\"");
+            for &byte in b {
+                if byte.is_ascii_graphic() || byte == b' ' {
+                    out.push(byte as char);
+                } else {
+                    let _ = write!(out, "\\x{byte:02x}");
+                }
+            }
+            out.push('"');
+        }
+        ExprKind::InterpStr(parts) => {
+            out.push('"');
+            for part in parts {
+                match part {
+                    InterpPart::Literal(s) => out.push_str(&s.escape_default().to_string()),
+                    InterpPart::Expr(e) => {
+                        out.push('{');
+                        fmt_expr(e, indent, out);
+                        out.push('}');
+                    }
+                }
+            }
+            out.push('"');
+        }
+        ExprKind::NullLit => out.push_str("null"),
         ExprKind::UnitLit => out.push_str("()"),
         ExprKind::Ident(s) => out.push_str(s),
         ExprKind::Path(parts) => out.push_str(&parts.join("::")),
+        ExprKind::TypeRef { path, type_args } => {
+            out.push_str(&path.join("::"));
+            if !type_args.is_empty() {
+                out.push('[');
+                for (i, t) in type_args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    fmt_type(t, out);
+                }
+                out.push(']');
+            }
+        }
         ExprKind::Tag { name, args } => {
             let _ = write!(out, "#{name}");
             if !args.is_empty() {
@@ -453,31 +640,132 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
             fmt_expr(rhs, indent, out);
             out.push(')');
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Coalesce { lhs, rhs } => {
+            out.push('(');
+            fmt_expr(lhs, indent, out);
+            out.push_str(" ?? ");
+            fmt_expr(rhs, indent, out);
+            out.push(')');
+        }
+        ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            out.push('(');
+            if let Some(s) = start {
+                fmt_expr(s, indent, out);
+            }
+            out.push_str(if *inclusive { "..=" } else { ".." });
+            if let Some(e) = end {
+                fmt_expr(e, indent, out);
+            }
+            out.push(')');
+        }
+        ExprKind::Index { receiver, index } => {
+            fmt_expr(receiver, indent, out);
+            out.push('[');
+            fmt_expr(index, indent, out);
+            out.push(']');
+        }
+        ExprKind::Try(inner) => {
+            fmt_expr(inner, indent, out);
+            out.push('?');
+        }
+        ExprKind::Call {
+            callee,
+            type_args,
+            args,
+        } => {
             fmt_expr(callee, indent, out);
+            if !type_args.is_empty() {
+                out.push('[');
+                for (i, t) in type_args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    fmt_type(t, out);
+                }
+                out.push(']');
+            }
             out.push('(');
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                fmt_expr(a, indent, out);
+                if a.is_mut {
+                    out.push_str("mut ");
+                }
+                fmt_expr(&a.expr, indent, out);
             }
             out.push(')');
         }
         ExprKind::MethodCall {
             receiver,
             method,
+            type_args,
             args,
         } => {
             fmt_expr(receiver, indent, out);
-            let _ = write!(out, ".{}(", method.node);
+            let _ = write!(out, ".{}", method.node);
+            if !type_args.is_empty() {
+                out.push('[');
+                for (i, t) in type_args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    fmt_type(t, out);
+                }
+                out.push(']');
+            }
+            out.push('(');
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                fmt_expr(a, indent, out);
+                if a.is_mut {
+                    out.push_str("mut ");
+                }
+                fmt_expr(&a.expr, indent, out);
             }
             out.push(')');
+        }
+        ExprKind::Closure {
+            effect,
+            params,
+            ret_type,
+            body,
+        } => {
+            if let Some(e) = effect {
+                match &e.explicit_tags {
+                    None => out.push_str("effect "),
+                    Some(tags) => {
+                        let names: Vec<&str> = tags.iter().map(|t| t.node.as_str()).collect();
+                        let _ = write!(out, "effect<{}> ", names.join(", "));
+                    }
+                }
+            }
+            out.push_str("fn(");
+            for (i, p) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if p.is_mut {
+                    out.push_str("mut ");
+                }
+                out.push_str(&p.name.node);
+                if let Some(ty) = &p.ty {
+                    out.push_str(": ");
+                    fmt_type(ty, out);
+                }
+            }
+            out.push(')');
+            if let Some(r) = ret_type {
+                out.push_str(" -> ");
+                fmt_type(r, out);
+            }
+            out.push(' ');
+            fmt_block(body, indent, out);
         }
         ExprKind::FieldAccess { receiver, field } => {
             fmt_expr(receiver, indent, out);
@@ -573,6 +861,11 @@ fn fmt_pattern(pat: &Pattern, out: &mut String) {
         PatternKind::CharLit(c) => {
             let _ = write!(out, "{c:?}");
         }
+        PatternKind::StrLit(s) => {
+            let _ = write!(out, "{s:?}");
+        }
+        PatternKind::NullLit => out.push_str("null"),
+        PatternKind::UnitLit => out.push_str("()"),
         PatternKind::Tag { name, args } => {
             let _ = write!(out, "#{name}");
             if !args.is_empty() {

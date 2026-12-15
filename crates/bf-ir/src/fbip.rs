@@ -1,0 +1,81 @@
+//! Stage 4 Pass 3: Perceus FBIP (Functional But In-Place) Reuse Pass (`LANGUAGE.md §8.3`).
+//!
+//! Scans each basic block for a `drop %x, RawVal[T]` followed by an `alloc_box RawVal[T](%v)`
+//! (with matching box layout and no intervening memory-freeing/escaping barrier that could leak the
+//! token), rewriting the pair into:
+//!   `%tok = drop_reuse %x, RawVal[T]`
+//!   `%out = alloc_reuse %tok, RawVal[T](%v)`
+//!
+//! When `%x->header == 1` at runtime, `alloc_reuse` reuses `%x`'s heap cell in-place with zero
+//! `mimalloc` allocations and increments `fbip_reuses`.
+
+use crate::ir::*;
+
+pub fn optimize_fbip(module: &mut IrModule) {
+    for f in &mut module.functions {
+        optimize_fbip_in_fn(f);
+    }
+}
+
+fn optimize_fbip_in_fn(f: &mut IrFunction) {
+    let mut next_val = f.next_value_id();
+
+    for bb in &mut f.blocks {
+        let len = bb.insts.len();
+        // Track pending unpaired `Drop` indices eligible for reuse within this block:
+        // `(drop_inst_idx, elem_ty)`.
+        let mut pending_drops: Vec<(usize, IrType)> = Vec::new();
+        let mut pairs: Vec<(usize, usize, ValueId)> = Vec::new();
+
+        for i in 0..len {
+            match &bb.insts[i] {
+                IrInst::Drop {
+                    ty: IrType::RawVal(elem_ty),
+                    ..
+                } => {
+                    pending_drops.push((i, (**elem_ty).clone()));
+                }
+                IrInst::AllocBox { elem_ty, .. } => {
+                    // Find the most recent compatible pending `Drop` of matching `RawVal[elem_ty]`.
+                    if let Some(pos) = pending_drops
+                        .iter()
+                        .rposition(|(_, d_elem)| d_elem == elem_ty)
+                    {
+                        let (drop_idx, _) = pending_drops.remove(pos);
+                        let tok = ValueId(next_val);
+                        next_val += 1;
+                        pairs.push((drop_idx, i, tok));
+                    }
+                }
+                // Any call/snapshot/allocation boundary invalidates carrying an unconsumed token
+                // across it so `testing.rc_stats` and traps never observe leaked reuse tokens.
+                IrInst::Call { .. }
+                | IrInst::CallIntrinsic { .. }
+                | IrInst::RcRawSnapshot { .. }
+                | IrInst::RcStatsDiff { .. }
+                | IrInst::TestingExpectExit { .. } => {
+                    pending_drops.clear();
+                }
+                _ => {}
+            }
+        }
+
+        for (drop_idx, alloc_idx, tok) in pairs {
+            if let IrInst::Drop { val, ty } = bb.insts[drop_idx].clone() {
+                bb.insts[drop_idx] = IrInst::DropReuse {
+                    dst: tok,
+                    val,
+                    ty,
+                };
+            }
+            if let IrInst::AllocBox { dst, elem_ty, val } = bb.insts[alloc_idx].clone() {
+                bb.insts[alloc_idx] = IrInst::AllocReuse {
+                    dst,
+                    token: tok,
+                    elem_ty,
+                    val,
+                };
+            }
+        }
+    }
+}

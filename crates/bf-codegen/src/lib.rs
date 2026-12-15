@@ -1,21 +1,25 @@
 //! Stage 5 Cranelift JIT Backend, CLIF IR Verification, and Pre/Post-Opt CLIF Dumper.
 //!
 //! - Compiles verified Stage 4 Perceus SSA IR directly to Cranelift CLIF.
-//! - Internal Blowfish functions use Cranelift's `CallConv::Fast` (supporting multi-value returns).
-//! - External `libbf_rt` hooks and the `bf_main_trampoline` entry point use the host C ABI.
+//! - Internal Blowfish functions use Cranelift's `CallConv::Fast` (multi-value returns for in-out `mut`).
+//! - External `libbf_rt` hooks, `bf_main_trampoline`, `test_*`, and `expect_exit` thunks use the host C ABI.
 //! - Runs `cranelift_codegen::verify_function` on every compiled function.
 //! - Captures both `pre-opt` and `post-opt` CLIF text and instruction counts for `bf dump clif`.
 
-use bf_hir::{FloatKind, IntKind, Intrinsic};
+mod layout;
+mod rt_abi;
+
+use bf_hir::{CtorOp, FloatKind, IntKind, Intrinsic, MutMethodOp, RangeKind, ReadMethodOp};
 use bf_ir::{
-    BlockId, IrBinOp, IrCmpOp, IrFunction, IrInst, IrModule, IrTerminator, IrType, IrUnaryOp,
-    StringId, ValueId,
+    BlockId, BytesId, IrBinOp, IrCmpOp, IrFunction, IrInst, IrModule, IrTerminator, IrType,
+    IrUnaryOp, StringId, ValueId,
 };
+use bf_rt::{BfBufHeader, RcRawSnapshot, RcStats, TypeOps};
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block, FuncRef, InstBuilder, Signature, StackSlotData, StackSlotKind, TrapCode, Type,
-    Value, types,
+    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Signature, StackSlot, StackSlotData,
+    StackSlotKind, TrapCode, Type, Value, types,
 };
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -23,8 +27,14 @@ use cranelift_codegen::verify_function;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
-use serde::Serialize;
+use layout::{
+    TypeOpsArena, alloc_slot_for_type, clif_types, int_clif_type, load_val_from_mem, mem_layout,
+    store_val_to_mem, variant_payload_layout, variant_payload_qwords,
+};
+use rt_abi::{RuntimeFuncs, declare_runtime_funcs, register_runtime_symbols};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ptr;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,10 +51,46 @@ pub struct ClifDump {
     pub functions: Vec<ClifFnDump>,
 }
 
-/// Compiled in-memory Cranelift JIT artifact ready to execute `main`.
+/// Serializable Perceus RC telemetry summary for `bf test --json` and `--check-leaks`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct RcStatsReport {
+    pub allocs: usize,
+    pub frees: usize,
+    pub live_bytes: usize,
+    pub fbip_reuses: usize,
+    pub sidecars_alloc: usize,
+    pub sidecars_freed: usize,
+}
+
+impl From<RcStats> for RcStatsReport {
+    fn from(s: RcStats) -> Self {
+        Self {
+            allocs: s.allocs,
+            frees: s.frees,
+            live_bytes: s.live_bytes,
+            fbip_reuses: s.fbip_reuses,
+            sidecars_alloc: s.sidecars_alloc,
+            sidecars_freed: s.sidecars_freed,
+        }
+    }
+}
+
+/// Result of executing a single Blowfish `test_*` function through [`CompiledJit::run_test`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestRunResult {
+    pub passed: bool,
+    pub message: Option<String>,
+    pub rc_stats: RcStatsReport,
+}
+
+/// Compiled in-memory Cranelift JIT artifact ready to execute `main`, `test_*`, or thunks.
 pub struct CompiledJit {
     _module: JITModule,
+    _type_ops: TypeOpsArena,
     main_ptr: Option<*const u8>,
+    test_order: Vec<String>,
+    test_ptrs: HashMap<String, *const u8>,
+    thunk_ptrs: Vec<*const u8>,
     pub clif: ClifDump,
 }
 
@@ -59,32 +105,83 @@ impl CompiledJit {
         let func: extern "C" fn() -> i32 = unsafe { std::mem::transmute(ptr) };
         Ok(func())
     }
+
+    /// Returns all discovered zero-argument `test_*` function names in declaration order.
+    pub fn test_names(&self) -> &[String] {
+        &self.test_order
+    }
+
+    /// Executes a single `test_*` function, capturing its pass/fail message and Perceus RC stats.
+    pub fn run_test(&self, name: &str) -> Result<TestRunResult, String> {
+        let Some(&ptr) = self.test_ptrs.get(name) else {
+            return Err(format!("test function `{name}` not found"));
+        };
+        bf_rt::bf_rt_init();
+
+        let mut before = RcRawSnapshot::default();
+        unsafe { bf_rt::bf_rt_rc_raw_snapshot(&mut before) };
+
+        let mut out_msg: *mut BfBufHeader = ptr::null_mut();
+        let func: unsafe extern "C" fn(*mut *mut BfBufHeader) -> u8 =
+            unsafe { std::mem::transmute(ptr) };
+        let passed = unsafe { func(&mut out_msg) } != 0;
+
+        let message = if !out_msg.is_null() {
+            let s = unsafe { bf_rt::str_as_rust(out_msg) }.to_string();
+            unsafe { bf_rt::bf_rt_str_drop(out_msg) };
+            Some(s)
+        } else {
+            None
+        };
+
+        let mut after = RcRawSnapshot::default();
+        unsafe { bf_rt::bf_rt_rc_raw_snapshot(&mut after) };
+        let mut rc_stats = RcStats::default();
+        unsafe { bf_rt::bf_rt_rc_stats_diff(&before, &after, &mut rc_stats) };
+
+        Ok(TestRunResult {
+            passed,
+            message,
+            rc_stats: rc_stats.into(),
+        })
+    }
+
+    /// Executes a lifted `testing.expect_exit` thunk by index.
+    pub fn run_thunk(&self, thunk_id: usize) -> Result<i32, String> {
+        let Some(&ptr) = self.thunk_ptrs.get(thunk_id) else {
+            return Err(format!("expect_exit thunk `{thunk_id}` not found"));
+        };
+        bf_rt::bf_rt_init();
+        let func: extern "C" fn() -> i32 = unsafe { std::mem::transmute(ptr) };
+        Ok(func())
+    }
 }
 
-/// Runtime hook FuncIds declared inside the Cranelift `JITModule`.
-#[derive(Clone, Copy)]
-struct RuntimeFuncs {
-    trap_overflow: FuncId,
-    trap_div_zero: FuncId,
-    trap_invalid_exit: FuncId,
-    panic: FuncId,
-    io_exit: FuncId,
-    print_str: FuncId,
-    print_i64: FuncId,
-    print_u64: FuncId,
-    print_i128: FuncId,
-    print_u128: FuncId,
-    print_f32: FuncId,
-    print_f64: FuncId,
-    print_bool: FuncId,
-    print_char: FuncId,
-    print_unit: FuncId,
-    int128_binop: FuncId,
-    try_f64_to_int: FuncId,
-    f64_to_int128: FuncId,
-    int128_to_f64: FuncId,
-    int128_to_f32: FuncId,
-    try_int_to_int: FuncId,
+/// Encodes an immortal `.rodata` `BfBufHeader` (`header = 0, cap = len, len = len, bytes...`).
+fn build_rodata_buf(bytes: &[u8]) -> Box<[u8]> {
+    let mut raw = Vec::with_capacity(24 + bytes.len());
+    raw.extend_from_slice(&0i64.to_le_bytes());
+    raw.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    raw.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    raw.extend_from_slice(bytes);
+    raw.into_boxed_slice()
+}
+
+fn define_rodata_buf(
+    module: &mut JITModule,
+    data_desc: &mut DataDescription,
+    bytes: &[u8],
+) -> Result<DataId, String> {
+    let data_id = module
+        .declare_anonymous_data(false, false)
+        .map_err(|e| format!("failed to declare rodata buffer: {e}"))?;
+    data_desc.clear();
+    data_desc.set_align(8);
+    data_desc.define(build_rodata_buf(bytes));
+    module
+        .define_data(data_id, data_desc)
+        .map_err(|e| format!("failed to define rodata buffer: {e}"))?;
+    Ok(data_id)
 }
 
 /// Compiles a verified Stage 4 [`IrModule`] via `cranelift-jit`.
@@ -123,32 +220,33 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
     let ptr_ty = module.target_config().pointer_type();
     let c_conv = isa.default_call_conv();
 
-    let rt = declare_runtime_funcs(&mut module, ptr_ty, c_conv)?;
+    let (rt, fn_ids) = declare_runtime_funcs(&mut module, ptr_ty, c_conv, |m| {
+        let mut ids: Vec<FuncId> = Vec::with_capacity(ir.functions.len());
+        for f in &ir.functions {
+            let sig = build_fn_signature(f, ptr_ty, CallConv::Fast);
+            let id = m
+                .declare_function(&format!("bf_fn_{}", f.name), Linkage::Local, &sig)
+                .map_err(|e| format!("failed to declare function `{}`: {e}", f.name))?;
+            ids.push(id);
+        }
+        Ok(ids)
+    })?;
+    let mut type_ops = TypeOpsArena::default();
 
-    // Emit `.rodata` string literals.
-    let mut string_data_ids: Vec<(DataId, usize)> = Vec::with_capacity(ir.string_table.len());
+    // Emit 8-byte-aligned immortal `.rodata` `BfBufHeader` blobs for `Str` & `Bytes` literals.
     let mut data_desc = DataDescription::new();
+    let mut string_data_ids: Vec<(DataId, usize)> = Vec::with_capacity(ir.string_table.len());
     for s in &ir.string_table {
-        let data_id = module
-            .declare_anonymous_data(false, false)
-            .map_err(|e| format!("failed to declare rodata string: {e}"))?;
-        data_desc.clear();
-        data_desc.define(s.as_bytes().to_vec().into_boxed_slice());
-        module
-            .define_data(data_id, &data_desc)
-            .map_err(|e| format!("failed to define rodata string: {e}"))?;
-        string_data_ids.push((data_id, s.len()));
+        let id = define_rodata_buf(&mut module, &mut data_desc, s.as_bytes())?;
+        string_data_ids.push((id, s.len()));
     }
-
-    // Declare all user Blowfish functions with Cranelift `CallConv::Fast`.
-    let mut fn_ids: Vec<FuncId> = Vec::with_capacity(ir.functions.len());
-    for f in &ir.functions {
-        let sig = build_fn_signature(f, ptr_ty, CallConv::Fast);
-        let id = module
-            .declare_function(&format!("bf_fn_{}", f.name), Linkage::Local, &sig)
-            .map_err(|e| format!("failed to declare function `{}`: {e}", f.name))?;
-        fn_ids.push(id);
+    let mut bytes_data_ids: Vec<(DataId, usize)> = Vec::with_capacity(ir.bytes_table.len());
+    for b in &ir.bytes_table {
+        let id = define_rodata_buf(&mut module, &mut data_desc, b)?;
+        bytes_data_ids.push((id, b.len()));
     }
+    let default_assert_fail_data =
+        define_rodata_buf(&mut module, &mut data_desc, b"assertion failed")?;
 
     // Compile each user function, running `verify_function` and capturing pre-opt & post-opt CLIF.
     let mut clif_dumps = Vec::with_capacity(ir.functions.len());
@@ -165,7 +263,10 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
             &mut module,
             &fn_ids,
             &string_data_ids,
+            &bytes_data_ids,
+            default_assert_fail_data,
             rt,
+            &mut type_ops,
             ptr_ty,
             isa.frontend_config(),
         )?;
@@ -213,6 +314,8 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
             fn_ids[main_idx],
             &main_fn.ret_ty,
             rt,
+            &mut type_ops,
+            ptr_ty,
             isa.frontend_config(),
         );
         verify_function(&ctx.func, &*isa)
@@ -225,147 +328,102 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
         None
     };
 
+    // Emit C-ABI trampolines for all zero-argument `test_*` functions.
+    let mut test_order = Vec::new();
+    let mut test_func_ids: Vec<(String, FuncId)> = Vec::new();
+    for (idx, f) in ir.functions.iter().enumerate() {
+        if f.name.starts_with("test_") && f.params.is_empty() {
+            let mut sig = Signature::new(c_conv);
+            sig.params.push(AbiParam::new(ptr_ty)); // out_msg: *mut *mut BfBufHeader
+            sig.returns.push(AbiParam::new(types::I8)); // 1 = pass, 0 = fail
+            let id = module
+                .declare_function(&format!("bf_test_trampoline_{}", f.name), Linkage::Export, &sig)
+                .map_err(|e| format!("failed to declare test trampoline `{}`: {e}", f.name))?;
+
+            ctx.clear();
+            ctx.func.signature = sig;
+            build_test_trampoline(
+                &mut ctx.func,
+                &mut fb_ctx,
+                &mut module,
+                fn_ids[idx],
+                &f.ret_ty,
+                rt,
+                &mut type_ops,
+                ptr_ty,
+                isa.frontend_config(),
+            );
+            verify_function(&ctx.func, &*isa).map_err(|e| {
+                format!(
+                    "Cranelift verify_function failed for test trampoline `{}`:\n{e}",
+                    f.name
+                )
+            })?;
+            module
+                .define_function(id, &mut ctx)
+                .map_err(|e| format!("failed to define test trampoline `{}`: {e}", f.name))?;
+
+            test_order.push(f.name.clone());
+            test_func_ids.push((f.name.clone(), id));
+        }
+    }
+
+    // Emit C-ABI trampolines for lifted `testing.expect_exit` thunks.
+    let mut thunk_func_ids: Vec<FuncId> = Vec::with_capacity(ir.expect_exit_thunks.len());
+    for (tid, &fn_idx) in ir.expect_exit_thunks.iter().enumerate() {
+        let thunk_fn = &ir.functions[fn_idx];
+        let mut sig = Signature::new(c_conv);
+        sig.returns.push(AbiParam::new(types::I32));
+        let id = module
+            .declare_function(&format!("bf_thunk_trampoline_{tid}"), Linkage::Export, &sig)
+            .map_err(|e| format!("failed to declare thunk trampoline {tid}: {e}"))?;
+
+        ctx.clear();
+        ctx.func.signature = sig;
+        build_thunk_trampoline(
+            &mut ctx.func,
+            &mut fb_ctx,
+            &mut module,
+            fn_ids[fn_idx],
+            &thunk_fn.ret_ty,
+            rt,
+            &mut type_ops,
+            ptr_ty,
+            isa.frontend_config(),
+        );
+        verify_function(&ctx.func, &*isa)
+            .map_err(|e| format!("Cranelift verify_function failed for thunk {tid}:\n{e}"))?;
+        module
+            .define_function(id, &mut ctx)
+            .map_err(|e| format!("failed to define thunk trampoline {tid}: {e}"))?;
+        thunk_func_ids.push(id);
+    }
+
     module
         .finalize_definitions()
         .map_err(|e| format!("JIT finalize_definitions failed: {e}"))?;
 
     let main_ptr = trampoline_id.map(|id| module.get_finalized_function(id));
+    let mut test_ptrs = HashMap::with_capacity(test_func_ids.len());
+    for (name, id) in test_func_ids {
+        test_ptrs.insert(name, module.get_finalized_function(id));
+    }
+    let thunk_ptrs = thunk_func_ids
+        .into_iter()
+        .map(|id| module.get_finalized_function(id))
+        .collect();
 
     Ok(CompiledJit {
         _module: module,
+        _type_ops: type_ops,
         main_ptr,
+        test_order,
+        test_ptrs,
+        thunk_ptrs,
         clif: ClifDump {
             functions: clif_dumps,
         },
     })
-}
-
-fn register_runtime_symbols(builder: &mut JITBuilder) {
-    builder.symbol("bf_rt_trap_overflow", bf_rt::bf_rt_trap_overflow as *const u8);
-    builder.symbol("bf_rt_trap_div_zero", bf_rt::bf_rt_trap_div_zero as *const u8);
-    builder.symbol(
-        "bf_rt_trap_invalid_exit",
-        bf_rt::bf_rt_trap_invalid_exit as *const u8,
-    );
-    builder.symbol("bf_rt_panic", bf_rt::bf_rt_panic as *const u8);
-    builder.symbol("bf_rt_io_exit", bf_rt::bf_rt_io_exit as *const u8);
-    builder.symbol("bf_rt_print_str", bf_rt::bf_rt_print_str as *const u8);
-    builder.symbol("bf_rt_print_i64", bf_rt::bf_rt_print_i64 as *const u8);
-    builder.symbol("bf_rt_print_u64", bf_rt::bf_rt_print_u64 as *const u8);
-    builder.symbol("bf_rt_print_i128", bf_rt::bf_rt_print_i128 as *const u8);
-    builder.symbol("bf_rt_print_u128", bf_rt::bf_rt_print_u128 as *const u8);
-    builder.symbol("bf_rt_print_f32", bf_rt::bf_rt_print_f32 as *const u8);
-    builder.symbol("bf_rt_print_f64", bf_rt::bf_rt_print_f64 as *const u8);
-    builder.symbol("bf_rt_print_bool", bf_rt::bf_rt_print_bool as *const u8);
-    builder.symbol("bf_rt_print_char", bf_rt::bf_rt_print_char as *const u8);
-    builder.symbol("bf_rt_print_unit", bf_rt::bf_rt_print_unit as *const u8);
-    builder.symbol("bf_rt_int128_binop", bf_rt::bf_rt_int128_binop as *const u8);
-    builder.symbol("bf_rt_try_f64_to_int", bf_rt::bf_rt_try_f64_to_int as *const u8);
-    builder.symbol("bf_rt_f64_to_int128", bf_rt::bf_rt_f64_to_int128 as *const u8);
-    builder.symbol("bf_rt_int128_to_f64", bf_rt::bf_rt_int128_to_f64 as *const u8);
-    builder.symbol("bf_rt_int128_to_f32", bf_rt::bf_rt_int128_to_f32 as *const u8);
-    builder.symbol("bf_rt_try_int_to_int", bf_rt::bf_rt_try_int_to_int as *const u8);
-}
-
-fn decl_ext(
-    module: &mut JITModule,
-    name: &str,
-    c_conv: CallConv,
-    params: &[Type],
-    returns: &[Type],
-) -> Result<FuncId, String> {
-    let mut sig = Signature::new(c_conv);
-    for &p in params {
-        sig.params.push(AbiParam::new(p));
-    }
-    for &r in returns {
-        sig.returns.push(AbiParam::new(r));
-    }
-    module
-        .declare_function(name, Linkage::Import, &sig)
-        .map_err(|e| format!("failed to declare runtime symbol `{name}`: {e}"))
-}
-
-fn declare_runtime_funcs(
-    module: &mut JITModule,
-    ptr_ty: Type,
-    c_conv: CallConv,
-) -> Result<RuntimeFuncs, String> {
-    use types::*;
-    Ok(RuntimeFuncs {
-        trap_overflow: decl_ext(module, "bf_rt_trap_overflow", c_conv, &[], &[])?,
-        trap_div_zero: decl_ext(module, "bf_rt_trap_div_zero", c_conv, &[], &[])?,
-        trap_invalid_exit: decl_ext(module, "bf_rt_trap_invalid_exit", c_conv, &[I64], &[])?,
-        panic: decl_ext(module, "bf_rt_panic", c_conv, &[ptr_ty, ptr_ty], &[])?,
-        io_exit: decl_ext(module, "bf_rt_io_exit", c_conv, &[I64], &[])?,
-        print_str: decl_ext(module, "bf_rt_print_str", c_conv, &[I8, ptr_ty, ptr_ty], &[])?,
-        print_i64: decl_ext(module, "bf_rt_print_i64", c_conv, &[I8, I64], &[])?,
-        print_u64: decl_ext(module, "bf_rt_print_u64", c_conv, &[I8, I64], &[])?,
-        print_i128: decl_ext(module, "bf_rt_print_i128", c_conv, &[I8, I64, I64], &[])?,
-        print_u128: decl_ext(module, "bf_rt_print_u128", c_conv, &[I8, I64, I64], &[])?,
-        print_f32: decl_ext(module, "bf_rt_print_f32", c_conv, &[I8, F32], &[])?,
-        print_f64: decl_ext(module, "bf_rt_print_f64", c_conv, &[I8, F64], &[])?,
-        print_bool: decl_ext(module, "bf_rt_print_bool", c_conv, &[I8, I8], &[])?,
-        print_char: decl_ext(module, "bf_rt_print_char", c_conv, &[I8, I32], &[])?,
-        print_unit: decl_ext(module, "bf_rt_print_unit", c_conv, &[I8], &[])?,
-        int128_binop: decl_ext(
-            module,
-            "bf_rt_int128_binop",
-            c_conv,
-            &[I8, I8, I8, I64, I64, I64, I64, ptr_ty, ptr_ty],
-            &[],
-        )?,
-        try_f64_to_int: decl_ext(
-            module,
-            "bf_rt_try_f64_to_int",
-            c_conv,
-            &[F64, I8, I8, ptr_ty, ptr_ty],
-            &[I8],
-        )?,
-        f64_to_int128: decl_ext(
-            module,
-            "bf_rt_f64_to_int128",
-            c_conv,
-            &[F64, I8, ptr_ty, ptr_ty],
-            &[],
-        )?,
-        int128_to_f64: decl_ext(module, "bf_rt_int128_to_f64", c_conv, &[I64, I64, I8], &[F64])?,
-        int128_to_f32: decl_ext(module, "bf_rt_int128_to_f32", c_conv, &[I64, I64, I8], &[F32])?,
-        try_int_to_int: decl_ext(
-            module,
-            "bf_rt_try_int_to_int",
-            c_conv,
-            &[I64, I64, I8, I8, I8, ptr_ty, ptr_ty],
-            &[I8],
-        )?,
-    })
-}
-
-fn clif_types(ty: &IrType, ptr_ty: Type) -> Vec<Type> {
-    match ty {
-        IrType::Int(k) => vec![int_clif_type(*k)],
-        IrType::Float(FloatKind::F32) => vec![types::F32],
-        IrType::Float(FloatKind::F64) => vec![types::F64],
-        IrType::Bool => vec![types::I8],
-        IrType::Char => vec![types::I32],
-        IrType::Str => vec![ptr_ty, ptr_ty],
-        IrType::Unit | IrType::Never => Vec::new(),
-        IrType::CheckedOverflow(inner) => {
-            let mut v = vec![types::I8];
-            v.extend(clif_types(inner, ptr_ty));
-            v
-        }
-    }
-}
-
-fn int_clif_type(k: IntKind) -> Type {
-    match k {
-        IntKind::I8 | IntKind::U8 => types::I8,
-        IntKind::I16 | IntKind::U16 => types::I16,
-        IntKind::I32 | IntKind::U32 => types::I32,
-        IntKind::I64 | IntKind::U64 | IntKind::Isize | IntKind::Usize => types::I64,
-        IntKind::I128 | IntKind::U128 => types::I128,
-    }
 }
 
 fn build_fn_signature(f: &IrFunction, ptr_ty: Type, conv: CallConv) -> Signature {
@@ -378,6 +436,11 @@ fn build_fn_signature(f: &IrFunction, ptr_ty: Type, conv: CallConv) -> Signature
     for t in clif_types(&f.ret_ty, ptr_ty) {
         sig.returns.push(AbiParam::new(t));
     }
+    for &idx in &f.mut_param_indices {
+        for t in clif_types(&f.params[idx].ty, ptr_ty) {
+            sig.returns.push(AbiParam::new(t));
+        }
+    }
     sig
 }
 
@@ -389,6 +452,7 @@ fn count_clif_insts(func: &cranelift_codegen::ir::Function) -> usize {
     count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_main_trampoline(
     func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
@@ -396,10 +460,16 @@ fn build_main_trampoline(
     main_id: FuncId,
     main_ret_ty: &IrType,
     rt: RuntimeFuncs,
+    type_ops: &mut TypeOpsArena,
+    ptr_ty: Type,
     frontend_config: TargetFrontendConfig,
 ) {
     let main_ref = module.declare_func_in_func(main_id, func);
     let invalid_exit_ref = module.declare_func_in_func(rt.trap_invalid_exit, func);
+    let ops_to_str_ref = module.declare_func_in_func(rt.ops_to_str, func);
+    let ops_drop_ref = module.declare_func_in_func(rt.ops_drop, func);
+    let print_bf_str_ref = module.declare_func_in_func(rt.print_bf_str, func);
+    let str_drop_ref = module.declare_func_in_func(rt.str_drop, func);
 
     let mut fb = FunctionBuilder::new(func, fb_ctx);
     let entry = fb.create_block();
@@ -407,28 +477,220 @@ fn build_main_trampoline(
     fb.seal_block(entry);
 
     let call = fb.ins().call(main_ref, &[]);
+    let res = fb.inst_results(call).to_vec();
     match main_ret_ty {
         IrType::Unit => {
             let zero = fb.ins().iconst(types::I32, 0);
             fb.ins().return_(&[zero]);
         }
         IrType::Int(IntKind::I32) => {
-            let raw = fb.inst_results(call)[0];
+            let raw = res[0];
             let code64 = fb.ins().sextend(types::I64, raw);
             emit_exit_code_range_check(&mut fb, code64, invalid_exit_ref);
             fb.ins().return_(&[raw]);
         }
         IrType::Int(IntKind::I64) => {
-            let code64 = fb.inst_results(call)[0];
+            let code64 = res[0];
             emit_exit_code_range_check(&mut fb, code64, invalid_exit_ref);
             let code32 = fb.ins().ireduce(types::I32, code64);
             fb.ins().return_(&[code32]);
+        }
+        IrType::Variant(_) => {
+            let slot = alloc_slot_for_type(&mut fb, main_ret_ty);
+            let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
+            store_val_to_mem(&mut fb, main_ret_ty, &res, slot_ptr, 0);
+            let ops_ptr = fb
+                .ins()
+                .iconst(ptr_ty, type_ops.get_or_build(main_ret_ty) as usize as i64);
+
+            let ok_bb = fb.create_block();
+            let err_bb = fb.create_block();
+            if let Some(ok_idx) = main_ret_ty.variant_tag_index("Ok") {
+                let is_ok = fb.ins().icmp_imm_s(IntCC::Equal, res[0], ok_idx as i64);
+                fb.ins().brif(is_ok, ok_bb, &[], err_bb, &[]);
+            } else {
+                fb.ins().jump(err_bb, &[]);
+            }
+
+            fb.switch_to_block(ok_bb);
+            fb.seal_block(ok_bb);
+            if main_ret_ty.is_rc() {
+                fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
+            }
+            let zero = fb.ins().iconst(types::I32, 0);
+            fb.ins().return_(&[zero]);
+
+            fb.switch_to_block(err_bb);
+            fb.seal_block(err_bb);
+            let msg_call = fb.ins().call(ops_to_str_ref, &[slot_ptr, ops_ptr]);
+            let msg = fb.inst_results(msg_call)[0];
+            let is_err = fb.ins().iconst(types::I8, 1);
+            fb.ins().call(print_bf_str_ref, &[is_err, msg]);
+            fb.ins().call(str_drop_ref, &[msg]);
+            if main_ret_ty.is_rc() {
+                fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
+            }
+            let one = fb.ins().iconst(types::I32, 1);
+            fb.ins().return_(&[one]);
         }
         _ => {
             let zero = fb.ins().iconst(types::I32, 0);
             fb.ins().return_(&[zero]);
         }
     }
+    fb.finalize(frontend_config);
+}
+
+/// Builds a C-ABI trampoline `extern "C" fn(out_msg: *mut *mut BfBufHeader) -> u8` for a `test_*` fn.
+/// Drops any returned heap value before returning so `--check-leaks` sees zero harness leaks.
+#[allow(clippy::too_many_arguments)]
+fn build_test_trampoline(
+    func: &mut cranelift_codegen::ir::Function,
+    fb_ctx: &mut FunctionBuilderContext,
+    module: &mut JITModule,
+    test_id: FuncId,
+    ret_ty: &IrType,
+    rt: RuntimeFuncs,
+    type_ops: &mut TypeOpsArena,
+    ptr_ty: Type,
+    frontend_config: TargetFrontendConfig,
+) {
+    let test_ref = module.declare_func_in_func(test_id, func);
+    let ops_to_str_ref = module.declare_func_in_func(rt.ops_to_str, func);
+    let ops_drop_ref = module.declare_func_in_func(rt.ops_drop, func);
+
+    let mut fb = FunctionBuilder::new(func, fb_ctx);
+    let entry = fb.create_block();
+    fb.append_block_params_for_function_params(entry);
+    fb.switch_to_block(entry);
+    fb.seal_block(entry);
+
+    let out_msg_ptr = fb.block_params(entry)[0];
+    let null_ptr = fb.ins().iconst(ptr_ty, 0);
+    fb.ins().store(MemFlagsData::new(), null_ptr, out_msg_ptr, 0);
+
+    let call = fb.ins().call(test_ref, &[]);
+    let res = fb.inst_results(call).to_vec();
+
+    match ret_ty {
+        IrType::Variant(arms) => {
+            let slot = alloc_slot_for_type(&mut fb, ret_ty);
+            let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
+            store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0);
+            let ops_ptr = fb
+                .ins()
+                .iconst(ptr_ty, type_ops.get_or_build(ret_ty) as usize as i64);
+
+            let ok_bb = fb.create_block();
+            let err_bb = fb.create_block();
+            if let Some(ok_idx) = ret_ty.variant_tag_index("Ok") {
+                let is_ok = fb.ins().icmp_imm_s(IntCC::Equal, res[0], ok_idx as i64);
+                fb.ins().brif(is_ok, ok_bb, &[], err_bb, &[]);
+            } else {
+                fb.ins().jump(err_bb, &[]);
+            }
+
+            fb.switch_to_block(ok_bb);
+            fb.seal_block(ok_bb);
+            if ret_ty.is_rc() {
+                fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
+            }
+            let pass_v = fb.ins().iconst(types::I8, 1);
+            fb.ins().return_(&[pass_v]);
+
+            fb.switch_to_block(err_bb);
+            fb.seal_block(err_bb);
+
+            let fail_has_str = matches!(arms.get("Fail"), Some(Some(IrType::Str)));
+            if fail_has_str {
+                let fail_idx = ret_ty.variant_tag_index("Fail").unwrap();
+                let is_fail = fb.ins().icmp_imm_s(IntCC::Equal, res[0], fail_idx as i64);
+                let fail_str_bb = fb.create_block();
+                let other_err_bb = fb.create_block();
+                let done_err_bb = fb.create_block();
+                let msg_param = fb.append_block_param(done_err_bb, ptr_ty);
+                fb.ins()
+                    .brif(is_fail, fail_str_bb, &[], other_err_bb, &[]);
+
+                fb.switch_to_block(fail_str_bb);
+                fb.seal_block(fail_str_bb);
+                let s_val = res[1];
+                emit_rc_dup_ptr(&mut fb, s_val);
+                fb.ins().jump(done_err_bb, &[s_val.into()]);
+
+                fb.switch_to_block(other_err_bb);
+                fb.seal_block(other_err_bb);
+                let fmt_call = fb.ins().call(ops_to_str_ref, &[slot_ptr, ops_ptr]);
+                let fmt_s = fb.inst_results(fmt_call)[0];
+                fb.ins().jump(done_err_bb, &[fmt_s.into()]);
+
+                fb.switch_to_block(done_err_bb);
+                fb.seal_block(done_err_bb);
+                fb.ins().store(MemFlagsData::new(), msg_param, out_msg_ptr, 0);
+            } else {
+                let fmt_call = fb.ins().call(ops_to_str_ref, &[slot_ptr, ops_ptr]);
+                let fmt_s = fb.inst_results(fmt_call)[0];
+                fb.ins().store(MemFlagsData::new(), fmt_s, out_msg_ptr, 0);
+            }
+
+            if ret_ty.is_rc() {
+                fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
+            }
+            let fail_v = fb.ins().iconst(types::I8, 0);
+            fb.ins().return_(&[fail_v]);
+        }
+        _ => {
+            if ret_ty.is_rc() {
+                let slot = alloc_slot_for_type(&mut fb, ret_ty);
+                let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0);
+                let ops_ptr = fb
+                    .ins()
+                    .iconst(ptr_ty, type_ops.get_or_build(ret_ty) as usize as i64);
+                fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
+            }
+            let pass_v = fb.ins().iconst(types::I8, 1);
+            fb.ins().return_(&[pass_v]);
+        }
+    }
+
+    fb.seal_all_blocks();
+    fb.finalize(frontend_config);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_thunk_trampoline(
+    func: &mut cranelift_codegen::ir::Function,
+    fb_ctx: &mut FunctionBuilderContext,
+    module: &mut JITModule,
+    thunk_id: FuncId,
+    ret_ty: &IrType,
+    rt: RuntimeFuncs,
+    type_ops: &mut TypeOpsArena,
+    ptr_ty: Type,
+    frontend_config: TargetFrontendConfig,
+) {
+    let thunk_ref = module.declare_func_in_func(thunk_id, func);
+    let ops_drop_ref = module.declare_func_in_func(rt.ops_drop, func);
+
+    let mut fb = FunctionBuilder::new(func, fb_ctx);
+    let entry = fb.create_block();
+    fb.switch_to_block(entry);
+    fb.seal_block(entry);
+
+    let call = fb.ins().call(thunk_ref, &[]);
+    let res = fb.inst_results(call).to_vec();
+    if ret_ty.is_rc() {
+        let slot = alloc_slot_for_type(&mut fb, ret_ty);
+        let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
+        store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0);
+        let ops_ptr = fb
+            .ins()
+            .iconst(ptr_ty, type_ops.get_or_build(ret_ty) as usize as i64);
+        fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
+    }
+    let zero = fb.ins().iconst(types::I32, 0);
+    fb.ins().return_(&[zero]);
     fb.finalize(frontend_config);
 }
 
@@ -454,6 +716,106 @@ fn emit_exit_code_range_check(
     fb.seal_block(ok_bb);
 }
 
+/// Inline Perceus biased strong RC increment fast path:
+/// `if ptr != 0 && *(i64*)ptr > 0 { *(i64*)ptr += 1 }`.
+fn emit_rc_dup_ptr(fb: &mut FunctionBuilder, ptr: Value) {
+    let non_null = fb.ins().icmp_imm_s(IntCC::NotEqual, ptr, 0);
+    let check_bb = fb.create_block();
+    let inc_bb = fb.create_block();
+    let done_bb = fb.create_block();
+    fb.ins().brif(non_null, check_bb, &[], done_bb, &[]);
+
+    fb.switch_to_block(check_bb);
+    let hdr = fb.ins().load(types::I64, MemFlagsData::new(), ptr, 0);
+    let is_local = fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, hdr, 0);
+    fb.ins().brif(is_local, inc_bb, &[], done_bb, &[]);
+
+    fb.switch_to_block(inc_bb);
+    let inc = fb.ins().iadd_imm_s(hdr, 1);
+    fb.ins().store(MemFlagsData::new(), inc, ptr, 0);
+    fb.ins().jump(done_bb, &[]);
+
+    fb.switch_to_block(done_bb);
+}
+
+/// Allocates a zero-initialized stack slot of `size` bytes (rounded up to multiple of 8, min 8).
+fn alloc_zeroed_slot(fb: &mut FunctionBuilder, size: usize, align: usize, ptr_ty: Type) -> (StackSlot, Value) {
+    let eff_sz = size.max(8).div_ceil(8) * 8;
+    let align_shift = align.max(8).trailing_zeros() as u8;
+    let slot = fb.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        eff_sz as u32,
+        align_shift,
+    ));
+    let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+    let zero = fb.ins().iconst(types::I64, 0);
+    for off in (0..eff_sz).step_by(8) {
+        fb.ins().store(MemFlagsData::new(), zero, addr, off as i32);
+    }
+    (slot, addr)
+}
+
+fn zero_clif_vals(fb: &mut FunctionBuilder, ty: &IrType, ptr_ty: Type) -> Vec<Value> {
+    clif_types(ty, ptr_ty)
+        .into_iter()
+        .map(|ct| match ct {
+            types::F32 => fb.ins().f32const(0.0),
+            types::F64 => fb.ins().f64const(0.0),
+            types::I128 => {
+                let z = fb.ins().iconst(types::I64, 0);
+                fb.ins().iconcat(z, z)
+            }
+            other => fb.ins().iconst(other, 0),
+        })
+        .collect()
+}
+
+/// Packs the result of a `bf_rt_*_get` call (which wrote `elem_ty` into zero-initialized `out_ptr`
+/// iff `hit != 0`) into `ret_ty` (flat idempotent `Nullable`).
+fn pack_nullable_get_result(
+    fb: &mut FunctionBuilder,
+    hit: Value,
+    elem_ty: &IrType,
+    ret_ty: &IrType,
+    out_ptr: Value,
+    ptr_ty: Type,
+) -> Vec<Value> {
+    if matches!(elem_ty, IrType::Nullable(_)) || elem_ty.uses_null_niche() {
+        // `out_ptr` was zero-initialized (= null) and overwritten with the stored element on hit.
+        load_val_from_mem(fb, ret_ty, out_ptr, 0, ptr_ty)
+    } else {
+        let mut v = vec![hit];
+        v.extend(load_val_from_mem(fb, elem_ty, out_ptr, 0, ptr_ty));
+        v
+    }
+}
+
+/// Builds a 2-arm `[#Ok(T) | #ErrTag]` variant where `out_ptr` holds the zero-initialized payload
+/// buffer (`qwords * 8` bytes) written iff `hit != 0`.
+fn pack_ok_unit_err_variant(
+    fb: &mut FunctionBuilder,
+    hit: Value,
+    ret_ty: &IrType,
+    err_tag: &str,
+    out_ptr: Value,
+) -> Vec<Value> {
+    let IrType::Variant(arms) = ret_ty else {
+        unreachable!("expected Variant return type, got {ret_ty}");
+    };
+    let ok_idx = ret_ty.variant_tag_index("Ok").unwrap();
+    let err_idx = ret_ty.variant_tag_index(err_tag).unwrap();
+    let ok_c = fb.ins().iconst(types::I8, ok_idx as i64);
+    let err_c = fb.ins().iconst(types::I8, err_idx as i64);
+    let tag = fb.ins().select(hit, ok_c, err_c);
+    let qwords = variant_payload_qwords(arms);
+    let mut out = Vec::with_capacity(1 + qwords);
+    out.push(tag);
+    for i in 0..qwords {
+        out.push(fb.ins().load(types::I64, MemFlagsData::new(), out_ptr, (i as i32) * 8));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_ir_function(
     f: &IrFunction,
@@ -462,142 +824,36 @@ fn lower_ir_function(
     module: &mut JITModule,
     fn_ids: &[FuncId],
     string_data_ids: &[(DataId, usize)],
+    bytes_data_ids: &[(DataId, usize)],
+    default_assert_fail_data: DataId,
     rt: RuntimeFuncs,
+    type_ops: &mut TypeOpsArena,
     ptr_ty: Type,
     frontend_config: TargetFrontendConfig,
 ) -> Result<(), String> {
     let mut fn_refs: HashMap<usize, FuncRef> = HashMap::new();
     let mut rt_refs: HashMap<FuncId, FuncRef> = HashMap::new();
     let mut str_gvs: HashMap<StringId, cranelift_codegen::ir::GlobalValue> = HashMap::new();
-
-    // Lazily declare only the external runtime hooks, callees, and strings actually referenced
-    // by this function so CLIF dumps remain minimal and readable.
-    macro_rules! need_rt {
-        ($id:expr) => {
-            let _ = rt_refs
-                .entry($id)
-                .or_insert_with(|| module.declare_func_in_func($id, clif_func));
-        };
-    }
-
-    for bb in &f.blocks {
-        for inst in &bb.insts {
-            match inst {
-                IrInst::Call { callee_idx, .. } => {
-                    fn_refs
-                        .entry(*callee_idx)
-                        .or_insert_with(|| module.declare_func_in_func(fn_ids[*callee_idx], clif_func));
-                }
-                IrInst::ConstStr { str_id, .. } => {
-                    let (data_id, _) = string_data_ids[str_id.0 as usize];
-                    str_gvs
-                        .entry(*str_id)
-                        .or_insert_with(|| module.declare_data_in_func(data_id, clif_func));
-                }
-                IrInst::Unary {
-                    op: IrUnaryOp::Neg,
-                    ty: IrType::Int(k),
-                    checked,
-                    ..
-                } => {
-                    if matches!(k, IntKind::I128 | IntKind::U128) {
-                        need_rt!(rt.int128_binop);
-                    } else if *checked {
-                        need_rt!(rt.trap_overflow);
-                    }
-                }
-                IrInst::Binary {
-                    op,
-                    ty: IrType::Int(k),
-                    checked,
-                    ..
-                } => {
-                    if matches!(k, IntKind::I128 | IntKind::U128) {
-                        need_rt!(rt.int128_binop);
-                    } else {
-                        if matches!(op, IrBinOp::Div | IrBinOp::Rem) {
-                            need_rt!(rt.trap_div_zero);
-                            if k.is_signed() {
-                                need_rt!(rt.trap_overflow);
-                            }
-                        } else if *checked {
-                            need_rt!(rt.trap_overflow);
-                        }
-                    }
-                }
-                IrInst::TruncCast { from_ty, to_ty, .. } => match (from_ty, to_ty) {
-                    (IrType::Int(IntKind::I128 | IntKind::U128), IrType::Float(FloatKind::F64)) => {
-                        need_rt!(rt.int128_to_f64);
-                    }
-                    (IrType::Int(IntKind::I128 | IntKind::U128), IrType::Float(FloatKind::F32)) => {
-                        need_rt!(rt.int128_to_f32);
-                    }
-                    (IrType::Float(_), IrType::Int(IntKind::I128 | IntKind::U128)) => {
-                        need_rt!(rt.f64_to_int128);
-                    }
-                    _ => {}
-                },
-                IrInst::TryCast { from_ty, .. } => match from_ty {
-                    IrType::Int(_) => {
-                        need_rt!(rt.try_int_to_int);
-                    }
-                    IrType::Float(_) => {
-                        need_rt!(rt.try_f64_to_int);
-                    }
-                    _ => {}
-                },
-                IrInst::CallIntrinsic {
-                    intrinsic,
-                    arg_tys,
-                    ..
-                } => match intrinsic {
-                    Intrinsic::IoPrintln | Intrinsic::IoEprintln => match arg_tys[0] {
-                        IrType::Str => {
-                            need_rt!(rt.print_str);
-                        }
-                        IrType::Int(IntKind::I128) => {
-                            need_rt!(rt.print_i128);
-                        }
-                        IrType::Int(IntKind::U128) => {
-                            need_rt!(rt.print_u128);
-                        }
-                        IrType::Int(k) if k.is_signed() => {
-                            need_rt!(rt.print_i64);
-                        }
-                        IrType::Int(_) => {
-                            need_rt!(rt.print_u64);
-                        }
-                        IrType::Float(FloatKind::F32) => {
-                            need_rt!(rt.print_f32);
-                        }
-                        IrType::Float(FloatKind::F64) => {
-                            need_rt!(rt.print_f64);
-                        }
-                        IrType::Bool => {
-                            need_rt!(rt.print_bool);
-                        }
-                        IrType::Char => {
-                            need_rt!(rt.print_char);
-                        }
-                        IrType::Unit => {
-                            need_rt!(rt.print_unit);
-                        }
-                        _ => {}
-                    },
-                    Intrinsic::IoExit => {
-                        need_rt!(rt.io_exit);
-                    }
-                    Intrinsic::Panic => {
-                        need_rt!(rt.panic);
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-    }
+    let mut bytes_gvs: HashMap<BytesId, cranelift_codegen::ir::GlobalValue> = HashMap::new();
+    let mut assert_fail_gv: Option<cranelift_codegen::ir::GlobalValue> = None;
 
     let mut fb = FunctionBuilder::new(clif_func, fb_ctx);
+
+    macro_rules! get_rt {
+        ($id:expr) => {{
+            let id = $id;
+            *rt_refs
+                .entry(id)
+                .or_insert_with(|| module.declare_func_in_func(id, fb.func))
+        }};
+    }
+
+    macro_rules! ops_const {
+        ($ty:expr) => {{
+            let ptr = type_ops.get_or_build($ty) as *const TypeOps as usize as i64;
+            fb.ins().iconst(ptr_ty, ptr)
+        }};
+    }
 
     // Create all Cranelift blocks upfront with matching typed block parameters.
     let mut block_map: HashMap<BlockId, Block> = HashMap::new();
@@ -631,105 +887,1229 @@ fn lower_ir_function(
         fb.switch_to_block(cb);
 
         for inst in &bb.insts {
-            let lowered: Vec<Value> = match inst {
-                IrInst::ConstInt { ty, val, .. } => {
+            match inst {
+                IrInst::ConstInt { dst, ty, val } => {
                     let IrType::Int(k) = ty else { unreachable!() };
-                    vec![emit_int_const(&mut fb, *k, *val as u128)]
+                    vals.insert(*dst, vec![emit_int_const(&mut fb, *k, *val as u128)]);
                 }
-                IrInst::ConstUint { ty, val, .. } => {
+                IrInst::ConstUint { dst, ty, val } => {
                     let IrType::Int(k) = ty else { unreachable!() };
-                    vec![emit_int_const(&mut fb, *k, *val)]
+                    vals.insert(*dst, vec![emit_int_const(&mut fb, *k, *val)]);
                 }
-                IrInst::ConstFloat { ty, val, .. } => match ty {
-                    IrType::Float(FloatKind::F32) => vec![fb.ins().f32const(*val as f32)],
-                    IrType::Float(FloatKind::F64) => vec![fb.ins().f64const(*val)],
-                    _ => unreachable!(),
-                },
-                IrInst::ConstBool { val, .. } => {
-                    vec![fb.ins().iconst(types::I8, if *val { 1 } else { 0 })]
+                IrInst::ConstFloat { dst, ty, val } => {
+                    let v = match ty {
+                        IrType::Float(FloatKind::F32) => fb.ins().f32const(*val as f32),
+                        IrType::Float(FloatKind::F64) => fb.ins().f64const(*val),
+                        _ => unreachable!(),
+                    };
+                    vals.insert(*dst, vec![v]);
                 }
-                IrInst::ConstChar { val, .. } => {
-                    vec![fb.ins().iconst(types::I32, *val as u32 as i64)]
+                IrInst::ConstBool { dst, val } => {
+                    vals.insert(*dst, vec![fb.ins().iconst(types::I8, if *val { 1 } else { 0 })]);
                 }
-                IrInst::ConstStr { str_id, .. } => {
-                    let gv = str_gvs[str_id];
-                    let (_, len) = string_data_ids[str_id.0 as usize];
+                IrInst::ConstChar { dst, val } => {
+                    vals.insert(*dst, vec![fb.ins().iconst(types::I32, *val as u32 as i64)]);
+                }
+                IrInst::ConstStr { dst, str_id } => {
+                    let (data_id, _) = string_data_ids[str_id.0 as usize];
+                    let gv = *str_gvs
+                        .entry(*str_id)
+                        .or_insert_with(|| module.declare_data_in_func(data_id, fb.func));
                     let ptr = fb.ins().symbol_value(ptr_ty, gv);
-                    let len_val = fb.ins().iconst(ptr_ty, len as i64);
-                    vec![ptr, len_val]
+                    vals.insert(*dst, vec![ptr]);
                 }
-                IrInst::ConstUnit { .. } => Vec::new(),
+                IrInst::ConstBytes { dst, bytes_id } => {
+                    let (data_id, len) = bytes_data_ids[bytes_id.0 as usize];
+                    let gv = *bytes_gvs
+                        .entry(*bytes_id)
+                        .or_insert_with(|| module.declare_data_in_func(data_id, fb.func));
+                    let buf_ptr = fb.ins().symbol_value(ptr_ty, gv);
+                    let off = fb.ins().iconst(ptr_ty, 0);
+                    let len_v = fb.ins().iconst(ptr_ty, len as i64);
+                    vals.insert(*dst, vec![buf_ptr, off, len_v]);
+                }
+                IrInst::ConstNull { dst, inner_ty } => {
+                    let full_ty = IrType::Nullable(Box::new(inner_ty.clone()));
+                    let zeros = zero_clif_vals(&mut fb, &full_ty, ptr_ty);
+                    vals.insert(*dst, zeros);
+                }
+                IrInst::ConstUnit { dst } => {
+                    vals.insert(*dst, Vec::new());
+                }
+
+                // -------------------------------------------------------------
+                // Perceus RC & FBIP Instructions
+                // -------------------------------------------------------------
+                IrInst::Dup { val, ty } => {
+                    emit_dup_value(
+                        &mut fb,
+                        ty,
+                        &vals[val],
+                        &mut |fb_inner, id| {
+                            *rt_refs
+                                .entry(id)
+                                .or_insert_with(|| module.declare_func_in_func(id, fb_inner.func))
+                        },
+                        rt,
+                        type_ops,
+                        ptr_ty,
+                    );
+                }
+                IrInst::Drop { val, ty } => {
+                    emit_drop_value(&mut fb, ty, &vals[val], &mut |fb_inner, id| {
+                        *rt_refs
+                            .entry(id)
+                            .or_insert_with(|| module.declare_func_in_func(id, fb_inner.func))
+                    }, rt, type_ops, ptr_ty);
+                }
+                IrInst::IsUnique { dst, val, .. } => {
+                    let ptr = vals[val][0];
+                    let non_null = fb.ins().icmp_imm_s(IntCC::NotEqual, ptr, 0);
+                    let check_bb = fb.create_block();
+                    let null_bb = fb.create_block();
+                    let done_bb = fb.create_block();
+                    let res_p = fb.append_block_param(done_bb, types::I8);
+                    fb.ins().brif(non_null, check_bb, &[], null_bb, &[]);
+
+                    fb.switch_to_block(check_bb);
+                    let hdr = fb.ins().load(types::I64, MemFlagsData::new(), ptr, 0);
+                    let is_one = fb.ins().icmp_imm_s(IntCC::Equal, hdr, 1);
+                    fb.ins().jump(done_bb, &[is_one.into()]);
+
+                    fb.switch_to_block(null_bb);
+                    let z = fb.ins().iconst(types::I8, 0);
+                    fb.ins().jump(done_bb, &[z.into()]);
+
+                    fb.switch_to_block(done_bb);
+                    vals.insert(*dst, vec![res_p]);
+                }
+                IrInst::DropReuse { dst, val, ty } => {
+                    let IrType::RawVal(elem_ty) = ty else {
+                        unreachable!("drop_reuse only targets RawVal[T]");
+                    };
+                    let fref = get_rt!(rt.rawval_drop_reuse);
+                    let e_ops = ops_const!(elem_ty);
+                    let call = fb.ins().call(fref, &[vals[val][0], e_ops]);
+                    vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                }
+                IrInst::AllocBox { dst, elem_ty, val } => {
+                    let slot = alloc_slot_for_type(&mut fb, elem_ty);
+                    let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                    store_val_to_mem(&mut fb, elem_ty, &vals[val], slot_ptr, 0);
+                    let fref = get_rt!(rt.rawval_alloc);
+                    let e_ops = ops_const!(elem_ty);
+                    let call = fb.ins().call(fref, &[slot_ptr, e_ops]);
+                    vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                }
+                IrInst::AllocReuse {
+                    dst,
+                    token,
+                    elem_ty,
+                    val,
+                } => {
+                    let slot = alloc_slot_for_type(&mut fb, elem_ty);
+                    let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                    store_val_to_mem(&mut fb, elem_ty, &vals[val], slot_ptr, 0);
+                    let fref = get_rt!(rt.rawval_alloc_reuse);
+                    let e_ops = ops_const!(elem_ty);
+                    let call = fb.ins().call(fref, &[vals[token][0], slot_ptr, e_ops]);
+                    vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                }
+
+                // -------------------------------------------------------------
+                // Nullable, Range & Structural Variants
+                // -------------------------------------------------------------
+                IrInst::MakeSome { dst, inner_ty, val } => {
+                    if inner_ty.uses_null_niche() {
+                        vals.insert(*dst, vals[val].clone());
+                    } else {
+                        let one = fb.ins().iconst(types::I8, 1);
+                        let mut v = vec![one];
+                        v.extend_from_slice(&vals[val]);
+                        vals.insert(*dst, v);
+                    }
+                }
+                IrInst::NullableIsSome { dst, inner_ty, val } => {
+                    let res = if inner_ty.uses_null_niche() {
+                        fb.ins().icmp_imm_s(IntCC::NotEqual, vals[val][0], 0)
+                    } else {
+                        vals[val][0]
+                    };
+                    vals.insert(*dst, vec![res]);
+                }
+                IrInst::NullableUnwrap { dst, inner_ty, val } => {
+                    let inner_vals = if inner_ty.uses_null_niche() {
+                        vals[val].clone()
+                    } else {
+                        vals[val][1..].to_vec()
+                    };
+                    if inner_ty.is_rc() {
+                        emit_dup_value(
+                            &mut fb,
+                            inner_ty,
+                            &inner_vals,
+                            &mut |fb_inner, id| {
+                                *rt_refs.entry(id).or_insert_with(|| {
+                                    module.declare_func_in_func(id, fb_inner.func)
+                                })
+                            },
+                            rt,
+                            type_ops,
+                            ptr_ty,
+                        );
+                    }
+                    vals.insert(*dst, inner_vals);
+                }
+                IrInst::MakeRange {
+                    dst, start, end, ..
+                } => {
+                    let mut v = Vec::new();
+                    if let Some(s) = start {
+                        v.extend_from_slice(&vals[s]);
+                    }
+                    if let Some(e) = end {
+                        v.extend_from_slice(&vals[e]);
+                    }
+                    vals.insert(*dst, v);
+                }
+                IrInst::RangeStart { dst, range, .. } => {
+                    vals.insert(*dst, vec![vals[range][0]]);
+                }
+                IrInst::RangeEnd {
+                    dst, kind, range, ..
+                } => {
+                    let r = &vals[range];
+                    let v = match kind {
+                        RangeKind::HalfOpen | RangeKind::Inclusive => r[1],
+                        RangeKind::To | RangeKind::ToInclusive => r[0],
+                        _ => unreachable!("RangeEnd on range without end"),
+                    };
+                    vals.insert(*dst, vec![v]);
+                }
+                IrInst::MakeVariant {
+                    dst,
+                    ty,
+                    tag_idx,
+                    payload,
+                } => {
+                    let IrType::Variant(arms) = ty else {
+                        unreachable!("MakeVariant requires Variant type");
+                    };
+                    let qwords = variant_payload_qwords(arms);
+                    let tag = fb.ins().iconst(types::I8, *tag_idx as i64);
+                    let mut out = Vec::with_capacity(1 + qwords);
+                    out.push(tag);
+                    if qwords > 0 {
+                        let (_, p_align) = variant_payload_layout(arms);
+                        let (_slot, addr) =
+                            alloc_zeroed_slot(&mut fb, qwords * 8, p_align.max(8), ptr_ty);
+                        if let Some((pv, pty)) = payload {
+                            store_val_to_mem(&mut fb, pty, &vals[pv], addr, 0);
+                        }
+                        for i in 0..qwords {
+                            out.push(fb.ins().load(
+                                types::I64,
+                                MemFlagsData::new(),
+                                addr,
+                                (i as i32) * 8,
+                            ));
+                        }
+                    }
+                    vals.insert(*dst, out);
+                }
+                IrInst::VariantTag { dst, val, .. } => {
+                    vals.insert(*dst, vec![vals[val][0]]);
+                }
+                IrInst::VariantPayload {
+                    dst,
+                    variant_ty,
+                    payload_ty,
+                    val,
+                    ..
+                } => {
+                    if !payload_ty.has_runtime_repr() {
+                        vals.insert(*dst, Vec::new());
+                    } else {
+                        let IrType::Variant(arms) = variant_ty else {
+                            unreachable!("VariantPayload requires Variant");
+                        };
+                        let qwords = variant_payload_qwords(arms);
+                        let (_, p_align) = variant_payload_layout(arms);
+                        let (_slot, addr) =
+                            alloc_zeroed_slot(&mut fb, qwords * 8, p_align.max(8), ptr_ty);
+                        let v_regs = &vals[val];
+                        for (i, &w) in v_regs[1..].iter().enumerate() {
+                            fb.ins().store(MemFlagsData::new(), w, addr, (i as i32) * 8);
+                        }
+                        if payload_ty.is_rc() {
+                            let fref = get_rt!(rt.ops_dup);
+                            let p_ops = ops_const!(payload_ty);
+                            fb.ins().call(fref, &[addr, p_ops]);
+                        }
+                        let loaded = load_val_from_mem(&mut fb, payload_ty, addr, 0, ptr_ty);
+                        vals.insert(*dst, loaded);
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // Strings, Universal `to_str`, `hash`, `RcStats` fields
+                // -------------------------------------------------------------
+                IrInst::StrConcat { dst, lhs, rhs } => {
+                    let fref = get_rt!(rt.str_concat);
+                    let call = fb.ins().call(fref, &[vals[lhs][0], vals[rhs][0]]);
+                    vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                }
+                IrInst::ToStr { dst, val, ty } => {
+                    if matches!(ty, IrType::Str) {
+                        let s = vals[val][0];
+                        emit_rc_dup_ptr(&mut fb, s);
+                        vals.insert(*dst, vec![s]);
+                    } else {
+                        let slot = alloc_slot_for_type(&mut fb, ty);
+                        let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                        store_val_to_mem(&mut fb, ty, &vals[val], addr, 0);
+                        let fref = get_rt!(rt.ops_to_str);
+                        let ops_p = ops_const!(ty);
+                        let call = fb.ins().call(fref, &[addr, ops_p]);
+                        vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                    }
+                }
+                IrInst::Hash { dst, val, ty } => {
+                    if matches!(ty, IrType::Str) {
+                        let fref = get_rt!(rt.str_hash);
+                        let call = fb.ins().call(fref, &[vals[val][0]]);
+                        vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                    } else {
+                        let slot = alloc_slot_for_type(&mut fb, ty);
+                        let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                        store_val_to_mem(&mut fb, ty, &vals[val], addr, 0);
+                        let fref = get_rt!(rt.ops_hash);
+                        let ops_p = ops_const!(ty);
+                        let call = fb.ins().call(fref, &[addr, ops_p]);
+                        vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                    }
+                }
+                IrInst::StructField {
+                    dst,
+                    val,
+                    field_idx,
+                    ..
+                } => {
+                    vals.insert(*dst, vec![vals[val][*field_idx as usize]]);
+                }
+
+                // -------------------------------------------------------------
+                // Built-in Constructors (`CtorCall`)
+                // -------------------------------------------------------------
+                IrInst::CtorCall {
+                    dst,
+                    op,
+                    args,
+                    ret_ty,
+                    ..
+                } => {
+                    let res = match op {
+                        CtorOp::BytesNew => {
+                            let slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                            let fref = get_rt!(rt.bytes_new);
+                            fb.ins().call(fref, &[addr]);
+                            load_val_from_mem(&mut fb, &IrType::Bytes, addr, 0, ptr_ty)
+                        }
+                        CtorOp::BytesWithCapacity => {
+                            let slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                            let fref = get_rt!(rt.bytes_with_capacity);
+                            fb.ins().call(fref, &[vals[&args[0]][0], addr]);
+                            load_val_from_mem(&mut fb, &IrType::Bytes, addr, 0, ptr_ty)
+                        }
+                        CtorOp::BytesFromStr | CtorOp::BytesFromVecU8 => {
+                            let slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                            let fref = get_rt!(rt.bytes_from_buf_owned);
+                            fb.ins().call(fref, &[vals[&args[0]][0], addr]);
+                            load_val_from_mem(&mut fb, &IrType::Bytes, addr, 0, ptr_ty)
+                        }
+                        CtorOp::StrFromUtf8 => {
+                            let b = &vals[&args[0]];
+                            let (_s1, out_str) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
+                            let (_s2, out_err) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
+                            let fref = get_rt!(rt.str_from_utf8);
+                            let call = fb
+                                .ins()
+                                .call(fref, &[b[0], b[1], b[2], out_str, out_err]);
+                            let ok = fb.inst_results(call)[0];
+                            let ok_idx = ret_ty.variant_tag_index("Ok").unwrap();
+                            let err_idx = ret_ty.variant_tag_index("InvalidUtf8").unwrap();
+                            let ok_c = fb.ins().iconst(types::I8, ok_idx as i64);
+                            let err_c = fb.ins().iconst(types::I8, err_idx as i64);
+                            let tag = fb.ins().select(ok, ok_c, err_c);
+                            let str_v = fb.ins().load(types::I64, MemFlagsData::new(), out_str, 0);
+                            let err_v = fb.ins().load(types::I64, MemFlagsData::new(), out_err, 0);
+                            let payload = fb.ins().select(ok, str_v, err_v);
+                            vec![tag, payload]
+                        }
+                        CtorOp::IntParse => {
+                            let s = vals[&args[0]][0];
+                            let (_s1, out_val) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
+                            let fref = get_rt!(rt.int_parse);
+                            let call = fb.ins().call(fref, &[s, out_val]);
+                            let ok = fb.inst_results(call)[0];
+                            let ok_idx = ret_ty.variant_tag_index("Ok").unwrap();
+                            let err_idx = ret_ty.variant_tag_index("InvalidInt").unwrap();
+
+                            let ok_bb = fb.create_block();
+                            let err_bb = fb.create_block();
+                            let merge_bb = fb.create_block();
+                            let tag_p = fb.append_block_param(merge_bb, types::I8);
+                            let pay_p = fb.append_block_param(merge_bb, types::I64);
+                            fb.ins().brif(ok, ok_bb, &[], err_bb, &[]);
+
+                            fb.switch_to_block(ok_bb);
+                            let t_ok = fb.ins().iconst(types::I8, ok_idx as i64);
+                            let iv = fb.ins().load(types::I64, MemFlagsData::new(), out_val, 0);
+                            fb.ins().jump(merge_bb, &[t_ok.into(), iv.into()]);
+
+                            fb.switch_to_block(err_bb);
+                            let t_err = fb.ins().iconst(types::I8, err_idx as i64);
+                            emit_rc_dup_ptr(&mut fb, s);
+                            fb.ins().jump(merge_bb, &[t_err.into(), s.into()]);
+
+                            fb.switch_to_block(merge_bb);
+                            vec![tag_p, pay_p]
+                        }
+                        CtorOp::VecNew => {
+                            let fref = get_rt!(rt.vec_new);
+                            let call = fb.ins().call(fref, &[]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        CtorOp::VecWithCapacity => {
+                            let IrType::Vec(elem_ty) = ret_ty else {
+                                unreachable!()
+                            };
+                            let fref = get_rt!(rt.vec_with_capacity);
+                            let e_ops = ops_const!(elem_ty);
+                            let call = fb.ins().call(fref, &[vals[&args[0]][0], e_ops]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        CtorOp::MapNew => {
+                            let fref = get_rt!(rt.map_new);
+                            let call = fb.ins().call(fref, &[]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        CtorOp::RawValAlloc => {
+                            let IrType::RawVal(elem_ty) = ret_ty else {
+                                unreachable!()
+                            };
+                            let slot = alloc_slot_for_type(&mut fb, elem_ty);
+                            let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                            store_val_to_mem(&mut fb, elem_ty, &vals[&args[0]], addr, 0);
+                            let fref = get_rt!(rt.rawval_alloc);
+                            let e_ops = ops_const!(elem_ty);
+                            let call = fb.ins().call(fref, &[addr, e_ops]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                    };
+                    vals.insert(*dst, res);
+                }
+
+                // -------------------------------------------------------------
+                // Built-in Read Methods (`ReadMethod`)
+                // -------------------------------------------------------------
+                IrInst::ReadMethod {
+                    dst,
+                    op,
+                    receiver,
+                    recv_ty,
+                    args,
+                    arg_tys,
+                    ret_ty,
+                } => {
+                    let recv = &vals[receiver];
+                    let res = match op {
+                        ReadMethodOp::StrLen => {
+                            let fref = get_rt!(rt.str_len);
+                            let call = fb.ins().call(fref, &[recv[0]]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        ReadMethodOp::StrIsEmpty => {
+                            let fref = get_rt!(rt.str_len);
+                            let call = fb.ins().call(fref, &[recv[0]]);
+                            let len = fb.inst_results(call)[0];
+                            vec![fb.ins().icmp_imm_s(IntCC::Equal, len, 0)]
+                        }
+                        ReadMethodOp::BytesLen => vec![recv[2]],
+                        ReadMethodOp::BytesIsEmpty => {
+                            vec![fb.ins().icmp_imm_s(IntCC::Equal, recv[2], 0)]
+                        }
+                        ReadMethodOp::BytesGet => {
+                            let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
+                            let fref = get_rt!(rt.bytes_get);
+                            let call = fb.ins().call(fref, &[b_ptr, vals[&args[0]][0], out_ptr]);
+                            let hit = fb.inst_results(call)[0];
+                            let byte = fb.ins().load(types::I8, MemFlagsData::new(), out_ptr, 0);
+                            vec![hit, byte]
+                        }
+                        ReadMethodOp::BytesSlice => {
+                            let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            let IrType::Range(kind, _) = &arg_tys[0] else {
+                                unreachable!("Bytes.slice expects Range");
+                            };
+                            let r_vals = &vals[&args[0]];
+                            let z_u8 = fb.ins().iconst(types::I8, 0);
+                            let o_u8 = fb.ins().iconst(types::I8, 1);
+                            let z_p = fb.ins().iconst(ptr_ty, 0);
+                            let (hs, s, he, e, inc) = match kind {
+                                RangeKind::Full => (z_u8, z_p, z_u8, z_p, z_u8),
+                                RangeKind::From => (o_u8, r_vals[0], z_u8, z_p, z_u8),
+                                RangeKind::To => (z_u8, z_p, o_u8, r_vals[0], z_u8),
+                                RangeKind::ToInclusive => (z_u8, z_p, o_u8, r_vals[0], o_u8),
+                                RangeKind::HalfOpen => (o_u8, r_vals[0], o_u8, r_vals[1], z_u8),
+                                RangeKind::Inclusive => (o_u8, r_vals[0], o_u8, r_vals[1], o_u8),
+                            };
+                            let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, 24, 8, ptr_ty);
+                            let fref = get_rt!(rt.bytes_slice);
+                            let call = fb
+                                .ins()
+                                .call(fref, &[b_ptr, hs, s, he, e, inc, out_ptr]);
+                            let ok = fb.inst_results(call)[0];
+                            pack_ok_unit_err_variant(&mut fb, ok, ret_ty, "OutOfBounds", out_ptr)
+                        }
+                        ReadMethodOp::BytesCompact => {
+                            let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            let out_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let out_ptr = fb.ins().stack_addr(ptr_ty, out_slot, 0);
+                            let fref = get_rt!(rt.bytes_compact);
+                            fb.ins().call(fref, &[b_ptr, out_ptr]);
+                            load_val_from_mem(&mut fb, &IrType::Bytes, out_ptr, 0, ptr_ty)
+                        }
+                        ReadMethodOp::BytesReadU16Be
+                        | ReadMethodOp::BytesReadU16Le
+                        | ReadMethodOp::BytesReadU32Be
+                        | ReadMethodOp::BytesReadU32Le
+                        | ReadMethodOp::BytesReadU64Be
+                        | ReadMethodOp::BytesReadU64Le
+                        | ReadMethodOp::BytesReadF32Be
+                        | ReadMethodOp::BytesReadF32Le
+                        | ReadMethodOp::BytesReadF64Be
+                        | ReadMethodOp::BytesReadF64Le => {
+                            let fid = match op {
+                                ReadMethodOp::BytesReadU16Be => rt.bytes_read_u16_be,
+                                ReadMethodOp::BytesReadU16Le => rt.bytes_read_u16_le,
+                                ReadMethodOp::BytesReadU32Be => rt.bytes_read_u32_be,
+                                ReadMethodOp::BytesReadU32Le => rt.bytes_read_u32_le,
+                                ReadMethodOp::BytesReadU64Be => rt.bytes_read_u64_be,
+                                ReadMethodOp::BytesReadU64Le => rt.bytes_read_u64_le,
+                                ReadMethodOp::BytesReadF32Be => rt.bytes_read_f32_be,
+                                ReadMethodOp::BytesReadF32Le => rt.bytes_read_f32_le,
+                                ReadMethodOp::BytesReadF64Be => rt.bytes_read_f64_be,
+                                ReadMethodOp::BytesReadF64Le => rt.bytes_read_f64_le,
+                                _ => unreachable!(),
+                            };
+                            let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
+                            let fref = get_rt!(fid);
+                            let call = fb.ins().call(fref, &[b_ptr, vals[&args[0]][0], out_ptr]);
+                            let ok = fb.inst_results(call)[0];
+                            pack_ok_unit_err_variant(&mut fb, ok, ret_ty, "OutOfBounds", out_ptr)
+                        }
+                        ReadMethodOp::VecLen => {
+                            let fref = get_rt!(rt.vec_len);
+                            let call = fb.ins().call(fref, &[recv[0]]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        ReadMethodOp::VecCap => {
+                            let fref = get_rt!(rt.vec_cap);
+                            let call = fb.ins().call(fref, &[recv[0]]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        ReadMethodOp::VecIsEmpty => {
+                            let fref = get_rt!(rt.vec_len);
+                            let call = fb.ins().call(fref, &[recv[0]]);
+                            let len = fb.inst_results(call)[0];
+                            vec![fb.ins().icmp_imm_s(IntCC::Equal, len, 0)]
+                        }
+                        ReadMethodOp::VecGet => {
+                            let IrType::Vec(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let (esz, eal) = mem_layout(elem_ty);
+                            let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, esz, eal, ptr_ty);
+                            let fref = get_rt!(rt.vec_get);
+                            let e_ops = ops_const!(elem_ty);
+                            let call =
+                                fb.ins().call(fref, &[recv[0], vals[&args[0]][0], out_ptr, e_ops]);
+                            let hit = fb.inst_results(call)[0];
+                            pack_nullable_get_result(&mut fb, hit, elem_ty, ret_ty, out_ptr, ptr_ty)
+                        }
+                        ReadMethodOp::VecTryGet => {
+                            let IrType::Vec(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let IrType::Variant(arms) = ret_ty else {
+                                unreachable!()
+                            };
+                            let qwords = variant_payload_qwords(arms);
+                            let (_, p_align) = variant_payload_layout(arms);
+                            let (_o, out_ptr) =
+                                alloc_zeroed_slot(&mut fb, qwords * 8, p_align.max(8), ptr_ty);
+                            let fref = get_rt!(rt.vec_get);
+                            let e_ops = ops_const!(elem_ty);
+                            let call =
+                                fb.ins().call(fref, &[recv[0], vals[&args[0]][0], out_ptr, e_ops]);
+                            let hit = fb.inst_results(call)[0];
+                            pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "OutOfBounds", out_ptr)
+                        }
+                        ReadMethodOp::MapLen => {
+                            let fref = get_rt!(rt.map_len);
+                            let call = fb.ins().call(fref, &[recv[0]]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        ReadMethodOp::MapIsEmpty => {
+                            let fref = get_rt!(rt.map_len);
+                            let call = fb.ins().call(fref, &[recv[0]]);
+                            let len = fb.inst_results(call)[0];
+                            vec![fb.ins().icmp_imm_s(IntCC::Equal, len, 0)]
+                        }
+                        ReadMethodOp::MapContainsKey => {
+                            let IrType::Map(k_ty, v_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let k_slot = alloc_slot_for_type(&mut fb, k_ty);
+                            let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0);
+                            let fref = get_rt!(rt.map_contains_key);
+                            let k_ops = ops_const!(k_ty);
+                            let v_ops = ops_const!(v_ty);
+                            let call = fb.ins().call(fref, &[recv[0], k_ptr, k_ops, v_ops]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        ReadMethodOp::MapGet => {
+                            let IrType::Map(k_ty, v_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let k_slot = alloc_slot_for_type(&mut fb, k_ty);
+                            let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0);
+                            let (vsz, val) = mem_layout(v_ty);
+                            let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, vsz, val, ptr_ty);
+                            let fref = get_rt!(rt.map_get);
+                            let k_ops = ops_const!(k_ty);
+                            let v_ops = ops_const!(v_ty);
+                            let call =
+                                fb.ins().call(fref, &[recv[0], k_ptr, out_ptr, k_ops, v_ops]);
+                            let hit = fb.inst_results(call)[0];
+                            pack_nullable_get_result(&mut fb, hit, v_ty, ret_ty, out_ptr, ptr_ty)
+                        }
+                        ReadMethodOp::MapTryGet => {
+                            let IrType::Map(k_ty, v_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let IrType::Variant(arms) = ret_ty else {
+                                unreachable!()
+                            };
+                            let k_slot = alloc_slot_for_type(&mut fb, k_ty);
+                            let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0);
+                            let qwords = variant_payload_qwords(arms);
+                            let (_, p_align) = variant_payload_layout(arms);
+                            let (_o, out_ptr) =
+                                alloc_zeroed_slot(&mut fb, qwords * 8, p_align.max(8), ptr_ty);
+                            let fref = get_rt!(rt.map_get);
+                            let k_ops = ops_const!(k_ty);
+                            let v_ops = ops_const!(v_ty);
+                            let call =
+                                fb.ins().call(fref, &[recv[0], k_ptr, out_ptr, k_ops, v_ops]);
+                            let hit = fb.inst_results(call)[0];
+                            pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "Missing", out_ptr)
+                        }
+                        ReadMethodOp::RawValRead => {
+                            let IrType::RawVal(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let out_slot = alloc_slot_for_type(&mut fb, elem_ty);
+                            let out_ptr = fb.ins().stack_addr(ptr_ty, out_slot, 0);
+                            let fref = get_rt!(rt.rawval_read);
+                            let e_ops = ops_const!(elem_ty);
+                            fb.ins().call(fref, &[recv[0], out_ptr, e_ops]);
+                            load_val_from_mem(&mut fb, elem_ty, out_ptr, 0, ptr_ty)
+                        }
+                        ReadMethodOp::RawValIntoInner => {
+                            let IrType::RawVal(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let out_slot = alloc_slot_for_type(&mut fb, elem_ty);
+                            let out_ptr = fb.ins().stack_addr(ptr_ty, out_slot, 0);
+                            let fref = get_rt!(rt.rawval_into_inner);
+                            let e_ops = ops_const!(elem_ty);
+                            fb.ins().call(fref, &[recv[0], out_ptr, e_ops]);
+                            load_val_from_mem(&mut fb, elem_ty, out_ptr, 0, ptr_ty)
+                        }
+                        ReadMethodOp::RawValClone => {
+                            let IrType::RawVal(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let fref = get_rt!(rt.rawval_clone);
+                            let e_ops = ops_const!(elem_ty);
+                            let call = fb.ins().call(fref, &[recv[0], e_ops]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                    };
+                    vals.insert(*dst, res);
+                }
+
+                // -------------------------------------------------------------
+                // Built-in In-Out `mut self` Methods (`MutMethod`)
+                // -------------------------------------------------------------
+                IrInst::MutMethod {
+                    dst,
+                    new_recv,
+                    op,
+                    receiver,
+                    recv_ty,
+                    args,
+                    ret_ty,
+                    ..
+                } => {
+                    let recv = &vals[receiver];
+                    let (dst_vals, updated_recv) = match op {
+                        MutMethodOp::BytesPush
+                        | MutMethodOp::BytesAppend
+                        | MutMethodOp::BytesClear
+                        | MutMethodOp::BytesTruncate
+                        | MutMethodOp::BytesWriteU16Be
+                        | MutMethodOp::BytesWriteU16Le
+                        | MutMethodOp::BytesWriteU32Be
+                        | MutMethodOp::BytesWriteU32Le
+                        | MutMethodOp::BytesWriteU64Be
+                        | MutMethodOp::BytesWriteU64Le => {
+                            let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            match op {
+                                MutMethodOp::BytesPush => {
+                                    let fref = get_rt!(rt.bytes_push);
+                                    fb.ins().call(fref, &[b_ptr, vals[&args[0]][0]]);
+                                }
+                                MutMethodOp::BytesAppend => {
+                                    let o_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                                    let o_ptr = fb.ins().stack_addr(ptr_ty, o_slot, 0);
+                                    store_val_to_mem(&mut fb, &IrType::Bytes, &vals[&args[0]], o_ptr, 0);
+                                    let fref = get_rt!(rt.bytes_append);
+                                    fb.ins().call(fref, &[b_ptr, o_ptr]);
+                                }
+                                MutMethodOp::BytesClear => {
+                                    let fref = get_rt!(rt.bytes_clear);
+                                    fb.ins().call(fref, &[b_ptr]);
+                                }
+                                MutMethodOp::BytesTruncate => {
+                                    let fref = get_rt!(rt.bytes_truncate);
+                                    fb.ins().call(fref, &[b_ptr, vals[&args[0]][0]]);
+                                }
+                                MutMethodOp::BytesWriteU16Be => {
+                                    let fref = get_rt!(rt.bytes_write_u16_be);
+                                    fb.ins().call(fref, &[b_ptr, vals[&args[0]][0]]);
+                                }
+                                MutMethodOp::BytesWriteU16Le => {
+                                    let fref = get_rt!(rt.bytes_write_u16_le);
+                                    fb.ins().call(fref, &[b_ptr, vals[&args[0]][0]]);
+                                }
+                                MutMethodOp::BytesWriteU32Be => {
+                                    let fref = get_rt!(rt.bytes_write_u32_be);
+                                    fb.ins().call(fref, &[b_ptr, vals[&args[0]][0]]);
+                                }
+                                MutMethodOp::BytesWriteU32Le => {
+                                    let fref = get_rt!(rt.bytes_write_u32_le);
+                                    fb.ins().call(fref, &[b_ptr, vals[&args[0]][0]]);
+                                }
+                                MutMethodOp::BytesWriteU64Be => {
+                                    let fref = get_rt!(rt.bytes_write_u64_be);
+                                    fb.ins().call(fref, &[b_ptr, vals[&args[0]][0]]);
+                                }
+                                MutMethodOp::BytesWriteU64Le => {
+                                    let fref = get_rt!(rt.bytes_write_u64_le);
+                                    fb.ins().call(fref, &[b_ptr, vals[&args[0]][0]]);
+                                }
+                                _ => unreachable!(),
+                            }
+                            let loaded = load_val_from_mem(&mut fb, &IrType::Bytes, b_ptr, 0, ptr_ty);
+                            (Vec::new(), loaded)
+                        }
+                        MutMethodOp::VecPush => {
+                            let IrType::Vec(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let item_slot = alloc_slot_for_type(&mut fb, elem_ty);
+                            let item_ptr = fb.ins().stack_addr(ptr_ty, item_slot, 0);
+                            store_val_to_mem(&mut fb, elem_ty, &vals[&args[0]], item_ptr, 0);
+                            let fref = get_rt!(rt.vec_push);
+                            let e_ops = ops_const!(elem_ty);
+                            let call = fb.ins().call(fref, &[recv[0], item_ptr, e_ops]);
+                            (Vec::new(), vec![fb.inst_results(call)[0]])
+                        }
+                        MutMethodOp::VecPop => {
+                            let IrType::Vec(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let IrType::Variant(arms) = ret_ty else {
+                                unreachable!()
+                            };
+                            let v_slot = fb.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                8,
+                                3,
+                            ));
+                            let v_ptr = fb.ins().stack_addr(ptr_ty, v_slot, 0);
+                            fb.ins().store(MemFlagsData::new(), recv[0], v_ptr, 0);
+                            let qwords = variant_payload_qwords(arms);
+                            let (_, p_align) = variant_payload_layout(arms);
+                            let (_o, out_ptr) =
+                                alloc_zeroed_slot(&mut fb, qwords * 8, p_align.max(8), ptr_ty);
+                            let fref = get_rt!(rt.vec_pop);
+                            let e_ops = ops_const!(elem_ty);
+                            let call = fb.ins().call(fref, &[v_ptr, out_ptr, e_ops]);
+                            let hit = fb.inst_results(call)[0];
+                            let upd = fb.ins().load(ptr_ty, MemFlagsData::new(), v_ptr, 0);
+                            let var = pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "Empty", out_ptr);
+                            (var, vec![upd])
+                        }
+                        MutMethodOp::VecSwapRemove => {
+                            let IrType::Vec(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let IrType::Variant(arms) = ret_ty else {
+                                unreachable!()
+                            };
+                            let v_slot = fb.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                8,
+                                3,
+                            ));
+                            let v_ptr = fb.ins().stack_addr(ptr_ty, v_slot, 0);
+                            fb.ins().store(MemFlagsData::new(), recv[0], v_ptr, 0);
+                            let qwords = variant_payload_qwords(arms);
+                            let (_, p_align) = variant_payload_layout(arms);
+                            let (_o, out_ptr) =
+                                alloc_zeroed_slot(&mut fb, qwords * 8, p_align.max(8), ptr_ty);
+                            let fref = get_rt!(rt.vec_swap_remove);
+                            let e_ops = ops_const!(elem_ty);
+                            let call = fb
+                                .ins()
+                                .call(fref, &[v_ptr, vals[&args[0]][0], out_ptr, e_ops]);
+                            let hit = fb.inst_results(call)[0];
+                            let upd = fb.ins().load(ptr_ty, MemFlagsData::new(), v_ptr, 0);
+                            let var = pack_ok_unit_err_variant(
+                                &mut fb,
+                                hit,
+                                ret_ty,
+                                "OutOfBounds",
+                                out_ptr,
+                            );
+                            (var, vec![upd])
+                        }
+                        MutMethodOp::VecClear => {
+                            let IrType::Vec(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let fref = get_rt!(rt.vec_clear);
+                            let e_ops = ops_const!(elem_ty);
+                            let call = fb.ins().call(fref, &[recv[0], e_ops]);
+                            (Vec::new(), vec![fb.inst_results(call)[0]])
+                        }
+                        MutMethodOp::VecShrinkToFit => {
+                            let IrType::Vec(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let fref = get_rt!(rt.vec_shrink_to_fit);
+                            let e_ops = ops_const!(elem_ty);
+                            let call = fb.ins().call(fref, &[recv[0], e_ops]);
+                            (Vec::new(), vec![fb.inst_results(call)[0]])
+                        }
+                        MutMethodOp::MapInsert => {
+                            let IrType::Map(k_ty, v_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let k_slot = alloc_slot_for_type(&mut fb, k_ty);
+                            let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0);
+                            let v_slot = alloc_slot_for_type(&mut fb, v_ty);
+                            let v_ptr = fb.ins().stack_addr(ptr_ty, v_slot, 0);
+                            store_val_to_mem(&mut fb, v_ty, &vals[&args[1]], v_ptr, 0);
+                            let fref = get_rt!(rt.map_insert);
+                            let k_ops = ops_const!(k_ty);
+                            let v_ops = ops_const!(v_ty);
+                            let call = fb.ins().call(fref, &[recv[0], k_ptr, v_ptr, k_ops, v_ops]);
+                            (Vec::new(), vec![fb.inst_results(call)[0]])
+                        }
+                        MutMethodOp::MapRemove => {
+                            let IrType::Map(k_ty, v_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let IrType::Variant(arms) = ret_ty else {
+                                unreachable!()
+                            };
+                            let m_slot = fb.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                8,
+                                3,
+                            ));
+                            let m_ptr = fb.ins().stack_addr(ptr_ty, m_slot, 0);
+                            fb.ins().store(MemFlagsData::new(), recv[0], m_ptr, 0);
+                            let k_slot = alloc_slot_for_type(&mut fb, k_ty);
+                            let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0);
+                            let qwords = variant_payload_qwords(arms);
+                            let (_, p_align) = variant_payload_layout(arms);
+                            let (_o, out_ptr) =
+                                alloc_zeroed_slot(&mut fb, qwords * 8, p_align.max(8), ptr_ty);
+                            let fref = get_rt!(rt.map_remove);
+                            let k_ops = ops_const!(k_ty);
+                            let v_ops = ops_const!(v_ty);
+                            let call =
+                                fb.ins().call(fref, &[m_ptr, k_ptr, out_ptr, k_ops, v_ops]);
+                            let hit = fb.inst_results(call)[0];
+                            let upd = fb.ins().load(ptr_ty, MemFlagsData::new(), m_ptr, 0);
+                            let var =
+                                pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "Missing", out_ptr);
+                            (var, vec![upd])
+                        }
+                        MutMethodOp::MapClear => {
+                            let IrType::Map(k_ty, v_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let fref = get_rt!(rt.map_clear);
+                            let k_ops = ops_const!(k_ty);
+                            let v_ops = ops_const!(v_ty);
+                            let call = fb.ins().call(fref, &[recv[0], k_ops, v_ops]);
+                            (Vec::new(), vec![fb.inst_results(call)[0]])
+                        }
+                        MutMethodOp::RawValWrite => {
+                            // Normally lowered to `AllocBox` + FBIP reuse in `bf-ir`; fallback here.
+                            let IrType::RawVal(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let drop_f = get_rt!(rt.rawval_drop_reuse);
+                            let alloc_f = get_rt!(rt.rawval_alloc_reuse);
+                            let e_ops = ops_const!(elem_ty);
+                            let tok_c = fb.ins().call(drop_f, &[recv[0], e_ops]);
+                            let tok = fb.inst_results(tok_c)[0];
+                            let slot = alloc_slot_for_type(&mut fb, elem_ty);
+                            let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                            store_val_to_mem(&mut fb, elem_ty, &vals[&args[0]], addr, 0);
+                            let new_c = fb.ins().call(alloc_f, &[tok, addr, e_ops]);
+                            (Vec::new(), vec![fb.inst_results(new_c)[0]])
+                        }
+                    };
+                    vals.insert(*dst, dst_vals);
+                    vals.insert(*new_recv, updated_recv);
+                }
+
+                // -------------------------------------------------------------
+                // Indexing (`IndexRead` / `IndexWrite`)
+                // -------------------------------------------------------------
+                IrInst::IndexRead {
+                    dst,
+                    receiver,
+                    recv_ty,
+                    index,
+                    elem_ty,
+                    ..
+                } => {
+                    let recv = &vals[receiver];
+                    let res = match recv_ty {
+                        IrType::Bytes => {
+                            let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            let fref = get_rt!(rt.bytes_index);
+                            let call = fb.ins().call(fref, &[b_ptr, vals[index][0]]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        IrType::Vec(_) => {
+                            let out_slot = alloc_slot_for_type(&mut fb, elem_ty);
+                            let out_ptr = fb.ins().stack_addr(ptr_ty, out_slot, 0);
+                            let fref = get_rt!(rt.vec_index);
+                            let e_ops = ops_const!(elem_ty);
+                            fb.ins()
+                                .call(fref, &[recv[0], vals[index][0], out_ptr, e_ops]);
+                            load_val_from_mem(&mut fb, elem_ty, out_ptr, 0, ptr_ty)
+                        }
+                        IrType::Map(k_ty, v_ty) => {
+                            let k_slot = alloc_slot_for_type(&mut fb, k_ty);
+                            let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[index], k_ptr, 0);
+                            let out_slot = alloc_slot_for_type(&mut fb, v_ty);
+                            let out_ptr = fb.ins().stack_addr(ptr_ty, out_slot, 0);
+                            let fref = get_rt!(rt.map_index);
+                            let k_ops = ops_const!(k_ty);
+                            let v_ops = ops_const!(v_ty);
+                            fb.ins()
+                                .call(fref, &[recv[0], k_ptr, out_ptr, k_ops, v_ops]);
+                            load_val_from_mem(&mut fb, v_ty, out_ptr, 0, ptr_ty)
+                        }
+                        _ => unreachable!("IndexRead on non-indexable type {recv_ty}"),
+                    };
+                    vals.insert(*dst, res);
+                }
+                IrInst::IndexWrite {
+                    new_recv,
+                    receiver,
+                    recv_ty,
+                    index,
+                    val,
+                    ..
+                } => {
+                    let recv = &vals[receiver];
+                    let upd = match recv_ty {
+                        IrType::Bytes => {
+                            let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            let fref = get_rt!(rt.bytes_set);
+                            fb.ins()
+                                .call(fref, &[b_ptr, vals[index][0], vals[val][0]]);
+                            load_val_from_mem(&mut fb, &IrType::Bytes, b_ptr, 0, ptr_ty)
+                        }
+                        IrType::Vec(elem_ty) => {
+                            let item_slot = alloc_slot_for_type(&mut fb, elem_ty);
+                            let item_ptr = fb.ins().stack_addr(ptr_ty, item_slot, 0);
+                            store_val_to_mem(&mut fb, elem_ty, &vals[val], item_ptr, 0);
+                            let fref = get_rt!(rt.vec_set);
+                            let e_ops = ops_const!(elem_ty);
+                            let call = fb
+                                .ins()
+                                .call(fref, &[recv[0], vals[index][0], item_ptr, e_ops]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        IrType::Map(k_ty, v_ty) => {
+                            let k_slot = alloc_slot_for_type(&mut fb, k_ty);
+                            let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[index], k_ptr, 0);
+                            let v_slot = alloc_slot_for_type(&mut fb, v_ty);
+                            let v_ptr = fb.ins().stack_addr(ptr_ty, v_slot, 0);
+                            store_val_to_mem(&mut fb, v_ty, &vals[val], v_ptr, 0);
+                            let fref = get_rt!(rt.map_insert);
+                            let k_ops = ops_const!(k_ty);
+                            let v_ops = ops_const!(v_ty);
+                            let call =
+                                fb.ins().call(fref, &[recv[0], k_ptr, v_ptr, k_ops, v_ops]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        _ => unreachable!("IndexWrite on non-indexable type {recv_ty}"),
+                    };
+                    vals.insert(*new_recv, upd);
+                }
+
+                // -------------------------------------------------------------
+                // `std::testing` & RC Telemetry
+                // -------------------------------------------------------------
+                IrInst::TestingAssert { dst, cond, msg } => {
+                    // Testing result variant is `[#Fail(Str) | #Ok(Unit)]` -> Fail = 0, Ok = 1.
+                    let pass_bb = fb.create_block();
+                    let fail_bb = fb.create_block();
+                    let merge_bb = fb.create_block();
+                    let tag_p = fb.append_block_param(merge_bb, types::I8);
+                    let pay_p = fb.append_block_param(merge_bb, types::I64);
+                    fb.ins().brif(vals[cond][0], pass_bb, &[], fail_bb, &[]);
+
+                    fb.switch_to_block(pass_bb);
+                    let ok_t = fb.ins().iconst(types::I8, 1);
+                    let z = fb.ins().iconst(types::I64, 0);
+                    fb.ins().jump(merge_bb, &[ok_t.into(), z.into()]);
+
+                    fb.switch_to_block(fail_bb);
+                    let fail_t = fb.ins().iconst(types::I8, 0);
+                    let msg_v = if let Some(m) = msg {
+                        let s = vals[m][0];
+                        emit_rc_dup_ptr(&mut fb, s);
+                        s
+                    } else {
+                        let gv = *assert_fail_gv.get_or_insert_with(|| {
+                            module.declare_data_in_func(default_assert_fail_data, fb.func)
+                        });
+                        fb.ins().symbol_value(ptr_ty, gv)
+                    };
+                    fb.ins().jump(merge_bb, &[fail_t.into(), msg_v.into()]);
+
+                    fb.switch_to_block(merge_bb);
+                    vals.insert(*dst, vec![tag_p, pay_p]);
+                }
+                IrInst::TestingAssertEq {
+                    dst,
+                    actual,
+                    expected,
+                    op_ty,
+                    negate,
+                } => {
+                    let a_slot = alloc_slot_for_type(&mut fb, op_ty);
+                    let a_ptr = fb.ins().stack_addr(ptr_ty, a_slot, 0);
+                    store_val_to_mem(&mut fb, op_ty, &vals[actual], a_ptr, 0);
+                    let b_slot = alloc_slot_for_type(&mut fb, op_ty);
+                    let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                    store_val_to_mem(&mut fb, op_ty, &vals[expected], b_ptr, 0);
+                    let ops_p = ops_const!(op_ty);
+                    let eq_f = get_rt!(rt.ops_eq);
+                    let eq_c = fb.ins().call(eq_f, &[a_ptr, b_ptr, ops_p]);
+                    let eq = fb.inst_results(eq_c)[0];
+                    let passed = if *negate {
+                        let one = fb.ins().iconst(types::I8, 1);
+                        fb.ins().bxor(eq, one)
+                    } else {
+                        eq
+                    };
+
+                    let pass_bb = fb.create_block();
+                    let fail_bb = fb.create_block();
+                    let merge_bb = fb.create_block();
+                    let tag_p = fb.append_block_param(merge_bb, types::I8);
+                    let pay_p = fb.append_block_param(merge_bb, types::I64);
+                    fb.ins().brif(passed, pass_bb, &[], fail_bb, &[]);
+
+                    fb.switch_to_block(pass_bb);
+                    let ok_t = fb.ins().iconst(types::I8, 1);
+                    let z = fb.ins().iconst(types::I64, 0);
+                    fb.ins().jump(merge_bb, &[ok_t.into(), z.into()]);
+
+                    fb.switch_to_block(fail_bb);
+                    let fail_t = fb.ins().iconst(types::I8, 0);
+                    let msg_f = if *negate {
+                        get_rt!(rt.testing_assert_ne_fail_msg)
+                    } else {
+                        get_rt!(rt.testing_assert_eq_fail_msg)
+                    };
+                    let msg_c = fb.ins().call(msg_f, &[a_ptr, b_ptr, ops_p]);
+                    let msg_v = fb.inst_results(msg_c)[0];
+                    fb.ins().jump(merge_bb, &[fail_t.into(), msg_v.into()]);
+
+                    fb.switch_to_block(merge_bb);
+                    vals.insert(*dst, vec![tag_p, pay_p]);
+                }
+                IrInst::TestingFail { dst, msg } => {
+                    let fail_t = fb.ins().iconst(types::I8, 0);
+                    vals.insert(*dst, vec![fail_t, vals[msg][0]]);
+                }
+                IrInst::TestingExpectExit {
+                    dst,
+                    expected_code,
+                    thunk_id,
+                } => {
+                    let (_o, out_msg) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
+                    let tid = fb.ins().iconst(types::I32, *thunk_id as i64);
+                    let fref = get_rt!(rt.testing_expect_exit);
+                    let call = fb
+                        .ins()
+                        .call(fref, &[vals[expected_code][0], tid, out_msg]);
+                    let ok = fb.inst_results(call)[0];
+                    let msg = fb.ins().load(types::I64, MemFlagsData::new(), out_msg, 0);
+                    // `ok == 1` -> tag 1 (#Ok), `ok == 0` -> tag 0 (#Fail).
+                    vals.insert(*dst, vec![ok, msg]);
+                }
+                IrInst::RcRawSnapshot { dst } => {
+                    let slot = alloc_slot_for_type(&mut fb, &IrType::RcRawSnapshot);
+                    let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                    let fref = get_rt!(rt.rc_raw_snapshot);
+                    fb.ins().call(fref, &[addr]);
+                    let loaded = load_val_from_mem(&mut fb, &IrType::RcRawSnapshot, addr, 0, ptr_ty);
+                    vals.insert(*dst, loaded);
+                }
+                IrInst::RcStatsDiff { dst, before, after } => {
+                    let b_slot = alloc_slot_for_type(&mut fb, &IrType::RcRawSnapshot);
+                    let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                    store_val_to_mem(&mut fb, &IrType::RcRawSnapshot, &vals[before], b_ptr, 0);
+                    let a_slot = alloc_slot_for_type(&mut fb, &IrType::RcRawSnapshot);
+                    let a_ptr = fb.ins().stack_addr(ptr_ty, a_slot, 0);
+                    store_val_to_mem(&mut fb, &IrType::RcRawSnapshot, &vals[after], a_ptr, 0);
+                    let out_slot = alloc_slot_for_type(&mut fb, &IrType::RcStats);
+                    let out_ptr = fb.ins().stack_addr(ptr_ty, out_slot, 0);
+                    let fref = get_rt!(rt.rc_stats_diff);
+                    fb.ins().call(fref, &[b_ptr, a_ptr, out_ptr]);
+                    let loaded = load_val_from_mem(&mut fb, &IrType::RcStats, out_ptr, 0, ptr_ty);
+                    vals.insert(*dst, loaded);
+                }
+                IrInst::TestingCheckNoLeaks { dst, stats } => {
+                    let s_slot = alloc_slot_for_type(&mut fb, &IrType::RcStats);
+                    let s_ptr = fb.ins().stack_addr(ptr_ty, s_slot, 0);
+                    store_val_to_mem(&mut fb, &IrType::RcStats, &vals[stats], s_ptr, 0);
+                    let (_o, out_msg) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
+                    let fref = get_rt!(rt.testing_check_no_leaks);
+                    let call = fb.ins().call(fref, &[s_ptr, out_msg]);
+                    let ok = fb.inst_results(call)[0];
+                    let msg = fb.ins().load(types::I64, MemFlagsData::new(), out_msg, 0);
+                    vals.insert(*dst, vec![ok, msg]);
+                }
+
+                // -------------------------------------------------------------
+                // Arithmetic, Comparisons, Casts, Calls & Intrinsics
+                // -------------------------------------------------------------
                 IrInst::Unary {
+                    dst,
                     op,
                     ty,
                     operand,
                     checked,
-                    ..
                 } => {
                     let v = vals[operand][0];
-                    match op {
+                    let res = match op {
                         IrUnaryOp::Not => {
                             let one = fb.ins().iconst(types::I8, 1);
-                            vec![fb.ins().bxor(v, one)]
+                            fb.ins().bxor(v, one)
                         }
                         IrUnaryOp::Neg => match ty {
-                            IrType::Float(_) => vec![fb.ins().fneg(v)],
+                            IrType::Float(_) => fb.ins().fneg(v),
                             IrType::Int(IntKind::I128) => {
                                 let (lo, hi) = fb.ins().isplit(v);
                                 let zero = fb.ins().iconst(types::I64, 0);
-                                let res = emit_i128_binop_call(
-                                    &mut fb,
-                                    rt_refs[&rt.int128_binop],
-                                    1, // sub: 0 - x
-                                    1,
-                                    *checked,
-                                    zero,
-                                    zero,
-                                    lo,
-                                    hi,
-                                    ptr_ty,
-                                );
-                                vec![res]
+                                let fref = get_rt!(rt.int128_binop);
+                                emit_i128_binop_call(
+                                    &mut fb, fref, 1, 1, *checked, zero, zero, lo, hi, ptr_ty,
+                                )
                             }
                             IrType::Int(k) => {
                                 if *checked {
                                     let min_val = emit_int_const(&mut fb, *k, k.min_signed() as u128);
                                     let is_min = fb.ins().icmp(IntCC::Equal, v, min_val);
-                                    emit_trap_if(&mut fb, is_min, rt_refs[&rt.trap_overflow]);
+                                    let ov_ref = get_rt!(rt.trap_overflow);
+                                    emit_trap_if(&mut fb, is_min, ov_ref);
                                 }
-                                vec![fb.ins().ineg(v)]
+                                fb.ins().ineg(v)
                             }
                             _ => unreachable!(),
                         },
-                    }
+                    };
+                    vals.insert(*dst, vec![res]);
                 }
                 IrInst::Binary {
+                    dst,
                     op,
                     ty,
                     lhs,
                     rhs,
                     checked,
-                    ..
                 } => {
                     let a = vals[lhs][0];
                     let b = vals[rhs][0];
-                    match ty {
-                        IrType::Float(_) => {
-                            let res = match op {
-                                IrBinOp::Add => fb.ins().fadd(a, b),
-                                IrBinOp::Sub => fb.ins().fsub(a, b),
-                                IrBinOp::Mul => fb.ins().fmul(a, b),
-                                IrBinOp::Div => fb.ins().fdiv(a, b),
-                                IrBinOp::Rem => {
-                                    // IEEE-754 fmod: a - trunc(a / b) * b
-                                    let q = fb.ins().fdiv(a, b);
-                                    let t = fb.ins().trunc(q);
-                                    let prod = fb.ins().fmul(t, b);
-                                    fb.ins().fsub(a, prod)
-                                }
-                            };
-                            vec![res]
-                        }
+                    let res = match ty {
+                        IrType::Float(_) => match op {
+                            IrBinOp::Add => fb.ins().fadd(a, b),
+                            IrBinOp::Sub => fb.ins().fsub(a, b),
+                            IrBinOp::Mul => fb.ins().fmul(a, b),
+                            IrBinOp::Div => fb.ins().fdiv(a, b),
+                            IrBinOp::Rem => {
+                                let q = fb.ins().fdiv(a, b);
+                                let t = fb.ins().trunc(q);
+                                let prod = fb.ins().fmul(t, b);
+                                fb.ins().fsub(a, prod)
+                            }
+                        },
                         IrType::Int(k @ (IntKind::I128 | IntKind::U128)) => {
                             let (a_lo, a_hi) = fb.ins().isplit(a);
                             let (b_lo, b_hi) = fb.ins().isplit(b);
@@ -740,9 +2120,10 @@ fn lower_ir_function(
                                 IrBinOp::Div => 3,
                                 IrBinOp::Rem => 4,
                             };
-                            let res = emit_i128_binop_call(
+                            let fref = get_rt!(rt.int128_binop);
+                            emit_i128_binop_call(
                                 &mut fb,
-                                rt_refs[&rt.int128_binop],
+                                fref,
                                 op_code,
                                 if k.is_signed() { 1 } else { 0 },
                                 *checked,
@@ -751,30 +2132,34 @@ fn lower_ir_function(
                                 b_lo,
                                 b_hi,
                                 ptr_ty,
-                            );
-                            vec![res]
+                            )
                         }
                         IrType::Int(k) => {
-                            let res = emit_int_binop(
-                                &mut fb,
-                                *k,
-                                *op,
-                                a,
-                                b,
-                                *checked,
-                                rt_refs.get(&rt.trap_overflow).copied(),
-                                rt_refs.get(&rt.trap_div_zero).copied(),
-                            );
-                            vec![res]
+                            let trap_ov = if *checked
+                                || (matches!(op, IrBinOp::Div | IrBinOp::Rem) && k.is_signed())
+                            {
+                                Some(get_rt!(rt.trap_overflow))
+                            } else {
+                                None
+                            };
+                            let trap_div = if matches!(op, IrBinOp::Div | IrBinOp::Rem) {
+                                Some(get_rt!(rt.trap_div_zero))
+                            } else {
+                                None
+                            };
+                            emit_int_binop(&mut fb, *k, *op, a, b, *checked, trap_ov, trap_div)
                         }
                         _ => unreachable!(),
-                    }
+                    };
+                    vals.insert(*dst, vec![res]);
                 }
                 IrInst::Cmp {
-                    op, ty, lhs, rhs, ..
+                    dst,
+                    op,
+                    ty,
+                    lhs,
+                    rhs,
                 } => {
-                    let a = vals[lhs][0];
-                    let b = vals[rhs][0];
                     let res = match ty {
                         IrType::Float(_) => {
                             let cc = match op {
@@ -785,7 +2170,7 @@ fn lower_ir_function(
                                 IrCmpOp::Gt => FloatCC::GreaterThan,
                                 IrCmpOp::Ge => FloatCC::GreaterThanOrEqual,
                             };
-                            fb.ins().fcmp(cc, a, b)
+                            fb.ins().fcmp(cc, vals[lhs][0], vals[rhs][0])
                         }
                         IrType::Int(k) => {
                             let cc = match (op, k.is_signed()) {
@@ -800,7 +2185,7 @@ fn lower_ir_function(
                                 (IrCmpOp::Gt, false) => IntCC::UnsignedGreaterThan,
                                 (IrCmpOp::Ge, false) => IntCC::UnsignedGreaterThanOrEqual,
                             };
-                            fb.ins().icmp(cc, a, b)
+                            fb.ins().icmp(cc, vals[lhs][0], vals[rhs][0])
                         }
                         IrType::Bool | IrType::Char => {
                             let cc = match op {
@@ -811,189 +2196,307 @@ fn lower_ir_function(
                                 IrCmpOp::Gt => IntCC::UnsignedGreaterThan,
                                 IrCmpOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
                             };
-                            fb.ins().icmp(cc, a, b)
+                            fb.ins().icmp(cc, vals[lhs][0], vals[rhs][0])
                         }
-                        _ => unreachable!(),
+                        IrType::Str => match op {
+                            IrCmpOp::Eq => {
+                                let fref = get_rt!(rt.str_eq);
+                                let c = fb.ins().call(fref, &[vals[lhs][0], vals[rhs][0]]);
+                                fb.inst_results(c)[0]
+                            }
+                            IrCmpOp::Ne => {
+                                let fref = get_rt!(rt.str_eq);
+                                let c = fb.ins().call(fref, &[vals[lhs][0], vals[rhs][0]]);
+                                let eq = fb.inst_results(c)[0];
+                                let one = fb.ins().iconst(types::I8, 1);
+                                fb.ins().bxor(eq, one)
+                            }
+                            _ => {
+                                let fref = get_rt!(rt.str_cmp);
+                                let c = fb.ins().call(fref, &[vals[lhs][0], vals[rhs][0]]);
+                                let ord = fb.inst_results(c)[0];
+                                let cc = match op {
+                                    IrCmpOp::Lt => IntCC::SignedLessThan,
+                                    IrCmpOp::Le => IntCC::SignedLessThanOrEqual,
+                                    IrCmpOp::Gt => IntCC::SignedGreaterThan,
+                                    IrCmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                                    _ => unreachable!(),
+                                };
+                                fb.ins().icmp_imm_s(cc, ord, 0)
+                            }
+                        },
+                        IrType::Unit => {
+                            let v = matches!(op, IrCmpOp::Eq | IrCmpOp::Le | IrCmpOp::Ge);
+                            fb.ins().iconst(types::I8, if v { 1 } else { 0 })
+                        }
+                        IrType::Bytes => {
+                            let a_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let a_ptr = fb.ins().stack_addr(ptr_ty, a_slot, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, &vals[lhs], a_ptr, 0);
+                            let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, &vals[rhs], b_ptr, 0);
+                            let fref = get_rt!(rt.bytes_eq);
+                            let c = fb.ins().call(fref, &[a_ptr, b_ptr]);
+                            let eq = fb.inst_results(c)[0];
+                            if matches!(op, IrCmpOp::Ne) {
+                                let one = fb.ins().iconst(types::I8, 1);
+                                fb.ins().bxor(eq, one)
+                            } else {
+                                eq
+                            }
+                        }
+                        _ => {
+                            let a_slot = alloc_slot_for_type(&mut fb, ty);
+                            let a_ptr = fb.ins().stack_addr(ptr_ty, a_slot, 0);
+                            store_val_to_mem(&mut fb, ty, &vals[lhs], a_ptr, 0);
+                            let b_slot = alloc_slot_for_type(&mut fb, ty);
+                            let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
+                            store_val_to_mem(&mut fb, ty, &vals[rhs], b_ptr, 0);
+                            let fref = get_rt!(rt.ops_eq);
+                            let ops_p = ops_const!(ty);
+                            let c = fb.ins().call(fref, &[a_ptr, b_ptr, ops_p]);
+                            let eq = fb.inst_results(c)[0];
+                            if matches!(op, IrCmpOp::Ne) {
+                                let one = fb.ins().iconst(types::I8, 1);
+                                fb.ins().bxor(eq, one)
+                            } else {
+                                eq
+                            }
+                        }
                     };
-                    vec![res]
+                    vals.insert(*dst, vec![res]);
                 }
                 IrInst::Widen {
+                    dst,
                     from_ty,
                     to_ty,
                     val,
-                    ..
                 } => {
                     let v = vals[val][0];
-                    vec![emit_widen(&mut fb, from_ty, to_ty, v)]
+                    vals.insert(*dst, vec![emit_widen(&mut fb, from_ty, to_ty, v)]);
                 }
                 IrInst::TruncCast {
+                    dst,
                     from_ty,
                     to_ty,
                     val,
-                    ..
                 } => {
                     let v = vals[val][0];
-                    vec![emit_trunc_cast(
+                    let f64_to_i128 = match (from_ty, to_ty) {
+                        (IrType::Float(_), IrType::Int(IntKind::I128 | IntKind::U128)) => {
+                            Some(get_rt!(rt.f64_to_int128))
+                        }
+                        _ => None,
+                    };
+                    let i128_to_f64 = match (from_ty, to_ty) {
+                        (
+                            IrType::Int(IntKind::I128 | IntKind::U128),
+                            IrType::Float(FloatKind::F64),
+                        ) => Some(get_rt!(rt.int128_to_f64)),
+                        _ => None,
+                    };
+                    let i128_to_f32 = match (from_ty, to_ty) {
+                        (
+                            IrType::Int(IntKind::I128 | IntKind::U128),
+                            IrType::Float(FloatKind::F32),
+                        ) => Some(get_rt!(rt.int128_to_f32)),
+                        _ => None,
+                    };
+                    let r = emit_trunc_cast(
                         &mut fb,
                         from_ty,
                         to_ty,
                         v,
-                        rt_refs.get(&rt.f64_to_int128).copied(),
-                        rt_refs.get(&rt.int128_to_f64).copied(),
-                        rt_refs.get(&rt.int128_to_f32).copied(),
+                        f64_to_i128,
+                        i128_to_f64,
+                        i128_to_f32,
                         ptr_ty,
-                    )]
+                    );
+                    vals.insert(*dst, vec![r]);
                 }
                 IrInst::TryCast {
+                    dst,
                     from_ty,
                     to_ty,
                     val,
-                    ..
                 } => {
                     let v = vals[val][0];
-                    emit_try_cast(
-                        &mut fb,
-                        from_ty,
-                        to_ty,
-                        v,
-                        rt_refs.get(&rt.try_int_to_int).copied(),
-                        rt_refs.get(&rt.try_f64_to_int).copied(),
-                        ptr_ty,
-                    )
+                    let ti = if matches!(from_ty, IrType::Int(_)) {
+                        Some(get_rt!(rt.try_int_to_int))
+                    } else {
+                        None
+                    };
+                    let tf = if matches!(from_ty, IrType::Float(_)) {
+                        Some(get_rt!(rt.try_f64_to_int))
+                    } else {
+                        None
+                    };
+                    let r = emit_try_cast(&mut fb, from_ty, to_ty, v, ti, tf, ptr_ty);
+                    vals.insert(*dst, r);
                 }
-                IrInst::CheckedIsOk { val, .. } => vec![vals[val][0]],
-                IrInst::CheckedUnwrap { val, .. } => vals[val][1..].to_vec(),
+                IrInst::CheckedIsOk { dst, val } => {
+                    vals.insert(*dst, vec![vals[val][0]]);
+                }
+                IrInst::CheckedUnwrap { dst, val, .. } => {
+                    vals.insert(*dst, vals[val][1..].to_vec());
+                }
                 IrInst::Call {
-                    callee_idx, args, ..
+                    dst,
+                    mut_outs,
+                    callee_idx,
+                    args,
+                    ret_ty,
+                    ..
                 } => {
+                    let callee_ref = *fn_refs
+                        .entry(*callee_idx)
+                        .or_insert_with(|| module.declare_func_in_func(fn_ids[*callee_idx], fb.func));
                     let mut clif_args = Vec::new();
                     for a in args {
                         clif_args.extend_from_slice(&vals[a]);
                     }
-                    let call = fb.ins().call(fn_refs[callee_idx], &clif_args);
-                    fb.inst_results(call).to_vec()
+                    let call = fb.ins().call(callee_ref, &clif_args);
+                    let results = fb.inst_results(call).to_vec();
+                    let ret_cnt = clif_types(ret_ty, ptr_ty).len();
+                    vals.insert(*dst, results[..ret_cnt].to_vec());
+                    let mut cursor = ret_cnt;
+                    for (out_id, out_ty) in mut_outs {
+                        let cnt = clif_types(out_ty, ptr_ty).len();
+                        vals.insert(*out_id, results[cursor..cursor + cnt].to_vec());
+                        cursor += cnt;
+                    }
                 }
                 IrInst::CallIntrinsic {
+                    dst,
                     intrinsic,
                     args,
                     arg_tys,
                     ..
-                } => match intrinsic {
-                    Intrinsic::IoPrintln | Intrinsic::IoEprintln => {
-                        let is_err = fb.ins().iconst(
-                            types::I8,
-                            if matches!(intrinsic, Intrinsic::IoEprintln) {
-                                1
-                            } else {
-                                0
-                            },
-                        );
-                        let arg_ty = &arg_tys[0];
-                        let arg_vals = &vals[&args[0]];
-                        match arg_ty {
-                            IrType::Str => {
-                                fb.ins().call(
-                                    rt_refs[&rt.print_str],
-                                    &[is_err, arg_vals[0], arg_vals[1]],
-                                );
-                            }
-                            IrType::Int(IntKind::I128) => {
-                                let (lo, hi) = fb.ins().isplit(arg_vals[0]);
-                                fb.ins()
-                                    .call(rt_refs[&rt.print_i128], &[is_err, lo, hi]);
-                            }
-                            IrType::Int(IntKind::U128) => {
-                                let (lo, hi) = fb.ins().isplit(arg_vals[0]);
-                                fb.ins()
-                                    .call(rt_refs[&rt.print_u128], &[is_err, lo, hi]);
-                            }
-                            IrType::Int(k) if k.is_signed() => {
-                                let ext = if k.bit_width() < 64 {
-                                    fb.ins().sextend(types::I64, arg_vals[0])
+                } => {
+                    let lowered = match intrinsic {
+                        Intrinsic::IoPrintln | Intrinsic::IoEprintln => {
+                            let is_err = fb.ins().iconst(
+                                types::I8,
+                                if matches!(intrinsic, Intrinsic::IoEprintln) {
+                                    1
                                 } else {
-                                    arg_vals[0]
-                                };
-                                fb.ins().call(rt_refs[&rt.print_i64], &[is_err, ext]);
+                                    0
+                                },
+                            );
+                            let arg_ty = &arg_tys[0];
+                            let arg_vals = &vals[&args[0]];
+                            match arg_ty {
+                                IrType::Str => {
+                                    let fref = get_rt!(rt.print_bf_str);
+                                    fb.ins().call(fref, &[is_err, arg_vals[0]]);
+                                }
+                                IrType::Int(IntKind::I128) => {
+                                    let (lo, hi) = fb.ins().isplit(arg_vals[0]);
+                                    let fref = get_rt!(rt.print_i128);
+                                    fb.ins().call(fref, &[is_err, lo, hi]);
+                                }
+                                IrType::Int(IntKind::U128) => {
+                                    let (lo, hi) = fb.ins().isplit(arg_vals[0]);
+                                    let fref = get_rt!(rt.print_u128);
+                                    fb.ins().call(fref, &[is_err, lo, hi]);
+                                }
+                                IrType::Int(k) if k.is_signed() => {
+                                    let ext = if k.bit_width() < 64 {
+                                        fb.ins().sextend(types::I64, arg_vals[0])
+                                    } else {
+                                        arg_vals[0]
+                                    };
+                                    let fref = get_rt!(rt.print_i64);
+                                    fb.ins().call(fref, &[is_err, ext]);
+                                }
+                                IrType::Int(k) => {
+                                    let ext = if k.bit_width() < 64 {
+                                        fb.ins().uextend(types::I64, arg_vals[0])
+                                    } else {
+                                        arg_vals[0]
+                                    };
+                                    let fref = get_rt!(rt.print_u64);
+                                    fb.ins().call(fref, &[is_err, ext]);
+                                }
+                                IrType::Float(FloatKind::F32) => {
+                                    let fref = get_rt!(rt.print_f32);
+                                    fb.ins().call(fref, &[is_err, arg_vals[0]]);
+                                }
+                                IrType::Float(FloatKind::F64) => {
+                                    let fref = get_rt!(rt.print_f64);
+                                    fb.ins().call(fref, &[is_err, arg_vals[0]]);
+                                }
+                                IrType::Bool => {
+                                    let fref = get_rt!(rt.print_bool);
+                                    fb.ins().call(fref, &[is_err, arg_vals[0]]);
+                                }
+                                IrType::Char => {
+                                    let fref = get_rt!(rt.print_char);
+                                    fb.ins().call(fref, &[is_err, arg_vals[0]]);
+                                }
+                                IrType::Unit => {
+                                    let fref = get_rt!(rt.print_unit);
+                                    fb.ins().call(fref, &[is_err]);
+                                }
+                                other => {
+                                    // Universal printing via `TypeOps::to_str` + `print_bf_str` + `str_drop`.
+                                    let slot = alloc_slot_for_type(&mut fb, other);
+                                    let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                                    store_val_to_mem(&mut fb, other, arg_vals, addr, 0);
+                                    let ops_p = ops_const!(other);
+                                    let to_str_f = get_rt!(rt.ops_to_str);
+                                    let c = fb.ins().call(to_str_f, &[addr, ops_p]);
+                                    let tmp_str = fb.inst_results(c)[0];
+                                    let print_f = get_rt!(rt.print_bf_str);
+                                    fb.ins().call(print_f, &[is_err, tmp_str]);
+                                    let drop_f = get_rt!(rt.str_drop);
+                                    fb.ins().call(drop_f, &[tmp_str]);
+                                }
                             }
-                            IrType::Int(k) => {
-                                let ext = if k.bit_width() < 64 {
-                                    fb.ins().uextend(types::I64, arg_vals[0])
-                                } else {
-                                    arg_vals[0]
-                                };
-                                fb.ins().call(rt_refs[&rt.print_u64], &[is_err, ext]);
-                            }
-                            IrType::Float(FloatKind::F32) => {
-                                fb.ins()
-                                    .call(rt_refs[&rt.print_f32], &[is_err, arg_vals[0]]);
-                            }
-                            IrType::Float(FloatKind::F64) => {
-                                fb.ins()
-                                    .call(rt_refs[&rt.print_f64], &[is_err, arg_vals[0]]);
-                            }
-                            IrType::Bool => {
-                                fb.ins()
-                                    .call(rt_refs[&rt.print_bool], &[is_err, arg_vals[0]]);
-                            }
-                            IrType::Char => {
-                                fb.ins()
-                                    .call(rt_refs[&rt.print_char], &[is_err, arg_vals[0]]);
-                            }
-                            IrType::Unit => {
-                                fb.ins().call(rt_refs[&rt.print_unit], &[is_err]);
-                            }
-                            _ => {}
+                            Vec::new()
                         }
-                        Vec::new()
-                    }
-                    Intrinsic::IoExit => {
-                        let code = vals[&args[0]][0];
-                        fb.ins().call(rt_refs[&rt.io_exit], &[code]);
-                        Vec::new()
-                    }
-                    Intrinsic::Panic => {
-                        let s = &vals[&args[0]];
-                        fb.ins().call(rt_refs[&rt.panic], &[s[0], s[1]]);
-                        Vec::new()
-                    }
-                    Intrinsic::BitAnd => {
-                        let a = vals[&args[0]][0];
-                        let b = vals[&args[1]][0];
-                        vec![fb.ins().band(a, b)]
-                    }
-                    Intrinsic::BitOr => {
-                        let a = vals[&args[0]][0];
-                        let b = vals[&args[1]][0];
-                        vec![fb.ins().bor(a, b)]
-                    }
-                    Intrinsic::BitXor => {
-                        let a = vals[&args[0]][0];
-                        let b = vals[&args[1]][0];
-                        vec![fb.ins().bxor(a, b)]
-                    }
-                    Intrinsic::BitNot => {
-                        let a = vals[&args[0]][0];
-                        vec![fb.ins().bnot(a)]
-                    }
-                    Intrinsic::Shl => {
-                        let a = vals[&args[0]][0];
-                        let b = vals[&args[1]][0];
-                        vec![fb.ins().ishl(a, b)]
-                    }
-                    Intrinsic::Shr => {
-                        let a = vals[&args[0]][0];
-                        let b = vals[&args[1]][0];
-                        let signed = matches!(arg_tys[0], IrType::Int(k) if k.is_signed());
-                        let r = if signed {
-                            fb.ins().sshr(a, b)
-                        } else {
-                            fb.ins().ushr(a, b)
-                        };
-                        vec![r]
-                    }
-                },
-            };
-            vals.insert(inst.dst(), lowered);
+                        Intrinsic::IoExit => {
+                            let code = vals[&args[0]][0];
+                            let fref = get_rt!(rt.io_exit);
+                            fb.ins().call(fref, &[code]);
+                            Vec::new()
+                        }
+                        Intrinsic::Panic => {
+                            let fref = get_rt!(rt.panic_bf_str);
+                            fb.ins().call(fref, &[vals[&args[0]][0]]);
+                            Vec::new()
+                        }
+                        Intrinsic::BitAnd => {
+                            vec![fb.ins().band(vals[&args[0]][0], vals[&args[1]][0])]
+                        }
+                        Intrinsic::BitOr => {
+                            vec![fb.ins().bor(vals[&args[0]][0], vals[&args[1]][0])]
+                        }
+                        Intrinsic::BitXor => {
+                            vec![fb.ins().bxor(vals[&args[0]][0], vals[&args[1]][0])]
+                        }
+                        Intrinsic::BitNot => {
+                            vec![fb.ins().bnot(vals[&args[0]][0])]
+                        }
+                        Intrinsic::Shl => {
+                            vec![fb.ins().ishl(vals[&args[0]][0], vals[&args[1]][0])]
+                        }
+                        Intrinsic::Shr => {
+                            let a = vals[&args[0]][0];
+                            let b = vals[&args[1]][0];
+                            let signed = matches!(arg_tys[0], IrType::Int(k) if k.is_signed());
+                            let r = if signed {
+                                fb.ins().sshr(a, b)
+                            } else {
+                                fb.ins().ushr(a, b)
+                            };
+                            vec![r]
+                        }
+                    };
+                    vals.insert(*dst, lowered);
+                }
+            }
         }
 
         // Emit Cranelift terminator.
@@ -1027,10 +2530,13 @@ fn lower_ir_function(
                 fb.ins()
                     .brif(c, block_map[then_bb], &tbargs, block_map[else_bb], &ebargs);
             }
-            IrTerminator::Return { val } => {
+            IrTerminator::Return { val, mut_outs } => {
                 let mut rvals = Vec::new();
                 if let Some(v) = val {
                     rvals.extend_from_slice(&vals[v]);
+                }
+                for m in mut_outs {
+                    rvals.extend_from_slice(&vals[m]);
                 }
                 fb.ins().return_(&rvals);
             }
@@ -1043,6 +2549,106 @@ fn lower_ir_function(
     fb.seal_all_blocks();
     fb.finalize(frontend_config);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_dup_value<F>(
+    fb: &mut FunctionBuilder,
+    ty: &IrType,
+    v: &[Value],
+    get_rt_fn: &mut F,
+    rt: RuntimeFuncs,
+    type_ops: &mut TypeOpsArena,
+    ptr_ty: Type,
+) where
+    F: FnMut(&mut FunctionBuilder, FuncId) -> FuncRef,
+{
+    if !ty.is_rc() {
+        return;
+    }
+    match ty {
+        IrType::Str
+        | IrType::Bytes
+        | IrType::Vec(_)
+        | IrType::Map(_, _)
+        | IrType::RawVal(_) => {
+            emit_rc_dup_ptr(fb, v[0]);
+        }
+        IrType::Nullable(inner) if inner.uses_null_niche() => {
+            emit_rc_dup_ptr(fb, v[0]);
+        }
+        _ => {
+            let slot = alloc_slot_for_type(fb, ty);
+            let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+            store_val_to_mem(fb, ty, v, addr, 0);
+            let fref = get_rt_fn(fb, rt.ops_dup);
+            let ops_ptr = fb
+                .ins()
+                .iconst(ptr_ty, type_ops.get_or_build(ty) as usize as i64);
+            fb.ins().call(fref, &[addr, ops_ptr]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_drop_value<F>(
+    fb: &mut FunctionBuilder,
+    ty: &IrType,
+    v: &[Value],
+    get_rt_fn: &mut F,
+    rt: RuntimeFuncs,
+    type_ops: &mut TypeOpsArena,
+    ptr_ty: Type,
+) where
+    F: FnMut(&mut FunctionBuilder, FuncId) -> FuncRef,
+{
+    if !ty.is_rc() {
+        return;
+    }
+    match ty {
+        IrType::Str | IrType::Bytes => {
+            let fref = get_rt_fn(fb, rt.str_drop);
+            fb.ins().call(fref, &[v[0]]);
+        }
+        IrType::Vec(elem) => {
+            let fref = get_rt_fn(fb, rt.vec_drop);
+            let e_ops = fb
+                .ins()
+                .iconst(ptr_ty, type_ops.get_or_build(elem) as usize as i64);
+            fb.ins().call(fref, &[v[0], e_ops]);
+        }
+        IrType::Map(k, val_ty) => {
+            let fref = get_rt_fn(fb, rt.map_drop);
+            let k_ops = fb
+                .ins()
+                .iconst(ptr_ty, type_ops.get_or_build(k) as usize as i64);
+            let v_ops = fb
+                .ins()
+                .iconst(ptr_ty, type_ops.get_or_build(val_ty) as usize as i64);
+            fb.ins().call(fref, &[v[0], k_ops, v_ops]);
+        }
+        IrType::RawVal(elem) => {
+            let fref = get_rt_fn(fb, rt.rawval_drop);
+            let e_ops = fb
+                .ins()
+                .iconst(ptr_ty, type_ops.get_or_build(elem) as usize as i64);
+            fb.ins().call(fref, &[v[0], e_ops]);
+        }
+        IrType::Nullable(inner) if inner.uses_null_niche() => {
+            // Every `bf_rt_*_drop` treats `0x0` null pointers as a safe no-op.
+            emit_drop_value(fb, inner, v, get_rt_fn, rt, type_ops, ptr_ty);
+        }
+        _ => {
+            let slot = alloc_slot_for_type(fb, ty);
+            let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+            store_val_to_mem(fb, ty, v, addr, 0);
+            let fref = get_rt_fn(fb, rt.ops_drop);
+            let ops_ptr = fb
+                .ins()
+                .iconst(ptr_ty, type_ops.get_or_build(ty) as usize as i64);
+            fb.ins().call(fref, &[addr, ops_ptr]);
+        }
+    }
 }
 
 fn emit_int_const(fb: &mut FunctionBuilder, k: IntKind, raw: u128) -> Value {
@@ -1109,8 +2715,6 @@ fn emit_int_binop(
         }
         IrBinOp::Mul => {
             if checked {
-                // `smul_overflow` / `umul_overflow` are supported on I8/I16/I32/I64 in Cranelift,
-                // or for sub-32 widths widening to I64 avoids any x86_64 legalization quirks.
                 if k.bit_width() < 64 {
                     let (a64, b64) = if signed {
                         (
@@ -1195,7 +2799,9 @@ fn emit_i128_binop_call(
     let chk_v = fb.ins().iconst(types::I8, if checked { 1 } else { 0 });
     fb.ins().call(
         func_ref,
-        &[op_v, sign_v, chk_v, a_lo, a_hi, b_lo, b_hi, out_lo_ptr, out_hi_ptr],
+        &[
+            op_v, sign_v, chk_v, a_lo, a_hi, b_lo, b_hi, out_lo_ptr, out_hi_ptr,
+        ],
     );
     let lo = fb.ins().stack_load(ptr_ty, types::I64, slot, 0);
     let hi = fb.ins().stack_load(ptr_ty, types::I64, slot, 8);
@@ -1288,7 +2894,9 @@ fn emit_trunc_cast(
             };
             fb.inst_results(call)[0]
         }
-        (IrType::Int(fk), IrType::Float(tk)) => emit_widen(fb, &IrType::Int(*fk), &IrType::Float(*tk), v),
+        (IrType::Int(fk), IrType::Float(tk)) => {
+            emit_widen(fb, &IrType::Int(*fk), &IrType::Float(*tk), v)
+        }
         (IrType::Float(fk), IrType::Int(tk @ (IntKind::I128 | IntKind::U128))) => {
             let f64_v = match fk {
                 FloatKind::F32 => fb.ins().fpromote(types::F64, v),

@@ -6,6 +6,10 @@ use std::fmt::Write as _;
 pub fn format_module(module: &IrModule, fn_filter: Option<&dyn Fn(&str) -> bool>) -> String {
     let mut out = String::new();
     for (idx, f) in module.functions.iter().enumerate() {
+        // Hide internal `testing.expect_exit` thunks from normal dumps unless explicitly filtered.
+        if fn_filter.is_none() && f.name.starts_with("__bf_expect_exit_thunk_") {
+            continue;
+        }
         if let Some(filter) = fn_filter
             && !filter(&f.name)
         {
@@ -14,18 +18,27 @@ pub fn format_module(module: &IrModule, fn_filter: Option<&dyn Fn(&str) -> bool>
         if idx > 0 && !out.is_empty() {
             out.push('\n');
         }
-        format_function(f, &module.string_table, &mut out);
+        format_function(f, &module.string_table, &module.bytes_table, &mut out);
     }
     out
 }
 
-pub fn format_function_to_string(f: &IrFunction, string_table: &[String]) -> String {
+pub fn format_function_to_string(
+    f: &IrFunction,
+    string_table: &[String],
+    bytes_table: &[Vec<u8>],
+) -> String {
     let mut out = String::new();
-    format_function(f, string_table, &mut out);
+    format_function(f, string_table, bytes_table, &mut out);
     out
 }
 
-pub fn format_function(f: &IrFunction, string_table: &[String], out: &mut String) {
+pub fn format_function(
+    f: &IrFunction,
+    string_table: &[String],
+    bytes_table: &[Vec<u8>],
+    out: &mut String,
+) {
     if f.is_effectful {
         let tags: Vec<&str> = f.effects.iter().map(|e| e.as_str()).collect();
         let _ = write!(out, "effect<{}> ", tags.join(", "));
@@ -35,9 +48,18 @@ pub fn format_function(f: &IrFunction, string_table: &[String], out: &mut String
         if i > 0 {
             out.push_str(", ");
         }
-        let _ = write!(out, "{} {}: {}", p.mode, p.value, p.ty);
+        let mut_kw = if p.is_mut { "mut " } else { "" };
+        let _ = write!(out, "{} {mut_kw}{}: {}", p.mode, p.value, p.ty);
     }
-    let _ = writeln!(out, ") -> {}:", f.ret_ty);
+    if f.mut_param_indices.is_empty() {
+        let _ = writeln!(out, ") -> {}:", f.ret_ty);
+    } else {
+        let mut rets = vec![f.ret_ty.to_string()];
+        for &idx in &f.mut_param_indices {
+            rets.push(f.params[idx].ty.to_string());
+        }
+        let _ = writeln!(out, ") -> ({}):", rets.join(", "));
+    }
 
     for bb in &f.blocks {
         let _ = write!(out, "  {}(", bb.id);
@@ -51,7 +73,7 @@ pub fn format_function(f: &IrFunction, string_table: &[String], out: &mut String
 
         for inst in &bb.insts {
             out.push_str("    ");
-            format_inst(inst, string_table, out);
+            format_inst(inst, string_table, bytes_table, out);
             out.push('\n');
         }
 
@@ -61,7 +83,12 @@ pub fn format_function(f: &IrFunction, string_table: &[String], out: &mut String
     }
 }
 
-fn format_inst(inst: &IrInst, string_table: &[String], out: &mut String) {
+fn format_inst(
+    inst: &IrInst,
+    string_table: &[String],
+    bytes_table: &[Vec<u8>],
+    out: &mut String,
+) {
     match inst {
         IrInst::ConstInt { dst, ty, val } => {
             let _ = write!(out, "{dst} = const.{ty} {val}");
@@ -85,8 +112,210 @@ fn format_inst(inst: &IrInst, string_table: &[String], out: &mut String) {
                 .unwrap_or("");
             let _ = write!(out, "{dst} = const.str {text:?}");
         }
+        IrInst::ConstBytes { dst, bytes_id } => {
+            let len = bytes_table
+                .get(bytes_id.0 as usize)
+                .map(|b| b.len())
+                .unwrap_or(0);
+            let _ = write!(out, "{dst} = const.bytes len={len}");
+        }
+        IrInst::ConstNull { dst, inner_ty } => {
+            let _ = write!(out, "{dst} = const.null {inner_ty}?");
+        }
         IrInst::ConstUnit { dst } => {
             let _ = write!(out, "{dst} = const.unit");
+        }
+        IrInst::Dup { val, ty } => {
+            let _ = write!(out, "dup {val}, {ty}");
+        }
+        IrInst::Drop { val, ty } => {
+            let _ = write!(out, "drop {val}, {ty}");
+        }
+        IrInst::IsUnique { dst, val, ty } => {
+            let _ = write!(out, "{dst} = is_unique {val}, {ty}");
+        }
+        IrInst::DropReuse { dst, val, ty } => {
+            let _ = write!(out, "{dst} = drop_reuse {val}, {ty}");
+        }
+        IrInst::AllocBox { dst, elem_ty, val } => {
+            let _ = write!(out, "{dst} = alloc_box rawval<{elem_ty}>({val})");
+        }
+        IrInst::AllocReuse {
+            dst,
+            token,
+            elem_ty,
+            val,
+        } => {
+            let _ = write!(out, "{dst} = alloc_reuse {token}, rawval<{elem_ty}>({val})");
+        }
+        IrInst::MakeSome { dst, inner_ty, val } => {
+            let _ = write!(out, "{dst} = make_some.{inner_ty} {val}");
+        }
+        IrInst::NullableIsSome { dst, inner_ty, val } => {
+            let _ = write!(out, "{dst} = is_some.{inner_ty} {val}");
+        }
+        IrInst::NullableUnwrap { dst, inner_ty, val } => {
+            let _ = write!(out, "{dst} = unwrap.{inner_ty} {val}");
+        }
+        IrInst::MakeRange {
+            dst,
+            kind,
+            start,
+            end,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = make_range.{kind:?}(");
+            if let Some(s) = start {
+                let _ = write!(out, "{s}");
+            }
+            out.push_str("..");
+            if let Some(e) = end {
+                let _ = write!(out, "{e}");
+            }
+            out.push(')');
+        }
+        IrInst::RangeStart { dst, range, .. } => {
+            let _ = write!(out, "{dst} = range_start {range}");
+        }
+        IrInst::RangeEnd { dst, range, .. } => {
+            let _ = write!(out, "{dst} = range_end {range}");
+        }
+        IrInst::MakeVariant {
+            dst,
+            ty,
+            tag_idx,
+            payload,
+        } => {
+            let _ = write!(out, "{dst} = make_variant {ty} tag={tag_idx}");
+            if let Some((pv, _)) = payload {
+                let _ = write!(out, "({pv})");
+            }
+        }
+        IrInst::VariantTag { dst, val, .. } => {
+            let _ = write!(out, "{dst} = variant_tag {val}");
+        }
+        IrInst::VariantPayload {
+            dst,
+            tag_idx,
+            payload_ty,
+            val,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = variant_payload.{payload_ty} {val} tag={tag_idx}");
+        }
+        IrInst::StrConcat { dst, lhs, rhs } => {
+            let _ = write!(out, "{dst} = str_concat {lhs}, {rhs}");
+        }
+        IrInst::ToStr { dst, val, ty } => {
+            let _ = write!(out, "{dst} = to_str.{ty} {val}");
+        }
+        IrInst::Hash { dst, val, ty } => {
+            let _ = write!(out, "{dst} = hash.{ty} {val}");
+        }
+        IrInst::StructField {
+            dst,
+            val,
+            field_idx,
+            field_ty,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = struct_field.{field_ty} {val}[{field_idx}]");
+        }
+        IrInst::CtorCall {
+            dst,
+            op,
+            args,
+            ret_ty,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = ctor @{op:?}(");
+            fmt_val_list(args, out);
+            let _ = write!(out, ") -> {ret_ty}");
+        }
+        IrInst::ReadMethod {
+            dst,
+            op,
+            receiver,
+            args,
+            ret_ty,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = method @{op:?}({receiver}");
+            if !args.is_empty() {
+                out.push_str(", ");
+                fmt_val_list(args, out);
+            }
+            let _ = write!(out, ") -> {ret_ty}");
+        }
+        IrInst::MutMethod {
+            dst,
+            new_recv,
+            op,
+            receiver,
+            args,
+            ret_ty,
+            ..
+        } => {
+            let _ = write!(out, "({dst}, {new_recv}) = mut_method @{op:?}({receiver}");
+            if !args.is_empty() {
+                out.push_str(", ");
+                fmt_val_list(args, out);
+            }
+            let _ = write!(out, ") -> {ret_ty}");
+        }
+        IrInst::IndexRead {
+            dst,
+            receiver,
+            index,
+            elem_ty,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = index_read {receiver}[{index}] -> {elem_ty}");
+        }
+        IrInst::IndexWrite {
+            new_recv,
+            receiver,
+            index,
+            val,
+            ..
+        } => {
+            let _ = write!(out, "{new_recv} = index_write {receiver}[{index}] = {val}");
+        }
+        IrInst::TestingAssert { dst, cond, msg } => {
+            let _ = write!(out, "{dst} = testing.assert({cond}");
+            if let Some(m) = msg {
+                let _ = write!(out, ", {m}");
+            }
+            out.push(')');
+        }
+        IrInst::TestingAssertEq {
+            dst,
+            actual,
+            expected,
+            negate,
+            ..
+        } => {
+            let name = if *negate { "assert_ne" } else { "assert_eq" };
+            let _ = write!(out, "{dst} = testing.{name}({actual}, {expected})");
+        }
+        IrInst::TestingFail { dst, msg } => {
+            let _ = write!(out, "{dst} = testing.fail({msg})");
+        }
+        IrInst::TestingExpectExit {
+            dst,
+            expected_code,
+            thunk_id,
+        } => {
+            let _ = write!(out, "{dst} = testing.expect_exit({expected_code}, thunk#{thunk_id})");
+        }
+        IrInst::RcRawSnapshot { dst } => {
+            let _ = write!(out, "{dst} = rc_raw_snapshot()");
+        }
+        IrInst::RcStatsDiff { dst, before, after } => {
+            let _ = write!(out, "{dst} = rc_stats_diff({before}, {after})");
+        }
+        IrInst::TestingCheckNoLeaks { dst, stats } => {
+            let _ = write!(out, "{dst} = testing.check_no_leaks({stats})");
         }
         IrInst::Unary {
             dst,
@@ -182,12 +411,21 @@ fn format_inst(inst: &IrInst, string_table: &[String], out: &mut String) {
         }
         IrInst::Call {
             dst,
+            mut_outs,
             callee_name,
             args,
             ret_ty,
             ..
         } => {
-            let _ = write!(out, "{dst} = call @{callee_name}(");
+            if mut_outs.is_empty() {
+                let _ = write!(out, "{dst} = call @{callee_name}(");
+            } else {
+                let _ = write!(out, "({dst}");
+                for (mv, _) in mut_outs {
+                    let _ = write!(out, ", {mv}");
+                }
+                let _ = write!(out, ") = call @{callee_name}(");
+            }
             fmt_val_list(args, out);
             let _ = write!(out, ") -> {ret_ty}");
         }
@@ -225,12 +463,31 @@ fn format_term(term: &IrTerminator, out: &mut String) {
             fmt_val_list(else_args, out);
             out.push(')');
         }
-        IrTerminator::Return { val } => match val {
-            Some(v) => {
-                let _ = write!(out, "return {v}");
+        IrTerminator::Return { val, mut_outs } => {
+            if mut_outs.is_empty() {
+                match val {
+                    Some(v) => {
+                        let _ = write!(out, "return {v}");
+                    }
+                    None => out.push_str("return"),
+                }
+            } else {
+                out.push_str("return (");
+                let mut first = true;
+                if let Some(v) = val {
+                    let _ = write!(out, "{v}");
+                    first = false;
+                }
+                for mv in mut_outs {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{mv}");
+                    first = false;
+                }
+                out.push(')');
             }
-            None => out.push_str("return"),
-        },
+        }
         IrTerminator::Unreachable => out.push_str("unreachable"),
     }
 }

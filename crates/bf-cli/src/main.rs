@@ -1,18 +1,24 @@
-//! `bf` CLI — Sprint 1 (`bf run` and `bf dump <ast|hir|perceus|clif>`).
+//! `bf` CLI — Sprint 2 (`bf run`, `bf dump <ast|hir|perceus|clif>`, and `bf test`).
 //!
 //! Commands:
-//! - `bf run <file.bf> [--emit=ast,hir,perceus,clif] [--checked-overflow] [--no-checked-overflow]`
+//! - `bf run <file.bf> [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]`
 //! - `bf dump <ast|hir|perceus|clif> <file.bf> [--fn <glob>] [--pass <P>] [--json] [-o <out>]`
+//! - `bf test [path] [--filter <pat>] [--check-leaks] [--json] [--nocapture]`
+//!
+//! Internal isolated worker subcommands (used by `bf test` and `testing.expect_exit`):
+//! - `bf __run-test <file.bf> <fn_name> --result-file <path>`
+//! - `bf __run-thunk <file.bf> <thunk_id>`
 
-use bf_codegen::ClifDump;
+use bf_codegen::{ClifDump, RcStatsReport, TestRunResult};
 use bf_diagnostics::{DiagnosticBag, SourceDb};
 use bf_hir::HirProgram;
-use bf_ir::{IrModule, LowerOptions, PerceusFnStats};
+use bf_ir::{IrModule, LowerOptions, PerceusFnStats, PerceusPass};
 use bf_syntax::ast::Program;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::Instant;
 
 struct CompiledPipeline {
     ast: Program,
@@ -30,6 +36,9 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "run" => cmd_run(&args[1..]),
         "dump" => cmd_dump(&args[1..]),
+        "test" => cmd_test(&args[1..]),
+        "__run-test" => cmd_internal_run_test(&args[1..]),
+        "__run-thunk" => cmd_internal_run_thunk(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`\n");
             print_usage();
@@ -40,20 +49,34 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Blowfish Compiler & Runtime (bf) — Sprint 1\n\
+        "Blowfish Compiler & Runtime (bf) — Sprint 2\n\
          \n\
          USAGE:\n\
          \x20 bf run <file.bf> [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]\n\
-         \x20 bf dump <ast|hir|perceus|clif> <file.bf> [--fn <glob>] [--pass <pre-opt|post-opt|pre-rc|post-borrow|post-rc|post-fbip>] [--json] [-o <out>]\n"
+         \x20 bf dump <ast|hir|perceus|clif> <file.bf> [--fn <glob>] [--pass <pre-opt|post-opt|pre-rc|post-borrow|post-rc|post-fbip>] [--json] [-o <out>]\n\
+         \x20 bf test [path] [--filter <pat>] [--check-leaks] [--json] [--nocapture]\n"
     );
 }
 
-fn compile_file(
+/// Configures environment variables consumed by `bf_rt_testing_expect_exit`.
+fn set_runtime_env(file_path: &Path) {
+    let abs = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    // SAFETY: called on the main thread before spawning JIT code or child processes.
+    unsafe {
+        std::env::set_var("BF_CURRENT_SOURCE_FILE", &abs);
+        if let Ok(exe) = std::env::current_exe() {
+            std::env::set_var("BF_EXE_PATH", exe);
+        }
+    }
+}
+
+fn compile_file_at_pass(
     path: &Path,
     checked_overflow: bool,
+    pass: PerceusPass,
 ) -> Result<(SourceDb, DiagnosticBag, CompiledPipeline), String> {
-    let bytes = fs::read(path)
-        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
     let mut db = SourceDb::new();
     let mut diags = DiagnosticBag::new();
     let file_id = match db.add_bytes(path.to_string_lossy(), &bytes) {
@@ -74,8 +97,8 @@ fn compile_file(
         return Err(diags.render_all(&db));
     }
 
-    let ir = bf_ir::lower_program(&hir, LowerOptions { checked_overflow });
-    if let Err(errs) = bf_ir::verify_module(&ir) {
+    let ir = bf_ir::lower_program_to_pass(&hir, LowerOptions { checked_overflow }, pass);
+    if let Err(errs) = bf_ir::verify_module_at_pass(&ir, pass) {
         let msg = errs
             .into_iter()
             .map(|e| e.to_string())
@@ -85,6 +108,13 @@ fn compile_file(
     }
 
     Ok((db, diags, CompiledPipeline { ast, hir, ir }))
+}
+
+fn compile_file(
+    path: &Path,
+    checked_overflow: bool,
+) -> Result<(SourceDb, DiagnosticBag, CompiledPipeline), String> {
+    compile_file_at_pass(path, checked_overflow, PerceusPass::PostFbip)
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
@@ -133,6 +163,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    set_runtime_env(&file_path);
+
     let (db, diags, compiled) = match compile_file(&file_path, checked_overflow) {
         Ok(res) => res,
         Err(msg) => {
@@ -165,7 +197,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 "perceus" => bf_ir::format_module(&compiled.ir, None),
                 "clif" => format_clif(&jit.clif, "post-opt", None),
                 other => {
-                    eprintln!("error: unknown `--emit` stage `{other}` (expected ast, hir, perceus, clif)");
+                    eprintln!(
+                        "error: unknown `--emit` stage `{other}` (expected ast, hir, perceus, clif)"
+                    );
                     return ExitCode::from(2);
                 }
             };
@@ -193,7 +227,9 @@ fn cmd_dump(args: &[String]) -> ExitCode {
     }
     let stage = args[0].as_str();
     if !matches!(stage, "ast" | "hir" | "perceus" | "clif") {
-        eprintln!("error: unsupported dump stage `{stage}` (expected `ast`, `hir`, `perceus`, or `clif`)");
+        eprintln!(
+            "error: unsupported dump stage `{stage}` (expected `ast`, `hir`, `perceus`, or `clif`)"
+        );
         return ExitCode::from(2);
     }
 
@@ -246,23 +282,37 @@ fn cmd_dump(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let (db, diags, compiled) = match compile_file(&file_path, checked_overflow) {
-        Ok(res) => res,
-        Err(msg) => {
-            eprint!("{msg}");
-            return ExitCode::from(1);
+    let selected_perceus_pass = if stage == "perceus" {
+        let pass_name = pass.as_deref().unwrap_or("post-fbip");
+        match PerceusPass::from_name(pass_name) {
+            Some(p) => p,
+            None => {
+                eprintln!(
+                    "error: unknown perceus pass `{pass_name}` (expected pre-rc, post-borrow, post-rc, post-fbip)"
+                );
+                return ExitCode::from(2);
+            }
         }
+    } else {
+        PerceusPass::PostFbip
     };
+
+    let (db, diags, compiled) =
+        match compile_file_at_pass(&file_path, checked_overflow, selected_perceus_pass) {
+            Ok(res) => res,
+            Err(msg) => {
+                eprint!("{msg}");
+                return ExitCode::from(1);
+            }
+        };
     if !diags.items().is_empty() {
         eprint!("{}", diags.render_all(&db));
     }
 
-    let filter_box: Option<Box<dyn Fn(&str) -> bool>> = fn_glob
-        .as_ref()
-        .map(|pat| {
-            let p = pat.clone();
-            Box::new(move |name: &str| glob_match(&p, name)) as Box<dyn Fn(&str) -> bool>
-        });
+    let filter_box: Option<Box<dyn Fn(&str) -> bool>> = fn_glob.as_ref().map(|pat| {
+        let p = pat.clone();
+        Box::new(move |name: &str| glob_match(&p, name)) as Box<dyn Fn(&str) -> bool>
+    });
     let filter_ref = filter_box.as_deref();
 
     let output = match stage {
@@ -287,13 +337,7 @@ fn cmd_dump(args: &[String]) -> ExitCode {
             }
         }
         "perceus" => {
-            let pass_name = pass.as_deref().unwrap_or("post-fbip");
-            if !matches!(pass_name, "pre-rc" | "post-borrow" | "post-rc" | "post-fbip") {
-                eprintln!(
-                    "error: unknown perceus pass `{pass_name}` (expected pre-rc, post-borrow, post-rc, post-fbip)"
-                );
-                return ExitCode::from(2);
-            }
+            let pass_name = selected_perceus_pass.as_str();
             if as_json {
                 #[derive(Serialize)]
                 struct PerceusFnJson {
@@ -313,13 +357,22 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                     .ir
                     .functions
                     .iter()
-                    .filter(|f| filter_ref.is_none_or(|flt| flt(&f.name)))
+                    .filter(|f| {
+                        if filter_ref.is_none() && f.name.starts_with("__bf_expect_exit_thunk_") {
+                            return false;
+                        }
+                        filter_ref.is_none_or(|flt| flt(&f.name))
+                    })
                     .map(|f| PerceusFnJson {
                         name: f.name.clone(),
                         pass: pass_name.to_string(),
                         effects: f.effects.iter().map(|e| e.to_string()).collect(),
                         stats: f.stats(),
-                        ir: bf_ir::format_function_to_string(f, &compiled.ir.string_table),
+                        ir: bf_ir::format_function_to_string(
+                            f,
+                            &compiled.ir.string_table,
+                            &compiled.ir.bytes_table,
+                        ),
                     })
                     .collect();
                 serde_json::to_string_pretty(&PerceusDumpJson {
@@ -363,7 +416,12 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                     .clif
                     .functions
                     .iter()
-                    .filter(|f| filter_ref.is_none_or(|flt| flt(&f.name)))
+                    .filter(|f| {
+                        if filter_ref.is_none() && f.name.starts_with("__bf_expect_exit_thunk_") {
+                            return false;
+                        }
+                        filter_ref.is_none_or(|flt| flt(&f.name))
+                    })
                     .map(|f| {
                         let (clif, count) = if pass_name == "pre-opt" {
                             (f.pre_opt.clone(), f.pre_opt_inst_count)
@@ -402,6 +460,375 @@ fn cmd_dump(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+// -----------------------------------------------------------------------------
+// `bf test` — Isolated Worker Test Runner (`RUNTIME.md §6.1`)
+// -----------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct TestCaseReport {
+    file: String,
+    name: String,
+    status: &'static str,
+    duration_ms: u64,
+    message: Option<String>,
+    rc_stats: Option<RcStatsReport>,
+}
+
+#[derive(Serialize)]
+struct TestSuiteReport {
+    passed: usize,
+    failed: usize,
+    total: usize,
+    check_leaks: bool,
+    tests: Vec<TestCaseReport>,
+}
+
+fn discover_test_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    if root.is_file() {
+        return Ok(vec![root.to_path_buf()]);
+    }
+    if !root.exists() {
+        return Err(format!("test path `{}` does not exist", root.display()));
+    }
+    let mut files = Vec::new();
+    collect_test_files_recursive(root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn collect_test_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read directory entry: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && matches!(name, "target" | ".git" | "node_modules")
+            {
+                continue;
+            }
+            collect_test_files_recursive(&path, out)?;
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.ends_with("_test.bf")
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_test(args: &[String]) -> ExitCode {
+    let mut target_path: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut check_leaks = false;
+    let mut as_json = false;
+    let mut nocapture = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--filter" => {
+                i += 1;
+                filter = args.get(i).cloned();
+            }
+            s if s.starts_with("--filter=") => {
+                filter = Some(s["--filter=".len()..].to_string());
+            }
+            "--check-leaks" => check_leaks = true,
+            "--json" => as_json = true,
+            "--nocapture" => nocapture = true,
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{flag}` for `bf test`");
+                return ExitCode::from(2);
+            }
+            path => {
+                if target_path.is_none() {
+                    target_path = Some(PathBuf::from(path));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let root = target_path.unwrap_or_else(|| PathBuf::from("."));
+    let files = match discover_test_files(&root) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("error: failed to locate current executable: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut reports: Vec<TestCaseReport> = Vec::new();
+    let mut passed_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut worker_seq = 0usize;
+
+    for file in &files {
+        let file_label = file.to_string_lossy().to_string();
+        let compiled = match compile_file(file, true) {
+            Ok((_, _, c)) => c,
+            Err(err_msg) => {
+                failed_count += 1;
+                reports.push(TestCaseReport {
+                    file: file_label,
+                    name: "<compile>".to_string(),
+                    status: "failed",
+                    duration_ms: 0,
+                    message: Some(err_msg),
+                    rc_stats: None,
+                });
+                continue;
+            }
+        };
+
+        let test_fns: Vec<String> = compiled
+            .hir
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with("test_") && f.params.is_empty())
+            .map(|f| f.name.clone())
+            .filter(|name| {
+                filter
+                    .as_deref()
+                    .is_none_or(|pat| name.contains(pat) || glob_match(pat, name))
+            })
+            .collect();
+
+        for fn_name in test_fns {
+            worker_seq += 1;
+            let result_file = std::env::temp_dir().join(format!(
+                "bf_test_res_{}_{}.json",
+                std::process::id(),
+                worker_seq
+            ));
+            let _ = fs::remove_file(&result_file);
+
+            let start = Instant::now();
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "__run-test",
+                &file_label,
+                &fn_name,
+                "--result-file",
+                &result_file.to_string_lossy(),
+            ]);
+            if nocapture && !as_json {
+                cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+            } else {
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            }
+
+            let out_res = cmd.output();
+            let duration_ms = start.elapsed().as_millis() as u64;
+
+            let report = match out_res {
+                Err(e) => TestCaseReport {
+                    file: file_label.clone(),
+                    name: fn_name.clone(),
+                    status: "failed",
+                    duration_ms,
+                    message: Some(format!("failed to spawn test worker: {e}")),
+                    rc_stats: None,
+                },
+                Ok(out) => {
+                    if let Ok(json_text) = fs::read_to_string(&result_file) {
+                        let _ = fs::remove_file(&result_file);
+                        match serde_json::from_str::<TestRunResult>(&json_text) {
+                            Ok(res) => {
+                                let mut ok = res.passed;
+                                let mut msg = res.message;
+                                if ok && check_leaks {
+                                    let s = res.rc_stats;
+                                    if s.allocs != s.frees
+                                        || s.sidecars_alloc != s.sidecars_freed
+                                        || s.live_bytes != 0
+                                    {
+                                        ok = false;
+                                        msg = Some(format!(
+                                            "memory leak detected (--check-leaks): allocs={}, frees={}, live_bytes={}, sidecars_alloc={}, sidecars_freed={}",
+                                            s.allocs,
+                                            s.frees,
+                                            s.live_bytes,
+                                            s.sidecars_alloc,
+                                            s.sidecars_freed
+                                        ));
+                                    }
+                                }
+                                TestCaseReport {
+                                    file: file_label.clone(),
+                                    name: fn_name.clone(),
+                                    status: if ok { "passed" } else { "failed" },
+                                    duration_ms,
+                                    message: msg,
+                                    rc_stats: Some(res.rc_stats),
+                                }
+                            }
+                            Err(e) => TestCaseReport {
+                                file: file_label.clone(),
+                                name: fn_name.clone(),
+                                status: "failed",
+                                duration_ms,
+                                message: Some(format!("corrupted worker result JSON: {e}")),
+                                rc_stats: None,
+                            },
+                        }
+                    } else {
+                        let code = out.status.code().unwrap_or(-1);
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let msg = if stderr.is_empty() {
+                            format!("worker terminated with exit code {code}")
+                        } else {
+                            format!("worker terminated with exit code {code}: {stderr}")
+                        };
+                        TestCaseReport {
+                            file: file_label.clone(),
+                            name: fn_name.clone(),
+                            status: "failed",
+                            duration_ms,
+                            message: Some(msg),
+                            rc_stats: None,
+                        }
+                    }
+                }
+            };
+
+            if report.status == "passed" {
+                passed_count += 1;
+            } else {
+                failed_count += 1;
+            }
+            if !as_json {
+                let tag = if report.status == "passed" {
+                    "ok"
+                } else {
+                    "FAILED"
+                };
+                println!(
+                    "test {}::{} ... {} ({}ms)",
+                    report.file, report.name, tag, report.duration_ms
+                );
+                if let Some(m) = &report.message {
+                    eprintln!("  {m}");
+                }
+            }
+            reports.push(report);
+        }
+    }
+
+    let total = passed_count + failed_count;
+    if as_json {
+        let suite = TestSuiteReport {
+            passed: passed_count,
+            failed: failed_count,
+            total,
+            check_leaks,
+            tests: reports,
+        };
+        println!("{}", serde_json::to_string_pretty(&suite).unwrap());
+    } else {
+        let overall = if failed_count == 0 { "ok" } else { "FAILED" };
+        println!("\ntest result: {overall}. {passed_count} passed; {failed_count} failed");
+    }
+
+    if failed_count == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Internal isolated worker: `bf __run-test <file.bf> <fn_name> --result-file <path>`.
+fn cmd_internal_run_test(args: &[String]) -> ExitCode {
+    if args.len() < 4 || args[2] != "--result-file" {
+        eprintln!("error: invalid internal `__run-test` invocation");
+        return ExitCode::from(2);
+    }
+    let file_path = PathBuf::from(&args[0]);
+    let fn_name = &args[1];
+    let result_file = PathBuf::from(&args[3]);
+
+    set_runtime_env(&file_path);
+
+    let (_, _, compiled) = match compile_file(&file_path, true) {
+        Ok(res) => res,
+        Err(msg) => {
+            eprint!("{msg}");
+            return ExitCode::from(1);
+        }
+    };
+    let jit = match bf_codegen::compile_jit(&compiled.ir) {
+        Ok(j) => j,
+        Err(msg) => {
+            eprintln!("codegen error: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+    match jit.run_test(fn_name) {
+        Ok(res) => {
+            let passed = res.passed;
+            if let Ok(text) = serde_json::to_string(&res) {
+                let _ = fs::write(&result_file, text);
+            }
+            if passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Internal isolated worker for `testing.expect_exit`: `bf __run-thunk <file.bf> <thunk_id>`.
+fn cmd_internal_run_thunk(args: &[String]) -> ExitCode {
+    if args.len() < 2 {
+        eprintln!("error: invalid internal `__run-thunk` invocation");
+        return ExitCode::from(2);
+    }
+    let file_path = PathBuf::from(&args[0]);
+    let Ok(thunk_id) = args[1].parse::<usize>() else {
+        eprintln!("error: invalid thunk id `{}`", args[1]);
+        return ExitCode::from(2);
+    };
+
+    set_runtime_env(&file_path);
+
+    let (_, _, compiled) = match compile_file(&file_path, true) {
+        Ok(res) => res,
+        Err(msg) => {
+            eprint!("{msg}");
+            return ExitCode::from(1);
+        }
+    };
+    let jit = match bf_codegen::compile_jit(&compiled.ir) {
+        Ok(j) => j,
+        Err(msg) => {
+            eprintln!("codegen error: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+    match jit.run_thunk(thunk_id) {
+        Ok(code) => ExitCode::from(code as u8),
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn format_clif(
     dump: &ClifDump,
     pass_name: &str,
@@ -409,6 +836,9 @@ fn format_clif(
 ) -> String {
     let mut out = String::new();
     for f in &dump.functions {
+        if fn_filter.is_none() && f.name.starts_with("__bf_expect_exit_thunk_") {
+            continue;
+        }
         if let Some(flt) = fn_filter
             && !flt(&f.name)
         {
@@ -431,7 +861,7 @@ fn format_clif(
     out
 }
 
-/// Simple `*` and `?` wildcard glob matcher for `--fn <glob>`.
+/// Simple `*` and `?` wildcard glob matcher for `--fn <glob>` / `--filter <pat>`.
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();

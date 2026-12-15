@@ -18,6 +18,7 @@ pub fn lex_raw(db: &SourceDb, file: SourceId, diags: &mut DiagnosticBag) -> Vec<
         src,
         pos: 0,
         diags,
+        interp_brace_stack: Vec::new(),
     };
     lexer.lex_all()
 }
@@ -27,6 +28,10 @@ struct Lexer<'a> {
     src: &'a str,
     pos: usize,
     diags: &'a mut DiagnosticBag,
+    /// Explicit mode stack for nested string interpolation (`LANGUAGE.md §2.1`).
+    /// Each entry tracks the current brace depth inside an active `{expr}` interpolation
+    /// along with the byte offset where the enclosing string literal began.
+    interp_brace_stack: Vec<(usize, usize)>,
 }
 
 impl<'a> Lexer<'a> {
@@ -150,8 +155,11 @@ impl<'a> Lexer<'a> {
                 }
                 // Literals
                 '"' => {
-                    let s = self.lex_string(start);
-                    tokens.push(Token::new(TokenKind::StrLit(s), self.span(start)));
+                    self.lex_string_start(start, &mut tokens);
+                }
+                'b' if self.peek_second() == Some('"') => {
+                    let bytes = self.lex_bytes(start);
+                    tokens.push(Token::new(TokenKind::BytesLit(bytes), self.span(start)));
                 }
                 '\'' => {
                     let c = self.lex_char(start);
@@ -287,11 +295,24 @@ impl<'a> Lexer<'a> {
                 }
                 '{' => {
                     self.bump();
+                    if let Some((depth, _)) = self.interp_brace_stack.last_mut() {
+                        *depth += 1;
+                    }
                     tokens.push(Token::new(TokenKind::LBrace, self.span(start)));
                 }
                 '}' => {
                     self.bump();
-                    tokens.push(Token::new(TokenKind::RBrace, self.span(start)));
+                    if let Some((depth, _)) = self.interp_brace_stack.last_mut() {
+                        if *depth > 0 {
+                            *depth -= 1;
+                            tokens.push(Token::new(TokenKind::RBrace, self.span(start)));
+                        } else {
+                            let (_, lit_start) = self.interp_brace_stack.pop().unwrap();
+                            self.lex_string_continuation(start, lit_start, &mut tokens);
+                        }
+                    } else {
+                        tokens.push(Token::new(TokenKind::RBrace, self.span(start)));
+                    }
                 }
                 ',' => {
                     self.bump();
@@ -315,6 +336,14 @@ impl<'a> Lexer<'a> {
                     );
                 }
             }
+        }
+        // Report any unclosed interpolated strings that reached EOF.
+        while let Some((_, lit_start)) = self.interp_brace_stack.pop() {
+            self.diags.error(
+                "E_UNTERMINATED_STRING",
+                "unterminated interpolated string literal",
+                self.span(lit_start),
+            );
         }
         tokens.push(Token::new(
             TokenKind::Eof,
@@ -554,12 +583,22 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_string(&mut self, start: usize) -> String {
+    /// Starts lexing a `"..."` string literal, supporting mode-stack `{expr}` interpolation
+    /// (`LANGUAGE.md §2.1`). Plain strings without interpolation emit `TokenKind::StrLit`.
+    fn lex_string_start(&mut self, start: usize, tokens: &mut Vec<Token>) {
         self.bump(); // opening `"`
         let mut out = String::new();
         loop {
             match self.bump() {
-                Some('"') => break,
+                Some('"') => {
+                    tokens.push(Token::new(TokenKind::StrLit(out), self.span(start)));
+                    return;
+                }
+                Some('{') => {
+                    self.interp_brace_stack.push((0, start));
+                    tokens.push(Token::new(TokenKind::InterpStart(out), self.span(start)));
+                    return;
+                }
                 Some('\\') => {
                     if let Some(escaped) = self.lex_escape(start) {
                         out.push(escaped);
@@ -579,11 +618,151 @@ impl<'a> Lexer<'a> {
                         "unterminated string literal",
                         self.span(start),
                     );
+                    tokens.push(Token::new(TokenKind::StrLit(out), self.span(start)));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Resumes lexing an enclosing string literal right after closing an interpolation `}`.
+    fn lex_string_continuation(&mut self, seg_start: usize, lit_start: usize, tokens: &mut Vec<Token>) {
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                Some('"') => {
+                    tokens.push(Token::new(TokenKind::InterpEnd(out), self.span(seg_start)));
+                    return;
+                }
+                Some('{') => {
+                    self.interp_brace_stack.push((0, lit_start));
+                    tokens.push(Token::new(TokenKind::InterpMid(out), self.span(seg_start)));
+                    return;
+                }
+                Some('\\') => {
+                    if let Some(escaped) = self.lex_escape(lit_start) {
+                        out.push(escaped);
+                    }
+                }
+                Some('\r') => {
+                    if self.peek() == Some('\n') {
+                        self.bump();
+                    }
+                    out.push('\n');
+                }
+                Some(c) => out.push(c),
+                None => {
+                    self.diags.error(
+                        "E_UNTERMINATED_STRING",
+                        "unterminated string literal",
+                        self.span(lit_start),
+                    );
+                    tokens.push(Token::new(TokenKind::InterpEnd(out), self.span(seg_start)));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Lexes a raw `b"..."` bytes literal (no interpolation, `\x00..=\xFF` allowed).
+    fn lex_bytes(&mut self, start: usize) -> Vec<u8> {
+        self.bump(); // `b`
+        self.bump(); // `"`
+        let mut out = Vec::new();
+        loop {
+            match self.bump() {
+                Some('"') => break,
+                Some('\\') => {
+                    if let Some(b) = self.lex_bytes_escape(start) {
+                        out.push(b);
+                    }
+                }
+                Some('\r') => {
+                    if self.peek() == Some('\n') {
+                        self.bump();
+                    }
+                    out.push(b'\n');
+                }
+                Some(c) if c.is_ascii() => out.push(c as u8),
+                Some(c) => {
+                    self.diags.error(
+                        "E_INVALID_BYTES_CHAR",
+                        format!(
+                            "non-ASCII character `{c}` in `b\"...\"` literal; use `\\xHH` or `Bytes.from(\"...\")`"
+                        ),
+                        self.span(start),
+                    );
+                }
+                None => {
+                    self.diags.error(
+                        "E_UNTERMINATED_STRING",
+                        "unterminated bytes literal",
+                        self.span(start),
+                    );
                     break;
                 }
             }
         }
         out
+    }
+
+    fn lex_bytes_escape(&mut self, lit_start: usize) -> Option<u8> {
+        let esc_start = self.pos.saturating_sub(1);
+        match self.bump() {
+            Some('n') => Some(b'\n'),
+            Some('r') => Some(b'\r'),
+            Some('t') => Some(b'\t'),
+            Some('\\') => Some(b'\\'),
+            Some('"') => Some(b'"'),
+            Some('\'') => Some(b'\''),
+            Some('{') => Some(b'{'),
+            Some('0') => Some(0),
+            Some('x') => {
+                let mut hex = String::new();
+                for _ in 0..2 {
+                    match self.peek() {
+                        Some(c) if c.is_ascii_hexdigit() => {
+                            hex.push(c);
+                            self.bump();
+                        }
+                        _ => break,
+                    }
+                }
+                if hex.len() != 2 {
+                    self.diags.error(
+                        "E_INVALID_ESCAPE",
+                        "hex escape `\\xHH` requires exactly 2 hex digits",
+                        self.span(esc_start),
+                    );
+                    return None;
+                }
+                Some(u8::from_str_radix(&hex, 16).unwrap())
+            }
+            Some('u') => {
+                self.diags.error(
+                    "E_INVALID_ESCAPE",
+                    "Unicode escape `\\u{...}` is not allowed in `b\"...\"` bytes literals",
+                    self.span(esc_start),
+                );
+                None
+            }
+            Some(other) => {
+                self.diags.error(
+                    "E_INVALID_ESCAPE",
+                    format!("unknown escape sequence `\\{other}` in bytes literal"),
+                    self.span(esc_start),
+                );
+                None
+            }
+            None => {
+                self.diags.error(
+                    "E_UNTERMINATED_STRING",
+                    "unexpected end of file in bytes escape sequence",
+                    self.span(lit_start),
+                );
+                None
+            }
+        }
     }
 
     fn lex_char(&mut self, start: usize) -> char {
@@ -754,6 +933,7 @@ pub fn filter_newlines(raw: Vec<Token>) -> Vec<Token> {
         Paren,
         Bracket,
         Brace,
+        Interp,
     }
 
     let mut out: Vec<Token> = Vec::with_capacity(raw.len());
@@ -793,9 +973,27 @@ pub fn filter_newlines(raw: Vec<Token>) -> Vec<Token> {
                 }
                 out.push(tok.clone());
             }
+            TokenKind::InterpStart(_) => {
+                stack.push(Delim::Interp);
+                out.push(tok.clone());
+            }
+            TokenKind::InterpMid(_) => {
+                out.push(tok.clone());
+            }
+            TokenKind::InterpEnd(_) => {
+                if stack.last() == Some(&Delim::Interp) {
+                    stack.pop();
+                }
+                out.push(tok.clone());
+            }
             TokenKind::Newline => {
-                // Rule 1: Inside `(...)` or `[...]`, newlines never terminate statements.
-                if matches!(stack.last(), Some(Delim::Paren | Delim::Bracket)) {
+                // Rule 1: Inside `(...)`, `[...]`, or direct `{expr}` interpolation, newlines
+                // never terminate statements. (A `{ ... }` block nested inside interpolation
+                // pushes `Delim::Brace`, preserving statement newlines inside the block.)
+                if matches!(
+                    stack.last(),
+                    Some(Delim::Paren | Delim::Bracket | Delim::Interp)
+                ) {
                     continue;
                 }
                 // Collapse consecutive newlines and skip leading newlines.
