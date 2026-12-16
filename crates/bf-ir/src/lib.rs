@@ -98,6 +98,7 @@ mod tests {
             ],
         };
         let module = IrModule {
+            type_defs: vec![],
             functions: vec![bad_dom],
             main_fn: None,
             expect_exit_thunks: vec![],
@@ -136,6 +137,7 @@ mod tests {
             ],
         };
         let module2 = IrModule {
+            type_defs: vec![],
             functions: vec![bad_arity],
             main_fn: None,
             expect_exit_thunks: vec![],
@@ -172,6 +174,7 @@ mod tests {
             }],
         };
         let m_leak = IrModule {
+            type_defs: vec![],
             functions: vec![leak_fn],
             main_fn: None,
             expect_exit_thunks: vec![],
@@ -214,6 +217,7 @@ mod tests {
             }],
         };
         let m_uad = IrModule {
+            type_defs: vec![],
             functions: vec![uad_fn],
             main_fn: None,
             expect_exit_thunks: vec![],
@@ -254,6 +258,7 @@ mod tests {
             }],
         };
         let m_tok = IrModule {
+            type_defs: vec![],
             functions: vec![tok_leak_fn],
             main_fn: None,
             expect_exit_thunks: vec![],
@@ -262,5 +267,102 @@ mod tests {
         };
         let errs3 = verify_module(&m_tok).expect_err("leaked reuse token must be caught");
         assert!(errs3.iter().any(|e| e.message.contains("FBIP token leak")));
+    }
+
+    #[test]
+    fn fbip_fuses_boxed_record_and_variant_updates() {
+        use std::collections::BTreeMap;
+
+        // 5 x i64 = 40 bytes > 32B -> Perceus-boxed record.
+        let mut rec_fields = BTreeMap::new();
+        for k in ["a", "b", "c", "d", "e"] {
+            rec_fields.insert(k.to_string(), IrType::Int(IntKind::I64));
+        }
+        let rec_ty = IrType::Record(rec_fields);
+        assert!(rec_ty.is_boxed());
+        assert!(rec_ty.is_rc());
+        assert!(rec_ty.uses_null_niche());
+
+        let f = IrFunction {
+            name: "bump_a".into(),
+            params: vec![IrParam {
+                value: ValueId(0),
+                mode: ParamMode::Owned,
+                is_mut: false,
+                ty: rec_ty.clone(),
+            }],
+            mut_param_indices: vec![],
+            ret_ty: rec_ty.clone(),
+            is_effectful: false,
+            effects: EffectSet::new(),
+            blocks: vec![IrBlock {
+                id: BlockId(0),
+                params: vec![(ValueId(0), rec_ty.clone())],
+                insts: vec![
+                    IrInst::ConstInt {
+                        dst: ValueId(1),
+                        ty: IrType::Int(IntKind::I64),
+                        val: 99,
+                    },
+                    IrInst::RecordField {
+                        dst: ValueId(2),
+                        val: ValueId(0),
+                        container_ty: rec_ty.clone(),
+                        field_idx: 1,
+                        field_ty: IrType::Int(IntKind::I64),
+                    },
+                    IrInst::RecordField {
+                        dst: ValueId(3),
+                        val: ValueId(0),
+                        container_ty: rec_ty.clone(),
+                        field_idx: 2,
+                        field_ty: IrType::Int(IntKind::I64),
+                    },
+                    IrInst::RecordField {
+                        dst: ValueId(4),
+                        val: ValueId(0),
+                        container_ty: rec_ty.clone(),
+                        field_idx: 3,
+                        field_ty: IrType::Int(IntKind::I64),
+                    },
+                    IrInst::RecordField {
+                        dst: ValueId(5),
+                        val: ValueId(0),
+                        container_ty: rec_ty.clone(),
+                        field_idx: 4,
+                        field_ty: IrType::Int(IntKind::I64),
+                    },
+                    IrInst::AllocBoxedRecord {
+                        dst: ValueId(6),
+                        ty: rec_ty.clone(),
+                        fields: vec![
+                            (ValueId(1), IrType::Int(IntKind::I64)),
+                            (ValueId(2), IrType::Int(IntKind::I64)),
+                            (ValueId(3), IrType::Int(IntKind::I64)),
+                            (ValueId(4), IrType::Int(IntKind::I64)),
+                            (ValueId(5), IrType::Int(IntKind::I64)),
+                        ],
+                    },
+                ],
+                terminator: IrTerminator::Return {
+                    val: Some(ValueId(6)),
+                    mut_outs: vec![],
+                },
+            }],
+        };
+
+        let mut module = IrModule {
+            type_defs: vec![],
+            functions: vec![f],
+            main_fn: None,
+            expect_exit_thunks: vec![],
+            string_table: vec![],
+            bytes_table: vec![],
+        };
+        borrow::infer_borrows(&mut module);
+        rc::insert_rc(&mut module);
+        fbip::optimize_fbip(&mut module);
+        verify_module(&module).expect("post-fbip boxed record module must verify cleanly");
+        assert_eq!(module.functions[0].stats().fbip_reuse_count, 1);
     }
 }

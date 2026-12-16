@@ -1,19 +1,21 @@
-//! Memory layout, Cranelift register representation, `TypeOpsArena`, and stack-slot
+//! Memory layout, Cranelift register representation, cycle-safe `TypeOpsArena`, and stack-slot
 //! marshaling between Cranelift SSA registers and `bf-rt` generic C-ABI pointers.
 
+use bf_hir::layout::{HEAP_HEADER_BYTES, align_up};
 use bf_hir::{FloatKind, IntKind, RangeKind};
-use bf_ir::IrType;
+use bf_ir::{IrType, IrTypeDef, IrTypeDefKind};
 use bf_rt::{
-    OPS_BOOL, OPS_BYTES, OPS_CHAR, OPS_F32, OPS_F64, OPS_I8, OPS_I16, OPS_I32, OPS_I64, OPS_I128,
-    OPS_RC_STATS, OPS_STR, OPS_U8, OPS_U16, OPS_U32, OPS_U64, OPS_U128, OPS_UNIT, TypeOps,
-    VariantArmOps, VariantOpsDesc, align_up, make_map_ops, make_nullable_ops, make_rawval_ops,
-    make_variant_ops, make_vec_ops,
+    ArrayOpsDesc, NewtypeOpsDesc, OPS_BOOL, OPS_BYTES, OPS_CHAR, OPS_F32, OPS_F64, OPS_I8, OPS_I16,
+    OPS_I32, OPS_I64, OPS_I128, OPS_RC_STATS, OPS_STR, OPS_U8, OPS_U16, OPS_U32, OPS_U64, OPS_U128,
+    OPS_UNIT, RecordFieldOps, RecordOpsDesc, TypeOps, VariantArmOps, VariantOpsDesc,
+    VariantPayloadOps, make_array_ops, make_map_ops, make_newtype_ops, make_nullable_ops,
+    make_rawval_ops, make_record_ops, make_variant_ops, make_vec_ops,
 };
 use cranelift_codegen::ir::{
     InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type, Value, types,
 };
 use cranelift_frontend::FunctionBuilder;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ptr;
 
 pub fn int_clif_type(k: IntKind) -> Type {
@@ -28,81 +30,75 @@ pub fn int_clif_type(k: IntKind) -> Type {
 
 /// Returns `(size, align)` of an `IrType` in memory (matching `bf-rt`'s `TypeOps` layout 1:1).
 pub fn mem_layout(ty: &IrType) -> (usize, usize) {
+    ty.mem_layout()
+}
+
+/// Computes `(offsets, total_size, max_align)` for an ordered sequence of fields/payloads.
+pub fn composite_field_offsets(fields: &[IrType]) -> (Vec<usize>, usize, usize) {
+    let mut offsets = Vec::with_capacity(fields.len());
+    let mut cur = 0usize;
+    let mut max_align = 1usize;
+    for f in fields {
+        let (sz, al) = mem_layout(f);
+        let al = al.max(1);
+        cur = align_up(cur, al);
+        offsets.push(cur);
+        cur += sz;
+        max_align = max_align.max(al);
+    }
+    (offsets, align_up(cur, max_align), max_align)
+}
+
+/// Returns the sorted arm map for a structural `Variant` or nominal `Adt`.
+pub fn variant_arms_of<'a>(
+    ty: &'a IrType,
+    type_defs: &'a [IrTypeDef],
+) -> &'a BTreeMap<String, Vec<IrType>> {
     match ty {
-        IrType::Int(k) => {
-            let sz = (k.bit_width() / 8) as usize;
-            (sz, sz)
-        }
-        IrType::Float(FloatKind::F32) => (4, 4),
-        IrType::Float(FloatKind::F64) => (8, 8),
-        IrType::Bool => (1, 1),
-        IrType::Char => (4, 4),
-        IrType::Str
-        | IrType::Vec(_)
-        | IrType::Map(_, _)
-        | IrType::RawVal(_)
-        | IrType::ReuseToken(_) => (8, 8),
-        IrType::Bytes => (24, 8),
-        IrType::RcStats => (48, 8),
-        IrType::RcRawSnapshot => (56, 8),
-        IrType::Unit | IrType::Never => (0, 1),
-        IrType::Nullable(inner) => {
-            let (isz, ialign) = mem_layout(inner);
-            if inner.uses_null_niche() {
-                (isz, ialign)
-            } else {
-                let val_off = align_up(1, ialign);
-                let sz = align_up(val_off + isz, ialign);
-                (sz, ialign.max(1))
-            }
-        }
-        IrType::Range(kind, elem) => {
-            let (esz, ealign) = elem.as_deref().map(mem_layout).unwrap_or((0, 1));
-            match kind {
-                RangeKind::Full => (0, 1),
-                RangeKind::From | RangeKind::To | RangeKind::ToInclusive => (esz, ealign),
-                RangeKind::HalfOpen | RangeKind::Inclusive => (esz * 2, ealign),
-            }
-        }
-        IrType::CheckedOverflow(inner) => {
-            let (isz, ialign) = mem_layout(inner);
-            let off = align_up(1, ialign);
-            (align_up(off + isz, ialign), ialign.max(1))
-        }
-        IrType::Variant(arms) => {
-            let (p_sz, p_align) = variant_payload_layout(arms);
-            let align = p_align.max(8);
-            let payload_off = align_up(1, align);
-            let total = align_up(payload_off + p_sz, align);
-            (total, align)
-        }
+        IrType::Variant(arms) => arms,
+        IrType::Nominal(n) => match &type_defs[n.id.0 as usize].kind {
+            IrTypeDefKind::Adt { arms } => arms,
+            _ => unreachable!("expected nominal ADT, got {ty}"),
+        },
+        _ => unreachable!("expected Variant or nominal ADT, got {ty}"),
     }
 }
 
-/// Computes `(max_payload_size, max_payload_align)` across all arms of a `Variant`.
-pub fn variant_payload_layout(
-    arms: &std::collections::BTreeMap<String, Option<IrType>>,
-) -> (usize, usize) {
+/// Computes `(max_payload_size, max_payload_align)` across all arms of a `Variant` or `Adt`.
+pub fn variant_payload_layout(arms: &BTreeMap<String, Vec<IrType>>) -> (usize, usize) {
     let mut max_sz = 0usize;
     let mut max_align = 1usize;
-    for payload in arms.values().flatten() {
-        let (sz, al) = mem_layout(payload);
-        max_sz = max_sz.max(sz);
-        max_align = max_align.max(al);
+    for payloads in arms.values() {
+        let (_, arm_sz, arm_al) = composite_field_offsets(payloads);
+        max_sz = max_sz.max(arm_sz);
+        max_align = max_align.max(arm_al);
     }
     (max_sz, max_align)
 }
 
-/// Number of `I64` payload register words carried by a `Variant` in Cranelift SSA.
-pub fn variant_payload_qwords(
-    arms: &std::collections::BTreeMap<String, Option<IrType>>,
-) -> usize {
+/// Computes the byte offsets of each payload element inside arm `tag_idx`.
+pub fn variant_arm_payload_offsets(
+    arms: &BTreeMap<String, Vec<IrType>>,
+    tag_idx: u8,
+) -> Vec<usize> {
+    if let Some((_, payloads)) = arms.iter().nth(tag_idx as usize) {
+        composite_field_offsets(payloads).0
+    } else {
+        Vec::new()
+    }
+}
+
+/// Number of `I64` payload register words carried by an unboxed `Variant` / `Adt` in Cranelift SSA.
+pub fn variant_payload_qwords(arms: &BTreeMap<String, Vec<IrType>>) -> usize {
     let (max_sz, _) = variant_payload_layout(arms);
     max_sz.div_ceil(8)
 }
 
 /// Maps an `IrType` to its sequence of Cranelift SSA register types.
-pub fn clif_types(ty: &IrType, ptr_ty: Type) -> Vec<Type> {
+pub fn clif_types(ty: &IrType, type_defs: &[IrTypeDef], ptr_ty: Type) -> Vec<Type> {
+    if ty.is_boxed() {
+        return vec![ptr_ty];
+    }
     match ty {
         IrType::Int(k) => vec![int_clif_type(*k)],
         IrType::Float(FloatKind::F32) => vec![types::F32],
@@ -120,17 +116,17 @@ pub fn clif_types(ty: &IrType, ptr_ty: Type) -> Vec<Type> {
         IrType::Unit | IrType::Never => Vec::new(),
         IrType::Nullable(inner) => {
             if inner.uses_null_niche() {
-                clif_types(inner, ptr_ty)
+                clif_types(inner, type_defs, ptr_ty)
             } else {
                 let mut v = vec![types::I8];
-                v.extend(clif_types(inner, ptr_ty));
+                v.extend(clif_types(inner, type_defs, ptr_ty));
                 v
             }
         }
         IrType::Range(kind, elem) => {
             let inner = elem
                 .as_deref()
-                .map(|e| clif_types(e, ptr_ty))
+                .map(|e| clif_types(e, type_defs, ptr_ty))
                 .unwrap_or_default();
             match kind {
                 RangeKind::Full => Vec::new(),
@@ -144,7 +140,7 @@ pub fn clif_types(ty: &IrType, ptr_ty: Type) -> Vec<Type> {
         }
         IrType::CheckedOverflow(inner) => {
             let mut v = vec![types::I8];
-            v.extend(clif_types(inner, ptr_ty));
+            v.extend(clif_types(inner, type_defs, ptr_ty));
             v
         }
         IrType::Variant(arms) => {
@@ -155,6 +151,41 @@ pub fn clif_types(ty: &IrType, ptr_ty: Type) -> Vec<Type> {
                 v.push(types::I64);
             }
             v
+        }
+        IrType::Record(fields) => fields
+            .values()
+            .flat_map(|ft| clif_types(ft, type_defs, ptr_ty))
+            .collect(),
+        IrType::Tuple(elems) => elems
+            .iter()
+            .flat_map(|et| clif_types(et, type_defs, ptr_ty))
+            .collect(),
+        IrType::Array(elem, len) => {
+            let one = clif_types(elem, type_defs, ptr_ty);
+            let mut v = Vec::with_capacity(one.len() * (*len));
+            for _ in 0..*len {
+                v.extend_from_slice(&one);
+            }
+            v
+        }
+        IrType::Nominal(n) => {
+            let def = &type_defs[n.id.0 as usize];
+            match &def.kind {
+                IrTypeDefKind::Record { fields } => fields
+                    .iter()
+                    .flat_map(|f| clif_types(&f.ty, type_defs, ptr_ty))
+                    .collect(),
+                IrTypeDefKind::Adt { arms } => {
+                    let qwords = variant_payload_qwords(arms);
+                    let mut v = Vec::with_capacity(1 + qwords);
+                    v.push(types::I8);
+                    for _ in 0..qwords {
+                        v.push(types::I64);
+                    }
+                    v
+                }
+                IrTypeDefKind::Newtype { inner } => clif_types(inner, type_defs, ptr_ty),
+            }
         }
     }
 }
@@ -178,8 +209,14 @@ pub fn store_val_to_mem(
     vals: &[Value],
     base_ptr: Value,
     offset: i32,
+    type_defs: &[IrTypeDef],
+    ptr_ty: Type,
 ) {
     let flags = MemFlagsData::new();
+    if ty.is_boxed() {
+        fb.ins().store(flags, vals[0], base_ptr, offset);
+        return;
+    }
     match ty {
         IrType::Unit | IrType::Never => {}
         IrType::Int(_)
@@ -198,24 +235,27 @@ pub fn store_val_to_mem(
             fb.ins().store(flags, vals[1], base_ptr, offset + 8);
             fb.ins().store(flags, vals[2], base_ptr, offset + 16);
         }
-        IrType::RcStats => {
-            for (i, &v) in vals.iter().enumerate() {
-                fb.ins().store(flags, v, base_ptr, offset + (i as i32) * 8);
-            }
-        }
-        IrType::RcRawSnapshot => {
+        IrType::RcStats | IrType::RcRawSnapshot => {
             for (i, &v) in vals.iter().enumerate() {
                 fb.ins().store(flags, v, base_ptr, offset + (i as i32) * 8);
             }
         }
         IrType::Nullable(inner) => {
             if inner.uses_null_niche() {
-                store_val_to_mem(fb, inner, vals, base_ptr, offset);
+                store_val_to_mem(fb, inner, vals, base_ptr, offset, type_defs, ptr_ty);
             } else {
                 let (_, ialign) = mem_layout(inner);
-                let val_off = align_up(1, ialign) as i32;
+                let val_off = align_up(1, ialign.max(1)) as i32;
                 fb.ins().store(flags, vals[0], base_ptr, offset);
-                store_val_to_mem(fb, inner, &vals[1..], base_ptr, offset + val_off);
+                store_val_to_mem(
+                    fb,
+                    inner,
+                    &vals[1..],
+                    base_ptr,
+                    offset + val_off,
+                    type_defs,
+                    ptr_ty,
+                );
             }
         }
         IrType::Range(kind, elem) => {
@@ -224,21 +264,45 @@ pub fn store_val_to_mem(
                 match kind {
                     RangeKind::Full => {}
                     RangeKind::From | RangeKind::To | RangeKind::ToInclusive => {
-                        store_val_to_mem(fb, et, vals, base_ptr, offset);
+                        store_val_to_mem(fb, et, vals, base_ptr, offset, type_defs, ptr_ty);
                     }
                     RangeKind::HalfOpen | RangeKind::Inclusive => {
                         let half = vals.len() / 2;
-                        store_val_to_mem(fb, et, &vals[..half], base_ptr, offset);
-                        store_val_to_mem(fb, et, &vals[half..], base_ptr, offset + esz as i32);
+                        store_val_to_mem(
+                            fb,
+                            et,
+                            &vals[..half],
+                            base_ptr,
+                            offset,
+                            type_defs,
+                            ptr_ty,
+                        );
+                        store_val_to_mem(
+                            fb,
+                            et,
+                            &vals[half..],
+                            base_ptr,
+                            offset + esz as i32,
+                            type_defs,
+                            ptr_ty,
+                        );
                     }
                 }
             }
         }
         IrType::CheckedOverflow(inner) => {
             let (_, ialign) = mem_layout(inner);
-            let val_off = align_up(1, ialign) as i32;
+            let val_off = align_up(1, ialign.max(1)) as i32;
             fb.ins().store(flags, vals[0], base_ptr, offset);
-            store_val_to_mem(fb, inner, &vals[1..], base_ptr, offset + val_off);
+            store_val_to_mem(
+                fb,
+                inner,
+                &vals[1..],
+                base_ptr,
+                offset + val_off,
+                type_defs,
+                ptr_ty,
+            );
         }
         IrType::Variant(arms) => {
             let (_, p_align) = variant_payload_layout(arms);
@@ -247,6 +311,94 @@ pub fn store_val_to_mem(
             for (i, &w) in vals[1..].iter().enumerate() {
                 fb.ins()
                     .store(flags, w, base_ptr, offset + payload_off + (i as i32) * 8);
+            }
+        }
+        IrType::Record(fields) => {
+            let ftys: Vec<IrType> = fields.values().cloned().collect();
+            let (offsets, _, _) = composite_field_offsets(&ftys);
+            let mut cursor = 0usize;
+            for (ft, foff) in ftys.iter().zip(offsets) {
+                let cnt = clif_types(ft, type_defs, ptr_ty).len();
+                store_val_to_mem(
+                    fb,
+                    ft,
+                    &vals[cursor..cursor + cnt],
+                    base_ptr,
+                    offset + foff as i32,
+                    type_defs,
+                    ptr_ty,
+                );
+                cursor += cnt;
+            }
+        }
+        IrType::Tuple(elems) => {
+            let (offsets, _, _) = composite_field_offsets(elems);
+            let mut cursor = 0usize;
+            for (et, eoff) in elems.iter().zip(offsets) {
+                let cnt = clif_types(et, type_defs, ptr_ty).len();
+                store_val_to_mem(
+                    fb,
+                    et,
+                    &vals[cursor..cursor + cnt],
+                    base_ptr,
+                    offset + eoff as i32,
+                    type_defs,
+                    ptr_ty,
+                );
+                cursor += cnt;
+            }
+        }
+        IrType::Array(elem, len) => {
+            let (esz, eal) = mem_layout(elem);
+            let stride = align_up(esz, eal.max(1));
+            let cnt = clif_types(elem, type_defs, ptr_ty).len();
+            for i in 0..*len {
+                store_val_to_mem(
+                    fb,
+                    elem,
+                    &vals[i * cnt..(i + 1) * cnt],
+                    base_ptr,
+                    offset + (i * stride) as i32,
+                    type_defs,
+                    ptr_ty,
+                );
+            }
+        }
+        IrType::Nominal(n) => {
+            let def = &type_defs[n.id.0 as usize];
+            match &def.kind {
+                IrTypeDefKind::Record { fields } => {
+                    let mut cursor = 0usize;
+                    for f in fields {
+                        let cnt = clif_types(&f.ty, type_defs, ptr_ty).len();
+                        store_val_to_mem(
+                            fb,
+                            &f.ty,
+                            &vals[cursor..cursor + cnt],
+                            base_ptr,
+                            offset + f.offset as i32,
+                            type_defs,
+                            ptr_ty,
+                        );
+                        cursor += cnt;
+                    }
+                }
+                IrTypeDefKind::Adt { arms } => {
+                    let (_, p_align) = variant_payload_layout(arms);
+                    let payload_off = align_up(1, p_align.max(8)) as i32;
+                    fb.ins().store(flags, vals[0], base_ptr, offset);
+                    for (i, &w) in vals[1..].iter().enumerate() {
+                        fb.ins().store(
+                            flags,
+                            w,
+                            base_ptr,
+                            offset + payload_off + (i as i32) * 8,
+                        );
+                    }
+                }
+                IrTypeDefKind::Newtype { inner } => {
+                    store_val_to_mem(fb, inner, vals, base_ptr, offset, type_defs, ptr_ty);
+                }
             }
         }
     }
@@ -258,9 +410,13 @@ pub fn load_val_from_mem(
     ty: &IrType,
     base_ptr: Value,
     offset: i32,
+    type_defs: &[IrTypeDef],
     ptr_ty: Type,
 ) -> Vec<Value> {
     let flags = MemFlagsData::new();
+    if ty.is_boxed() {
+        return vec![fb.ins().load(ptr_ty, flags, base_ptr, offset)];
+    }
     match ty {
         IrType::Unit | IrType::Never => Vec::new(),
         IrType::Int(k) => vec![fb.ins().load(int_clif_type(*k), flags, base_ptr, offset)],
@@ -286,16 +442,17 @@ pub fn load_val_from_mem(
             .collect(),
         IrType::Nullable(inner) => {
             if inner.uses_null_niche() {
-                load_val_from_mem(fb, inner, base_ptr, offset, ptr_ty)
+                load_val_from_mem(fb, inner, base_ptr, offset, type_defs, ptr_ty)
             } else {
                 let (_, ialign) = mem_layout(inner);
-                let val_off = align_up(1, ialign) as i32;
+                let val_off = align_up(1, ialign.max(1)) as i32;
                 let mut v = vec![fb.ins().load(types::I8, flags, base_ptr, offset)];
                 v.extend(load_val_from_mem(
                     fb,
                     inner,
                     base_ptr,
                     offset + val_off,
+                    type_defs,
                     ptr_ty,
                 ));
                 v
@@ -307,15 +464,17 @@ pub fn load_val_from_mem(
                 match kind {
                     RangeKind::Full => Vec::new(),
                     RangeKind::From | RangeKind::To | RangeKind::ToInclusive => {
-                        load_val_from_mem(fb, et, base_ptr, offset, ptr_ty)
+                        load_val_from_mem(fb, et, base_ptr, offset, type_defs, ptr_ty)
                     }
                     RangeKind::HalfOpen | RangeKind::Inclusive => {
-                        let mut v = load_val_from_mem(fb, et, base_ptr, offset, ptr_ty);
+                        let mut v =
+                            load_val_from_mem(fb, et, base_ptr, offset, type_defs, ptr_ty);
                         v.extend(load_val_from_mem(
                             fb,
                             et,
                             base_ptr,
                             offset + esz as i32,
+                            type_defs,
                             ptr_ty,
                         ));
                         v
@@ -327,13 +486,14 @@ pub fn load_val_from_mem(
         }
         IrType::CheckedOverflow(inner) => {
             let (_, ialign) = mem_layout(inner);
-            let val_off = align_up(1, ialign) as i32;
+            let val_off = align_up(1, ialign.max(1)) as i32;
             let mut v = vec![fb.ins().load(types::I8, flags, base_ptr, offset)];
             v.extend(load_val_from_mem(
                 fb,
                 inner,
                 base_ptr,
                 offset + val_off,
+                type_defs,
                 ptr_ty,
             ));
             v
@@ -345,24 +505,117 @@ pub fn load_val_from_mem(
             let mut v = Vec::with_capacity(1 + qwords);
             v.push(fb.ins().load(types::I8, flags, base_ptr, offset));
             for i in 0..qwords {
-                v.push(
-                    fb.ins()
-                        .load(types::I64, flags, base_ptr, offset + payload_off + (i as i32) * 8),
-                );
+                v.push(fb.ins().load(
+                    types::I64,
+                    flags,
+                    base_ptr,
+                    offset + payload_off + (i as i32) * 8,
+                ));
             }
             v
+        }
+        IrType::Record(fields) => {
+            let ftys: Vec<IrType> = fields.values().cloned().collect();
+            let (offsets, _, _) = composite_field_offsets(&ftys);
+            let mut v = Vec::new();
+            for (ft, foff) in ftys.iter().zip(offsets) {
+                v.extend(load_val_from_mem(
+                    fb,
+                    ft,
+                    base_ptr,
+                    offset + foff as i32,
+                    type_defs,
+                    ptr_ty,
+                ));
+            }
+            v
+        }
+        IrType::Tuple(elems) => {
+            let (offsets, _, _) = composite_field_offsets(elems);
+            let mut v = Vec::new();
+            for (et, eoff) in elems.iter().zip(offsets) {
+                v.extend(load_val_from_mem(
+                    fb,
+                    et,
+                    base_ptr,
+                    offset + eoff as i32,
+                    type_defs,
+                    ptr_ty,
+                ));
+            }
+            v
+        }
+        IrType::Array(elem, len) => {
+            let (esz, eal) = mem_layout(elem);
+            let stride = align_up(esz, eal.max(1));
+            let mut v = Vec::new();
+            for i in 0..*len {
+                v.extend(load_val_from_mem(
+                    fb,
+                    elem,
+                    base_ptr,
+                    offset + (i * stride) as i32,
+                    type_defs,
+                    ptr_ty,
+                ));
+            }
+            v
+        }
+        IrType::Nominal(n) => {
+            let def = &type_defs[n.id.0 as usize];
+            match &def.kind {
+                IrTypeDefKind::Record { fields } => {
+                    let mut v = Vec::new();
+                    for f in fields {
+                        v.extend(load_val_from_mem(
+                            fb,
+                            &f.ty,
+                            base_ptr,
+                            offset + f.offset as i32,
+                            type_defs,
+                            ptr_ty,
+                        ));
+                    }
+                    v
+                }
+                IrTypeDefKind::Adt { arms } => {
+                    let (_, p_align) = variant_payload_layout(arms);
+                    let payload_off = align_up(1, p_align.max(8)) as i32;
+                    let qwords = variant_payload_qwords(arms);
+                    let mut v = Vec::with_capacity(1 + qwords);
+                    v.push(fb.ins().load(types::I8, flags, base_ptr, offset));
+                    for i in 0..qwords {
+                        v.push(fb.ins().load(
+                            types::I64,
+                            flags,
+                            base_ptr,
+                            offset + payload_off + (i as i32) * 8,
+                        ));
+                    }
+                    v
+                }
+                IrTypeDefKind::Newtype { inner } => {
+                    load_val_from_mem(fb, inner, base_ptr, offset, type_defs, ptr_ty)
+                }
+            }
         }
     }
 }
 
-/// Arena owning dynamically synthesized `TypeOps` descriptors for all composite `IrType`s used
-/// during a JIT session. Owned by [`crate::CompiledJit`] so pointers stay valid without leaking.
+/// Arena owning dynamically synthesized `TypeOps` descriptors for all composite/nominal `IrType`s
+/// used during a JIT session. Supports cyclic recursive nominal types by pre-allocating a stable
+/// `Box<TypeOps>` slot in `cache` before recursing into fields or ADT arm payloads.
 #[derive(Default)]
 pub struct TypeOpsArena {
     cache: HashMap<IrType, *const TypeOps>,
     owned_ops: Vec<Box<TypeOps>>,
     owned_variant_descs: Vec<Box<VariantOpsDesc>>,
     owned_variant_arms: Vec<Box<[VariantArmOps]>>,
+    owned_variant_payloads: Vec<Box<[VariantPayloadOps]>>,
+    owned_record_descs: Vec<Box<RecordOpsDesc>>,
+    owned_record_fields: Vec<Box<[RecordFieldOps]>>,
+    owned_array_descs: Vec<Box<ArrayOpsDesc>>,
+    owned_newtype_descs: Vec<Box<NewtypeOpsDesc>>,
     owned_strings: Vec<Box<[u8]>>,
 }
 
@@ -370,7 +623,104 @@ unsafe impl Send for TypeOpsArena {}
 unsafe impl Sync for TypeOpsArena {}
 
 impl TypeOpsArena {
-    pub fn get_or_build(&mut self, ty: &IrType) -> *const TypeOps {
+    fn intern_bytes(&mut self, s: &str) -> (*const u8, usize) {
+        if s.is_empty() {
+            return (ptr::null(), 0);
+        }
+        let bytes: Box<[u8]> = s.as_bytes().to_vec().into_boxed_slice();
+        let p = bytes.as_ptr();
+        let len = bytes.len();
+        self.owned_strings.push(bytes);
+        (p, len)
+    }
+
+    fn alloc_placeholder(&mut self, ty: &IrType, def: &IrTypeDef) -> *mut TypeOps {
+        // Populate exact `size`, `align`, and non-None placeholder `dup_fn`/`drop_fn` when
+        // `def.has_rc` BEFORE recursing into fields/arms so wrappers like `make_nullable_ops`
+        // (`Node?` inside `type Node = { next: Node? }`) compute the right layout and RC hooks!
+        let mut boxed = Box::new(TypeOps {
+            size: def.size as usize,
+            align: (def.align as usize).max(1),
+            dup_fn: if def.has_rc { OPS_STR.dup_fn } else { None },
+            drop_fn: if def.has_rc { OPS_STR.drop_fn } else { None },
+            eq_fn: OPS_UNIT.eq_fn,
+            hash_fn: OPS_UNIT.hash_fn,
+            to_str_fn: OPS_UNIT.to_str_fn,
+            inner_a: ptr::null(),
+            inner_b: ptr::null(),
+            extra: 0,
+        });
+        let raw_ptr: *mut TypeOps = &mut *boxed;
+        self.owned_ops.push(boxed);
+        self.cache.insert(ty.clone(), raw_ptr as *const TypeOps);
+        raw_ptr
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_variant_ops_struct(
+        &mut self,
+        arms: &BTreeMap<String, Vec<IrType>>,
+        size: usize,
+        align: usize,
+        has_rc: bool,
+        is_boxed: bool,
+        tag_offset: usize,
+        payload_offset: usize,
+        alloc_size: usize,
+        type_name: &str,
+        is_opaque: bool,
+        type_defs: &[IrTypeDef],
+    ) -> TypeOps {
+        let mut arm_ops_vec = Vec::with_capacity(arms.len());
+        for (name, payloads) in arms {
+            let (name_ptr, name_len) = self.intern_bytes(name);
+            let (p_offsets, _, _) = composite_field_offsets(payloads);
+            let mut pf_vec = Vec::with_capacity(payloads.len());
+            for (pty, poff) in payloads.iter().zip(p_offsets) {
+                let pops = self.get_or_build(pty, type_defs);
+                pf_vec.push(VariantPayloadOps {
+                    offset: poff,
+                    ops: pops,
+                });
+            }
+            let (payloads_ptr, payloads_len) = if pf_vec.is_empty() {
+                (ptr::null(), 0)
+            } else {
+                let slice: Box<[VariantPayloadOps]> = pf_vec.into_boxed_slice();
+                let p = slice.as_ptr();
+                let l = slice.len();
+                self.owned_variant_payloads.push(slice);
+                (p, l)
+            };
+            arm_ops_vec.push(VariantArmOps {
+                name_ptr,
+                name_len,
+                payloads_ptr,
+                payloads_len,
+            });
+        }
+        let arms_slice: Box<[VariantArmOps]> = arm_ops_vec.into_boxed_slice();
+        let arms_ptr = arms_slice.as_ptr();
+        let arms_len = arms_slice.len();
+        self.owned_variant_arms.push(arms_slice);
+        let (type_name_ptr, type_name_len) = self.intern_bytes(type_name);
+        let desc = Box::new(VariantOpsDesc {
+            arms_ptr,
+            arms_len,
+            tag_offset,
+            payload_offset,
+            is_boxed,
+            alloc_size,
+            type_name_ptr,
+            type_name_len,
+            is_opaque,
+        });
+        let desc_ptr = &*desc as *const VariantOpsDesc;
+        self.owned_variant_descs.push(desc);
+        make_variant_ops(size, align, has_rc, desc_ptr)
+    }
+
+    pub fn get_or_build(&mut self, ty: &IrType, type_defs: &[IrTypeDef]) -> *const TypeOps {
         if let Some(&ptr) = self.cache.get(ty) {
             return ptr;
         }
@@ -396,64 +746,260 @@ impl TypeOpsArena {
                 &OPS_UNIT as *const TypeOps
             }
             IrType::Vec(elem) => {
-                let inner = self.get_or_build(elem);
+                let inner = self.get_or_build(elem, type_defs);
                 self.alloc_ops(make_vec_ops(inner))
             }
             IrType::Map(k, v) => {
-                let k_ops = self.get_or_build(k);
-                let v_ops = self.get_or_build(v);
+                let k_ops = self.get_or_build(k, type_defs);
+                let v_ops = self.get_or_build(v, type_defs);
                 self.alloc_ops(make_map_ops(k_ops, v_ops))
             }
             IrType::RawVal(elem) => {
-                let inner = self.get_or_build(elem);
+                let inner = self.get_or_build(elem, type_defs);
                 self.alloc_ops(make_rawval_ops(inner))
             }
             IrType::Nullable(inner) => {
-                let inner_ops = self.get_or_build(inner);
+                let inner_ops = self.get_or_build(inner, type_defs);
                 self.alloc_ops(make_nullable_ops(inner_ops, inner.uses_null_niche()))
             }
             IrType::CheckedOverflow(inner) => {
-                let mut arms = std::collections::BTreeMap::new();
-                arms.insert("Ok".to_string(), Some((**inner).clone()));
-                arms.insert("Overflow".to_string(), None);
-                return self.get_or_build(&IrType::Variant(arms));
+                let mut arms = BTreeMap::new();
+                arms.insert("Ok".to_string(), vec![(**inner).clone()]);
+                arms.insert("Overflow".to_string(), Vec::new());
+                return self.get_or_build(&IrType::Variant(arms), type_defs);
             }
             IrType::Variant(arms) => {
                 let (sz, align) = mem_layout(ty);
-                let (_, p_align) = variant_payload_layout(arms);
-                let payload_offset = align_up(1, p_align.max(8));
-                let mut arm_ops_vec = Vec::with_capacity(arms.len());
-                for (name, payload_opt) in arms {
-                    let bytes: Box<[u8]> = name.as_bytes().to_vec().into_boxed_slice();
-                    let name_ptr = bytes.as_ptr();
-                    let name_len = bytes.len();
-                    self.owned_strings.push(bytes);
-                    let payload_ops = match payload_opt {
-                        Some(pty) => self.get_or_build(pty),
-                        None => ptr::null(),
-                    };
-                    arm_ops_vec.push(VariantArmOps {
+                let is_boxed = ty.is_boxed();
+                let (tag_off, payload_off, alloc_sz) = if is_boxed {
+                    let (po, asz) = ty.boxed_alloc_metrics(type_defs);
+                    (HEAP_HEADER_BYTES, po, asz)
+                } else {
+                    let (_, p_align) = variant_payload_layout(arms);
+                    (0, align_up(1, p_align.max(8)), 0)
+                };
+                let built = self.build_variant_ops_struct(
+                    arms,
+                    sz,
+                    align,
+                    ty.is_rc(),
+                    is_boxed,
+                    tag_off,
+                    payload_off,
+                    alloc_sz,
+                    "",
+                    false,
+                    type_defs,
+                );
+                self.alloc_ops(built)
+            }
+            IrType::Record(fields) => {
+                let (sz, align) = mem_layout(ty);
+                let is_boxed = ty.is_boxed();
+                let (payload_offset, alloc_size) = if is_boxed {
+                    ty.boxed_alloc_metrics(type_defs)
+                } else {
+                    (0, 0)
+                };
+                let ftys: Vec<IrType> = fields.values().cloned().collect();
+                let (offsets, _, _) = composite_field_offsets(&ftys);
+                let mut rf_vec = Vec::with_capacity(fields.len());
+                for ((fname, fty), foff) in fields.iter().zip(offsets) {
+                    let (name_ptr, name_len) = self.intern_bytes(fname);
+                    let fops = self.get_or_build(fty, type_defs);
+                    rf_vec.push(RecordFieldOps {
                         name_ptr,
                         name_len,
-                        payload_ops,
+                        offset: foff,
+                        ops: fops,
                     });
                 }
-                let arms_slice: Box<[VariantArmOps]> = arm_ops_vec.into_boxed_slice();
-                let arms_ptr = arms_slice.as_ptr();
-                let arms_len = arms_slice.len();
-                self.owned_variant_arms.push(arms_slice);
-                let desc = Box::new(VariantOpsDesc {
-                    arms_ptr,
-                    arms_len,
+                let (fields_ptr, fields_len) = if rf_vec.is_empty() {
+                    (ptr::null(), 0)
+                } else {
+                    let slice = rf_vec.into_boxed_slice();
+                    let p = slice.as_ptr();
+                    let l = slice.len();
+                    self.owned_record_fields.push(slice);
+                    (p, l)
+                };
+                let desc = Box::new(RecordOpsDesc {
+                    fields_ptr,
+                    fields_len,
+                    type_name_ptr: ptr::null(),
+                    type_name_len: 0,
+                    is_tuple: false,
+                    is_opaque: false,
+                    is_boxed,
                     payload_offset,
+                    alloc_size,
                 });
-                let desc_ptr = &*desc as *const VariantOpsDesc;
-                self.owned_variant_descs.push(desc);
-                self.alloc_ops(make_variant_ops(sz, align, ty.is_rc(), desc_ptr))
+                let desc_ptr = &*desc as *const RecordOpsDesc;
+                self.owned_record_descs.push(desc);
+                self.alloc_ops(make_record_ops(sz, align, ty.is_rc(), desc_ptr))
+            }
+            IrType::Tuple(elems) => {
+                let (sz, align) = mem_layout(ty);
+                let is_boxed = ty.is_boxed();
+                let (payload_offset, alloc_size) = if is_boxed {
+                    ty.boxed_alloc_metrics(type_defs)
+                } else {
+                    (0, 0)
+                };
+                let (offsets, _, _) = composite_field_offsets(elems);
+                let mut rf_vec = Vec::with_capacity(elems.len());
+                for (ety, eoff) in elems.iter().zip(offsets) {
+                    let eops = self.get_or_build(ety, type_defs);
+                    rf_vec.push(RecordFieldOps {
+                        name_ptr: ptr::null(),
+                        name_len: 0,
+                        offset: eoff,
+                        ops: eops,
+                    });
+                }
+                let (fields_ptr, fields_len) = if rf_vec.is_empty() {
+                    (ptr::null(), 0)
+                } else {
+                    let slice = rf_vec.into_boxed_slice();
+                    let p = slice.as_ptr();
+                    let l = slice.len();
+                    self.owned_record_fields.push(slice);
+                    (p, l)
+                };
+                let desc = Box::new(RecordOpsDesc {
+                    fields_ptr,
+                    fields_len,
+                    type_name_ptr: ptr::null(),
+                    type_name_len: 0,
+                    is_tuple: true,
+                    is_opaque: false,
+                    is_boxed,
+                    payload_offset,
+                    alloc_size,
+                });
+                let desc_ptr = &*desc as *const RecordOpsDesc;
+                self.owned_record_descs.push(desc);
+                self.alloc_ops(make_record_ops(sz, align, ty.is_rc(), desc_ptr))
+            }
+            IrType::Array(elem, len) => {
+                let (sz, align) = mem_layout(ty);
+                let is_boxed = ty.is_boxed();
+                let (esz, eal) = mem_layout(elem);
+                let stride = align_up(esz, eal.max(1));
+                let (payload_offset, alloc_size) = if is_boxed {
+                    ty.boxed_alloc_metrics(type_defs)
+                } else {
+                    (0, 0)
+                };
+                let elem_ops = self.get_or_build(elem, type_defs);
+                let desc = Box::new(ArrayOpsDesc {
+                    elem_ops,
+                    len: *len,
+                    stride,
+                    is_boxed,
+                    payload_offset,
+                    alloc_size,
+                });
+                let desc_ptr = &*desc as *const ArrayOpsDesc;
+                self.owned_array_descs.push(desc);
+                self.alloc_ops(make_array_ops(sz, align, ty.is_rc(), desc_ptr))
+            }
+            IrType::Nominal(n) => {
+                // Pre-allocate and cache the stable `Box<TypeOps>` slot BEFORE recursing into
+                // fields/arms so cyclic recursive types (`List`, `Tree`, `Node`) terminate cleanly!
+                let def = &type_defs[n.id.0 as usize];
+                let slot_ptr = self.alloc_placeholder(ty, def);
+                let display_name = if def.is_opaque {
+                    format!("<{}::{}>", def.module, def.name)
+                } else {
+                    def.name.clone()
+                };
+                let final_ops = match &def.kind {
+                    IrTypeDefKind::Record { fields } => {
+                        let mut rf_vec = Vec::with_capacity(fields.len());
+                        for f in fields {
+                            let (name_ptr, name_len) = self.intern_bytes(&f.name);
+                            let fops = self.get_or_build(&f.ty, type_defs);
+                            rf_vec.push(RecordFieldOps {
+                                name_ptr,
+                                name_len,
+                                offset: f.offset as usize,
+                                ops: fops,
+                            });
+                        }
+                        let (fields_ptr, fields_len) = if rf_vec.is_empty() {
+                            (ptr::null(), 0)
+                        } else {
+                            let slice = rf_vec.into_boxed_slice();
+                            let p = slice.as_ptr();
+                            let l = slice.len();
+                            self.owned_record_fields.push(slice);
+                            (p, l)
+                        };
+                        let (type_name_ptr, type_name_len) = self.intern_bytes(&display_name);
+                        let desc = Box::new(RecordOpsDesc {
+                            fields_ptr,
+                            fields_len,
+                            type_name_ptr,
+                            type_name_len,
+                            is_tuple: false,
+                            is_opaque: def.is_opaque,
+                            is_boxed: def.is_boxed,
+                            payload_offset: def.payload_offset as usize,
+                            alloc_size: def.alloc_size as usize,
+                        });
+                        let desc_ptr = &*desc as *const RecordOpsDesc;
+                        self.owned_record_descs.push(desc);
+                        make_record_ops(
+                            def.size as usize,
+                            def.align as usize,
+                            def.has_rc,
+                            desc_ptr,
+                        )
+                    }
+                    IrTypeDefKind::Adt { arms } => {
+                        let tag_offset = if def.is_boxed { HEAP_HEADER_BYTES } else { 0 };
+                        self.build_variant_ops_struct(
+                            arms,
+                            def.size as usize,
+                            def.align as usize,
+                            def.has_rc,
+                            def.is_boxed,
+                            tag_offset,
+                            def.payload_offset as usize,
+                            def.alloc_size as usize,
+                            &display_name,
+                            def.is_opaque,
+                            type_defs,
+                        )
+                    }
+                    IrTypeDefKind::Newtype { inner } => {
+                        let inner_ops = self.get_or_build(inner, type_defs);
+                        let (type_name_ptr, type_name_len) = self.intern_bytes(&display_name);
+                        let desc = Box::new(NewtypeOpsDesc {
+                            inner_ops,
+                            type_name_ptr,
+                            type_name_len,
+                            is_opaque: def.is_opaque,
+                            is_boxed: def.is_boxed,
+                            payload_offset: def.payload_offset as usize,
+                            alloc_size: def.alloc_size as usize,
+                        });
+                        let desc_ptr = &*desc as *const NewtypeOpsDesc;
+                        self.owned_newtype_descs.push(desc);
+                        make_newtype_ops(
+                            def.size as usize,
+                            def.align as usize,
+                            def.has_rc,
+                            desc_ptr,
+                        )
+                    }
+                };
+                unsafe { *slot_ptr = final_ops };
+                return slot_ptr as *const TypeOps;
             }
             IrType::Range(kind, Some(elem)) => {
-                // Build a lightweight range TypeOps using the element's ops.
-                let e_ops = self.get_or_build(elem);
+                let e_ops = self.get_or_build(elem, type_defs);
                 let (sz, align) = mem_layout(ty);
                 let has_start = matches!(
                     kind,

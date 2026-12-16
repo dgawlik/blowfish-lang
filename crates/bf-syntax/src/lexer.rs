@@ -68,23 +68,24 @@ impl<'a> Lexer<'a> {
                 ' ' | '\t' => {
                     self.bump();
                 }
-                // Explicit trailing-backslash line continuation (`\` + optional spaces + newline)
+                // Either trailing-backslash line continuation (`\` + optional spaces + newline)
+                // or a `Backslash` token for row-lacks constraints (`r \ {f}`).
                 '\\' => {
                     self.bump();
+                    let after_bs = self.pos;
                     while matches!(self.peek(), Some(' ' | '\t')) {
                         self.bump();
                     }
                     if self.peek() == Some('\r') {
                         self.bump();
-                    }
-                    if self.peek() == Some('\n') {
+                        if self.peek() == Some('\n') {
+                            self.bump();
+                        }
+                    } else if self.peek() == Some('\n') {
                         self.bump();
                     } else {
-                        self.diags.error(
-                            "E_LEX_BACKSLASH",
-                            "unexpected '\\' outside string literal; trailing '\\' must be followed by a newline",
-                            self.span(start),
-                        );
+                        self.pos = after_bs;
+                        tokens.push(Token::new(TokenKind::Backslash, self.span(start)));
                     }
                 }
                 // Line endings (`\r\n` or `\n`)
@@ -166,7 +167,11 @@ impl<'a> Lexer<'a> {
                     tokens.push(Token::new(TokenKind::CharLit(c), self.span(start)));
                 }
                 '0'..='9' => {
-                    let tok = self.lex_number(start);
+                    let after_dot = matches!(
+                        tokens.last().map(|t| &t.kind),
+                        Some(TokenKind::Dot | TokenKind::QDot)
+                    );
+                    let tok = self.lex_number(start, after_dot);
                     tokens.push(tok);
                 }
                 // Operators & Punctuation
@@ -442,9 +447,9 @@ impl<'a> Lexer<'a> {
         Token::new(kind, self.span(start))
     }
 
-    fn lex_number(&mut self, start: usize) -> Token {
+    fn lex_number(&mut self, start: usize, after_dot: bool) -> Token {
         // Check radix prefixes: 0x, 0b, 0o
-        if self.peek() == Some('0') {
+        if !after_dot && self.peek() == Some('0') {
             match self.peek_second() {
                 Some('x' | 'X') => {
                     self.pos += 2;
@@ -475,8 +480,13 @@ impl<'a> Lexer<'a> {
         }
 
         let mut is_float = false;
-        // Consume decimal point ONLY if followed by an ASCII digit so `0..10` and `42.trunc_to_i32()` work.
-        if self.peek() == Some('.') && self.peek_second().is_some_and(|c| c.is_ascii_digit()) {
+        // Consume decimal point ONLY if not immediately after `.`/`?.` (so nested tuple
+        // projections like `t.0.1` lex as separate integer indices) and followed by an ASCII digit
+        // (so `0..10` and `42.trunc_to_i32()` work).
+        if !after_dot
+            && self.peek() == Some('.')
+            && self.peek_second().is_some_and(|c| c.is_ascii_digit())
+        {
             is_float = true;
             raw.push('.');
             self.bump();
@@ -492,7 +502,7 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        if matches!(self.peek(), Some('e' | 'E')) {
+        if !after_dot && matches!(self.peek(), Some('e' | 'E')) {
             is_float = true;
             raw.push('e');
             self.bump();

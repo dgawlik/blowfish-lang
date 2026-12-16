@@ -11,9 +11,26 @@ use std::collections::HashMap;
 
 pub fn infer_borrows(module: &mut IrModule) {
     // Initialize every non-mut RC parameter optimistically to `Borrowed`; `mut` RC params must stay `Owned`.
+    // Also mark any boxed parameter whose exact type is allocated in the function body (`AllocBox`,
+    // `AllocBoxedRecord`, `AllocBoxedVariant`) as `Owned` so Perceus FBIP can reuse the caller's
+    // unique heap cell in-place (Reinking et al. PLDI 2021 reuse-owned borrow heuristic).
     for f in &mut module.functions {
+        let mut alloc_boxed_tys: Vec<IrType> = Vec::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::AllocBox { elem_ty, .. } => {
+                        alloc_boxed_tys.push(IrType::RawVal(Box::new(elem_ty.clone())));
+                    }
+                    IrInst::AllocBoxedRecord { ty, .. } | IrInst::AllocBoxedVariant { ty, .. } => {
+                        alloc_boxed_tys.push(ty.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
         for p in &mut f.params {
-            if p.ty.is_rc() && p.is_mut {
+            if p.ty.is_rc() && (p.is_mut || alloc_boxed_tys.contains(&p.ty)) {
                 p.mode = ParamMode::Owned;
             } else {
                 p.mode = ParamMode::Borrowed;

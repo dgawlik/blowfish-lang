@@ -5,6 +5,18 @@ use std::fmt::Write as _;
 
 pub fn format_module(module: &IrModule, fn_filter: Option<&dyn Fn(&str) -> bool>) -> String {
     let mut out = String::new();
+    if fn_filter.is_none() && !module.type_defs.is_empty() {
+        for td in &module.type_defs {
+            let opaque = if td.is_opaque { "opaque " } else { "" };
+            let boxed = if td.is_boxed { "boxed" } else { "unboxed" };
+            let _ = writeln!(
+                out,
+                "{opaque}type nom#{} ({}) [size={}, align={}, {boxed}]",
+                td.id.0, td.name, td.size, td.align
+            );
+        }
+        out.push('\n');
+    }
     for (idx, f) in module.functions.iter().enumerate() {
         // Hide internal `testing.expect_exit` thunks from normal dumps unless explicitly filtered.
         if fn_filter.is_none() && f.name.starts_with("__bf_expect_exit_thunk_") {
@@ -184,11 +196,55 @@ fn format_inst(
             dst,
             ty,
             tag_idx,
-            payload,
+            payloads,
         } => {
             let _ = write!(out, "{dst} = make_variant {ty} tag={tag_idx}");
-            if let Some((pv, _)) = payload {
-                let _ = write!(out, "({pv})");
+            if !payloads.is_empty() {
+                out.push('(');
+                for (i, (pv, _)) in payloads.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{pv}");
+                }
+                out.push(')');
+            }
+        }
+        IrInst::AllocBoxedVariant {
+            dst,
+            ty,
+            tag_idx,
+            payloads,
+        } => {
+            let _ = write!(out, "{dst} = alloc_boxed_variant {ty} tag={tag_idx}");
+            if !payloads.is_empty() {
+                out.push('(');
+                for (i, (pv, _)) in payloads.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{pv}");
+                }
+                out.push(')');
+            }
+        }
+        IrInst::AllocReuseVariant {
+            dst,
+            token,
+            ty,
+            tag_idx,
+            payloads,
+        } => {
+            let _ = write!(out, "{dst} = alloc_reuse_variant {token}, {ty} tag={tag_idx}");
+            if !payloads.is_empty() {
+                out.push('(');
+                for (i, (pv, _)) in payloads.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{pv}");
+                }
+                out.push(')');
             }
         }
         IrInst::VariantTag { dst, val, .. } => {
@@ -197,11 +253,112 @@ fn format_inst(
         IrInst::VariantPayload {
             dst,
             tag_idx,
+            payload_idx,
             payload_ty,
             val,
             ..
         } => {
-            let _ = write!(out, "{dst} = variant_payload.{payload_ty} {val} tag={tag_idx}");
+            if *payload_idx == 0 {
+                let _ = write!(out, "{dst} = variant_payload.{payload_ty} {val} tag={tag_idx}");
+            } else {
+                let _ = write!(
+                    out,
+                    "{dst} = variant_payload.{payload_ty} {val} tag={tag_idx} idx={payload_idx}"
+                );
+            }
+        }
+        IrInst::MakeRecord { dst, ty, fields } => {
+            let _ = write!(out, "{dst} = make_record {ty}(");
+            for (i, (fv, _)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{fv}");
+            }
+            out.push(')');
+        }
+        IrInst::AllocBoxedRecord { dst, ty, fields } => {
+            let _ = write!(out, "{dst} = alloc_boxed_record {ty}(");
+            for (i, (fv, _)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{fv}");
+            }
+            out.push(')');
+        }
+        IrInst::AllocReuseRecord {
+            dst,
+            token,
+            ty,
+            fields,
+        } => {
+            let _ = write!(out, "{dst} = alloc_reuse_record {token}, {ty}(");
+            for (i, (fv, _)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{fv}");
+            }
+            out.push(')');
+        }
+        IrInst::RecordField {
+            dst,
+            val,
+            field_idx,
+            field_ty,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = record_field.{field_ty} {val}[{field_idx}]");
+        }
+        IrInst::MakeTuple { dst, ty, elems } => {
+            let _ = write!(out, "{dst} = make_tuple {ty}(");
+            for (i, (ev, _)) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{ev}");
+            }
+            out.push(')');
+        }
+        IrInst::TupleField {
+            dst,
+            val,
+            index,
+            elem_ty,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = tuple_field.{elem_ty} {val}.{index}");
+        }
+        IrInst::MakeArray { dst, ty, elems, .. } => {
+            let _ = write!(out, "{dst} = make_array {ty}[");
+            fmt_val_list(elems, out);
+            out.push(']');
+        }
+        IrInst::ArrayElem {
+            dst,
+            val,
+            index,
+            elem_ty,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = array_elem.{elem_ty} {val}[{index}]");
+        }
+        IrInst::WrapNominal {
+            dst,
+            from_ty,
+            to_ty,
+            val,
+        } => {
+            let _ = write!(out, "{dst} = wrap_nominal {from_ty} -> {to_ty} {val}");
+        }
+        IrInst::UnwrapNominal {
+            dst,
+            from_ty,
+            to_ty,
+            val,
+        } => {
+            let _ = write!(out, "{dst} = unwrap_nominal {from_ty} -> {to_ty} {val}");
         }
         IrInst::StrConcat { dst, lhs, rhs } => {
             let _ = write!(out, "{dst} = str_concat {lhs}, {rhs}");

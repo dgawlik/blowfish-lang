@@ -9,10 +9,11 @@
 mod layout;
 mod rt_abi;
 
+use bf_hir::layout::{HEAP_HEADER_BYTES, align_up};
 use bf_hir::{CtorOp, FloatKind, IntKind, Intrinsic, MutMethodOp, RangeKind, ReadMethodOp};
 use bf_ir::{
     BlockId, BytesId, IrBinOp, IrCmpOp, IrFunction, IrInst, IrModule, IrTerminator, IrType,
-    IrUnaryOp, StringId, ValueId,
+    IrTypeDef, IrTypeDefKind, IrUnaryOp, StringId, ValueId,
 };
 use bf_rt::{BfBufHeader, RcRawSnapshot, RcStats, TypeOps};
 use cranelift_codegen::control::ControlPlane;
@@ -28,8 +29,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use layout::{
-    TypeOpsArena, alloc_slot_for_type, clif_types, int_clif_type, load_val_from_mem, mem_layout,
-    store_val_to_mem, variant_payload_layout, variant_payload_qwords,
+    TypeOpsArena, alloc_slot_for_type, clif_types, composite_field_offsets, int_clif_type,
+    load_val_from_mem, mem_layout, store_val_to_mem, variant_arm_payload_offsets, variant_arms_of,
+    variant_payload_layout, variant_payload_qwords,
 };
 use rt_abi::{RuntimeFuncs, declare_runtime_funcs, register_runtime_symbols};
 use serde::{Deserialize, Serialize};
@@ -223,7 +225,7 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
     let (rt, fn_ids) = declare_runtime_funcs(&mut module, ptr_ty, c_conv, |m| {
         let mut ids: Vec<FuncId> = Vec::with_capacity(ir.functions.len());
         for f in &ir.functions {
-            let sig = build_fn_signature(f, ptr_ty, CallConv::Fast);
+            let sig = build_fn_signature(f, &ir.type_defs, ptr_ty, CallConv::Fast);
             let id = m
                 .declare_function(&format!("bf_fn_{}", f.name), Linkage::Local, &sig)
                 .map_err(|e| format!("failed to declare function `{}`: {e}", f.name))?;
@@ -255,9 +257,10 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
 
     for (idx, f) in ir.functions.iter().enumerate() {
         ctx.clear();
-        ctx.func.signature = build_fn_signature(f, ptr_ty, CallConv::Fast);
+        ctx.func.signature = build_fn_signature(f, &ir.type_defs, ptr_ty, CallConv::Fast);
         lower_ir_function(
             f,
+            &ir.type_defs,
             &mut ctx.func,
             &mut fb_ctx,
             &mut module,
@@ -313,6 +316,7 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
             &mut module,
             fn_ids[main_idx],
             &main_fn.ret_ty,
+            &ir.type_defs,
             rt,
             &mut type_ops,
             ptr_ty,
@@ -348,6 +352,7 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
                 &mut module,
                 fn_ids[idx],
                 &f.ret_ty,
+                &ir.type_defs,
                 rt,
                 &mut type_ops,
                 ptr_ty,
@@ -386,6 +391,7 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
             &mut module,
             fn_ids[fn_idx],
             &thunk_fn.ret_ty,
+            &ir.type_defs,
             rt,
             &mut type_ops,
             ptr_ty,
@@ -426,18 +432,23 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
     })
 }
 
-fn build_fn_signature(f: &IrFunction, ptr_ty: Type, conv: CallConv) -> Signature {
+fn build_fn_signature(
+    f: &IrFunction,
+    type_defs: &[IrTypeDef],
+    ptr_ty: Type,
+    conv: CallConv,
+) -> Signature {
     let mut sig = Signature::new(conv);
     for p in &f.params {
-        for t in clif_types(&p.ty, ptr_ty) {
+        for t in clif_types(&p.ty, type_defs, ptr_ty) {
             sig.params.push(AbiParam::new(t));
         }
     }
-    for t in clif_types(&f.ret_ty, ptr_ty) {
+    for t in clif_types(&f.ret_ty, type_defs, ptr_ty) {
         sig.returns.push(AbiParam::new(t));
     }
     for &idx in &f.mut_param_indices {
-        for t in clif_types(&f.params[idx].ty, ptr_ty) {
+        for t in clif_types(&f.params[idx].ty, type_defs, ptr_ty) {
             sig.returns.push(AbiParam::new(t));
         }
     }
@@ -459,6 +470,7 @@ fn build_main_trampoline(
     module: &mut JITModule,
     main_id: FuncId,
     main_ret_ty: &IrType,
+    type_defs: &[IrTypeDef],
     rt: RuntimeFuncs,
     type_ops: &mut TypeOpsArena,
     ptr_ty: Type,
@@ -498,15 +510,22 @@ fn build_main_trampoline(
         IrType::Variant(_) => {
             let slot = alloc_slot_for_type(&mut fb, main_ret_ty);
             let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
-            store_val_to_mem(&mut fb, main_ret_ty, &res, slot_ptr, 0);
-            let ops_ptr = fb
-                .ins()
-                .iconst(ptr_ty, type_ops.get_or_build(main_ret_ty) as usize as i64);
+            store_val_to_mem(&mut fb, main_ret_ty, &res, slot_ptr, 0, type_defs, ptr_ty);
+            let ops_ptr = fb.ins().iconst(
+                ptr_ty,
+                type_ops.get_or_build(main_ret_ty, type_defs) as usize as i64,
+            );
+            let tag_v = if main_ret_ty.is_boxed() {
+                fb.ins()
+                    .load(types::I8, MemFlagsData::new(), res[0], HEAP_HEADER_BYTES as i32)
+            } else {
+                res[0]
+            };
 
             let ok_bb = fb.create_block();
             let err_bb = fb.create_block();
             if let Some(ok_idx) = main_ret_ty.variant_tag_index("Ok") {
-                let is_ok = fb.ins().icmp_imm_s(IntCC::Equal, res[0], ok_idx as i64);
+                let is_ok = fb.ins().icmp_imm_s(IntCC::Equal, tag_v, ok_idx as i64);
                 fb.ins().brif(is_ok, ok_bb, &[], err_bb, &[]);
             } else {
                 fb.ins().jump(err_bb, &[]);
@@ -534,6 +553,16 @@ fn build_main_trampoline(
             fb.ins().return_(&[one]);
         }
         _ => {
+            if main_ret_ty.is_rc() {
+                let slot = alloc_slot_for_type(&mut fb, main_ret_ty);
+                let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                store_val_to_mem(&mut fb, main_ret_ty, &res, slot_ptr, 0, type_defs, ptr_ty);
+                let ops_ptr = fb.ins().iconst(
+                    ptr_ty,
+                    type_ops.get_or_build(main_ret_ty, type_defs) as usize as i64,
+                );
+                fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
+            }
             let zero = fb.ins().iconst(types::I32, 0);
             fb.ins().return_(&[zero]);
         }
@@ -550,6 +579,7 @@ fn build_test_trampoline(
     module: &mut JITModule,
     test_id: FuncId,
     ret_ty: &IrType,
+    type_defs: &[IrTypeDef],
     rt: RuntimeFuncs,
     type_ops: &mut TypeOpsArena,
     ptr_ty: Type,
@@ -576,15 +606,22 @@ fn build_test_trampoline(
         IrType::Variant(arms) => {
             let slot = alloc_slot_for_type(&mut fb, ret_ty);
             let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
-            store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0);
-            let ops_ptr = fb
-                .ins()
-                .iconst(ptr_ty, type_ops.get_or_build(ret_ty) as usize as i64);
+            store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0, type_defs, ptr_ty);
+            let ops_ptr = fb.ins().iconst(
+                ptr_ty,
+                type_ops.get_or_build(ret_ty, type_defs) as usize as i64,
+            );
+            let tag_v = if ret_ty.is_boxed() {
+                fb.ins()
+                    .load(types::I8, MemFlagsData::new(), res[0], HEAP_HEADER_BYTES as i32)
+            } else {
+                res[0]
+            };
 
             let ok_bb = fb.create_block();
             let err_bb = fb.create_block();
             if let Some(ok_idx) = ret_ty.variant_tag_index("Ok") {
-                let is_ok = fb.ins().icmp_imm_s(IntCC::Equal, res[0], ok_idx as i64);
+                let is_ok = fb.ins().icmp_imm_s(IntCC::Equal, tag_v, ok_idx as i64);
                 fb.ins().brif(is_ok, ok_bb, &[], err_bb, &[]);
             } else {
                 fb.ins().jump(err_bb, &[]);
@@ -601,10 +638,13 @@ fn build_test_trampoline(
             fb.switch_to_block(err_bb);
             fb.seal_block(err_bb);
 
-            let fail_has_str = matches!(arms.get("Fail"), Some(Some(IrType::Str)));
+            let fail_has_str = matches!(
+                arms.get("Fail").map(|v| v.as_slice()),
+                Some([IrType::Str])
+            );
             if fail_has_str {
                 let fail_idx = ret_ty.variant_tag_index("Fail").unwrap();
-                let is_fail = fb.ins().icmp_imm_s(IntCC::Equal, res[0], fail_idx as i64);
+                let is_fail = fb.ins().icmp_imm_s(IntCC::Equal, tag_v, fail_idx as i64);
                 let fail_str_bb = fb.create_block();
                 let other_err_bb = fb.create_block();
                 let done_err_bb = fb.create_block();
@@ -614,7 +654,13 @@ fn build_test_trampoline(
 
                 fb.switch_to_block(fail_str_bb);
                 fb.seal_block(fail_str_bb);
-                let s_val = res[1];
+                let s_val = if ret_ty.is_boxed() {
+                    let (po, _) = ret_ty.boxed_alloc_metrics(type_defs);
+                    fb.ins()
+                        .load(ptr_ty, MemFlagsData::new(), res[0], po as i32)
+                } else {
+                    res[1]
+                };
                 emit_rc_dup_ptr(&mut fb, s_val);
                 fb.ins().jump(done_err_bb, &[s_val.into()]);
 
@@ -643,10 +689,11 @@ fn build_test_trampoline(
             if ret_ty.is_rc() {
                 let slot = alloc_slot_for_type(&mut fb, ret_ty);
                 let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
-                store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0);
-                let ops_ptr = fb
-                    .ins()
-                    .iconst(ptr_ty, type_ops.get_or_build(ret_ty) as usize as i64);
+                store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0, type_defs, ptr_ty);
+                let ops_ptr = fb.ins().iconst(
+                    ptr_ty,
+                    type_ops.get_or_build(ret_ty, type_defs) as usize as i64,
+                );
                 fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
             }
             let pass_v = fb.ins().iconst(types::I8, 1);
@@ -665,6 +712,7 @@ fn build_thunk_trampoline(
     module: &mut JITModule,
     thunk_id: FuncId,
     ret_ty: &IrType,
+    type_defs: &[IrTypeDef],
     rt: RuntimeFuncs,
     type_ops: &mut TypeOpsArena,
     ptr_ty: Type,
@@ -683,10 +731,11 @@ fn build_thunk_trampoline(
     if ret_ty.is_rc() {
         let slot = alloc_slot_for_type(&mut fb, ret_ty);
         let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
-        store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0);
-        let ops_ptr = fb
-            .ins()
-            .iconst(ptr_ty, type_ops.get_or_build(ret_ty) as usize as i64);
+        store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0, type_defs, ptr_ty);
+        let ops_ptr = fb.ins().iconst(
+            ptr_ty,
+            type_ops.get_or_build(ret_ty, type_defs) as usize as i64,
+        );
         fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
     }
     let zero = fb.ins().iconst(types::I32, 0);
@@ -755,8 +804,13 @@ fn alloc_zeroed_slot(fb: &mut FunctionBuilder, size: usize, align: usize, ptr_ty
     (slot, addr)
 }
 
-fn zero_clif_vals(fb: &mut FunctionBuilder, ty: &IrType, ptr_ty: Type) -> Vec<Value> {
-    clif_types(ty, ptr_ty)
+fn zero_clif_vals(
+    fb: &mut FunctionBuilder,
+    ty: &IrType,
+    type_defs: &[IrTypeDef],
+    ptr_ty: Type,
+) -> Vec<Value> {
+    clif_types(ty, type_defs, ptr_ty)
         .into_iter()
         .map(|ct| match ct {
             types::F32 => fb.ins().f32const(0.0),
@@ -778,26 +832,31 @@ fn pack_nullable_get_result(
     elem_ty: &IrType,
     ret_ty: &IrType,
     out_ptr: Value,
+    type_defs: &[IrTypeDef],
     ptr_ty: Type,
 ) -> Vec<Value> {
     if matches!(elem_ty, IrType::Nullable(_)) || elem_ty.uses_null_niche() {
         // `out_ptr` was zero-initialized (= null) and overwritten with the stored element on hit.
-        load_val_from_mem(fb, ret_ty, out_ptr, 0, ptr_ty)
+        load_val_from_mem(fb, ret_ty, out_ptr, 0, type_defs, ptr_ty)
     } else {
         let mut v = vec![hit];
-        v.extend(load_val_from_mem(fb, elem_ty, out_ptr, 0, ptr_ty));
+        v.extend(load_val_from_mem(fb, elem_ty, out_ptr, 0, type_defs, ptr_ty));
         v
     }
 }
 
-/// Builds a 2-arm `[#Ok(T) | #ErrTag]` variant where `out_ptr` holds the zero-initialized payload
-/// buffer (`qwords * 8` bytes) written iff `hit != 0`.
+/// Builds a 2-arm `[#Ok(T) | #ErrTag]` variant (unboxed `<= 32B` or Perceus-boxed `> 32B`)
+/// where `out_ptr` holds the zero-initialized payload buffer (`qwords * 8` bytes) written iff `hit != 0`.
+#[allow(clippy::too_many_arguments)]
 fn pack_ok_unit_err_variant(
     fb: &mut FunctionBuilder,
     hit: Value,
     ret_ty: &IrType,
     err_tag: &str,
     out_ptr: Value,
+    type_defs: &[IrTypeDef],
+    ptr_ty: Type,
+    alloc_box_ref: Option<FuncRef>,
 ) -> Vec<Value> {
     let IrType::Variant(arms) = ret_ty else {
         unreachable!("expected Variant return type, got {ret_ty}");
@@ -808,6 +867,28 @@ fn pack_ok_unit_err_variant(
     let err_c = fb.ins().iconst(types::I8, err_idx as i64);
     let tag = fb.ins().select(hit, ok_c, err_c);
     let qwords = variant_payload_qwords(arms);
+    if ret_ty.is_boxed() {
+        let (payload_off, alloc_sz) = ret_ty.boxed_alloc_metrics(type_defs);
+        let (_, p_align) = variant_payload_layout(arms);
+        let sz_v = fb.ins().iconst(ptr_ty, alloc_sz as i64);
+        let al_v = fb.ins().iconst(ptr_ty, p_align.max(8) as i64);
+        let call = fb.ins().call(alloc_box_ref.unwrap(), &[sz_v, al_v]);
+        let obj_ptr = fb.inst_results(call)[0];
+        fb.ins()
+            .store(MemFlagsData::new(), tag, obj_ptr, HEAP_HEADER_BYTES as i32);
+        for i in 0..qwords {
+            let w = fb
+                .ins()
+                .load(types::I64, MemFlagsData::new(), out_ptr, (i as i32) * 8);
+            fb.ins().store(
+                MemFlagsData::new(),
+                w,
+                obj_ptr,
+                (payload_off + i * 8) as i32,
+            );
+        }
+        return vec![obj_ptr];
+    }
     let mut out = Vec::with_capacity(1 + qwords);
     out.push(tag);
     for i in 0..qwords {
@@ -819,6 +900,7 @@ fn pack_ok_unit_err_variant(
 #[allow(clippy::too_many_arguments)]
 fn lower_ir_function(
     f: &IrFunction,
+    type_defs: &[IrTypeDef],
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
     module: &mut JITModule,
@@ -850,7 +932,7 @@ fn lower_ir_function(
 
     macro_rules! ops_const {
         ($ty:expr) => {{
-            let ptr = type_ops.get_or_build($ty) as *const TypeOps as usize as i64;
+            let ptr = type_ops.get_or_build($ty, type_defs) as *const TypeOps as usize as i64;
             fb.ins().iconst(ptr_ty, ptr)
         }};
     }
@@ -866,14 +948,14 @@ fn lower_ir_function(
             let mut cursor = 0usize;
             let raw_params: Vec<Value> = fb.block_params(cb).to_vec();
             for (val_id, ty) in &bb.params {
-                let count = clif_types(ty, ptr_ty).len();
+                let count = clif_types(ty, type_defs, ptr_ty).len();
                 vals.insert(*val_id, raw_params[cursor..cursor + count].to_vec());
                 cursor += count;
             }
         } else {
             for (val_id, ty) in &bb.params {
                 let mut pvals = Vec::new();
-                for ct in clif_types(ty, ptr_ty) {
+                for ct in clif_types(ty, type_defs, ptr_ty) {
                     pvals.push(fb.append_block_param(cb, ct));
                 }
                 vals.insert(*val_id, pvals);
@@ -930,7 +1012,7 @@ fn lower_ir_function(
                 }
                 IrInst::ConstNull { dst, inner_ty } => {
                     let full_ty = IrType::Nullable(Box::new(inner_ty.clone()));
-                    let zeros = zero_clif_vals(&mut fb, &full_ty, ptr_ty);
+                    let zeros = zero_clif_vals(&mut fb, &full_ty, type_defs, ptr_ty);
                     vals.insert(*dst, zeros);
                 }
                 IrInst::ConstUnit { dst } => {
@@ -945,6 +1027,7 @@ fn lower_ir_function(
                         &mut fb,
                         ty,
                         &vals[val],
+                        type_defs,
                         &mut |fb_inner, id| {
                             *rt_refs
                                 .entry(id)
@@ -956,11 +1039,20 @@ fn lower_ir_function(
                     );
                 }
                 IrInst::Drop { val, ty } => {
-                    emit_drop_value(&mut fb, ty, &vals[val], &mut |fb_inner, id| {
-                        *rt_refs
-                            .entry(id)
-                            .or_insert_with(|| module.declare_func_in_func(id, fb_inner.func))
-                    }, rt, type_ops, ptr_ty);
+                    emit_drop_value(
+                        &mut fb,
+                        ty,
+                        &vals[val],
+                        type_defs,
+                        &mut |fb_inner, id| {
+                            *rt_refs
+                                .entry(id)
+                                .or_insert_with(|| module.declare_func_in_func(id, fb_inner.func))
+                        },
+                        rt,
+                        type_ops,
+                        ptr_ty,
+                    );
                 }
                 IrInst::IsUnique { dst, val, .. } => {
                     let ptr = vals[val][0];
@@ -984,18 +1076,43 @@ fn lower_ir_function(
                     vals.insert(*dst, vec![res_p]);
                 }
                 IrInst::DropReuse { dst, val, ty } => {
-                    let IrType::RawVal(elem_ty) = ty else {
-                        unreachable!("drop_reuse only targets RawVal[T]");
+                    let tok = match ty {
+                        IrType::RawVal(elem_ty) => {
+                            let fref = get_rt!(rt.rawval_drop_reuse);
+                            let e_ops = ops_const!(elem_ty);
+                            let call = fb.ins().call(fref, &[vals[val][0], e_ops]);
+                            fb.inst_results(call)[0]
+                        }
+                        IrType::Record(_) => {
+                            let fref = get_rt!(rt.boxed_record_drop_reuse);
+                            let ops_p = ops_const!(ty);
+                            let call = fb.ins().call(fref, &[vals[val][0], ops_p]);
+                            fb.inst_results(call)[0]
+                        }
+                        IrType::Variant(_) => {
+                            let fref = get_rt!(rt.boxed_variant_drop_reuse);
+                            let ops_p = ops_const!(ty);
+                            let call = fb.ins().call(fref, &[vals[val][0], ops_p]);
+                            fb.inst_results(call)[0]
+                        }
+                        IrType::Nominal(n) => {
+                            let fref = match &type_defs[n.id.0 as usize].kind {
+                                IrTypeDefKind::Record { .. } => get_rt!(rt.boxed_record_drop_reuse),
+                                IrTypeDefKind::Adt { .. } => get_rt!(rt.boxed_variant_drop_reuse),
+                                _ => unreachable!("drop_reuse on non-record/adt nominal {ty}"),
+                            };
+                            let ops_p = ops_const!(ty);
+                            let call = fb.ins().call(fref, &[vals[val][0], ops_p]);
+                            fb.inst_results(call)[0]
+                        }
+                        _ => unreachable!("drop_reuse on unsupported type {ty}"),
                     };
-                    let fref = get_rt!(rt.rawval_drop_reuse);
-                    let e_ops = ops_const!(elem_ty);
-                    let call = fb.ins().call(fref, &[vals[val][0], e_ops]);
-                    vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                    vals.insert(*dst, vec![tok]);
                 }
                 IrInst::AllocBox { dst, elem_ty, val } => {
                     let slot = alloc_slot_for_type(&mut fb, elem_ty);
                     let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
-                    store_val_to_mem(&mut fb, elem_ty, &vals[val], slot_ptr, 0);
+                    store_val_to_mem(&mut fb, elem_ty, &vals[val], slot_ptr, 0, type_defs, ptr_ty);
                     let fref = get_rt!(rt.rawval_alloc);
                     let e_ops = ops_const!(elem_ty);
                     let call = fb.ins().call(fref, &[slot_ptr, e_ops]);
@@ -1009,7 +1126,7 @@ fn lower_ir_function(
                 } => {
                     let slot = alloc_slot_for_type(&mut fb, elem_ty);
                     let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
-                    store_val_to_mem(&mut fb, elem_ty, &vals[val], slot_ptr, 0);
+                    store_val_to_mem(&mut fb, elem_ty, &vals[val], slot_ptr, 0, type_defs, ptr_ty);
                     let fref = get_rt!(rt.rawval_alloc_reuse);
                     let e_ops = ops_const!(elem_ty);
                     let call = fb.ins().call(fref, &[vals[token][0], slot_ptr, e_ops]);
@@ -1017,7 +1134,7 @@ fn lower_ir_function(
                 }
 
                 // -------------------------------------------------------------
-                // Nullable, Range & Structural Variants
+                // Nullable, Range, Variants, Records, Tuples, Arrays, Nominals
                 // -------------------------------------------------------------
                 IrInst::MakeSome { dst, inner_ty, val } => {
                     if inner_ty.uses_null_niche() {
@@ -1048,6 +1165,7 @@ fn lower_ir_function(
                             &mut fb,
                             inner_ty,
                             &inner_vals,
+                            type_defs,
                             &mut |fb_inner, id| {
                                 *rt_refs.entry(id).or_insert_with(|| {
                                     module.declare_func_in_func(id, fb_inner.func)
@@ -1090,11 +1208,9 @@ fn lower_ir_function(
                     dst,
                     ty,
                     tag_idx,
-                    payload,
+                    payloads,
                 } => {
-                    let IrType::Variant(arms) = ty else {
-                        unreachable!("MakeVariant requires Variant type");
-                    };
+                    let arms = variant_arms_of(ty, type_defs);
                     let qwords = variant_payload_qwords(arms);
                     let tag = fb.ins().iconst(types::I8, *tag_idx as i64);
                     let mut out = Vec::with_capacity(1 + qwords);
@@ -1103,8 +1219,17 @@ fn lower_ir_function(
                         let (_, p_align) = variant_payload_layout(arms);
                         let (_slot, addr) =
                             alloc_zeroed_slot(&mut fb, qwords * 8, p_align.max(8), ptr_ty);
-                        if let Some((pv, pty)) = payload {
-                            store_val_to_mem(&mut fb, pty, &vals[pv], addr, 0);
+                        let p_offs = variant_arm_payload_offsets(arms, *tag_idx);
+                        for ((pv, pty), poff) in payloads.iter().zip(p_offs) {
+                            store_val_to_mem(
+                                &mut fb,
+                                pty,
+                                &vals[pv],
+                                addr,
+                                poff as i32,
+                                type_defs,
+                                ptr_ty,
+                            );
                         }
                         for i in 0..qwords {
                             out.push(fb.ins().load(
@@ -1117,38 +1242,535 @@ fn lower_ir_function(
                     }
                     vals.insert(*dst, out);
                 }
-                IrInst::VariantTag { dst, val, .. } => {
-                    vals.insert(*dst, vec![vals[val][0]]);
+                IrInst::AllocBoxedVariant {
+                    dst,
+                    ty,
+                    tag_idx,
+                    payloads,
+                } => {
+                    let arms = variant_arms_of(ty, type_defs);
+                    let (payload_off, alloc_sz) = ty.boxed_alloc_metrics(type_defs);
+                    let (_, p_align) = variant_payload_layout(arms);
+                    let fref = get_rt!(rt.alloc_box);
+                    let sz_v = fb.ins().iconst(ptr_ty, alloc_sz as i64);
+                    let al_v = fb.ins().iconst(ptr_ty, p_align.max(8) as i64);
+                    let call = fb.ins().call(fref, &[sz_v, al_v]);
+                    let obj_ptr = fb.inst_results(call)[0];
+                    let tag = fb.ins().iconst(types::I8, *tag_idx as i64);
+                    fb.ins()
+                        .store(MemFlagsData::new(), tag, obj_ptr, HEAP_HEADER_BYTES as i32);
+                    let p_offs = variant_arm_payload_offsets(arms, *tag_idx);
+                    for ((pv, pty), poff) in payloads.iter().zip(p_offs) {
+                        store_val_to_mem(
+                            &mut fb,
+                            pty,
+                            &vals[pv],
+                            obj_ptr,
+                            (payload_off + poff) as i32,
+                            type_defs,
+                            ptr_ty,
+                        );
+                    }
+                    vals.insert(*dst, vec![obj_ptr]);
+                }
+                IrInst::AllocReuseVariant {
+                    dst,
+                    token,
+                    ty,
+                    tag_idx,
+                    payloads,
+                } => {
+                    let arms = variant_arms_of(ty, type_defs);
+                    let (payload_off, alloc_sz) = ty.boxed_alloc_metrics(type_defs);
+                    let (_, p_align) = variant_payload_layout(arms);
+                    let fref = get_rt!(rt.box_alloc_reuse);
+                    let sz_v = fb.ins().iconst(ptr_ty, alloc_sz as i64);
+                    let al_v = fb.ins().iconst(ptr_ty, p_align.max(8) as i64);
+                    let call = fb.ins().call(fref, &[vals[token][0], sz_v, al_v]);
+                    let obj_ptr = fb.inst_results(call)[0];
+                    let tag = fb.ins().iconst(types::I8, *tag_idx as i64);
+                    fb.ins()
+                        .store(MemFlagsData::new(), tag, obj_ptr, HEAP_HEADER_BYTES as i32);
+                    let p_offs = variant_arm_payload_offsets(arms, *tag_idx);
+                    for ((pv, pty), poff) in payloads.iter().zip(p_offs) {
+                        store_val_to_mem(
+                            &mut fb,
+                            pty,
+                            &vals[pv],
+                            obj_ptr,
+                            (payload_off + poff) as i32,
+                            type_defs,
+                            ptr_ty,
+                        );
+                    }
+                    vals.insert(*dst, vec![obj_ptr]);
+                }
+                IrInst::VariantTag { dst, ty, val } => {
+                    let tag = if ty.is_boxed() {
+                        fb.ins().load(
+                            types::I8,
+                            MemFlagsData::new(),
+                            vals[val][0],
+                            HEAP_HEADER_BYTES as i32,
+                        )
+                    } else {
+                        vals[val][0]
+                    };
+                    vals.insert(*dst, vec![tag]);
                 }
                 IrInst::VariantPayload {
                     dst,
                     variant_ty,
+                    tag_idx,
+                    payload_idx,
                     payload_ty,
                     val,
-                    ..
                 } => {
                     if !payload_ty.has_runtime_repr() {
                         vals.insert(*dst, Vec::new());
                     } else {
-                        let IrType::Variant(arms) = variant_ty else {
-                            unreachable!("VariantPayload requires Variant");
+                        let arms = variant_arms_of(variant_ty, type_defs);
+                        let p_offs = variant_arm_payload_offsets(arms, *tag_idx);
+                        let poff = p_offs.get(*payload_idx).copied().unwrap_or(0);
+                        let loaded = if variant_ty.is_boxed() {
+                            let (payload_off, _) = variant_ty.boxed_alloc_metrics(type_defs);
+                            let obj_ptr = vals[val][0];
+                            load_val_from_mem(
+                                &mut fb,
+                                payload_ty,
+                                obj_ptr,
+                                (payload_off + poff) as i32,
+                                type_defs,
+                                ptr_ty,
+                            )
+                        } else {
+                            let qwords = variant_payload_qwords(arms);
+                            let (_, p_align) = variant_payload_layout(arms);
+                            let (_slot, addr) =
+                                alloc_zeroed_slot(&mut fb, qwords * 8, p_align.max(8), ptr_ty);
+                            let v_regs = &vals[val];
+                            for (i, &w) in v_regs[1..].iter().enumerate() {
+                                fb.ins().store(MemFlagsData::new(), w, addr, (i as i32) * 8);
+                            }
+                            load_val_from_mem(
+                                &mut fb,
+                                payload_ty,
+                                addr,
+                                poff as i32,
+                                type_defs,
+                                ptr_ty,
+                            )
                         };
-                        let qwords = variant_payload_qwords(arms);
-                        let (_, p_align) = variant_payload_layout(arms);
-                        let (_slot, addr) =
-                            alloc_zeroed_slot(&mut fb, qwords * 8, p_align.max(8), ptr_ty);
-                        let v_regs = &vals[val];
-                        for (i, &w) in v_regs[1..].iter().enumerate() {
-                            fb.ins().store(MemFlagsData::new(), w, addr, (i as i32) * 8);
-                        }
                         if payload_ty.is_rc() {
-                            let fref = get_rt!(rt.ops_dup);
-                            let p_ops = ops_const!(payload_ty);
-                            fb.ins().call(fref, &[addr, p_ops]);
+                            emit_dup_value(
+                                &mut fb,
+                                payload_ty,
+                                &loaded,
+                                type_defs,
+                                &mut |fb_inner, id| {
+                                    *rt_refs.entry(id).or_insert_with(|| {
+                                        module.declare_func_in_func(id, fb_inner.func)
+                                    })
+                                },
+                                rt,
+                                type_ops,
+                                ptr_ty,
+                            );
                         }
-                        let loaded = load_val_from_mem(&mut fb, payload_ty, addr, 0, ptr_ty);
                         vals.insert(*dst, loaded);
                     }
+                }
+                IrInst::MakeRecord { dst, fields, .. } => {
+                    let mut out = Vec::new();
+                    for (fv, _) in fields {
+                        out.extend_from_slice(&vals[fv]);
+                    }
+                    vals.insert(*dst, out);
+                }
+                IrInst::AllocBoxedRecord { dst, ty, fields } => {
+                    let (payload_off, alloc_sz) = ty.boxed_alloc_metrics(type_defs);
+                    let ftys: Vec<IrType> = fields.iter().map(|(_, ft)| ft.clone()).collect();
+                    let (foffs, _, falign) = composite_field_offsets(&ftys);
+                    let fref = get_rt!(rt.alloc_box);
+                    let sz_v = fb.ins().iconst(ptr_ty, alloc_sz as i64);
+                    let al_v = fb.ins().iconst(ptr_ty, falign.max(8) as i64);
+                    let call = fb.ins().call(fref, &[sz_v, al_v]);
+                    let obj_ptr = fb.inst_results(call)[0];
+                    for ((fv, fty), foff) in fields.iter().zip(foffs) {
+                        store_val_to_mem(
+                            &mut fb,
+                            fty,
+                            &vals[fv],
+                            obj_ptr,
+                            (payload_off + foff) as i32,
+                            type_defs,
+                            ptr_ty,
+                        );
+                    }
+                    vals.insert(*dst, vec![obj_ptr]);
+                }
+                IrInst::AllocReuseRecord {
+                    dst,
+                    token,
+                    ty,
+                    fields,
+                } => {
+                    let (payload_off, alloc_sz) = ty.boxed_alloc_metrics(type_defs);
+                    let ftys: Vec<IrType> = fields.iter().map(|(_, ft)| ft.clone()).collect();
+                    let (foffs, _, falign) = composite_field_offsets(&ftys);
+                    let fref = get_rt!(rt.box_alloc_reuse);
+                    let sz_v = fb.ins().iconst(ptr_ty, alloc_sz as i64);
+                    let al_v = fb.ins().iconst(ptr_ty, falign.max(8) as i64);
+                    let call = fb.ins().call(fref, &[vals[token][0], sz_v, al_v]);
+                    let obj_ptr = fb.inst_results(call)[0];
+                    for ((fv, fty), foff) in fields.iter().zip(foffs) {
+                        store_val_to_mem(
+                            &mut fb,
+                            fty,
+                            &vals[fv],
+                            obj_ptr,
+                            (payload_off + foff) as i32,
+                            type_defs,
+                            ptr_ty,
+                        );
+                    }
+                    vals.insert(*dst, vec![obj_ptr]);
+                }
+                IrInst::RecordField {
+                    dst,
+                    val,
+                    container_ty,
+                    field_idx,
+                    field_ty,
+                } => {
+                    if !field_ty.has_runtime_repr() {
+                        vals.insert(*dst, Vec::new());
+                    } else {
+                        let ftys: Vec<IrType> = match container_ty {
+                            IrType::Record(fs) => fs.values().cloned().collect(),
+                            IrType::Nominal(n) => match &type_defs[n.id.0 as usize].kind {
+                                IrTypeDefKind::Record { fields } => {
+                                    fields.iter().map(|f| f.ty.clone()).collect()
+                                }
+                                _ => Vec::new(),
+                            },
+                            _ => Vec::new(),
+                        };
+                        let loaded = if container_ty.is_boxed() {
+                            let (payload_off, _) = container_ty.boxed_alloc_metrics(type_defs);
+                            let (foffs, _, _) = composite_field_offsets(&ftys);
+                            let foff = foffs[*field_idx];
+                            load_val_from_mem(
+                                &mut fb,
+                                field_ty,
+                                vals[val][0],
+                                (payload_off + foff) as i32,
+                                type_defs,
+                                ptr_ty,
+                            )
+                        } else {
+                            let start: usize = ftys[..*field_idx]
+                                .iter()
+                                .map(|ft| clif_types(ft, type_defs, ptr_ty).len())
+                                .sum();
+                            let cnt = clif_types(field_ty, type_defs, ptr_ty).len();
+                            vals[val][start..start + cnt].to_vec()
+                        };
+                        if field_ty.is_rc() {
+                            emit_dup_value(
+                                &mut fb,
+                                field_ty,
+                                &loaded,
+                                type_defs,
+                                &mut |fb_inner, id| {
+                                    *rt_refs.entry(id).or_insert_with(|| {
+                                        module.declare_func_in_func(id, fb_inner.func)
+                                    })
+                                },
+                                rt,
+                                type_ops,
+                                ptr_ty,
+                            );
+                        }
+                        vals.insert(*dst, loaded);
+                    }
+                }
+                IrInst::MakeTuple { dst, ty, elems } => {
+                    if ty.is_boxed() {
+                        let (payload_off, alloc_sz) = ty.boxed_alloc_metrics(type_defs);
+                        let etys: Vec<IrType> = elems.iter().map(|(_, et)| et.clone()).collect();
+                        let (eoffs, _, ealign) = composite_field_offsets(&etys);
+                        let fref = get_rt!(rt.alloc_box);
+                        let sz_v = fb.ins().iconst(ptr_ty, alloc_sz as i64);
+                        let al_v = fb.ins().iconst(ptr_ty, ealign.max(8) as i64);
+                        let call = fb.ins().call(fref, &[sz_v, al_v]);
+                        let obj_ptr = fb.inst_results(call)[0];
+                        for ((ev, ety), eoff) in elems.iter().zip(eoffs) {
+                            store_val_to_mem(
+                                &mut fb,
+                                ety,
+                                &vals[ev],
+                                obj_ptr,
+                                (payload_off + eoff) as i32,
+                                type_defs,
+                                ptr_ty,
+                            );
+                        }
+                        vals.insert(*dst, vec![obj_ptr]);
+                    } else {
+                        let mut out = Vec::new();
+                        for (ev, _) in elems {
+                            out.extend_from_slice(&vals[ev]);
+                        }
+                        vals.insert(*dst, out);
+                    }
+                }
+                IrInst::TupleField {
+                    dst,
+                    val,
+                    container_ty,
+                    index,
+                    elem_ty,
+                } => {
+                    if !elem_ty.has_runtime_repr() {
+                        vals.insert(*dst, Vec::new());
+                    } else {
+                        let IrType::Tuple(etys) = container_ty else {
+                            unreachable!("TupleField on non-tuple {container_ty}");
+                        };
+                        let loaded = if container_ty.is_boxed() {
+                            let (payload_off, _) = container_ty.boxed_alloc_metrics(type_defs);
+                            let (eoffs, _, _) = composite_field_offsets(etys);
+                            load_val_from_mem(
+                                &mut fb,
+                                elem_ty,
+                                vals[val][0],
+                                (payload_off + eoffs[*index]) as i32,
+                                type_defs,
+                                ptr_ty,
+                            )
+                        } else {
+                            let start: usize = etys[..*index]
+                                .iter()
+                                .map(|et| clif_types(et, type_defs, ptr_ty).len())
+                                .sum();
+                            let cnt = clif_types(elem_ty, type_defs, ptr_ty).len();
+                            vals[val][start..start + cnt].to_vec()
+                        };
+                        if elem_ty.is_rc() {
+                            emit_dup_value(
+                                &mut fb,
+                                elem_ty,
+                                &loaded,
+                                type_defs,
+                                &mut |fb_inner, id| {
+                                    *rt_refs.entry(id).or_insert_with(|| {
+                                        module.declare_func_in_func(id, fb_inner.func)
+                                    })
+                                },
+                                rt,
+                                type_ops,
+                                ptr_ty,
+                            );
+                        }
+                        vals.insert(*dst, loaded);
+                    }
+                }
+                IrInst::MakeArray {
+                    dst,
+                    ty,
+                    elem_ty,
+                    elems,
+                } => {
+                    if ty.is_boxed() {
+                        let (payload_off, alloc_sz) = ty.boxed_alloc_metrics(type_defs);
+                        let (esz, eal) = mem_layout(elem_ty);
+                        let stride = align_up(esz, eal.max(1));
+                        let fref = get_rt!(rt.alloc_box);
+                        let sz_v = fb.ins().iconst(ptr_ty, alloc_sz as i64);
+                        let al_v = fb.ins().iconst(ptr_ty, eal.max(8) as i64);
+                        let call = fb.ins().call(fref, &[sz_v, al_v]);
+                        let obj_ptr = fb.inst_results(call)[0];
+                        for (i, ev) in elems.iter().enumerate() {
+                            store_val_to_mem(
+                                &mut fb,
+                                elem_ty,
+                                &vals[ev],
+                                obj_ptr,
+                                (payload_off + i * stride) as i32,
+                                type_defs,
+                                ptr_ty,
+                            );
+                        }
+                        vals.insert(*dst, vec![obj_ptr]);
+                    } else {
+                        let mut out = Vec::new();
+                        for ev in elems {
+                            out.extend_from_slice(&vals[ev]);
+                        }
+                        vals.insert(*dst, out);
+                    }
+                }
+                IrInst::ArrayElem {
+                    dst,
+                    val,
+                    arr_ty,
+                    index,
+                    elem_ty,
+                } => {
+                    if !elem_ty.has_runtime_repr() {
+                        vals.insert(*dst, Vec::new());
+                    } else {
+                        let loaded = if arr_ty.is_boxed() {
+                            let (payload_off, _) = arr_ty.boxed_alloc_metrics(type_defs);
+                            let (esz, eal) = mem_layout(elem_ty);
+                            let stride = align_up(esz, eal.max(1));
+                            load_val_from_mem(
+                                &mut fb,
+                                elem_ty,
+                                vals[val][0],
+                                (payload_off + (*index) * stride) as i32,
+                                type_defs,
+                                ptr_ty,
+                            )
+                        } else {
+                            let cnt = clif_types(elem_ty, type_defs, ptr_ty).len();
+                            vals[val][(*index) * cnt..(*index + 1) * cnt].to_vec()
+                        };
+                        if elem_ty.is_rc() {
+                            emit_dup_value(
+                                &mut fb,
+                                elem_ty,
+                                &loaded,
+                                type_defs,
+                                &mut |fb_inner, id| {
+                                    *rt_refs.entry(id).or_insert_with(|| {
+                                        module.declare_func_in_func(id, fb_inner.func)
+                                    })
+                                },
+                                rt,
+                                type_ops,
+                                ptr_ty,
+                            );
+                        }
+                        vals.insert(*dst, loaded);
+                    }
+                }
+                IrInst::WrapNominal {
+                    dst,
+                    from_ty,
+                    to_ty,
+                    val,
+                } => {
+                    if from_ty.is_boxed() == to_ty.is_boxed() {
+                        vals.insert(*dst, vals[val].clone());
+                    } else {
+                        // Boxing an unboxed inner value into a recursive/boxed nominal ADT or newtype.
+                        let IrType::Nominal(n) = to_ty else {
+                            unreachable!("WrapNominal target must be Nominal");
+                        };
+                        let def = &type_defs[n.id.0 as usize];
+                        let fref = get_rt!(rt.alloc_box);
+                        let sz_v = fb.ins().iconst(ptr_ty, def.alloc_size as i64);
+                        let al_v = fb.ins().iconst(ptr_ty, (def.align as usize).max(8) as i64);
+                        let call = fb.ins().call(fref, &[sz_v, al_v]);
+                        let obj_ptr = fb.inst_results(call)[0];
+                        match &def.kind {
+                            IrTypeDefKind::Adt { .. } => {
+                                let v_regs = &vals[val];
+                                fb.ins().store(
+                                    MemFlagsData::new(),
+                                    v_regs[0],
+                                    obj_ptr,
+                                    HEAP_HEADER_BYTES as i32,
+                                );
+                                for (i, &w) in v_regs[1..].iter().enumerate() {
+                                    fb.ins().store(
+                                        MemFlagsData::new(),
+                                        w,
+                                        obj_ptr,
+                                        (def.payload_offset as usize + i * 8) as i32,
+                                    );
+                                }
+                            }
+                            IrTypeDefKind::Newtype { .. } => {
+                                store_val_to_mem(
+                                    &mut fb,
+                                    from_ty,
+                                    &vals[val],
+                                    obj_ptr,
+                                    def.payload_offset as i32,
+                                    type_defs,
+                                    ptr_ty,
+                                );
+                            }
+                            _ => unreachable!(),
+                        }
+                        vals.insert(*dst, vec![obj_ptr]);
+                    }
+                }
+                IrInst::UnwrapNominal {
+                    dst,
+                    from_ty,
+                    to_ty,
+                    val,
+                } => {
+                    let out = if from_ty.is_boxed() == to_ty.is_boxed() {
+                        vals[val].clone()
+                    } else {
+                        let IrType::Nominal(n) = from_ty else {
+                            unreachable!("UnwrapNominal source must be Nominal");
+                        };
+                        let def = &type_defs[n.id.0 as usize];
+                        let obj_ptr = vals[val][0];
+                        match &def.kind {
+                            IrTypeDefKind::Adt { arms } => {
+                                let qwords = variant_payload_qwords(arms);
+                                let mut v = Vec::with_capacity(1 + qwords);
+                                v.push(fb.ins().load(
+                                    types::I8,
+                                    MemFlagsData::new(),
+                                    obj_ptr,
+                                    HEAP_HEADER_BYTES as i32,
+                                ));
+                                for i in 0..qwords {
+                                    v.push(fb.ins().load(
+                                        types::I64,
+                                        MemFlagsData::new(),
+                                        obj_ptr,
+                                        (def.payload_offset as usize + i * 8) as i32,
+                                    ));
+                                }
+                                v
+                            }
+                            IrTypeDefKind::Newtype { .. } => load_val_from_mem(
+                                &mut fb,
+                                to_ty,
+                                obj_ptr,
+                                def.payload_offset as i32,
+                                type_defs,
+                                ptr_ty,
+                            ),
+                            _ => unreachable!(),
+                        }
+                    };
+                    if to_ty.is_rc() {
+                        emit_dup_value(
+                            &mut fb,
+                            to_ty,
+                            &out,
+                            type_defs,
+                            &mut |fb_inner, id| {
+                                *rt_refs.entry(id).or_insert_with(|| {
+                                    module.declare_func_in_func(id, fb_inner.func)
+                                })
+                            },
+                            rt,
+                            type_ops,
+                            ptr_ty,
+                        );
+                    }
+                    vals.insert(*dst, out);
                 }
 
                 // -------------------------------------------------------------
@@ -1167,7 +1789,7 @@ fn lower_ir_function(
                     } else {
                         let slot = alloc_slot_for_type(&mut fb, ty);
                         let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
-                        store_val_to_mem(&mut fb, ty, &vals[val], addr, 0);
+                        store_val_to_mem(&mut fb, ty, &vals[val], addr, 0, type_defs, ptr_ty);
                         let fref = get_rt!(rt.ops_to_str);
                         let ops_p = ops_const!(ty);
                         let call = fb.ins().call(fref, &[addr, ops_p]);
@@ -1182,7 +1804,7 @@ fn lower_ir_function(
                     } else {
                         let slot = alloc_slot_for_type(&mut fb, ty);
                         let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
-                        store_val_to_mem(&mut fb, ty, &vals[val], addr, 0);
+                        store_val_to_mem(&mut fb, ty, &vals[val], addr, 0, type_defs, ptr_ty);
                         let fref = get_rt!(rt.ops_hash);
                         let ops_p = ops_const!(ty);
                         let call = fb.ins().call(fref, &[addr, ops_p]);
@@ -1214,21 +1836,21 @@ fn lower_ir_function(
                             let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
                             let fref = get_rt!(rt.bytes_new);
                             fb.ins().call(fref, &[addr]);
-                            load_val_from_mem(&mut fb, &IrType::Bytes, addr, 0, ptr_ty)
+                            load_val_from_mem(&mut fb, &IrType::Bytes, addr, 0, type_defs, ptr_ty)
                         }
                         CtorOp::BytesWithCapacity => {
                             let slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
                             let fref = get_rt!(rt.bytes_with_capacity);
                             fb.ins().call(fref, &[vals[&args[0]][0], addr]);
-                            load_val_from_mem(&mut fb, &IrType::Bytes, addr, 0, ptr_ty)
+                            load_val_from_mem(&mut fb, &IrType::Bytes, addr, 0, type_defs, ptr_ty)
                         }
                         CtorOp::BytesFromStr | CtorOp::BytesFromVecU8 => {
                             let slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
                             let fref = get_rt!(rt.bytes_from_buf_owned);
                             fb.ins().call(fref, &[vals[&args[0]][0], addr]);
-                            load_val_from_mem(&mut fb, &IrType::Bytes, addr, 0, ptr_ty)
+                            load_val_from_mem(&mut fb, &IrType::Bytes, addr, 0, type_defs, ptr_ty)
                         }
                         CtorOp::StrFromUtf8 => {
                             let b = &vals[&args[0]];
@@ -1303,7 +1925,7 @@ fn lower_ir_function(
                             };
                             let slot = alloc_slot_for_type(&mut fb, elem_ty);
                             let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
-                            store_val_to_mem(&mut fb, elem_ty, &vals[&args[0]], addr, 0);
+                            store_val_to_mem(&mut fb, elem_ty, &vals[&args[0]], addr, 0, type_defs, ptr_ty);
                             let fref = get_rt!(rt.rawval_alloc);
                             let e_ops = ops_const!(elem_ty);
                             let call = fb.ins().call(fref, &[addr, e_ops]);
@@ -1345,7 +1967,7 @@ fn lower_ir_function(
                         ReadMethodOp::BytesGet => {
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0, type_defs, ptr_ty);
                             let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
                             let fref = get_rt!(rt.bytes_get);
                             let call = fb.ins().call(fref, &[b_ptr, vals[&args[0]][0], out_ptr]);
@@ -1356,21 +1978,36 @@ fn lower_ir_function(
                         ReadMethodOp::BytesSlice => {
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
-                            let IrType::Range(kind, _) = &arg_tys[0] else {
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0, type_defs, ptr_ty);
+                            let IrType::Range(kind, elem_opt) = &arg_tys[0] else {
                                 unreachable!("Bytes.slice expects Range");
                             };
                             let r_vals = &vals[&args[0]];
                             let z_u8 = fb.ins().iconst(types::I8, 0);
                             let o_u8 = fb.ins().iconst(types::I8, 1);
                             let z_p = fb.ins().iconst(ptr_ty, 0);
+                            let mut to_usize = |v: Value| -> Value {
+                                if let Some(IrType::Int(k)) = elem_opt.as_deref()
+                                    && k.bit_width() < 64
+                                {
+                                    fb.ins().uextend(ptr_ty, v)
+                                } else {
+                                    v
+                                }
+                            };
                             let (hs, s, he, e, inc) = match kind {
                                 RangeKind::Full => (z_u8, z_p, z_u8, z_p, z_u8),
-                                RangeKind::From => (o_u8, r_vals[0], z_u8, z_p, z_u8),
-                                RangeKind::To => (z_u8, z_p, o_u8, r_vals[0], z_u8),
-                                RangeKind::ToInclusive => (z_u8, z_p, o_u8, r_vals[0], o_u8),
-                                RangeKind::HalfOpen => (o_u8, r_vals[0], o_u8, r_vals[1], z_u8),
-                                RangeKind::Inclusive => (o_u8, r_vals[0], o_u8, r_vals[1], o_u8),
+                                RangeKind::From => (o_u8, to_usize(r_vals[0]), z_u8, z_p, z_u8),
+                                RangeKind::To => (z_u8, z_p, o_u8, to_usize(r_vals[0]), z_u8),
+                                RangeKind::ToInclusive => {
+                                    (z_u8, z_p, o_u8, to_usize(r_vals[0]), o_u8)
+                                }
+                                RangeKind::HalfOpen => {
+                                    (o_u8, to_usize(r_vals[0]), o_u8, to_usize(r_vals[1]), z_u8)
+                                }
+                                RangeKind::Inclusive => {
+                                    (o_u8, to_usize(r_vals[0]), o_u8, to_usize(r_vals[1]), o_u8)
+                                }
                             };
                             let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, 24, 8, ptr_ty);
                             let fref = get_rt!(rt.bytes_slice);
@@ -1378,17 +2015,18 @@ fn lower_ir_function(
                                 .ins()
                                 .call(fref, &[b_ptr, hs, s, he, e, inc, out_ptr]);
                             let ok = fb.inst_results(call)[0];
-                            pack_ok_unit_err_variant(&mut fb, ok, ret_ty, "OutOfBounds", out_ptr)
+                            let ab = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
+                            pack_ok_unit_err_variant(&mut fb, ok, ret_ty, "OutOfBounds", out_ptr, type_defs, ptr_ty, ab)
                         }
                         ReadMethodOp::BytesCompact => {
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0, type_defs, ptr_ty);
                             let out_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let out_ptr = fb.ins().stack_addr(ptr_ty, out_slot, 0);
                             let fref = get_rt!(rt.bytes_compact);
                             fb.ins().call(fref, &[b_ptr, out_ptr]);
-                            load_val_from_mem(&mut fb, &IrType::Bytes, out_ptr, 0, ptr_ty)
+                            load_val_from_mem(&mut fb, &IrType::Bytes, out_ptr, 0, type_defs, ptr_ty)
                         }
                         ReadMethodOp::BytesReadU16Be
                         | ReadMethodOp::BytesReadU16Le
@@ -1415,12 +2053,13 @@ fn lower_ir_function(
                             };
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0, type_defs, ptr_ty);
                             let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
                             let fref = get_rt!(fid);
                             let call = fb.ins().call(fref, &[b_ptr, vals[&args[0]][0], out_ptr]);
                             let ok = fb.inst_results(call)[0];
-                            pack_ok_unit_err_variant(&mut fb, ok, ret_ty, "OutOfBounds", out_ptr)
+                            let ab = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
+                            pack_ok_unit_err_variant(&mut fb, ok, ret_ty, "OutOfBounds", out_ptr, type_defs, ptr_ty, ab)
                         }
                         ReadMethodOp::VecLen => {
                             let fref = get_rt!(rt.vec_len);
@@ -1449,7 +2088,7 @@ fn lower_ir_function(
                             let call =
                                 fb.ins().call(fref, &[recv[0], vals[&args[0]][0], out_ptr, e_ops]);
                             let hit = fb.inst_results(call)[0];
-                            pack_nullable_get_result(&mut fb, hit, elem_ty, ret_ty, out_ptr, ptr_ty)
+                            pack_nullable_get_result(&mut fb, hit, elem_ty, ret_ty, out_ptr, type_defs, ptr_ty)
                         }
                         ReadMethodOp::VecTryGet => {
                             let IrType::Vec(elem_ty) = recv_ty else {
@@ -1467,7 +2106,8 @@ fn lower_ir_function(
                             let call =
                                 fb.ins().call(fref, &[recv[0], vals[&args[0]][0], out_ptr, e_ops]);
                             let hit = fb.inst_results(call)[0];
-                            pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "OutOfBounds", out_ptr)
+                            let ab = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
+                            pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "OutOfBounds", out_ptr, type_defs, ptr_ty, ab)
                         }
                         ReadMethodOp::MapLen => {
                             let fref = get_rt!(rt.map_len);
@@ -1486,7 +2126,7 @@ fn lower_ir_function(
                             };
                             let k_slot = alloc_slot_for_type(&mut fb, k_ty);
                             let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
-                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0, type_defs, ptr_ty);
                             let fref = get_rt!(rt.map_contains_key);
                             let k_ops = ops_const!(k_ty);
                             let v_ops = ops_const!(v_ty);
@@ -1499,7 +2139,7 @@ fn lower_ir_function(
                             };
                             let k_slot = alloc_slot_for_type(&mut fb, k_ty);
                             let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
-                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0, type_defs, ptr_ty);
                             let (vsz, val) = mem_layout(v_ty);
                             let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, vsz, val, ptr_ty);
                             let fref = get_rt!(rt.map_get);
@@ -1508,7 +2148,7 @@ fn lower_ir_function(
                             let call =
                                 fb.ins().call(fref, &[recv[0], k_ptr, out_ptr, k_ops, v_ops]);
                             let hit = fb.inst_results(call)[0];
-                            pack_nullable_get_result(&mut fb, hit, v_ty, ret_ty, out_ptr, ptr_ty)
+                            pack_nullable_get_result(&mut fb, hit, v_ty, ret_ty, out_ptr, type_defs, ptr_ty)
                         }
                         ReadMethodOp::MapTryGet => {
                             let IrType::Map(k_ty, v_ty) = recv_ty else {
@@ -1519,7 +2159,7 @@ fn lower_ir_function(
                             };
                             let k_slot = alloc_slot_for_type(&mut fb, k_ty);
                             let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
-                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0, type_defs, ptr_ty);
                             let qwords = variant_payload_qwords(arms);
                             let (_, p_align) = variant_payload_layout(arms);
                             let (_o, out_ptr) =
@@ -1530,7 +2170,8 @@ fn lower_ir_function(
                             let call =
                                 fb.ins().call(fref, &[recv[0], k_ptr, out_ptr, k_ops, v_ops]);
                             let hit = fb.inst_results(call)[0];
-                            pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "Missing", out_ptr)
+                            let ab = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
+                            pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "Missing", out_ptr, type_defs, ptr_ty, ab)
                         }
                         ReadMethodOp::RawValRead => {
                             let IrType::RawVal(elem_ty) = recv_ty else {
@@ -1541,7 +2182,7 @@ fn lower_ir_function(
                             let fref = get_rt!(rt.rawval_read);
                             let e_ops = ops_const!(elem_ty);
                             fb.ins().call(fref, &[recv[0], out_ptr, e_ops]);
-                            load_val_from_mem(&mut fb, elem_ty, out_ptr, 0, ptr_ty)
+                            load_val_from_mem(&mut fb, elem_ty, out_ptr, 0, type_defs, ptr_ty)
                         }
                         ReadMethodOp::RawValIntoInner => {
                             let IrType::RawVal(elem_ty) = recv_ty else {
@@ -1552,7 +2193,7 @@ fn lower_ir_function(
                             let fref = get_rt!(rt.rawval_into_inner);
                             let e_ops = ops_const!(elem_ty);
                             fb.ins().call(fref, &[recv[0], out_ptr, e_ops]);
-                            load_val_from_mem(&mut fb, elem_ty, out_ptr, 0, ptr_ty)
+                            load_val_from_mem(&mut fb, elem_ty, out_ptr, 0, type_defs, ptr_ty)
                         }
                         ReadMethodOp::RawValClone => {
                             let IrType::RawVal(elem_ty) = recv_ty else {
@@ -1594,7 +2235,7 @@ fn lower_ir_function(
                         | MutMethodOp::BytesWriteU64Le => {
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0, type_defs, ptr_ty);
                             match op {
                                 MutMethodOp::BytesPush => {
                                     let fref = get_rt!(rt.bytes_push);
@@ -1603,7 +2244,7 @@ fn lower_ir_function(
                                 MutMethodOp::BytesAppend => {
                                     let o_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                                     let o_ptr = fb.ins().stack_addr(ptr_ty, o_slot, 0);
-                                    store_val_to_mem(&mut fb, &IrType::Bytes, &vals[&args[0]], o_ptr, 0);
+                                    store_val_to_mem(&mut fb, &IrType::Bytes, &vals[&args[0]], o_ptr, 0, type_defs, ptr_ty);
                                     let fref = get_rt!(rt.bytes_append);
                                     fb.ins().call(fref, &[b_ptr, o_ptr]);
                                 }
@@ -1641,7 +2282,7 @@ fn lower_ir_function(
                                 }
                                 _ => unreachable!(),
                             }
-                            let loaded = load_val_from_mem(&mut fb, &IrType::Bytes, b_ptr, 0, ptr_ty);
+                            let loaded = load_val_from_mem(&mut fb, &IrType::Bytes, b_ptr, 0, type_defs, ptr_ty);
                             (Vec::new(), loaded)
                         }
                         MutMethodOp::VecPush => {
@@ -1650,7 +2291,7 @@ fn lower_ir_function(
                             };
                             let item_slot = alloc_slot_for_type(&mut fb, elem_ty);
                             let item_ptr = fb.ins().stack_addr(ptr_ty, item_slot, 0);
-                            store_val_to_mem(&mut fb, elem_ty, &vals[&args[0]], item_ptr, 0);
+                            store_val_to_mem(&mut fb, elem_ty, &vals[&args[0]], item_ptr, 0, type_defs, ptr_ty);
                             let fref = get_rt!(rt.vec_push);
                             let e_ops = ops_const!(elem_ty);
                             let call = fb.ins().call(fref, &[recv[0], item_ptr, e_ops]);
@@ -1679,7 +2320,8 @@ fn lower_ir_function(
                             let call = fb.ins().call(fref, &[v_ptr, out_ptr, e_ops]);
                             let hit = fb.inst_results(call)[0];
                             let upd = fb.ins().load(ptr_ty, MemFlagsData::new(), v_ptr, 0);
-                            let var = pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "Empty", out_ptr);
+                            let ab = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
+                            let var = pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "Empty", out_ptr, type_defs, ptr_ty, ab);
                             (var, vec![upd])
                         }
                         MutMethodOp::VecSwapRemove => {
@@ -1707,12 +2349,16 @@ fn lower_ir_function(
                                 .call(fref, &[v_ptr, vals[&args[0]][0], out_ptr, e_ops]);
                             let hit = fb.inst_results(call)[0];
                             let upd = fb.ins().load(ptr_ty, MemFlagsData::new(), v_ptr, 0);
+                            let ab = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
                             let var = pack_ok_unit_err_variant(
                                 &mut fb,
                                 hit,
                                 ret_ty,
                                 "OutOfBounds",
                                 out_ptr,
+                                type_defs,
+                                ptr_ty,
+                                ab,
                             );
                             (var, vec![upd])
                         }
@@ -1740,10 +2386,10 @@ fn lower_ir_function(
                             };
                             let k_slot = alloc_slot_for_type(&mut fb, k_ty);
                             let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
-                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0, type_defs, ptr_ty);
                             let v_slot = alloc_slot_for_type(&mut fb, v_ty);
                             let v_ptr = fb.ins().stack_addr(ptr_ty, v_slot, 0);
-                            store_val_to_mem(&mut fb, v_ty, &vals[&args[1]], v_ptr, 0);
+                            store_val_to_mem(&mut fb, v_ty, &vals[&args[1]], v_ptr, 0, type_defs, ptr_ty);
                             let fref = get_rt!(rt.map_insert);
                             let k_ops = ops_const!(k_ty);
                             let v_ops = ops_const!(v_ty);
@@ -1766,7 +2412,7 @@ fn lower_ir_function(
                             fb.ins().store(MemFlagsData::new(), recv[0], m_ptr, 0);
                             let k_slot = alloc_slot_for_type(&mut fb, k_ty);
                             let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
-                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0);
+                            store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0, type_defs, ptr_ty);
                             let qwords = variant_payload_qwords(arms);
                             let (_, p_align) = variant_payload_layout(arms);
                             let (_o, out_ptr) =
@@ -1778,8 +2424,9 @@ fn lower_ir_function(
                                 fb.ins().call(fref, &[m_ptr, k_ptr, out_ptr, k_ops, v_ops]);
                             let hit = fb.inst_results(call)[0];
                             let upd = fb.ins().load(ptr_ty, MemFlagsData::new(), m_ptr, 0);
+                            let ab = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
                             let var =
-                                pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "Missing", out_ptr);
+                                pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "Missing", out_ptr, type_defs, ptr_ty, ab);
                             (var, vec![upd])
                         }
                         MutMethodOp::MapClear => {
@@ -1804,7 +2451,7 @@ fn lower_ir_function(
                             let tok = fb.inst_results(tok_c)[0];
                             let slot = alloc_slot_for_type(&mut fb, elem_ty);
                             let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
-                            store_val_to_mem(&mut fb, elem_ty, &vals[&args[0]], addr, 0);
+                            store_val_to_mem(&mut fb, elem_ty, &vals[&args[0]], addr, 0, type_defs, ptr_ty);
                             let new_c = fb.ins().call(alloc_f, &[tok, addr, e_ops]);
                             (Vec::new(), vec![fb.inst_results(new_c)[0]])
                         }
@@ -1829,7 +2476,15 @@ fn lower_ir_function(
                         IrType::Bytes => {
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            store_val_to_mem(
+                                &mut fb,
+                                &IrType::Bytes,
+                                recv,
+                                b_ptr,
+                                0,
+                                type_defs,
+                                ptr_ty,
+                            );
                             let fref = get_rt!(rt.bytes_index);
                             let call = fb.ins().call(fref, &[b_ptr, vals[index][0]]);
                             vec![fb.inst_results(call)[0]]
@@ -1841,12 +2496,20 @@ fn lower_ir_function(
                             let e_ops = ops_const!(elem_ty);
                             fb.ins()
                                 .call(fref, &[recv[0], vals[index][0], out_ptr, e_ops]);
-                            load_val_from_mem(&mut fb, elem_ty, out_ptr, 0, ptr_ty)
+                            load_val_from_mem(&mut fb, elem_ty, out_ptr, 0, type_defs, ptr_ty)
                         }
                         IrType::Map(k_ty, v_ty) => {
                             let k_slot = alloc_slot_for_type(&mut fb, k_ty);
                             let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
-                            store_val_to_mem(&mut fb, k_ty, &vals[index], k_ptr, 0);
+                            store_val_to_mem(
+                                &mut fb,
+                                k_ty,
+                                &vals[index],
+                                k_ptr,
+                                0,
+                                type_defs,
+                                ptr_ty,
+                            );
                             let out_slot = alloc_slot_for_type(&mut fb, v_ty);
                             let out_ptr = fb.ins().stack_addr(ptr_ty, out_slot, 0);
                             let fref = get_rt!(rt.map_index);
@@ -1854,7 +2517,61 @@ fn lower_ir_function(
                             let v_ops = ops_const!(v_ty);
                             fb.ins()
                                 .call(fref, &[recv[0], k_ptr, out_ptr, k_ops, v_ops]);
-                            load_val_from_mem(&mut fb, v_ty, out_ptr, 0, ptr_ty)
+                            load_val_from_mem(&mut fb, v_ty, out_ptr, 0, type_defs, ptr_ty)
+                        }
+                        IrType::Array(arr_elem, len) => {
+                            let idx_v = vals[index][0];
+                            let len_v = fb.ins().iconst(ptr_ty, *len as i64);
+                            let oob = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_v, len_v);
+                            let trap_bb = fb.create_block();
+                            let ok_bb = fb.create_block();
+                            fb.ins().brif(oob, trap_bb, &[], ok_bb, &[]);
+
+                            fb.switch_to_block(trap_bb);
+                            let oob_ref = get_rt!(rt.array_oob_trap);
+                            fb.ins().call(oob_ref, &[idx_v, len_v]);
+                            fb.ins().trap(TrapCode::unwrap_user(1));
+
+                            fb.switch_to_block(ok_bb);
+                            if !arr_elem.has_runtime_repr() {
+                                Vec::new()
+                            } else {
+                                let (esz, eal) = mem_layout(arr_elem);
+                                let stride = align_up(esz, eal.max(1));
+                                let byte_off = fb.ins().imul_imm_s(idx_v, stride as i64);
+                                let base_ptr = if recv_ty.is_boxed() {
+                                    let (po, _) = recv_ty.boxed_alloc_metrics(type_defs);
+                                    fb.ins().iadd_imm_s(recv[0], po as i64)
+                                } else {
+                                    let slot = alloc_slot_for_type(&mut fb, recv_ty);
+                                    let sp = fb.ins().stack_addr(ptr_ty, slot, 0);
+                                    store_val_to_mem(
+                                        &mut fb, recv_ty, recv, sp, 0, type_defs, ptr_ty,
+                                    );
+                                    sp
+                                };
+                                let elem_ptr = fb.ins().iadd(base_ptr, byte_off);
+                                let loaded = load_val_from_mem(
+                                    &mut fb, arr_elem, elem_ptr, 0, type_defs, ptr_ty,
+                                );
+                                if arr_elem.is_rc() {
+                                    emit_dup_value(
+                                        &mut fb,
+                                        arr_elem,
+                                        &loaded,
+                                        type_defs,
+                                        &mut |fb_inner, id| {
+                                            *rt_refs.entry(id).or_insert_with(|| {
+                                                module.declare_func_in_func(id, fb_inner.func)
+                                            })
+                                        },
+                                        rt,
+                                        type_ops,
+                                        ptr_ty,
+                                    );
+                                }
+                                loaded
+                            }
                         }
                         _ => unreachable!("IndexRead on non-indexable type {recv_ty}"),
                     };
@@ -1873,16 +2590,32 @@ fn lower_ir_function(
                         IrType::Bytes => {
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0);
+                            store_val_to_mem(
+                                &mut fb,
+                                &IrType::Bytes,
+                                recv,
+                                b_ptr,
+                                0,
+                                type_defs,
+                                ptr_ty,
+                            );
                             let fref = get_rt!(rt.bytes_set);
                             fb.ins()
                                 .call(fref, &[b_ptr, vals[index][0], vals[val][0]]);
-                            load_val_from_mem(&mut fb, &IrType::Bytes, b_ptr, 0, ptr_ty)
+                            load_val_from_mem(&mut fb, &IrType::Bytes, b_ptr, 0, type_defs, ptr_ty)
                         }
                         IrType::Vec(elem_ty) => {
                             let item_slot = alloc_slot_for_type(&mut fb, elem_ty);
                             let item_ptr = fb.ins().stack_addr(ptr_ty, item_slot, 0);
-                            store_val_to_mem(&mut fb, elem_ty, &vals[val], item_ptr, 0);
+                            store_val_to_mem(
+                                &mut fb,
+                                elem_ty,
+                                &vals[val],
+                                item_ptr,
+                                0,
+                                type_defs,
+                                ptr_ty,
+                            );
                             let fref = get_rt!(rt.vec_set);
                             let e_ops = ops_const!(elem_ty);
                             let call = fb
@@ -1893,16 +2626,95 @@ fn lower_ir_function(
                         IrType::Map(k_ty, v_ty) => {
                             let k_slot = alloc_slot_for_type(&mut fb, k_ty);
                             let k_ptr = fb.ins().stack_addr(ptr_ty, k_slot, 0);
-                            store_val_to_mem(&mut fb, k_ty, &vals[index], k_ptr, 0);
+                            store_val_to_mem(
+                                &mut fb,
+                                k_ty,
+                                &vals[index],
+                                k_ptr,
+                                0,
+                                type_defs,
+                                ptr_ty,
+                            );
                             let v_slot = alloc_slot_for_type(&mut fb, v_ty);
                             let v_ptr = fb.ins().stack_addr(ptr_ty, v_slot, 0);
-                            store_val_to_mem(&mut fb, v_ty, &vals[val], v_ptr, 0);
+                            store_val_to_mem(
+                                &mut fb,
+                                v_ty,
+                                &vals[val],
+                                v_ptr,
+                                0,
+                                type_defs,
+                                ptr_ty,
+                            );
                             let fref = get_rt!(rt.map_insert);
                             let k_ops = ops_const!(k_ty);
                             let v_ops = ops_const!(v_ty);
                             let call =
                                 fb.ins().call(fref, &[recv[0], k_ptr, v_ptr, k_ops, v_ops]);
                             vec![fb.inst_results(call)[0]]
+                        }
+                        IrType::Array(elem_ty, len) => {
+                            let idx_v = vals[index][0];
+                            if recv_ty.is_boxed() {
+                                let v_slot = alloc_slot_for_type(&mut fb, elem_ty);
+                                let v_ptr = fb.ins().stack_addr(ptr_ty, v_slot, 0);
+                                store_val_to_mem(
+                                    &mut fb,
+                                    elem_ty,
+                                    &vals[val],
+                                    v_ptr,
+                                    0,
+                                    type_defs,
+                                    ptr_ty,
+                                );
+                                let fref = get_rt!(rt.boxed_array_cow_write);
+                                let a_ops = ops_const!(recv_ty);
+                                let call =
+                                    fb.ins().call(fref, &[recv[0], idx_v, v_ptr, a_ops]);
+                                vec![fb.inst_results(call)[0]]
+                            } else {
+                                let len_v = fb.ins().iconst(ptr_ty, *len as i64);
+                                let oob =
+                                    fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_v, len_v);
+                                let trap_bb = fb.create_block();
+                                let ok_bb = fb.create_block();
+                                fb.ins().brif(oob, trap_bb, &[], ok_bb, &[]);
+
+                                fb.switch_to_block(trap_bb);
+                                let oob_ref = get_rt!(rt.array_oob_trap);
+                                fb.ins().call(oob_ref, &[idx_v, len_v]);
+                                fb.ins().trap(TrapCode::unwrap_user(1));
+
+                                fb.switch_to_block(ok_bb);
+                                if !elem_ty.has_runtime_repr() {
+                                    Vec::new()
+                                } else {
+                                    let (esz, eal) = mem_layout(elem_ty);
+                                    let stride = align_up(esz, eal.max(1));
+                                    let slot = alloc_slot_for_type(&mut fb, recv_ty);
+                                    let sp = fb.ins().stack_addr(ptr_ty, slot, 0);
+                                    store_val_to_mem(
+                                        &mut fb, recv_ty, recv, sp, 0, type_defs, ptr_ty,
+                                    );
+                                    let byte_off = fb.ins().imul_imm_s(idx_v, stride as i64);
+                                    let elem_ptr = fb.ins().iadd(sp, byte_off);
+                                    if elem_ty.is_rc() {
+                                        let drop_f = get_rt!(rt.ops_drop);
+                                        let e_ops = ops_const!(elem_ty);
+                                        fb.ins().call(drop_f, &[elem_ptr, e_ops]);
+                                    }
+                                    store_val_to_mem(
+                                        &mut fb,
+                                        elem_ty,
+                                        &vals[val],
+                                        elem_ptr,
+                                        0,
+                                        type_defs,
+                                        ptr_ty,
+                                    );
+                                    load_val_from_mem(&mut fb, recv_ty, sp, 0, type_defs, ptr_ty)
+                                }
+                            }
                         }
                         _ => unreachable!("IndexWrite on non-indexable type {recv_ty}"),
                     };
@@ -1952,10 +2764,10 @@ fn lower_ir_function(
                 } => {
                     let a_slot = alloc_slot_for_type(&mut fb, op_ty);
                     let a_ptr = fb.ins().stack_addr(ptr_ty, a_slot, 0);
-                    store_val_to_mem(&mut fb, op_ty, &vals[actual], a_ptr, 0);
+                    store_val_to_mem(&mut fb, op_ty, &vals[actual], a_ptr, 0, type_defs, ptr_ty);
                     let b_slot = alloc_slot_for_type(&mut fb, op_ty);
                     let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                    store_val_to_mem(&mut fb, op_ty, &vals[expected], b_ptr, 0);
+                    store_val_to_mem(&mut fb, op_ty, &vals[expected], b_ptr, 0, type_defs, ptr_ty);
                     let ops_p = ops_const!(op_ty);
                     let eq_f = get_rt!(rt.ops_eq);
                     let eq_c = fb.ins().call(eq_f, &[a_ptr, b_ptr, ops_p]);
@@ -2018,27 +2830,27 @@ fn lower_ir_function(
                     let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
                     let fref = get_rt!(rt.rc_raw_snapshot);
                     fb.ins().call(fref, &[addr]);
-                    let loaded = load_val_from_mem(&mut fb, &IrType::RcRawSnapshot, addr, 0, ptr_ty);
+                    let loaded = load_val_from_mem(&mut fb, &IrType::RcRawSnapshot, addr, 0, type_defs, ptr_ty);
                     vals.insert(*dst, loaded);
                 }
                 IrInst::RcStatsDiff { dst, before, after } => {
                     let b_slot = alloc_slot_for_type(&mut fb, &IrType::RcRawSnapshot);
                     let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                    store_val_to_mem(&mut fb, &IrType::RcRawSnapshot, &vals[before], b_ptr, 0);
+                    store_val_to_mem(&mut fb, &IrType::RcRawSnapshot, &vals[before], b_ptr, 0, type_defs, ptr_ty);
                     let a_slot = alloc_slot_for_type(&mut fb, &IrType::RcRawSnapshot);
                     let a_ptr = fb.ins().stack_addr(ptr_ty, a_slot, 0);
-                    store_val_to_mem(&mut fb, &IrType::RcRawSnapshot, &vals[after], a_ptr, 0);
+                    store_val_to_mem(&mut fb, &IrType::RcRawSnapshot, &vals[after], a_ptr, 0, type_defs, ptr_ty);
                     let out_slot = alloc_slot_for_type(&mut fb, &IrType::RcStats);
                     let out_ptr = fb.ins().stack_addr(ptr_ty, out_slot, 0);
                     let fref = get_rt!(rt.rc_stats_diff);
                     fb.ins().call(fref, &[b_ptr, a_ptr, out_ptr]);
-                    let loaded = load_val_from_mem(&mut fb, &IrType::RcStats, out_ptr, 0, ptr_ty);
+                    let loaded = load_val_from_mem(&mut fb, &IrType::RcStats, out_ptr, 0, type_defs, ptr_ty);
                     vals.insert(*dst, loaded);
                 }
                 IrInst::TestingCheckNoLeaks { dst, stats } => {
                     let s_slot = alloc_slot_for_type(&mut fb, &IrType::RcStats);
                     let s_ptr = fb.ins().stack_addr(ptr_ty, s_slot, 0);
-                    store_val_to_mem(&mut fb, &IrType::RcStats, &vals[stats], s_ptr, 0);
+                    store_val_to_mem(&mut fb, &IrType::RcStats, &vals[stats], s_ptr, 0, type_defs, ptr_ty);
                     let (_o, out_msg) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
                     let fref = get_rt!(rt.testing_check_no_leaks);
                     let call = fb.ins().call(fref, &[s_ptr, out_msg]);
@@ -2232,10 +3044,10 @@ fn lower_ir_function(
                         IrType::Bytes => {
                             let a_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let a_ptr = fb.ins().stack_addr(ptr_ty, a_slot, 0);
-                            store_val_to_mem(&mut fb, &IrType::Bytes, &vals[lhs], a_ptr, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, &vals[lhs], a_ptr, 0, type_defs, ptr_ty);
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                            store_val_to_mem(&mut fb, &IrType::Bytes, &vals[rhs], b_ptr, 0);
+                            store_val_to_mem(&mut fb, &IrType::Bytes, &vals[rhs], b_ptr, 0, type_defs, ptr_ty);
                             let fref = get_rt!(rt.bytes_eq);
                             let c = fb.ins().call(fref, &[a_ptr, b_ptr]);
                             let eq = fb.inst_results(c)[0];
@@ -2249,10 +3061,10 @@ fn lower_ir_function(
                         _ => {
                             let a_slot = alloc_slot_for_type(&mut fb, ty);
                             let a_ptr = fb.ins().stack_addr(ptr_ty, a_slot, 0);
-                            store_val_to_mem(&mut fb, ty, &vals[lhs], a_ptr, 0);
+                            store_val_to_mem(&mut fb, ty, &vals[lhs], a_ptr, 0, type_defs, ptr_ty);
                             let b_slot = alloc_slot_for_type(&mut fb, ty);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                            store_val_to_mem(&mut fb, ty, &vals[rhs], b_ptr, 0);
+                            store_val_to_mem(&mut fb, ty, &vals[rhs], b_ptr, 0, type_defs, ptr_ty);
                             let fref = get_rt!(rt.ops_eq);
                             let ops_p = ops_const!(ty);
                             let c = fb.ins().call(fref, &[a_ptr, b_ptr, ops_p]);
@@ -2358,11 +3170,11 @@ fn lower_ir_function(
                     }
                     let call = fb.ins().call(callee_ref, &clif_args);
                     let results = fb.inst_results(call).to_vec();
-                    let ret_cnt = clif_types(ret_ty, ptr_ty).len();
+                    let ret_cnt = clif_types(ret_ty, type_defs, ptr_ty).len();
                     vals.insert(*dst, results[..ret_cnt].to_vec());
                     let mut cursor = ret_cnt;
                     for (out_id, out_ty) in mut_outs {
-                        let cnt = clif_types(out_ty, ptr_ty).len();
+                        let cnt = clif_types(out_ty, type_defs, ptr_ty).len();
                         vals.insert(*out_id, results[cursor..cursor + cnt].to_vec());
                         cursor += cnt;
                     }
@@ -2443,7 +3255,7 @@ fn lower_ir_function(
                                     // Universal printing via `TypeOps::to_str` + `print_bf_str` + `str_drop`.
                                     let slot = alloc_slot_for_type(&mut fb, other);
                                     let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
-                                    store_val_to_mem(&mut fb, other, arg_vals, addr, 0);
+                                    store_val_to_mem(&mut fb, other, arg_vals, addr, 0, type_defs, ptr_ty);
                                     let ops_p = ops_const!(other);
                                     let to_str_f = get_rt!(rt.ops_to_str);
                                     let c = fb.ins().call(to_str_f, &[addr, ops_p]);
@@ -2556,6 +3368,7 @@ fn emit_dup_value<F>(
     fb: &mut FunctionBuilder,
     ty: &IrType,
     v: &[Value],
+    type_defs: &[IrTypeDef],
     get_rt_fn: &mut F,
     rt: RuntimeFuncs,
     type_ops: &mut TypeOpsArena,
@@ -2564,6 +3377,10 @@ fn emit_dup_value<F>(
     F: FnMut(&mut FunctionBuilder, FuncId) -> FuncRef,
 {
     if !ty.is_rc() {
+        return;
+    }
+    if ty.is_boxed() {
+        emit_rc_dup_ptr(fb, v[0]);
         return;
     }
     match ty {
@@ -2580,11 +3397,12 @@ fn emit_dup_value<F>(
         _ => {
             let slot = alloc_slot_for_type(fb, ty);
             let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
-            store_val_to_mem(fb, ty, v, addr, 0);
+            store_val_to_mem(fb, ty, v, addr, 0, type_defs, ptr_ty);
             let fref = get_rt_fn(fb, rt.ops_dup);
-            let ops_ptr = fb
-                .ins()
-                .iconst(ptr_ty, type_ops.get_or_build(ty) as usize as i64);
+            let ops_ptr = fb.ins().iconst(
+                ptr_ty,
+                type_ops.get_or_build(ty, type_defs) as usize as i64,
+            );
             fb.ins().call(fref, &[addr, ops_ptr]);
         }
     }
@@ -2595,6 +3413,7 @@ fn emit_drop_value<F>(
     fb: &mut FunctionBuilder,
     ty: &IrType,
     v: &[Value],
+    type_defs: &[IrTypeDef],
     get_rt_fn: &mut F,
     rt: RuntimeFuncs,
     type_ops: &mut TypeOpsArena,
@@ -2605,6 +3424,15 @@ fn emit_drop_value<F>(
     if !ty.is_rc() {
         return;
     }
+    if ty.is_boxed() {
+        let fref = get_rt_fn(fb, rt.box_drop);
+        let ops_ptr = fb.ins().iconst(
+            ptr_ty,
+            type_ops.get_or_build(ty, type_defs) as usize as i64,
+        );
+        fb.ins().call(fref, &[v[0], ops_ptr]);
+        return;
+    }
     match ty {
         IrType::Str | IrType::Bytes => {
             let fref = get_rt_fn(fb, rt.str_drop);
@@ -2612,40 +3440,45 @@ fn emit_drop_value<F>(
         }
         IrType::Vec(elem) => {
             let fref = get_rt_fn(fb, rt.vec_drop);
-            let e_ops = fb
-                .ins()
-                .iconst(ptr_ty, type_ops.get_or_build(elem) as usize as i64);
+            let e_ops = fb.ins().iconst(
+                ptr_ty,
+                type_ops.get_or_build(elem, type_defs) as usize as i64,
+            );
             fb.ins().call(fref, &[v[0], e_ops]);
         }
         IrType::Map(k, val_ty) => {
             let fref = get_rt_fn(fb, rt.map_drop);
-            let k_ops = fb
-                .ins()
-                .iconst(ptr_ty, type_ops.get_or_build(k) as usize as i64);
-            let v_ops = fb
-                .ins()
-                .iconst(ptr_ty, type_ops.get_or_build(val_ty) as usize as i64);
+            let k_ops = fb.ins().iconst(
+                ptr_ty,
+                type_ops.get_or_build(k, type_defs) as usize as i64,
+            );
+            let v_ops = fb.ins().iconst(
+                ptr_ty,
+                type_ops.get_or_build(val_ty, type_defs) as usize as i64,
+            );
             fb.ins().call(fref, &[v[0], k_ops, v_ops]);
         }
         IrType::RawVal(elem) => {
             let fref = get_rt_fn(fb, rt.rawval_drop);
-            let e_ops = fb
-                .ins()
-                .iconst(ptr_ty, type_ops.get_or_build(elem) as usize as i64);
+            let e_ops = fb.ins().iconst(
+                ptr_ty,
+                type_ops.get_or_build(elem, type_defs) as usize as i64,
+            );
             fb.ins().call(fref, &[v[0], e_ops]);
         }
         IrType::Nullable(inner) if inner.uses_null_niche() => {
-            // Every `bf_rt_*_drop` treats `0x0` null pointers as a safe no-op.
-            emit_drop_value(fb, inner, v, get_rt_fn, rt, type_ops, ptr_ty);
+            // Every `bf_rt_*_drop` and `bf_rt_box_drop` treats `0x0` null pointers as a safe no-op.
+            emit_drop_value(fb, inner, v, type_defs, get_rt_fn, rt, type_ops, ptr_ty);
         }
         _ => {
             let slot = alloc_slot_for_type(fb, ty);
             let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
-            store_val_to_mem(fb, ty, v, addr, 0);
+            store_val_to_mem(fb, ty, v, addr, 0, type_defs, ptr_ty);
             let fref = get_rt_fn(fb, rt.ops_drop);
-            let ops_ptr = fb
-                .ins()
-                .iconst(ptr_ty, type_ops.get_or_build(ty) as usize as i64);
+            let ops_ptr = fb.ins().iconst(
+                ptr_ty,
+                type_ops.get_or_build(ty, type_defs) as usize as i64,
+            );
             fb.ins().call(fref, &[addr, ops_ptr]);
         }
     }

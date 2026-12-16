@@ -133,6 +133,15 @@ pub struct RuntimeFuncs {
     pub testing_assert_ne_fail_msg: FuncId,
     pub testing_check_no_leaks: FuncId,
     pub testing_expect_exit: FuncId,
+
+    // Sprint 3 Boxed Composite / Variant / Array Runtime Hooks (declared after user fns)
+    pub alloc_box: FuncId,
+    pub box_alloc_reuse: FuncId,
+    pub box_drop: FuncId,
+    pub boxed_record_drop_reuse: FuncId,
+    pub boxed_variant_drop_reuse: FuncId,
+    pub array_oob_trap: FuncId,
+    pub boxed_array_cow_write: FuncId,
 }
 
 pub fn register_runtime_symbols(builder: &mut JITBuilder) {
@@ -259,6 +268,14 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_testing_assert_ne_fail_msg);
     sym!(bf_rt_testing_check_no_leaks);
     sym!(bf_rt_testing_expect_exit);
+
+    sym!(bf_rt_alloc_box);
+    sym!(bf_rt_box_alloc_reuse);
+    sym!(bf_rt_box_drop);
+    sym!(bf_rt_boxed_record_drop_reuse);
+    sym!(bf_rt_boxed_variant_drop_reuse);
+    sym!(bf_rt_array_oob_trap);
+    sym!(bf_rt_boxed_array_cow_write);
 }
 
 fn decl_ext(
@@ -484,6 +501,32 @@ where
             c_conv,
             &[I32, I32, p],
             &[I8],
+        )?,
+
+        alloc_box: decl_ext(module, "bf_rt_alloc_box", c_conv, &[p, p], &[p])?,
+        box_alloc_reuse: decl_ext(module, "bf_rt_box_alloc_reuse", c_conv, &[p, p, p], &[p])?,
+        box_drop: decl_ext(module, "bf_rt_box_drop", c_conv, &[p, p], &[])?,
+        boxed_record_drop_reuse: decl_ext(
+            module,
+            "bf_rt_boxed_record_drop_reuse",
+            c_conv,
+            &[p, p],
+            &[p],
+        )?,
+        boxed_variant_drop_reuse: decl_ext(
+            module,
+            "bf_rt_boxed_variant_drop_reuse",
+            c_conv,
+            &[p, p],
+            &[p],
+        )?,
+        array_oob_trap: decl_ext(module, "bf_rt_array_oob_trap", c_conv, &[p, p], &[])?,
+        boxed_array_cow_write: decl_ext(
+            module,
+            "bf_rt_boxed_array_cow_write",
+            c_conv,
+            &[p, p, p, p],
+            &[p],
         )?,
     };
     Ok((rt, user_val))

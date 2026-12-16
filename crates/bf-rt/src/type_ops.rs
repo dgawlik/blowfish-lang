@@ -8,7 +8,10 @@ use crate::hash::{
     bf_rt_hash_u64, bf_rt_hash_unit,
 };
 use crate::map_rt::{bf_rt_map_drop, bf_rt_map_eq, bf_rt_map_hash, bf_rt_map_to_str};
-use crate::mem::{BfBufHeader, BfHeader, RcStats, align_up, bf_rt_rc_dup};
+use crate::mem::{
+    BfBufHeader, BfHeader, RcStats, align_up, bf_alloc, bf_free, bf_rt_rc_dup,
+    bf_rt_record_fbip_reuse,
+};
 use crate::rawval_rt::{bf_rt_rawval_drop, bf_rt_rawval_eq, bf_rt_rawval_hash, bf_rt_rawval_to_str};
 use crate::str_rt::{
     alloc_str_from_rust, bf_rt_bool_to_str, bf_rt_char_to_str, bf_rt_f32_to_str, bf_rt_f64_to_str,
@@ -36,26 +39,96 @@ pub struct TypeOps {
 unsafe impl Sync for TypeOps {}
 unsafe impl Send for TypeOps {}
 
+/// Descriptor for a single payload element inside a variant arm (`#Tag(T1, T2, ...)`).
+#[repr(C)]
+pub struct VariantPayloadOps {
+    pub offset: usize,
+    pub ops: *const TypeOps,
+}
+
 /// Descriptor for a single arm of a runtime variant (`#Tag(T1, ...)`).
 #[repr(C)]
 pub struct VariantArmOps {
     pub name_ptr: *const u8,
     pub name_len: usize,
-    pub payload_ops: *const TypeOps, // null when unit/no-payload arm
+    pub payloads_ptr: *const VariantPayloadOps,
+    pub payloads_len: usize,
 }
 
-/// Descriptor table for a multi-arm variant type (`extra` pointer in `TypeOps`).
+/// Descriptor table for a multi-arm structural variant or nominal ADT (`extra` pointer in `TypeOps`).
 #[repr(C)]
 pub struct VariantOpsDesc {
     pub arms_ptr: *const VariantArmOps,
     pub arms_len: usize,
+    pub tag_offset: usize,
     pub payload_offset: usize,
+    pub is_boxed: bool,
+    pub alloc_size: usize,
+    pub type_name_ptr: *const u8,
+    pub type_name_len: usize,
+    pub is_opaque: bool,
 }
 
+/// Descriptor for a single field of a record or tuple.
+#[repr(C)]
+pub struct RecordFieldOps {
+    pub name_ptr: *const u8,
+    pub name_len: usize,
+    pub offset: usize,
+    pub ops: *const TypeOps,
+}
+
+/// Descriptor table for a structural record, nominal record, or positional tuple.
+#[repr(C)]
+pub struct RecordOpsDesc {
+    pub fields_ptr: *const RecordFieldOps,
+    pub fields_len: usize,
+    pub type_name_ptr: *const u8,
+    pub type_name_len: usize,
+    pub is_tuple: bool,
+    pub is_opaque: bool,
+    pub is_boxed: bool,
+    pub payload_offset: usize,
+    pub alloc_size: usize,
+}
+
+/// Descriptor for a fixed-size array `[T; N]` (unboxed `<= 32B` or boxed `> 32B`).
+#[repr(C)]
+pub struct ArrayOpsDesc {
+    pub elem_ops: *const TypeOps,
+    pub len: usize,
+    pub stride: usize,
+    pub is_boxed: bool,
+    pub payload_offset: usize,
+    pub alloc_size: usize,
+}
+
+/// Descriptor for a nominal newtype (`type UserId = u64` or `opaque type Secret = Str`).
+#[repr(C)]
+pub struct NewtypeOpsDesc {
+    pub inner_ops: *const TypeOps,
+    pub type_name_ptr: *const u8,
+    pub type_name_len: usize,
+    pub is_opaque: bool,
+    pub is_boxed: bool,
+    pub payload_offset: usize,
+    pub alloc_size: usize,
+}
+
+unsafe impl Sync for VariantPayloadOps {}
+unsafe impl Send for VariantPayloadOps {}
 unsafe impl Sync for VariantArmOps {}
 unsafe impl Send for VariantArmOps {}
 unsafe impl Sync for VariantOpsDesc {}
 unsafe impl Send for VariantOpsDesc {}
+unsafe impl Sync for RecordFieldOps {}
+unsafe impl Send for RecordFieldOps {}
+unsafe impl Sync for RecordOpsDesc {}
+unsafe impl Send for RecordOpsDesc {}
+unsafe impl Sync for ArrayOpsDesc {}
+unsafe impl Send for ArrayOpsDesc {}
+unsafe impl Sync for NewtypeOpsDesc {}
+unsafe impl Send for NewtypeOpsDesc {}
 
 impl TypeOps {
     #[inline]
@@ -563,68 +636,132 @@ pub fn make_nullable_ops(inner_ops: *const TypeOps, uses_niche: bool) -> TypeOps
     }
 }
 
-// Variant TypeOps (`{ tag: u8, pad, payload... }`)
+// -----------------------------------------------------------------------------
+// Variant / Nominal ADT TypeOps (unboxed `<= 32B` and Perceus-boxed `> 32B` / recursive)
+// -----------------------------------------------------------------------------
+
+#[inline]
+unsafe fn variant_base_ptr(slot: *const u8, desc: &VariantOpsDesc) -> *const u8 {
+    if desc.is_boxed {
+        unsafe { *(slot as *const *const u8) }
+    } else {
+        slot
+    }
+}
+
+unsafe fn variant_drop_arm_payloads(base: *mut u8, desc: &VariantOpsDesc) {
+    let tag = unsafe { *base.add(desc.tag_offset) } as usize;
+    if tag < desc.arms_len {
+        let arm = unsafe { &*desc.arms_ptr.add(tag) };
+        let payload_base = unsafe { base.add(desc.payload_offset) };
+        for i in 0..arm.payloads_len {
+            let pf = unsafe { &*arm.payloads_ptr.add(i) };
+            let pops = unsafe { &*pf.ops };
+            unsafe { pops.drop_elem(payload_base.add(pf.offset)) };
+        }
+    }
+}
+
 unsafe extern "C" fn variant_dup(p: *const u8, ops: *const TypeOps) {
     let desc = unsafe { &*((*ops).extra as *const VariantOpsDesc) };
-    let tag = unsafe { *p } as usize;
+    if desc.is_boxed {
+        let obj = unsafe { *(p as *const *mut BfHeader) };
+        unsafe { bf_rt_rc_dup(obj) };
+        return;
+    }
+    let tag = unsafe { *p.add(desc.tag_offset) } as usize;
     if tag < desc.arms_len {
         let arm = unsafe { &*desc.arms_ptr.add(tag) };
-        if !arm.payload_ops.is_null() {
-            let pops = unsafe { &*arm.payload_ops };
-            unsafe { pops.dup_elem(p.add(desc.payload_offset)) };
+        let payload_base = unsafe { p.add(desc.payload_offset) };
+        for i in 0..arm.payloads_len {
+            let pf = unsafe { &*arm.payloads_ptr.add(i) };
+            let pops = unsafe { &*pf.ops };
+            unsafe { pops.dup_elem(payload_base.add(pf.offset)) };
         }
     }
 }
+
 unsafe extern "C" fn variant_drop(p: *mut u8, ops: *const TypeOps) {
     let desc = unsafe { &*((*ops).extra as *const VariantOpsDesc) };
-    let tag = unsafe { *p } as usize;
-    if tag < desc.arms_len {
-        let arm = unsafe { &*desc.arms_ptr.add(tag) };
-        if !arm.payload_ops.is_null() {
-            let pops = unsafe { &*arm.payload_ops };
-            unsafe { pops.drop_elem(p.add(desc.payload_offset)) };
+    if desc.is_boxed {
+        let obj = unsafe { *(p as *const *mut u8) };
+        if obj.is_null() {
+            return;
         }
+        let hdr = unsafe { &mut *(obj as *mut i64) };
+        if *hdr > 0 {
+            *hdr -= 1;
+            if *hdr == 0 {
+                unsafe {
+                    variant_drop_arm_payloads(obj, desc);
+                    bf_free(obj, desc.alloc_size);
+                }
+            }
+        }
+        return;
     }
+    unsafe { variant_drop_arm_payloads(p, desc) };
 }
+
 unsafe extern "C" fn variant_eq(a: *const u8, b: *const u8, ops: *const TypeOps) -> u8 {
-    let ta = unsafe { *a };
-    let tb = unsafe { *b };
+    let desc = unsafe { &*((*ops).extra as *const VariantOpsDesc) };
+    let ba = unsafe { variant_base_ptr(a, desc) };
+    let bb = unsafe { variant_base_ptr(b, desc) };
+    // Never shortcut `ba == bb` because payloads may contain floats (`NaN != NaN`).
+    let ta = unsafe { *ba.add(desc.tag_offset) };
+    let tb = unsafe { *bb.add(desc.tag_offset) };
     if ta != tb {
         return 0;
     }
-    let desc = unsafe { &*((*ops).extra as *const VariantOpsDesc) };
     let tag = ta as usize;
     if tag < desc.arms_len {
         let arm = unsafe { &*desc.arms_ptr.add(tag) };
-        if !arm.payload_ops.is_null() {
-            let pops = unsafe { &*arm.payload_ops };
-            let eq = unsafe {
-                pops.eq_elem(a.add(desc.payload_offset), b.add(desc.payload_offset))
-            };
-            return if eq { 1 } else { 0 };
+        let pa = unsafe { ba.add(desc.payload_offset) };
+        let pb = unsafe { bb.add(desc.payload_offset) };
+        for i in 0..arm.payloads_len {
+            let pf = unsafe { &*arm.payloads_ptr.add(i) };
+            let pops = unsafe { &*pf.ops };
+            if !unsafe { pops.eq_elem(pa.add(pf.offset), pb.add(pf.offset)) } {
+                return 0;
+            }
         }
     }
     1
 }
+
 unsafe extern "C" fn variant_hash(a: *const u8, ops: *const TypeOps) -> u64 {
-    let tag = unsafe { *a } as usize;
     let desc = unsafe { &*((*ops).extra as *const VariantOpsDesc) };
+    let ba = unsafe { variant_base_ptr(a, desc) };
+    let tag = unsafe { *ba.add(desc.tag_offset) } as usize;
     let mut h = SipHash13::new();
     if tag < desc.arms_len {
         let arm = unsafe { &*desc.arms_ptr.add(tag) };
         let name = unsafe { std::slice::from_raw_parts(arm.name_ptr, arm.name_len) };
         h.write(name);
-        if !arm.payload_ops.is_null() {
-            let pops = unsafe { &*arm.payload_ops };
-            let ph = unsafe { pops.hash_elem(a.add(desc.payload_offset)) };
+        let pa = unsafe { ba.add(desc.payload_offset) };
+        for i in 0..arm.payloads_len {
+            let pf = unsafe { &*arm.payloads_ptr.add(i) };
+            let pops = unsafe { &*pf.ops };
+            let ph = unsafe { pops.hash_elem(pa.add(pf.offset)) };
             h.write_u64(ph);
         }
     }
     h.finish()
 }
+
 unsafe extern "C" fn variant_to_str(a: *const u8, ops: *const TypeOps) -> *mut BfBufHeader {
-    let tag = unsafe { *a } as usize;
     let desc = unsafe { &*((*ops).extra as *const VariantOpsDesc) };
+    if desc.is_opaque && desc.type_name_len > 0 {
+        let tname = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                desc.type_name_ptr,
+                desc.type_name_len,
+            ))
+        };
+        return alloc_str_from_rust(tname);
+    }
+    let ba = unsafe { variant_base_ptr(a, desc) };
+    let tag = unsafe { *ba.add(desc.tag_offset) } as usize;
     if tag >= desc.arms_len {
         return alloc_str_from_rust("#<invalid>");
     }
@@ -632,14 +769,32 @@ unsafe extern "C" fn variant_to_str(a: *const u8, ops: *const TypeOps) -> *mut B
     let name = unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(arm.name_ptr, arm.name_len))
     };
-    if arm.payload_ops.is_null() {
-        alloc_str_from_rust(&format!("#{name}"))
+    let mut arm_str = format!("#{name}");
+    if arm.payloads_len > 0 {
+        arm_str.push('(');
+        let pa = unsafe { ba.add(desc.payload_offset) };
+        for i in 0..arm.payloads_len {
+            if i > 0 {
+                arm_str.push_str(", ");
+            }
+            let pf = unsafe { &*arm.payloads_ptr.add(i) };
+            let pops = unsafe { &*pf.ops };
+            let ps = unsafe { pops.to_str_elem(pa.add(pf.offset)) };
+            arm_str.push_str(unsafe { str_as_rust(ps) });
+            unsafe { bf_rt_str_drop(ps) };
+        }
+        arm_str.push(')');
+    }
+    if desc.type_name_len > 0 {
+        let tname = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                desc.type_name_ptr,
+                desc.type_name_len,
+            ))
+        };
+        alloc_str_from_rust(&format!("{tname}({arm_str})"))
     } else {
-        let pops = unsafe { &*arm.payload_ops };
-        let inner_s = unsafe { pops.to_str_elem(a.add(desc.payload_offset)) };
-        let res = alloc_str_from_rust(&format!("#{name}({})", unsafe { str_as_rust(inner_s) }));
-        unsafe { bf_rt_str_drop(inner_s) };
-        res
+        alloc_str_from_rust(&arm_str)
     }
 }
 
@@ -660,6 +815,536 @@ pub fn make_variant_ops(
         inner_a: ptr::null(),
         inner_b: ptr::null(),
         extra: desc as usize,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Record, Nominal Record, and Tuple TypeOps (unboxed `<= 32B` and Perceus-boxed `> 32B` / recursive)
+// -----------------------------------------------------------------------------
+
+#[inline]
+unsafe fn record_payload_ptr(slot: *const u8, desc: &RecordOpsDesc) -> *const u8 {
+    if desc.is_boxed {
+        let obj = unsafe { *(slot as *const *const u8) };
+        unsafe { obj.add(desc.payload_offset) }
+    } else {
+        slot
+    }
+}
+
+unsafe fn record_drop_fields(payload_base: *mut u8, desc: &RecordOpsDesc) {
+    for i in 0..desc.fields_len {
+        let f = unsafe { &*desc.fields_ptr.add(i) };
+        let fops = unsafe { &*f.ops };
+        unsafe { fops.drop_elem(payload_base.add(f.offset)) };
+    }
+}
+
+unsafe extern "C" fn record_dup(p: *const u8, ops: *const TypeOps) {
+    let desc = unsafe { &*((*ops).extra as *const RecordOpsDesc) };
+    if desc.is_boxed {
+        let obj = unsafe { *(p as *const *mut BfHeader) };
+        unsafe { bf_rt_rc_dup(obj) };
+        return;
+    }
+    for i in 0..desc.fields_len {
+        let f = unsafe { &*desc.fields_ptr.add(i) };
+        let fops = unsafe { &*f.ops };
+        unsafe { fops.dup_elem(p.add(f.offset)) };
+    }
+}
+
+unsafe extern "C" fn record_drop(p: *mut u8, ops: *const TypeOps) {
+    let desc = unsafe { &*((*ops).extra as *const RecordOpsDesc) };
+    if desc.is_boxed {
+        let obj = unsafe { *(p as *const *mut u8) };
+        if obj.is_null() {
+            return;
+        }
+        let hdr = unsafe { &mut *(obj as *mut i64) };
+        if *hdr > 0 {
+            *hdr -= 1;
+            if *hdr == 0 {
+                unsafe {
+                    record_drop_fields(obj.add(desc.payload_offset), desc);
+                    bf_free(obj, desc.alloc_size);
+                }
+            }
+        }
+        return;
+    }
+    unsafe { record_drop_fields(p, desc) };
+}
+
+unsafe extern "C" fn record_eq(a: *const u8, b: *const u8, ops: *const TypeOps) -> u8 {
+    let desc = unsafe { &*((*ops).extra as *const RecordOpsDesc) };
+    let pa = unsafe { record_payload_ptr(a, desc) };
+    let pb = unsafe { record_payload_ptr(b, desc) };
+    // Never shortcut `pa == pb` because fields may contain floats (`NaN != NaN`).
+    for i in 0..desc.fields_len {
+        let f = unsafe { &*desc.fields_ptr.add(i) };
+        let fops = unsafe { &*f.ops };
+        if !unsafe { fops.eq_elem(pa.add(f.offset), pb.add(f.offset)) } {
+            return 0;
+        }
+    }
+    1
+}
+
+unsafe extern "C" fn record_hash(a: *const u8, ops: *const TypeOps) -> u64 {
+    let desc = unsafe { &*((*ops).extra as *const RecordOpsDesc) };
+    let pa = unsafe { record_payload_ptr(a, desc) };
+    let mut h = SipHash13::new();
+    for i in 0..desc.fields_len {
+        let f = unsafe { &*desc.fields_ptr.add(i) };
+        let fops = unsafe { &*f.ops };
+        let fh = unsafe { fops.hash_elem(pa.add(f.offset)) };
+        h.write_u64(fh);
+    }
+    h.finish()
+}
+
+unsafe extern "C" fn record_to_str(a: *const u8, ops: *const TypeOps) -> *mut BfBufHeader {
+    let desc = unsafe { &*((*ops).extra as *const RecordOpsDesc) };
+    if desc.is_opaque && desc.type_name_len > 0 {
+        let tname = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                desc.type_name_ptr,
+                desc.type_name_len,
+            ))
+        };
+        return alloc_str_from_rust(tname);
+    }
+    let pa = unsafe { record_payload_ptr(a, desc) };
+    let mut out = String::new();
+    if desc.is_tuple {
+        out.push('(');
+        for i in 0..desc.fields_len {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let f = unsafe { &*desc.fields_ptr.add(i) };
+            let fops = unsafe { &*f.ops };
+            let fs = unsafe { fops.to_str_elem(pa.add(f.offset)) };
+            out.push_str(unsafe { str_as_rust(fs) });
+            unsafe { bf_rt_str_drop(fs) };
+        }
+        if desc.fields_len == 1 {
+            out.push(',');
+        }
+        out.push(')');
+    } else {
+        if desc.type_name_len > 0 {
+            let tname = unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                    desc.type_name_ptr,
+                    desc.type_name_len,
+                ))
+            };
+            out.push_str(tname);
+            out.push(' ');
+        }
+        if desc.fields_len == 0 {
+            out.push_str("{}");
+        } else {
+            out.push_str("{ ");
+            for i in 0..desc.fields_len {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let f = unsafe { &*desc.fields_ptr.add(i) };
+                let fname = unsafe {
+                    std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                        f.name_ptr, f.name_len,
+                    ))
+                };
+                let fops = unsafe { &*f.ops };
+                let fs = unsafe { fops.to_str_elem(pa.add(f.offset)) };
+                out.push_str(fname);
+                out.push_str(": ");
+                out.push_str(unsafe { str_as_rust(fs) });
+                unsafe { bf_rt_str_drop(fs) };
+            }
+            out.push_str(" }");
+        }
+    }
+    alloc_str_from_rust(&out)
+}
+
+pub fn make_record_ops(
+    size: usize,
+    align: usize,
+    has_rc: bool,
+    desc: *const RecordOpsDesc,
+) -> TypeOps {
+    TypeOps {
+        size,
+        align,
+        dup_fn: if has_rc { Some(record_dup) } else { None },
+        drop_fn: if has_rc { Some(record_drop) } else { None },
+        eq_fn: record_eq,
+        hash_fn: record_hash,
+        to_str_fn: record_to_str,
+        inner_a: ptr::null(),
+        inner_b: ptr::null(),
+        extra: desc as usize,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Fixed-Size Array `[T; N]` TypeOps (unboxed `<= 32B` and Perceus-boxed `> 32B`)
+// -----------------------------------------------------------------------------
+
+#[inline]
+unsafe fn array_payload_ptr(slot: *const u8, desc: &ArrayOpsDesc) -> *const u8 {
+    if desc.is_boxed {
+        let obj = unsafe { *(slot as *const *const u8) };
+        unsafe { obj.add(desc.payload_offset) }
+    } else {
+        slot
+    }
+}
+
+unsafe extern "C" fn array_dup(p: *const u8, ops: *const TypeOps) {
+    let desc = unsafe { &*((*ops).extra as *const ArrayOpsDesc) };
+    if desc.is_boxed {
+        let obj = unsafe { *(p as *const *mut BfHeader) };
+        unsafe { bf_rt_rc_dup(obj) };
+        return;
+    }
+    let eops = unsafe { &*desc.elem_ops };
+    if eops.dup_fn.is_some() {
+        for i in 0..desc.len {
+            unsafe { eops.dup_elem(p.add(i * desc.stride)) };
+        }
+    }
+}
+
+unsafe extern "C" fn array_drop(p: *mut u8, ops: *const TypeOps) {
+    let desc = unsafe { &*((*ops).extra as *const ArrayOpsDesc) };
+    let eops = unsafe { &*desc.elem_ops };
+    if desc.is_boxed {
+        let obj = unsafe { *(p as *const *mut u8) };
+        if obj.is_null() {
+            return;
+        }
+        let hdr = unsafe { &mut *(obj as *mut i64) };
+        if *hdr > 0 {
+            *hdr -= 1;
+            if *hdr == 0 {
+                if eops.drop_fn.is_some() {
+                    let base = unsafe { obj.add(desc.payload_offset) };
+                    for i in 0..desc.len {
+                        unsafe { eops.drop_elem(base.add(i * desc.stride)) };
+                    }
+                }
+                unsafe { bf_free(obj, desc.alloc_size) };
+            }
+        }
+        return;
+    }
+    if eops.drop_fn.is_some() {
+        for i in 0..desc.len {
+            unsafe { eops.drop_elem(p.add(i * desc.stride)) };
+        }
+    }
+}
+
+unsafe extern "C" fn array_eq(a: *const u8, b: *const u8, ops: *const TypeOps) -> u8 {
+    let desc = unsafe { &*((*ops).extra as *const ArrayOpsDesc) };
+    let pa = unsafe { array_payload_ptr(a, desc) };
+    let pb = unsafe { array_payload_ptr(b, desc) };
+    let eops = unsafe { &*desc.elem_ops };
+    for i in 0..desc.len {
+        if !unsafe { eops.eq_elem(pa.add(i * desc.stride), pb.add(i * desc.stride)) } {
+            return 0;
+        }
+    }
+    1
+}
+
+unsafe extern "C" fn array_hash(a: *const u8, ops: *const TypeOps) -> u64 {
+    let desc = unsafe { &*((*ops).extra as *const ArrayOpsDesc) };
+    let pa = unsafe { array_payload_ptr(a, desc) };
+    let eops = unsafe { &*desc.elem_ops };
+    let mut h = SipHash13::new();
+    h.write_u64(desc.len as u64);
+    for i in 0..desc.len {
+        h.write_u64(unsafe { eops.hash_elem(pa.add(i * desc.stride)) });
+    }
+    h.finish()
+}
+
+unsafe extern "C" fn array_to_str(a: *const u8, ops: *const TypeOps) -> *mut BfBufHeader {
+    let desc = unsafe { &*((*ops).extra as *const ArrayOpsDesc) };
+    let pa = unsafe { array_payload_ptr(a, desc) };
+    let eops = unsafe { &*desc.elem_ops };
+    let mut out = String::from("[");
+    for i in 0..desc.len {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let es = unsafe { eops.to_str_elem(pa.add(i * desc.stride)) };
+        out.push_str(unsafe { str_as_rust(es) });
+        unsafe { bf_rt_str_drop(es) };
+    }
+    out.push(']');
+    alloc_str_from_rust(&out)
+}
+
+pub fn make_array_ops(
+    size: usize,
+    align: usize,
+    has_rc: bool,
+    desc: *const ArrayOpsDesc,
+) -> TypeOps {
+    TypeOps {
+        size,
+        align,
+        dup_fn: if has_rc { Some(array_dup) } else { None },
+        drop_fn: if has_rc { Some(array_drop) } else { None },
+        eq_fn: array_eq,
+        hash_fn: array_hash,
+        to_str_fn: array_to_str,
+        inner_a: ptr::null(),
+        inner_b: ptr::null(),
+        extra: desc as usize,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Nominal Newtype TypeOps (`type UserId = u64`, `opaque type Secret = Str`, recursive newtype)
+// -----------------------------------------------------------------------------
+
+#[inline]
+unsafe fn newtype_inner_ptr(slot: *const u8, desc: &NewtypeOpsDesc) -> *const u8 {
+    if desc.is_boxed {
+        let obj = unsafe { *(slot as *const *const u8) };
+        unsafe { obj.add(desc.payload_offset) }
+    } else {
+        slot
+    }
+}
+
+unsafe extern "C" fn newtype_dup(p: *const u8, ops: *const TypeOps) {
+    let desc = unsafe { &*((*ops).extra as *const NewtypeOpsDesc) };
+    if desc.is_boxed {
+        let obj = unsafe { *(p as *const *mut BfHeader) };
+        unsafe { bf_rt_rc_dup(obj) };
+        return;
+    }
+    let iops = unsafe { &*desc.inner_ops };
+    unsafe { iops.dup_elem(p) };
+}
+
+unsafe extern "C" fn newtype_drop(p: *mut u8, ops: *const TypeOps) {
+    let desc = unsafe { &*((*ops).extra as *const NewtypeOpsDesc) };
+    let iops = unsafe { &*desc.inner_ops };
+    if desc.is_boxed {
+        let obj = unsafe { *(p as *const *mut u8) };
+        if obj.is_null() {
+            return;
+        }
+        let hdr = unsafe { &mut *(obj as *mut i64) };
+        if *hdr > 0 {
+            *hdr -= 1;
+            if *hdr == 0 {
+                unsafe {
+                    iops.drop_elem(obj.add(desc.payload_offset));
+                    bf_free(obj, desc.alloc_size);
+                }
+            }
+        }
+        return;
+    }
+    unsafe { iops.drop_elem(p) };
+}
+
+unsafe extern "C" fn newtype_eq(a: *const u8, b: *const u8, ops: *const TypeOps) -> u8 {
+    let desc = unsafe { &*((*ops).extra as *const NewtypeOpsDesc) };
+    let pa = unsafe { newtype_inner_ptr(a, desc) };
+    let pb = unsafe { newtype_inner_ptr(b, desc) };
+    let iops = unsafe { &*desc.inner_ops };
+    if unsafe { iops.eq_elem(pa, pb) } { 1 } else { 0 }
+}
+
+unsafe extern "C" fn newtype_hash(a: *const u8, ops: *const TypeOps) -> u64 {
+    let desc = unsafe { &*((*ops).extra as *const NewtypeOpsDesc) };
+    let pa = unsafe { newtype_inner_ptr(a, desc) };
+    let iops = unsafe { &*desc.inner_ops };
+    unsafe { iops.hash_elem(pa) }
+}
+
+unsafe extern "C" fn newtype_to_str(a: *const u8, ops: *const TypeOps) -> *mut BfBufHeader {
+    let desc = unsafe { &*((*ops).extra as *const NewtypeOpsDesc) };
+    let tname = unsafe {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+            desc.type_name_ptr,
+            desc.type_name_len,
+        ))
+    };
+    if desc.is_opaque {
+        return alloc_str_from_rust(tname);
+    }
+    let pa = unsafe { newtype_inner_ptr(a, desc) };
+    let iops = unsafe { &*desc.inner_ops };
+    let inner_s = unsafe { iops.to_str_elem(pa) };
+    let res = alloc_str_from_rust(&format!("{tname}({})", unsafe { str_as_rust(inner_s) }));
+    unsafe { bf_rt_str_drop(inner_s) };
+    res
+}
+
+pub fn make_newtype_ops(
+    size: usize,
+    align: usize,
+    has_rc: bool,
+    desc: *const NewtypeOpsDesc,
+) -> TypeOps {
+    TypeOps {
+        size,
+        align,
+        dup_fn: if has_rc { Some(newtype_dup) } else { None },
+        drop_fn: if has_rc { Some(newtype_drop) } else { None },
+        eq_fn: newtype_eq,
+        hash_fn: newtype_hash,
+        to_str_fn: newtype_to_str,
+        inner_a: ptr::null(),
+        inner_b: ptr::null(),
+        extra: desc as usize,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Boxed Composite / Variant Perceus Drop, FBIP Reuse, and Array CoW Runtime Hooks
+// -----------------------------------------------------------------------------
+
+/// Allocates a boxed composite/variant cell (`header = 1`), reusing `token` in-place when non-null
+/// (zero `mimalloc` allocation, increments `fbip_reuses`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_box_alloc_reuse(
+    token: *mut u8,
+    size: usize,
+    align: usize,
+) -> *mut u8 {
+    if !token.is_null() {
+        bf_rt_record_fbip_reuse();
+        unsafe { *(token as *mut i64) = 1 };
+        return token;
+    }
+    let p = unsafe { bf_alloc(size, align) };
+    unsafe { *(p as *mut i64) = 1 };
+    p
+}
+
+/// Drops any Perceus-boxed composite/variant/nominal pointer (null-safe for `0x0` null niche).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_box_drop(ptr: *mut u8, ops: *const TypeOps) {
+    if ptr.is_null() {
+        return;
+    }
+    let mut slot = ptr;
+    unsafe { (*ops).drop_elem(&mut slot as *mut *mut u8 as *mut u8) };
+}
+
+/// FBIP `drop_reuse` for a boxed record or nominal record: drops children and returns `ptr` as a
+/// reuse token if `header == 1`, else decrements `header` and returns null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_boxed_record_drop_reuse(
+    ptr: *mut u8,
+    ops: *const TypeOps,
+) -> *mut u8 {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let desc = unsafe { &*((*ops).extra as *const RecordOpsDesc) };
+    let hdr = unsafe { &mut *(ptr as *mut i64) };
+    if *hdr == 1 {
+        unsafe { record_drop_fields(ptr.add(desc.payload_offset), desc) };
+        ptr
+    } else if *hdr > 1 {
+        *hdr -= 1;
+        ptr::null_mut()
+    } else {
+        ptr::null_mut()
+    }
+}
+
+/// FBIP `drop_reuse` for a boxed variant or nominal ADT: drops active arm payloads and returns
+/// `ptr` as a reuse token if `header == 1`, else decrements `header` and returns null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_boxed_variant_drop_reuse(
+    ptr: *mut u8,
+    ops: *const TypeOps,
+) -> *mut u8 {
+    if ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let desc = unsafe { &*((*ops).extra as *const VariantOpsDesc) };
+    let hdr = unsafe { &mut *(ptr as *mut i64) };
+    if *hdr == 1 {
+        unsafe { variant_drop_arm_payloads(ptr, desc) };
+        ptr
+    } else if *hdr > 1 {
+        *hdr -= 1;
+        ptr::null_mut()
+    } else {
+        ptr::null_mut()
+    }
+}
+
+/// Out-of-bounds trap for fixed-size array indexing (`arr[i]` / `arr[i] = v`).
+#[unsafe(no_mangle)]
+pub extern "C" fn bf_rt_array_oob_trap(idx: usize, len: usize) -> ! {
+    crate::panic_str(&format!(
+        "array index out of bounds: index {idx} >= length {len}"
+    ))
+}
+
+/// CoW element write `arr[idx] = val` on a Perceus-boxed fixed-size array `[T; N]` (`> 32B`).
+/// Takes ownership of `arr_ptr` and `val` (moves `*val` into slot); panics on OOB.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_boxed_array_cow_write(
+    arr_ptr: *mut u8,
+    idx: usize,
+    val: *const u8,
+    ops: *const TypeOps,
+) -> *mut u8 {
+    let desc = unsafe { &*((*ops).extra as *const ArrayOpsDesc) };
+    if idx >= desc.len {
+        bf_rt_array_oob_trap(idx, desc.len);
+    }
+    let eops = unsafe { &*desc.elem_ops };
+    let hdr = unsafe { *(arr_ptr as *const i64) };
+    if hdr == 1 {
+        let slot = unsafe { arr_ptr.add(desc.payload_offset + idx * desc.stride) };
+        unsafe {
+            eops.drop_elem(slot);
+            if eops.size > 0 {
+                ptr::copy_nonoverlapping(val, slot, eops.size);
+            }
+        }
+        arr_ptr
+    } else {
+        let new_ptr = unsafe { bf_alloc(desc.alloc_size, eops.align.max(8)) };
+        unsafe {
+            *(new_ptr as *mut i64) = 1;
+            let src_base = arr_ptr.add(desc.payload_offset);
+            let dst_base = new_ptr.add(desc.payload_offset);
+            if desc.len > 0 && desc.stride > 0 {
+                ptr::copy_nonoverlapping(src_base, dst_base, desc.len * desc.stride);
+            }
+            for i in 0..desc.len {
+                if i == idx {
+                    if eops.size > 0 {
+                        ptr::copy_nonoverlapping(val, dst_base.add(i * desc.stride), eops.size);
+                    }
+                } else {
+                    eops.dup_elem(dst_base.add(i * desc.stride));
+                }
+            }
+            bf_rt_box_drop(arr_ptr, ops);
+        }
+        new_ptr
     }
 }
 

@@ -34,7 +34,7 @@ fn check_block(block: &HirBlock, diags: &mut DiagnosticBag) {
 
 fn check_stmt(stmt: &HirStmt, diags: &mut DiagnosticBag) {
     match stmt {
-        HirStmt::Let { value, .. } => check_expr(value, diags),
+        HirStmt::Let { value, .. } | HirStmt::LetPat { value, .. } => check_expr(value, diags),
         HirStmt::Assign {
             id,
             name,
@@ -49,6 +49,26 @@ fn check_stmt(stmt: &HirStmt, diags: &mut DiagnosticBag) {
                     "E_MUT_ALIAS",
                     format!(
                         "cannot mutate `{name}` inside the RHS of an assignment to `{name}` (sibling mutation)"
+                    ),
+                    *span,
+                );
+            }
+        }
+        HirStmt::FieldAssign {
+            target_id,
+            target_name,
+            value,
+            span,
+            ..
+        } => {
+            check_expr(value, diags);
+            let mut mutated = HashMap::new();
+            collect_mutated_in_expr(value, &mut mutated);
+            if mutated.contains_key(target_id) {
+                diags.error(
+                    "E_MUT_ALIAS",
+                    format!(
+                        "cannot mutate `{target_name}` inside the RHS of a field assignment to `{target_name}` (sibling mutation)"
                     ),
                     *span,
                 );
@@ -79,6 +99,12 @@ fn check_stmt(stmt: &HirStmt, diags: &mut DiagnosticBag) {
         }
         HirStmt::While { cond, body, .. } => {
             check_expr(cond, diags);
+            check_block(body, diags);
+        }
+        HirStmt::WhileLet {
+            scrutinee, body, ..
+        } => {
+            check_expr(scrutinee, diags);
             check_block(body, diags);
         }
         HirStmt::ForRange {
@@ -115,17 +141,26 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
         | HirExprKind::TruncCast { expr: e, .. }
         | HirExprKind::TryCast { expr: e, .. }
         | HirExprKind::MakeSome(e)
+        | HirExprKind::UnwrapNullable(e)
         | HirExprKind::WidenVariant { expr: e }
         | HirExprKind::ToStr(e)
         | HirExprKind::Hash(e)
         | HirExprKind::FieldAccess { receiver: e, .. }
+        | HirExprKind::TupleIndex { receiver: e, .. }
+        | HirExprKind::WrapNominal(e)
+        | HirExprKind::UnwrapNominal(e)
         | HirExprKind::Try { scrutinee: e, .. }
         | HirExprKind::TestingFail { msg: e }
         | HirExprKind::TestingExpectExit {
             expected_code: e, ..
         } => check_expr(e, diags),
 
-        HirExprKind::Binary { lhs, rhs, .. }
+        HirExprKind::OptChain {
+            scrutinee: lhs,
+            some_expr: rhs,
+            ..
+        }
+        | HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Coalesce { lhs, rhs }
         | HirExprKind::StrConcat { lhs, rhs }
         | HirExprKind::Index {
@@ -149,9 +184,22 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
                 check_expr(e, diags);
             }
         }
-        HirExprKind::MakeVariant { payload, .. } => {
-            if let Some(p) = payload {
+        HirExprKind::MakeVariant { payloads, .. }
+        | HirExprKind::MakeTuple(payloads)
+        | HirExprKind::MakeArray(payloads) => {
+            for p in payloads {
                 check_expr(p, diags);
+            }
+        }
+        HirExprKind::MakeRecord { fields } => {
+            for (_, v) in fields {
+                check_expr(v, diags);
+            }
+        }
+        HirExprKind::RecordUpdate { base, updates } => {
+            check_expr(base, diags);
+            for (_, _, v) in updates {
+                check_expr(v, diags);
             }
         }
         HirExprKind::TestingAssert { cond, msg } => {
@@ -283,6 +331,15 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
             check_expr(null_body, diags);
             check_expr(some_body, diags);
         }
+        HirExprKind::Match { scrutinee, arms } => {
+            check_expr(scrutinee, diags);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    check_expr(g, diags);
+                }
+                check_expr(&a.body, diags);
+            }
+        }
         HirExprKind::MatchScalar {
             scrutinee,
             arms,
@@ -308,11 +365,22 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
 fn collect_mutated_in_block(block: &HirBlock, out: &mut HashMap<LocalId, Span>) {
     for stmt in &block.stmts {
         match stmt {
-            HirStmt::Let { value, .. } | HirStmt::Expr(value) => {
+            HirStmt::Let { value, .. }
+            | HirStmt::LetPat { value, .. }
+            | HirStmt::Expr(value) => {
                 collect_mutated_in_expr(value, out);
             }
             HirStmt::Assign { id, value, span, .. } => {
                 out.insert(*id, *span);
+                collect_mutated_in_expr(value, out);
+            }
+            HirStmt::FieldAssign {
+                target_id,
+                value,
+                span,
+                ..
+            } => {
+                out.insert(*target_id, *span);
                 collect_mutated_in_expr(value, out);
             }
             HirStmt::IndexAssign {
@@ -328,6 +396,12 @@ fn collect_mutated_in_block(block: &HirBlock, out: &mut HashMap<LocalId, Span>) 
             }
             HirStmt::While { cond, body, .. } => {
                 collect_mutated_in_expr(cond, out);
+                collect_mutated_in_block(body, out);
+            }
+            HirStmt::WhileLet {
+                scrutinee, body, ..
+            } => {
+                collect_mutated_in_expr(scrutinee, out);
                 collect_mutated_in_block(body, out);
             }
             HirStmt::ForRange {
@@ -367,17 +441,26 @@ fn collect_mutated_in_expr(expr: &HirExpr, out: &mut HashMap<LocalId, Span>) {
         | HirExprKind::TruncCast { expr: e, .. }
         | HirExprKind::TryCast { expr: e, .. }
         | HirExprKind::MakeSome(e)
+        | HirExprKind::UnwrapNullable(e)
         | HirExprKind::WidenVariant { expr: e }
         | HirExprKind::ToStr(e)
         | HirExprKind::Hash(e)
         | HirExprKind::FieldAccess { receiver: e, .. }
+        | HirExprKind::TupleIndex { receiver: e, .. }
+        | HirExprKind::WrapNominal(e)
+        | HirExprKind::UnwrapNominal(e)
         | HirExprKind::Try { scrutinee: e, .. }
         | HirExprKind::TestingFail { msg: e }
         | HirExprKind::TestingExpectExit {
             expected_code: e, ..
         } => collect_mutated_in_expr(e, out),
 
-        HirExprKind::Binary { lhs, rhs, .. }
+        HirExprKind::OptChain {
+            scrutinee: lhs,
+            some_expr: rhs,
+            ..
+        }
+        | HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Coalesce { lhs, rhs }
         | HirExprKind::StrConcat { lhs, rhs }
         | HirExprKind::Index {
@@ -401,9 +484,22 @@ fn collect_mutated_in_expr(expr: &HirExpr, out: &mut HashMap<LocalId, Span>) {
                 collect_mutated_in_expr(e, out);
             }
         }
-        HirExprKind::MakeVariant { payload, .. } => {
-            if let Some(p) = payload {
+        HirExprKind::MakeVariant { payloads, .. }
+        | HirExprKind::MakeTuple(payloads)
+        | HirExprKind::MakeArray(payloads) => {
+            for p in payloads {
                 collect_mutated_in_expr(p, out);
+            }
+        }
+        HirExprKind::MakeRecord { fields } => {
+            for (_, v) in fields {
+                collect_mutated_in_expr(v, out);
+            }
+        }
+        HirExprKind::RecordUpdate { base, updates } => {
+            collect_mutated_in_expr(base, out);
+            for (_, _, v) in updates {
+                collect_mutated_in_expr(v, out);
             }
         }
         HirExprKind::TestingAssert { cond, msg } => {
@@ -486,6 +582,15 @@ fn collect_mutated_in_expr(expr: &HirExpr, out: &mut HashMap<LocalId, Span>) {
             collect_mutated_in_expr(scrutinee, out);
             collect_mutated_in_expr(null_body, out);
             collect_mutated_in_expr(some_body, out);
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_mutated_in_expr(scrutinee, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_mutated_in_expr(g, out);
+                }
+                collect_mutated_in_expr(&a.body, out);
+            }
         }
         HirExprKind::MatchScalar {
             scrutinee,

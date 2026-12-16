@@ -6,10 +6,48 @@
 //! - Multi-value returns for in-out `mut` parameters (`Call` / `Return` `mut_outs`).
 //! - First-class Perceus RC & FBIP instructions (`dup`, `drop`, `is_unique`, `drop_reuse`, `alloc_reuse`).
 
-use bf_hir::{CtorOp, EffectSet, FloatKind, IntKind, Intrinsic, MutMethodOp, RangeKind, ReadMethodOp};
+use bf_hir::layout::{HEAP_HEADER_BYTES, UNBOXED_MAX_BYTES, align_up};
+use bf_hir::{
+    CtorOp, EffectSet, FloatKind, HirNominalId, HirNominalRef, IntKind, Intrinsic, MutMethodOp,
+    RangeKind, ReadMethodOp,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt;
+
+pub type IrNominalId = HirNominalId;
+pub type IrNominalRef = HirNominalRef;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IrRecordField {
+    pub name: String,
+    pub ty: IrType,
+    pub offset: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub enum IrTypeDefKind {
+    Record { fields: Vec<IrRecordField> },
+    Adt { arms: BTreeMap<String, Vec<IrType>> },
+    Newtype { inner: IrType },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IrTypeDef {
+    pub id: IrNominalId,
+    pub module: String,
+    pub name: String,
+    pub is_opaque: bool,
+    pub is_recursive: bool,
+    pub is_boxed: bool,
+    pub has_rc: bool,
+    pub uses_null_niche: bool,
+    pub size: u32,
+    pub align: u32,
+    pub alloc_size: u32,
+    pub payload_offset: u32,
+    pub kind: IrTypeDefKind,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct ValueId(pub u32);
@@ -110,9 +148,17 @@ pub enum IrType {
     Never,
     /// Multi-field checked downcast result `[#Ok(T) | #Overflow]` (preserved for Sprint 1 goldens).
     CheckedOverflow(Box<IrType>),
-    /// General structural `#Tag` variant (`BTreeMap<tag_name, optional_payload_ty>`).
-    Variant(BTreeMap<String, Option<IrType>>),
-    /// Linear FBIP reuse token produced by `drop_reuse` and consumed by `alloc_reuse`.
+    /// General structural `#Tag` variant (`BTreeMap<tag_name, payload_types>`).
+    Variant(BTreeMap<String, Vec<IrType>>),
+    /// Structural anonymous record (`BTreeMap<field_name, field_ty>`).
+    Record(BTreeMap<String, IrType>),
+    /// Positional product tuple `(A, B, ...)`.
+    Tuple(Vec<IrType>),
+    /// Fixed-size array `[T; N]`.
+    Array(Box<IrType>, usize),
+    /// Concrete monomorphized nominal `type` or `opaque type` with precomputed inline layout flags.
+    Nominal(IrNominalRef),
+    /// Linear FBIP reuse token produced by `drop_reuse` and consumed by `alloc_reuse*`.
     ReuseToken(Box<IrType>),
 }
 
@@ -129,6 +175,175 @@ impl IrType {
         matches!(self, IrType::Int(_) | IrType::Float(_))
     }
 
+    /// Canonical `(size, align)` in memory, matching `bf_hir::layout::mem_layout` byte-for-byte.
+    pub fn mem_layout(&self) -> (usize, usize) {
+        match self {
+            IrType::Int(k) => {
+                let sz = (k.bit_width() / 8) as usize;
+                (sz, sz)
+            }
+            IrType::Float(FloatKind::F32) => (4, 4),
+            IrType::Float(FloatKind::F64) => (8, 8),
+            IrType::Bool => (1, 1),
+            IrType::Char => (4, 4),
+            IrType::Str
+            | IrType::Vec(_)
+            | IrType::Map(_, _)
+            | IrType::RawVal(_)
+            | IrType::ReuseToken(_) => (8, 8),
+            IrType::Bytes => (24, 8),
+            IrType::RcStats => (48, 8),
+            IrType::RcRawSnapshot => (56, 8),
+            IrType::Unit | IrType::Never => (0, 1),
+            IrType::Nominal(n) => (n.size as usize, n.align as usize),
+            IrType::Nullable(inner) => {
+                let (isz, ialign) = inner.mem_layout();
+                if inner.uses_null_niche() {
+                    (isz, ialign)
+                } else {
+                    let val_off = align_up(1, ialign);
+                    let sz = align_up(val_off + isz, ialign);
+                    (sz, ialign.max(1))
+                }
+            }
+            IrType::Range(kind, elem) => {
+                let (esz, ealign) = elem.as_deref().map(IrType::mem_layout).unwrap_or((0, 1));
+                match kind {
+                    RangeKind::Full => (0, 1),
+                    RangeKind::From | RangeKind::To | RangeKind::ToInclusive => (esz, ealign),
+                    RangeKind::HalfOpen | RangeKind::Inclusive => (esz * 2, ealign),
+                }
+            }
+            IrType::CheckedOverflow(inner) => {
+                let (isz, ialign) = inner.mem_layout();
+                let off = align_up(1, ialign);
+                (align_up(off + isz, ialign), ialign.max(1))
+            }
+            IrType::Record(fields) => {
+                let (psize, palign, is_boxed) = Self::composite_payload_metrics(fields.values());
+                if is_boxed { (8, 8) } else { (psize, palign) }
+            }
+            IrType::Tuple(elems) => {
+                let (psize, palign, is_boxed) = Self::composite_payload_metrics(elems.iter());
+                if is_boxed { (8, 8) } else { (psize, palign) }
+            }
+            IrType::Array(elem, len) => {
+                let (esz, ealign) = elem.mem_layout();
+                let stride = align_up(esz, ealign.max(1));
+                let total = stride * (*len);
+                if total > UNBOXED_MAX_BYTES {
+                    (8, 8)
+                } else {
+                    (total, ealign.max(1))
+                }
+            }
+            IrType::Variant(arms) => {
+                let (usize_b, ualign, is_boxed) = Self::variant_unboxed_metrics(arms);
+                if is_boxed { (8, 8) } else { (usize_b, ualign) }
+            }
+        }
+    }
+
+    fn composite_payload_metrics<'a, I: Iterator<Item = &'a IrType>>(
+        fields: I,
+    ) -> (usize, usize, bool) {
+        let mut cur = 0usize;
+        let mut max_align = 1usize;
+        for f in fields {
+            let (sz, al) = f.mem_layout();
+            let al = al.max(1);
+            cur = align_up(cur, al);
+            cur += sz;
+            max_align = max_align.max(al);
+        }
+        let payload_size = align_up(cur, max_align);
+        (payload_size, max_align, payload_size > UNBOXED_MAX_BYTES)
+    }
+
+    fn variant_unboxed_metrics(arms: &BTreeMap<String, Vec<IrType>>) -> (usize, usize, bool) {
+        let mut max_payload_size = 0usize;
+        let mut max_payload_align = 1usize;
+        for payloads in arms.values() {
+            let mut cur = 0usize;
+            let mut arm_align = 1usize;
+            for p in payloads {
+                let (sz, al) = p.mem_layout();
+                let al = al.max(1);
+                cur = align_up(cur, al);
+                cur += sz;
+                arm_align = arm_align.max(al);
+            }
+            let arm_size = align_up(cur, arm_align);
+            max_payload_size = max_payload_size.max(arm_size);
+            max_payload_align = max_payload_align.max(arm_align);
+        }
+        let unboxed_align = max_payload_align.max(8);
+        let tag_payload_offset = align_up(1, unboxed_align);
+        let unboxed_size = align_up(tag_payload_offset + max_payload_size, unboxed_align);
+        (unboxed_size, unboxed_align, unboxed_size > UNBOXED_MAX_BYTES)
+    }
+
+    /// Returns `true` if this composite/nominal type is heap-boxed (`[ header: i64 | payload ]`).
+    pub fn is_boxed(&self) -> bool {
+        match self {
+            IrType::Nominal(n) => n.is_boxed,
+            IrType::Record(fields) => Self::composite_payload_metrics(fields.values()).2,
+            IrType::Tuple(elems) => Self::composite_payload_metrics(elems.iter()).2,
+            IrType::Array(elem, len) => {
+                let (esz, ealign) = elem.mem_layout();
+                align_up(esz, ealign.max(1)) * (*len) > UNBOXED_MAX_BYTES
+            }
+            IrType::Variant(arms) => Self::variant_unboxed_metrics(arms).2,
+            _ => false,
+        }
+    }
+
+    /// Returns `(payload_offset, alloc_size)` for a boxed composite/variant/nominal.
+    pub fn boxed_alloc_metrics(&self, type_defs: &[IrTypeDef]) -> (usize, usize) {
+        match self {
+            IrType::Nominal(n) => {
+                let d = &type_defs[n.id.0 as usize];
+                (d.payload_offset as usize, d.alloc_size as usize)
+            }
+            IrType::Record(fields) => {
+                let (psize, palign, _) = Self::composite_payload_metrics(fields.values());
+                let po = align_up(HEAP_HEADER_BYTES, palign);
+                (po, align_up(po + psize, 8))
+            }
+            IrType::Tuple(elems) => {
+                let (psize, palign, _) = Self::composite_payload_metrics(elems.iter());
+                let po = align_up(HEAP_HEADER_BYTES, palign);
+                (po, align_up(po + psize, 8))
+            }
+            IrType::Array(elem, len) => {
+                let (esz, ealign) = elem.mem_layout();
+                let stride = align_up(esz, ealign.max(1));
+                let po = align_up(HEAP_HEADER_BYTES, ealign.max(1));
+                (po, align_up(po + stride * (*len), 8))
+            }
+            IrType::Variant(arms) => {
+                let mut max_psize = 0usize;
+                let mut max_palign = 1usize;
+                for payloads in arms.values() {
+                    let mut cur = 0usize;
+                    let mut aa = 1usize;
+                    for p in payloads {
+                        let (sz, al) = p.mem_layout();
+                        let al = al.max(1);
+                        cur = align_up(cur, al);
+                        cur += sz;
+                        aa = aa.max(al);
+                    }
+                    max_psize = max_psize.max(align_up(cur, aa));
+                    max_palign = max_palign.max(aa);
+                }
+                let po = align_up(HEAP_HEADER_BYTES + 1, max_palign.max(8));
+                (po, align_up(po + max_psize, 8))
+            }
+            _ => (0, 0),
+        }
+    }
+
     /// Returns `true` if this type owns or transitively contains a Perceus RC heap handle
     /// requiring `dup`/`drop` management.
     pub fn is_rc(&self) -> bool {
@@ -138,10 +353,14 @@ impl IrType {
             | IrType::Vec(_)
             | IrType::Map(_, _)
             | IrType::RawVal(_) => true,
-            IrType::Nullable(inner) => inner.is_rc(),
-            IrType::Variant(arms) => arms
-                .values()
-                .any(|p| p.as_ref().is_some_and(|t| t.is_rc())),
+            IrType::Nominal(n) => n.has_rc,
+            IrType::Nullable(inner) | IrType::CheckedOverflow(inner) => inner.is_rc(),
+            IrType::Variant(arms) => {
+                self.is_boxed() || arms.values().any(|ps| ps.iter().any(IrType::is_rc))
+            }
+            IrType::Record(fields) => self.is_boxed() || fields.values().any(IrType::is_rc),
+            IrType::Tuple(elems) => self.is_boxed() || elems.iter().any(IrType::is_rc),
+            IrType::Array(elem, len) => self.is_boxed() || (*len > 0 && elem.is_rc()),
             IrType::Int(_)
             | IrType::Float(_)
             | IrType::Bool
@@ -151,29 +370,36 @@ impl IrType {
             | IrType::RcRawSnapshot
             | IrType::Unit
             | IrType::Never
-            | IrType::CheckedOverflow(_)
             | IrType::ReuseToken(_) => false,
         }
     }
 
     /// Returns true if `T?` uses the zero-overhead `0x0` null-pointer niche (`LANGUAGE.md §8.2`).
     pub fn uses_null_niche(&self) -> bool {
-        matches!(
-            self,
+        match self {
             IrType::Str
-                | IrType::Bytes
-                | IrType::Vec(_)
-                | IrType::Map(_, _)
-                | IrType::RawVal(_)
-        )
+            | IrType::Bytes
+            | IrType::Vec(_)
+            | IrType::Map(_, _)
+            | IrType::RawVal(_) => true,
+            IrType::Nominal(n) => n.uses_null_niche,
+            IrType::Record(_)
+            | IrType::Tuple(_)
+            | IrType::Array(_, _)
+            | IrType::Variant(_) => self.is_boxed(),
+            _ => false,
+        }
     }
 
     /// Returns true if this type carries a runtime value (as opposed to zero-sized `Unit`/`Never`/`RangeFull`).
     pub fn has_runtime_repr(&self) -> bool {
-        !matches!(
-            self,
-            IrType::Unit | IrType::Never | IrType::Range(RangeKind::Full, _)
-        )
+        match self {
+            IrType::Unit | IrType::Never | IrType::Range(RangeKind::Full, _) => false,
+            IrType::Record(_) | IrType::Tuple(_) | IrType::Array(_, _) | IrType::Nominal(_) => {
+                self.mem_layout().0 > 0
+            }
+            _ => true,
+        }
     }
 
     /// Returns the sorted canonical index of a variant tag name.
@@ -182,6 +408,18 @@ impl IrType {
             arms.keys().position(|k| k == tag).map(|i| i as u8)
         } else {
             None
+        }
+    }
+
+    /// Returns the sorted canonical index of a tag on either a structural `Variant` or nominal `Adt`.
+    pub fn variant_or_adt_tag_index(&self, tag: &str, type_defs: &[IrTypeDef]) -> Option<u8> {
+        match self {
+            IrType::Variant(arms) => arms.keys().position(|k| k == tag).map(|i| i as u8),
+            IrType::Nominal(n) => match &type_defs[n.id.0 as usize].kind {
+                IrTypeDefKind::Adt { arms } => arms.keys().position(|k| k == tag).map(|i| i as u8),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -208,17 +446,49 @@ impl fmt::Display for IrType {
             IrType::CheckedOverflow(inner) => write!(f, "checked<{inner}>"),
             IrType::Variant(arms) => {
                 f.write_str("[")?;
-                for (i, (tag, p)) in arms.iter().enumerate() {
+                for (i, (tag, ps)) in arms.iter().enumerate() {
                     if i > 0 {
                         f.write_str(" | ")?;
                     }
                     write!(f, "#{tag}")?;
-                    if let Some(pt) = p {
-                        write!(f, "({pt})")?;
+                    if !ps.is_empty() {
+                        f.write_str("(")?;
+                        for (j, pt) in ps.iter().enumerate() {
+                            if j > 0 {
+                                f.write_str(", ")?;
+                            }
+                            write!(f, "{pt}")?;
+                        }
+                        f.write_str(")")?;
                     }
                 }
                 f.write_str("]")
             }
+            IrType::Record(fields) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                f.write_str("}")
+            }
+            IrType::Tuple(elems) => {
+                f.write_str("(")?;
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                if elems.len() == 1 {
+                    f.write_str(",")?;
+                }
+                f.write_str(")")
+            }
+            IrType::Array(elem, len) => write!(f, "[{elem}; {len}]"),
+            IrType::Nominal(n) => write!(f, "nom#{}", n.id.0),
             IrType::ReuseToken(inner) => write!(f, "reuse_tok<{inner}>"),
         }
     }
@@ -259,6 +529,7 @@ pub struct IrParam {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IrModule {
+    pub type_defs: Vec<IrTypeDef>,
     pub functions: Vec<IrFunction>,
     pub main_fn: Option<usize>,
     /// Indices into `functions` for lifted `testing.expect_exit` thunks.
@@ -400,7 +671,22 @@ pub enum IrInst {
         dst: ValueId,
         ty: IrType,
         tag_idx: u8,
-        payload: Option<(ValueId, IrType)>,
+        payloads: Vec<(ValueId, IrType)>,
+    },
+    /// Perceus-boxed variant or nominal ADT heap allocation (`> 32B` or recursive; FBIP-eligible).
+    AllocBoxedVariant {
+        dst: ValueId,
+        ty: IrType,
+        tag_idx: u8,
+        payloads: Vec<(ValueId, IrType)>,
+    },
+    /// Perceus FBIP `alloc_reuse_variant`: reuses `%token` in-place when non-null, else `bf_alloc`.
+    AllocReuseVariant {
+        dst: ValueId,
+        token: ValueId,
+        ty: IrType,
+        tag_idx: u8,
+        payloads: Vec<(ValueId, IrType)>,
     },
     VariantTag {
         dst: ValueId,
@@ -411,7 +697,78 @@ pub enum IrInst {
         dst: ValueId,
         variant_ty: IrType,
         tag_idx: u8,
+        payload_idx: usize,
         payload_ty: IrType,
+        val: ValueId,
+    },
+    /// Unboxed structural or nominal record construction (`<= 32B`, non-recursive).
+    MakeRecord {
+        dst: ValueId,
+        ty: IrType,
+        fields: Vec<(ValueId, IrType)>,
+    },
+    /// Perceus-boxed structural or nominal record heap allocation (`> 32B` or recursive; FBIP-eligible).
+    AllocBoxedRecord {
+        dst: ValueId,
+        ty: IrType,
+        fields: Vec<(ValueId, IrType)>,
+    },
+    /// Perceus FBIP `alloc_reuse_record`: reuses `%token` in-place when non-null, else `bf_alloc`.
+    AllocReuseRecord {
+        dst: ValueId,
+        token: ValueId,
+        ty: IrType,
+        fields: Vec<(ValueId, IrType)>,
+    },
+    /// Reads field `field_idx` from a structural or nominal record (boxed or unboxed), returning an owned value.
+    RecordField {
+        dst: ValueId,
+        val: ValueId,
+        container_ty: IrType,
+        field_idx: usize,
+        field_ty: IrType,
+    },
+    /// Constructs a positional tuple (unboxed `<= 32B` or Perceus-boxed `> 32B`).
+    MakeTuple {
+        dst: ValueId,
+        ty: IrType,
+        elems: Vec<(ValueId, IrType)>,
+    },
+    /// Reads element `index` from a tuple (boxed or unboxed), returning an owned value.
+    TupleField {
+        dst: ValueId,
+        val: ValueId,
+        container_ty: IrType,
+        index: usize,
+        elem_ty: IrType,
+    },
+    /// Constructs a fixed-size array `[T; N]` (unboxed `<= 32B` or Perceus-boxed `> 32B`).
+    MakeArray {
+        dst: ValueId,
+        ty: IrType,
+        elem_ty: IrType,
+        elems: Vec<ValueId>,
+    },
+    /// Reads constant-index element `index` from `[T; N]` (boxed or unboxed), returning an owned value.
+    ArrayElem {
+        dst: ValueId,
+        val: ValueId,
+        arr_ty: IrType,
+        index: usize,
+        elem_ty: IrType,
+    },
+    /// Wraps an inner value into a nominal newtype or nominal ADT (consumes `val`).
+    WrapNominal {
+        dst: ValueId,
+        from_ty: IrType,
+        to_ty: IrType,
+        val: ValueId,
+    },
+    /// Unwraps a nominal newtype or nominal ADT (borrows `val`, returns owned inner value).
+    UnwrapNominal {
+        dst: ValueId,
+        from_ty: IrType,
+        to_ty: IrType,
         val: ValueId,
     },
     StrConcat {
@@ -650,11 +1007,25 @@ impl IrInst {
             IrInst::RangeStart { dst, elem_ty, .. } | IrInst::RangeEnd { dst, elem_ty, .. } => {
                 (*dst, elem_ty.clone())
             }
-            IrInst::MakeVariant { dst, ty, .. } => (*dst, ty.clone()),
+            IrInst::MakeVariant { dst, ty, .. }
+            | IrInst::AllocBoxedVariant { dst, ty, .. }
+            | IrInst::AllocReuseVariant { dst, ty, .. }
+            | IrInst::MakeRecord { dst, ty, .. }
+            | IrInst::AllocBoxedRecord { dst, ty, .. }
+            | IrInst::AllocReuseRecord { dst, ty, .. }
+            | IrInst::MakeTuple { dst, ty, .. }
+            | IrInst::MakeArray { dst, ty, .. } => (*dst, ty.clone()),
             IrInst::VariantTag { dst, .. } => (*dst, IrType::Int(IntKind::U8)),
             IrInst::VariantPayload {
                 dst, payload_ty, ..
             } => (*dst, payload_ty.clone()),
+            IrInst::RecordField { dst, field_ty, .. } => (*dst, field_ty.clone()),
+            IrInst::TupleField { dst, elem_ty, .. } | IrInst::ArrayElem { dst, elem_ty, .. } => {
+                (*dst, elem_ty.clone())
+            }
+            IrInst::WrapNominal { dst, to_ty, .. } | IrInst::UnwrapNominal { dst, to_ty, .. } => {
+                (*dst, to_ty.clone())
+            }
             IrInst::Hash { dst, .. } => (*dst, IrType::Int(IntKind::U64)),
             IrInst::StructField { dst, field_ty, .. } => (*dst, field_ty.clone()),
             IrInst::CtorCall { dst, ret_ty, .. }
@@ -667,8 +1038,8 @@ impl IrInst {
             | IrInst::TestingExpectExit { dst, .. }
             | IrInst::TestingCheckNoLeaks { dst, .. } => {
                 let mut arms = BTreeMap::new();
-                arms.insert("Fail".to_string(), Some(IrType::Str));
-                arms.insert("Ok".to_string(), Some(IrType::Unit));
+                arms.insert("Fail".to_string(), vec![IrType::Str]);
+                arms.insert("Ok".to_string(), vec![IrType::Unit]);
                 (*dst, IrType::Variant(arms))
             }
             IrInst::RcRawSnapshot { dst } => (*dst, IrType::RcRawSnapshot),
@@ -728,13 +1099,41 @@ impl IrInst {
             IrInst::RangeStart { range, .. } | IrInst::RangeEnd { range, .. } => {
                 vec![(*range, Borrowed)]
             }
-            IrInst::MakeVariant { payload, .. } => match payload {
-                Some((p, _)) => vec![(*p, Owned)],
-                None => Vec::new(),
-            },
+            IrInst::MakeVariant { payloads, .. }
+            | IrInst::AllocBoxedVariant { payloads, .. } => {
+                payloads.iter().map(|(p, _)| (*p, Owned)).collect()
+            }
+            IrInst::AllocReuseVariant {
+                token, payloads, ..
+            } => {
+                let mut v = Vec::with_capacity(1 + payloads.len());
+                v.push((*token, Owned));
+                for (p, _) in payloads {
+                    v.push((*p, Owned));
+                }
+                v
+            }
             IrInst::VariantTag { val, .. } | IrInst::VariantPayload { val, .. } => {
                 vec![(*val, Borrowed)]
             }
+            IrInst::MakeRecord { fields, .. } | IrInst::AllocBoxedRecord { fields, .. } => {
+                fields.iter().map(|(f, _)| (*f, Owned)).collect()
+            }
+            IrInst::AllocReuseRecord { token, fields, .. } => {
+                let mut v = Vec::with_capacity(1 + fields.len());
+                v.push((*token, Owned));
+                for (f, _) in fields {
+                    v.push((*f, Owned));
+                }
+                v
+            }
+            IrInst::MakeTuple { elems, .. } => elems.iter().map(|(e, _)| (*e, Owned)).collect(),
+            IrInst::MakeArray { elems, .. } => elems.iter().map(|&e| (e, Owned)).collect(),
+            IrInst::RecordField { val, .. }
+            | IrInst::TupleField { val, .. }
+            | IrInst::ArrayElem { val, .. }
+            | IrInst::UnwrapNominal { val, .. } => vec![(*val, Borrowed)],
+            IrInst::WrapNominal { val, .. } => vec![(*val, Owned)],
             IrInst::StrConcat { lhs, rhs, .. } => vec![(*lhs, Borrowed), (*rhs, Borrowed)],
             IrInst::ToStr { val, .. }
             | IrInst::Hash { val, .. }
@@ -868,6 +1267,11 @@ impl IrInst {
             | IrInst::NullableUnwrap { val, .. }
             | IrInst::VariantTag { val, .. }
             | IrInst::VariantPayload { val, .. }
+            | IrInst::RecordField { val, .. }
+            | IrInst::TupleField { val, .. }
+            | IrInst::ArrayElem { val, .. }
+            | IrInst::WrapNominal { val, .. }
+            | IrInst::UnwrapNominal { val, .. }
             | IrInst::ToStr { val, .. }
             | IrInst::Hash { val, .. }
             | IrInst::StructField { val, .. }
@@ -889,7 +1293,33 @@ impl IrInst {
                 }
                 v
             }
-            IrInst::MakeVariant { payload, .. } => payload.as_ref().map(|(p, _)| vec![*p]).unwrap_or_default(),
+            IrInst::MakeVariant { payloads, .. }
+            | IrInst::AllocBoxedVariant { payloads, .. } => {
+                payloads.iter().map(|(p, _)| *p).collect()
+            }
+            IrInst::AllocReuseVariant {
+                token, payloads, ..
+            } => {
+                let mut v = Vec::with_capacity(1 + payloads.len());
+                v.push(*token);
+                for (p, _) in payloads {
+                    v.push(*p);
+                }
+                v
+            }
+            IrInst::MakeRecord { fields, .. } | IrInst::AllocBoxedRecord { fields, .. } => {
+                fields.iter().map(|(f, _)| *f).collect()
+            }
+            IrInst::AllocReuseRecord { token, fields, .. } => {
+                let mut v = Vec::with_capacity(1 + fields.len());
+                v.push(*token);
+                for (f, _) in fields {
+                    v.push(*f);
+                }
+                v
+            }
+            IrInst::MakeTuple { elems, .. } => elems.iter().map(|(e, _)| *e).collect(),
+            IrInst::MakeArray { elems, .. } => elems.clone(),
             IrInst::StrConcat { lhs, rhs, .. }
             | IrInst::Binary { lhs, rhs, .. }
             | IrInst::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
@@ -1015,7 +1445,9 @@ impl IrFunction {
                 match inst {
                     IrInst::Dup { .. } => stats.dup_count += 1,
                     IrInst::Drop { .. } => stats.drop_count += 1,
-                    IrInst::AllocReuse { .. } => stats.fbip_reuse_count += 1,
+                    IrInst::AllocReuse { .. }
+                    | IrInst::AllocReuseRecord { .. }
+                    | IrInst::AllocReuseVariant { .. } => stats.fbip_reuse_count += 1,
                     _ => {}
                 }
             }

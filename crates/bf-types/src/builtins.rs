@@ -51,14 +51,14 @@ impl<'a> TypeChecker<'a> {
         let iter_t = self.check_expr(iter, None);
         let resolved = self.subst.resolve(&iter_t.ty);
         let elem_ty = match resolved {
-            Ty::Vec(inner) => *inner,
+            Ty::Vec(inner) | Ty::Array(inner, _) => *inner,
             Ty::Concrete(HirType::Bytes) => Ty::int(IntKind::U8),
             Ty::Range(RangeKind::HalfOpen | RangeKind::Inclusive, Some(elem)) => *elem,
             other => {
                 self.diags.error(
                     "E_NOT_ITERABLE",
                     format!(
-                        "cannot iterate over `{}` in `for` loop (expected bounded range `a..b`/`a..=b`, `Vec[T]`, or `Bytes`)",
+                        "cannot iterate over `{}` in `for` loop (expected bounded range `a..b`/`a..=b`, `[T; N]`, `Vec[T]`, or `Bytes`)",
                         self.subst.format_ty(&other)
                     ),
                     iter.span,
@@ -90,11 +90,11 @@ impl<'a> TypeChecker<'a> {
     fn bind_for_pattern(&mut self, pattern: &ast::Pattern, var_ty: Ty) -> (LocalId, String) {
         match &pattern.kind {
             ast::PatternKind::Binding { is_mut, name } => {
-                let id = self.alloc_local(name.clone(), *is_mut, var_ty, pattern.span);
+                let id = self.alloc_local_binding(name.clone(), *is_mut, var_ty, pattern.span);
                 (id, name.clone())
             }
             ast::PatternKind::Wildcard => {
-                let id = self.alloc_local("_".to_string(), false, var_ty, pattern.span);
+                let id = self.alloc_local_binding("_".to_string(), false, var_ty, pattern.span);
                 (id, "_".to_string())
             }
             _ => {
@@ -103,13 +103,15 @@ impl<'a> TypeChecker<'a> {
                     "`for` loop pattern must be a variable binding or `_`",
                     pattern.span,
                 );
-                let id = self.alloc_local("_".to_string(), false, var_ty, pattern.span);
+                let id = self.alloc_local_binding("_".to_string(), false, var_ty, pattern.span);
                 (id, "_".to_string())
             }
         }
     }
 
-    /// Checks `target[idx] = val` on `mut Vec[T]`, `mut Bytes`, or `mut Map[K, V]`.
+    /// Checks projected place assignment:
+    /// - `target[idx] = val` on `mut Vec[T]`, `mut Bytes`, `mut Map[K, V]`, or `mut [T; N]`
+    /// - `target.f = val` / `target.a.b = val` / `target.0 = val` on `mut` records, nominals, or tuples
     pub(super) fn check_index_assign(
         &mut self,
         target: &ast::Place,
@@ -123,7 +125,7 @@ impl<'a> TypeChecker<'a> {
                     self.diags.error(
                         "E_IMMUTABLE_ASSIGN",
                         format!(
-                            "cannot mutate elements of immutable binding `{}`; declare it with `let mut {}`",
+                            "cannot mutate fields/elements of immutable binding `{}`; declare it with `let mut {}`",
                             target.base.node, target.base.node
                         ),
                         target.base.span,
@@ -141,10 +143,59 @@ impl<'a> TypeChecker<'a> {
             }
         };
 
+        // Pure field / tuple-index chain (`r.f = v`, `a.b.c = v`, `t.0 = v`)
+        let all_field_or_tuple = target
+            .projections
+            .iter()
+            .all(|p| matches!(p, ast::PlaceProj::Field(_) | ast::PlaceProj::TupleIndex(_)));
+        if all_field_or_tuple {
+            let mut cur_ty = target_ty.clone();
+            let mut steps = Vec::with_capacity(target.projections.len());
+            for proj in &target.projections {
+                match proj {
+                    ast::PlaceProj::Field(f) => {
+                        let fty = self.resolve_field_ty(&cur_ty, &f.node, f.span, true);
+                        steps.push(TypedFieldStep::Field {
+                            name: f.node.clone(),
+                            span: f.span,
+                        });
+                        cur_ty = fty;
+                    }
+                    ast::PlaceProj::TupleIndex(idx) => {
+                        let ety = self.resolve_tuple_elem_ty(&cur_ty, idx.node, idx.span);
+                        steps.push(TypedFieldStep::TupleIndex {
+                            index: idx.node,
+                            span: idx.span,
+                        });
+                        cur_ty = ety;
+                    }
+                    ast::PlaceProj::Index(_) => unreachable!(),
+                }
+            }
+            let val_t = self.check_expr(value, Some(&cur_ty));
+            self.coerce_or_error(&val_t.ty, &cur_ty, value.span);
+
+            // Invalidate any smart-cast overlapping the written place (`LANGUAGE.md §3.2`).
+            if let Some(sp) = crate::smart_cast::extract_place_prefix(target, &|name| {
+                self.lookup_local_readonly(name).map(|b| b.id)
+            }) {
+                self.smart_casts.invalidate_place(&sp);
+            }
+
+            return TypedStmt::FieldAssign {
+                target_id,
+                target_name: target.base.node.clone(),
+                target_ty,
+                path: steps,
+                value: val_t,
+                span,
+            };
+        }
+
         if target.projections.len() != 1 {
             self.diags.error(
                 "E_UNSUPPORTED_PLACE",
-                "nested place path assignments (`a.b[i] = v`) are implemented in Sprint 5",
+                "nested mixed index/field place assignments (`a.b[i] = v`) are implemented in Sprint 5",
                 target.span,
             );
             let v = self.check_expr(value, None);
@@ -152,25 +203,19 @@ impl<'a> TypeChecker<'a> {
         }
 
         let ast::PlaceProj::Index(idx_ast) = &target.projections[0] else {
-            self.diags.error(
-                "E_UNSUPPORTED_PLACE",
-                "field assignment on records is implemented in Sprint 3",
-                target.span,
-            );
-            let v = self.check_expr(value, None);
-            return TypedStmt::Expr(v);
+            unreachable!();
         };
 
         let resolved = self.subst.resolve(&target_ty);
         let (idx_expected, val_expected) = match resolved {
-            Ty::Vec(elem) => (Ty::int(IntKind::Usize), *elem),
+            Ty::Vec(elem) | Ty::Array(elem, _) => (Ty::int(IntKind::Usize), *elem),
             Ty::Concrete(HirType::Bytes) => (Ty::int(IntKind::Usize), Ty::int(IntKind::U8)),
             Ty::Map(k, v) => (*k, *v),
             other => {
                 self.diags.error(
                     "E_TYPE_MISMATCH",
                     format!(
-                        "cannot index-assign into `{}` (expected `Vec[T]`, `Bytes`, or `Map[K, V]`)",
+                        "cannot index-assign into `{}` (expected `[T; N]`, `Vec[T]`, `Bytes`, or `Map[K, V]`)",
                         self.subst.format_ty(&other)
                     ),
                     target.span,
@@ -183,6 +228,7 @@ impl<'a> TypeChecker<'a> {
         self.coerce_or_error(&idx_t.ty, &idx_expected, idx_ast.span);
         let val_t = self.check_expr(value, Some(&val_expected));
         self.coerce_or_error(&val_t.ty, &val_expected, value.span);
+        self.smart_casts.invalidate_local(target_id);
 
         TypedStmt::IndexAssign {
             target_id,
@@ -196,7 +242,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks `receiver[index]` read on `Vec[T]`, `Bytes`, or `Map[K, V]`.
+    /// Checks `receiver[index]` read on `[T; N]`, `Vec[T]`, `Bytes`, or `Map[K, V]`.
     pub(super) fn check_index_expr(
         &mut self,
         receiver: &ast::Expr,
@@ -206,14 +252,14 @@ impl<'a> TypeChecker<'a> {
         let recv_t = self.check_expr(receiver, None);
         let resolved = self.subst.resolve(&recv_t.ty);
         let (idx_expected, elem_ty) = match resolved {
-            Ty::Vec(elem) => (Ty::int(IntKind::Usize), *elem),
+            Ty::Vec(elem) | Ty::Array(elem, _) => (Ty::int(IntKind::Usize), *elem),
             Ty::Concrete(HirType::Bytes) => (Ty::int(IntKind::Usize), Ty::int(IntKind::U8)),
             Ty::Map(k, v) => (*k, *v),
             other => {
                 self.diags.error(
                     "E_TYPE_MISMATCH",
                     format!(
-                        "cannot index into `{}` (expected `Vec[T]`, `Bytes`, or `Map[K, V]`)",
+                        "cannot index into `{}` (expected `[T; N]`, `Vec[T]`, `Bytes`, or `Map[K, V]`)",
                         self.subst.format_ty(&other)
                     ),
                     receiver.span,
@@ -234,59 +280,26 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks field access (Sprint 2: `RcStats` fields `allocs`, `frees`, `live_bytes`, `fbip_reuses`,
-    /// `sidecars_alloc`, `sidecars_freed`).
+    /// Checks field access on `RcStats`, nominal records, and structural/row-polymorphic records,
+    /// applying flow-sensitive smart-cast narrowing if this field path is proven non-null.
     pub(super) fn check_field_access(
         &mut self,
+        full_ast: &ast::Expr,
         receiver: &ast::Expr,
         field: &bf_diagnostics::Spanned<String>,
         span: Span,
     ) -> TypedExpr {
         let recv_t = self.check_expr(receiver, None);
-        match self.subst.resolve(&recv_t.ty) {
-            Ty::Concrete(HirType::RcStats) => {
-                let valid = matches!(
-                    field.node.as_str(),
-                    "allocs"
-                        | "frees"
-                        | "live_bytes"
-                        | "fbip_reuses"
-                        | "sidecars_alloc"
-                        | "sidecars_freed"
-                );
-                if !valid {
-                    self.diags.error(
-                        "E_UNKNOWN_FIELD",
-                        format!("unknown field `{}` on `RcStats`", field.node),
-                        field.span,
-                    );
-                }
-                TypedExpr {
-                    kind: TypedExprKind::FieldAccess {
-                        receiver: Box::new(recv_t),
-                        field: field.node.clone(),
-                    },
-                    ty: Ty::int(IntKind::Usize),
-                    span,
-                }
-            }
-            other => {
-                self.diags.error(
-                    "E_UNKNOWN_FIELD",
-                    format!(
-                        "no field `{}` found on type `{}`",
-                        field.node,
-                        self.subst.format_ty(&other)
-                    ),
-                    field.span,
-                );
-                TypedExpr {
-                    kind: TypedExprKind::UnitLit,
-                    ty: self.subst.fresh_var(),
-                    span,
-                }
-            }
-        }
+        let field_ty = self.resolve_field_ty(&recv_t.ty, &field.node, field.span, false);
+        let access = TypedExpr {
+            kind: TypedExprKind::FieldAccess {
+                receiver: Box::new(recv_t),
+                field: field.node.clone(),
+            },
+            ty: field_ty,
+            span,
+        };
+        self.maybe_apply_smart_cast(full_ast, access)
     }
 
     /// Checks interpolated string `"{expr}..."`, lowering to left-to-right `to_str` + `StrConcat`.
@@ -410,6 +423,11 @@ impl<'a> TypeChecker<'a> {
         let inner_ty = match self.subst.resolve(&l.ty) {
             Ty::Nullable(inner) => *inner,
             Ty::Concrete(HirType::Nullable(inner)) => Ty::Concrete(*inner),
+            Ty::Var(_) => {
+                let fresh = self.subst.fresh_var();
+                let _ = self.subst.unify_exact(&l.ty, &Ty::nullable(fresh.clone()));
+                fresh
+            }
             other => {
                 self.diags.error(
                     "E_TYPE_MISMATCH",
@@ -424,8 +442,13 @@ impl<'a> TypeChecker<'a> {
         };
         let r = self.check_expr(rhs, Some(&inner_ty));
         let out_ty = match self.subst.resolve(&r.ty) {
+            Ty::Concrete(HirType::Never) => self.subst.resolve(&inner_ty),
             Ty::Nullable(r_inner) => {
                 let j = self.join_types(&inner_ty, &r_inner, span);
+                Ty::nullable(j)
+            }
+            Ty::Concrete(HirType::Nullable(r_inner)) => {
+                let j = self.join_types(&inner_ty, &Ty::Concrete(*r_inner), span);
                 Ty::nullable(j)
             }
             _ => self.join_types(&inner_ty, &r.ty, span),
@@ -441,7 +464,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks `#Tag` / `#Tag(val)` structural variant construction.
+    /// Checks `#Tag` / `#Tag(v1, v2, ...)` structural variant construction.
     pub(super) fn check_tag_ctor(
         &mut self,
         name: &str,
@@ -449,39 +472,44 @@ impl<'a> TypeChecker<'a> {
         expected: Option<&Ty>,
         span: Span,
     ) -> TypedExpr {
-        if args.len() > 1 {
-            self.diags.error(
-                "E_UNSUPPORTED_TAG_CONSTRUCTOR",
-                "multi-argument variant payloads are implemented in Sprint 3",
-                span,
-            );
+        let is_private_helper = {
+            let sig = &self.fn_sigs[self.cur_fn_idx];
+            !sig.is_pub && sig.name != "main" && !sig.name.starts_with("test_")
+        };
+        if name != "Ok" && is_private_helper {
+            self.constructed_tags.push((name.to_string(), span));
         }
-        let exp_payload = expected.and_then(|e| match self.subst.resolve(e) {
-            Ty::Variant { arms, .. } => arms.get(name).and_then(|p| p.clone()),
-            Ty::CheckedOverflow(inner) if name == "Ok" => Some(*inner),
+
+        let exp_payloads: Option<Vec<Ty>> = expected.and_then(|e| match self.subst.resolve(e) {
+            Ty::Variant { arms, .. } => arms.get(name).cloned(),
+            Ty::CheckedOverflow(inner) if name == "Ok" => Some(vec![*inner]),
+            Ty::CheckedOverflow(_) if name == "Overflow" => Some(Vec::new()),
             _ => None,
         });
-        let payload = if let Some(a) = args.first() {
-            let ta = self.check_expr(a, exp_payload.as_ref());
-            let pty = if let Some(ep) = exp_payload {
-                self.coerce_or_error(&ta.ty, &ep, a.span);
-                ep
+
+        let mut typed_payloads = Vec::with_capacity(args.len());
+        let mut payload_tys = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let ep = exp_payloads.as_ref().and_then(|ps| ps.get(i));
+            let ta = self.check_expr(a, ep);
+            let pty = if let Some(expected_p) = ep {
+                self.coerce_or_error(&ta.ty, expected_p, a.span);
+                expected_p.clone()
             } else {
                 ta.ty.clone()
             };
-            Some((Box::new(ta), pty))
-        } else {
-            None
-        };
+            payload_tys.push(pty);
+            typed_payloads.push(ta);
+        }
 
         let mut arms = BTreeMap::new();
-        arms.insert(name.to_string(), payload.as_ref().map(|(_, t)| t.clone()));
+        arms.insert(name.to_string(), payload_tys.clone());
 
         let ty = if let Some(exp) = expected {
             match self.subst.resolve(exp) {
                 Ty::CheckedOverflow(inner)
-                    if (name == "Ok" && payload.is_some())
-                        || (name == "Overflow" && payload.is_none()) =>
+                    if (name == "Ok" && typed_payloads.len() == 1)
+                        || (name == "Overflow" && typed_payloads.is_empty()) =>
                 {
                     Ty::CheckedOverflow(inner)
                 }
@@ -489,13 +517,19 @@ impl<'a> TypeChecker<'a> {
                     arms: exp_arms,
                     open_var: Some(oid),
                 } => {
-                    let _ = self.subst.add_open_variant_arm(
-                        oid,
-                        name.to_string(),
-                        payload.as_ref().map(|(_, t)| t.clone()),
-                    );
+                    if self
+                        .subst
+                        .add_open_variant_arm(oid, name.to_string(), payload_tys.clone())
+                        .is_err()
+                    {
+                        self.diags.error(
+                            "E_TYPE_MISMATCH",
+                            format!("conflicting payload type/arity for variant tag `#{name}`"),
+                            span,
+                        );
+                    }
                     let mut merged = exp_arms;
-                    merged.insert(name.to_string(), payload.as_ref().map(|(_, t)| t.clone()));
+                    merged.insert(name.to_string(), payload_tys);
                     Ty::Variant {
                         arms: merged,
                         open_var: Some(oid),
@@ -505,18 +539,20 @@ impl<'a> TypeChecker<'a> {
                     arms: exp_arms,
                     open_var: None,
                 } => {
-                    if let Some(exp_p) = exp_arms.get(name) {
-                        match (exp_p, &payload) {
-                            (None, None) => {}
-                            (Some(ep), Some((pa, _))) => {
-                                self.coerce_or_error(&pa.ty, ep, span);
-                            }
-                            _ => {
-                                self.diags.error(
-                                    "E_TYPE_MISMATCH",
-                                    format!("variant tag `#{name}` payload arity mismatch"),
-                                    span,
-                                );
+                    if let Some(exp_ps) = exp_arms.get(name) {
+                        if exp_ps.len() != typed_payloads.len() {
+                            self.diags.error(
+                                "E_TYPE_MISMATCH",
+                                format!(
+                                    "variant tag `#{name}` expects {} payload argument(s), found {}",
+                                    exp_ps.len(),
+                                    typed_payloads.len()
+                                ),
+                                span,
+                            );
+                        } else {
+                            for (pa, ep) in typed_payloads.iter().zip(exp_ps.iter()) {
+                                self.coerce_or_error(&pa.ty, ep, pa.span);
                             }
                         }
                     } else {
@@ -543,7 +579,7 @@ impl<'a> TypeChecker<'a> {
         TypedExpr {
             kind: TypedExprKind::MakeVariant {
                 tag: name.to_string(),
-                payload,
+                payloads: typed_payloads,
             },
             ty,
             span,
@@ -554,14 +590,14 @@ impl<'a> TypeChecker<'a> {
     pub(super) fn check_try_expr(&mut self, inner: &ast::Expr, span: Span) -> TypedExpr {
         let scrut = self.check_expr(inner, None);
         let resolved = self.subst.resolve(&scrut.ty);
-        let (ok_ty, err_arms): (Ty, BTreeMap<String, Option<Ty>>) = match resolved {
+        let (ok_ty, err_arms): (Ty, BTreeMap<String, Vec<Ty>>) = match resolved {
             Ty::CheckedOverflow(ok) => {
                 let mut errs = BTreeMap::new();
-                errs.insert("Overflow".to_string(), None);
+                errs.insert("Overflow".to_string(), Vec::new());
                 (*ok, errs)
             }
             Ty::Variant { arms, .. } => {
-                let Some(Some(ok)) = arms.get("Ok").cloned() else {
+                let Some(ok_ps) = arms.get("Ok").cloned() else {
                     self.diags.error(
                         "E_INVALID_TRY",
                         format!(
@@ -576,13 +612,28 @@ impl<'a> TypeChecker<'a> {
                         span,
                     };
                 };
+                if ok_ps.len() != 1 {
+                    self.diags.error(
+                        "E_INVALID_TRY",
+                        format!(
+                            "postfix `?` requires `#Ok` to have 1 payload value, found {}",
+                            ok_ps.len()
+                        ),
+                        span,
+                    );
+                    return TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: self.subst.fresh_var(),
+                        span,
+                    };
+                }
                 let mut errs = BTreeMap::new();
                 for (k, v) in arms {
                     if k != "Ok" {
                         errs.insert(k, v);
                     }
                 }
-                (ok, errs)
+                (ok_ps.into_iter().next().unwrap(), errs)
             }
             other => {
                 self.diags.error(
@@ -613,7 +664,11 @@ impl<'a> TypeChecker<'a> {
                 ..
             } => {
                 for (tag, payload) in err_arms {
-                    if self.subst.add_open_variant_arm(oid, tag.clone(), payload).is_err() {
+                    if self
+                        .subst
+                        .add_open_variant_arm(oid, tag.clone(), payload)
+                        .is_err()
+                    {
                         self.diags.error(
                             "E_TYPE_MISMATCH",
                             format!(
@@ -630,21 +685,23 @@ impl<'a> TypeChecker<'a> {
             } => {
                 for (tag, payload) in err_arms {
                     match ret_arms.get(&tag) {
-                        Some(ret_p) => match (payload, ret_p) {
-                            (None, None) => {}
-                            (Some(p1), Some(p2)) => {
-                                self.coerce_or_error(&p1, p2, span);
-                            }
-                            _ => {
+                        Some(ret_ps) => {
+                            if payload.len() != ret_ps.len() {
                                 self.diags.error(
                                     "E_TYPE_MISMATCH",
                                     format!(
-                                        "forwarded tag `#{tag}` payload does not match function return type"
+                                        "forwarded tag `#{tag}` payload arity ({}) does not match function return type ({})",
+                                        payload.len(),
+                                        ret_ps.len()
                                     ),
                                     span,
                                 );
+                            } else {
+                                for (p1, p2) in payload.iter().zip(ret_ps.iter()) {
+                                    self.coerce_or_error(p1, p2, span);
+                                }
                             }
-                        },
+                        }
                         None => {
                             self.diags.error(
                                 "E_TYPE_MISMATCH",
@@ -660,7 +717,7 @@ impl<'a> TypeChecker<'a> {
             }
             Ty::CheckedOverflow(_) => {
                 for (tag, payload) in err_arms {
-                    if tag != "Overflow" || payload.is_some() {
+                    if tag != "Overflow" || !payload.is_empty() {
                         self.diags.error(
                             "E_TYPE_MISMATCH",
                             format!("`?` forwards `#{tag}`, incompatible with `[#Ok(T) | #Overflow]`"),
@@ -973,6 +1030,7 @@ impl<'a> TypeChecker<'a> {
         if m == "hash" {
             self.reject_mut_args(args);
             self.check_arity("hash", args.len(), 0, span);
+            self.check_not_foreign_opaque_for_op(&recv.ty, span, "E_OPAQUE_HASH", "hash");
             return Some(TypedExpr {
                 kind: TypedExprKind::Hash(Box::new(recv)),
                 ty: Ty::int(IntKind::U64),
@@ -981,6 +1039,49 @@ impl<'a> TypeChecker<'a> {
         }
 
         let resolved_recv = self.subst.resolve(&recv.ty);
+
+        // `.inner()` explicit unwrap on non-opaque nominal newtypes and nominal ADTs (`LANGUAGE.md §3.3`).
+        if m == "inner" {
+            if let Ty::Nominal { def_id, args: nom_args } = &resolved_recv {
+                self.reject_mut_args(args);
+                self.check_arity("inner", args.len(), 0, span);
+                if !self.check_nominal_internals_accessible(*def_id, span, "unwrap via `.inner()`")
+                {
+                    return Some(TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: self.subst.fresh_var(),
+                        span,
+                    });
+                }
+                let inner_ty = match self.instantiate_nominal_body(*def_id, nom_args) {
+                    NominalBodyKind::Newtype(inner) => inner,
+                    NominalBodyKind::Adt(arms) => Ty::Variant {
+                        arms,
+                        open_var: None,
+                    },
+                    NominalBodyKind::Record(_) => {
+                        self.diags.error(
+                            "E_UNKNOWN_METHOD",
+                            format!(
+                                "`.inner()` is only supported on nominal newtypes and nominal ADTs, not nominal record `{}`",
+                                self.nominal_defs[def_id.0 as usize].name
+                            ),
+                            method.span,
+                        );
+                        return Some(TypedExpr {
+                            kind: TypedExprKind::UnitLit,
+                            ty: self.subst.fresh_var(),
+                            span,
+                        });
+                    }
+                };
+                return Some(TypedExpr {
+                    kind: TypedExprKind::UnwrapNominal(Box::new(recv)),
+                    ty: inner_ty,
+                    span,
+                });
+            }
+        }
 
         // `s.to[Bytes]()` explicit conversion (`LANGUAGE.md §3.1 & §3.3`).
         if m == "to" && type_args.len() == 1 {
@@ -1039,6 +1140,18 @@ impl<'a> TypeChecker<'a> {
             Ty::RawVal(elem_ty) => {
                 self.check_rawval_method(receiver_ast, recv, *elem_ty, m, args, span)
             }
+            Ty::Array(_, len) if m == "len" => {
+                self.reject_mut_args(args);
+                self.check_arity("Array.len", args.len(), 0, span);
+                Some(TypedExpr {
+                    kind: TypedExprKind::IntLit {
+                        neg: false,
+                        raw: len as u128,
+                    },
+                    ty: Ty::int(IntKind::Usize),
+                    span,
+                })
+            }
             _ => None,
         }
     }
@@ -1060,6 +1173,7 @@ impl<'a> TypeChecker<'a> {
                         span,
                     );
                 }
+                self.smart_casts.invalidate_local(b.id);
                 return (b.id, b.name);
             }
         }
@@ -1559,6 +1673,12 @@ impl<'a> TypeChecker<'a> {
                 let actual = self.check_expr(&args[0].expr, None);
                 let expected = self.check_expr(&args[1].expr, Some(&actual.ty));
                 let joined = self.join_types(&actual.ty, &expected.ty, span);
+                self.check_not_foreign_opaque_for_op(
+                    &joined,
+                    span,
+                    "E_OPAQUE_EQUALITY",
+                    "compare for equality",
+                );
                 TypedExpr {
                     kind: TypedExprKind::TestingAssertEq {
                         actual: Box::new(actual),
@@ -1753,229 +1873,6 @@ impl<'a> TypeChecker<'a> {
                     a.span,
                 );
             }
-        }
-    }
-
-    /// Checks `match` on general `#Tag` variants (`Ty::Variant`).
-    pub(super) fn check_variant_match(
-        &mut self,
-        scrut_t: TypedExpr,
-        variant_arms: BTreeMap<String, Option<Ty>>,
-        arms: &[ast::MatchArm],
-        expected: Option<&Ty>,
-        span: Span,
-    ) -> TypedExpr {
-        let mut typed_arms = Vec::new();
-        let mut default_arm = None;
-        let mut covered: HashSet<String> = HashSet::new();
-        let mut arm_ty: Option<Ty> = None;
-
-        for arm in arms {
-            match &arm.pattern.kind {
-                ast::PatternKind::Tag { name, args } => {
-                    let Some(payload_opt) = variant_arms.get(name).cloned() else {
-                        self.diags.error(
-                            "E_UNKNOWN_TAG",
-                            format!(
-                                "variant tag `#{name}` does not exist on matched type `{}`",
-                                self.subst.format_ty(&scrut_t.ty)
-                            ),
-                            arm.pattern.span,
-                        );
-                        continue;
-                    };
-                    covered.insert(name.clone());
-                    self.push_scope();
-                    let binding = match (payload_opt, args.first()) {
-                        (None, None) => None,
-                        (Some(pty), Some(pat)) => match &pat.kind {
-                            ast::PatternKind::Binding { is_mut, name: bname } => {
-                                let id = self.alloc_local(
-                                    bname.clone(),
-                                    *is_mut,
-                                    pty.clone(),
-                                    pat.span,
-                                );
-                                Some((id, bname.clone(), pty))
-                            }
-                            ast::PatternKind::Wildcard | ast::PatternKind::UnitLit => None,
-                            _ => {
-                                self.diags.error(
-                                    "E_UNSUPPORTED_PATTERN",
-                                    format!("expected binding, `_`, or `()` inside `#{name}(...)`"),
-                                    pat.span,
-                                );
-                                None
-                            }
-                        },
-                        (Some(_), None) => {
-                            self.diags.error(
-                                "E_PATTERN_ARITY",
-                                format!("tag `#{name}` expects a payload pattern"),
-                                arm.pattern.span,
-                            );
-                            None
-                        }
-                        (None, Some(_)) => {
-                            self.diags.error(
-                                "E_PATTERN_ARITY",
-                                format!("tag `#{name}` has no payload"),
-                                arm.pattern.span,
-                            );
-                            None
-                        }
-                    };
-                    let body = self.check_expr(&arm.body, expected);
-                    self.pop_scope();
-                    arm_ty = Some(match arm_ty {
-                        Some(prev) => self.join_types(&prev, &body.ty, arm.span),
-                        None => body.ty.clone(),
-                    });
-                    typed_arms.push(TypedVariantArm {
-                        tag: name.clone(),
-                        binding,
-                        body,
-                    });
-                }
-                ast::PatternKind::Wildcard => {
-                    let body = self.check_expr(&arm.body, expected);
-                    arm_ty = Some(match arm_ty {
-                        Some(prev) => self.join_types(&prev, &body.ty, arm.span),
-                        None => body.ty.clone(),
-                    });
-                    default_arm = Some((None, Box::new(body)));
-                }
-                ast::PatternKind::Binding { is_mut, name } => {
-                    self.push_scope();
-                    let id = self.alloc_local(
-                        name.clone(),
-                        *is_mut,
-                        scrut_t.ty.clone(),
-                        arm.pattern.span,
-                    );
-                    let body = self.check_expr(&arm.body, expected);
-                    self.pop_scope();
-                    arm_ty = Some(match arm_ty {
-                        Some(prev) => self.join_types(&prev, &body.ty, arm.span),
-                        None => body.ty.clone(),
-                    });
-                    default_arm = Some((Some((id, name.clone())), Box::new(body)));
-                }
-                _ => {
-                    self.diags.error(
-                        "E_UNSUPPORTED_PATTERN",
-                        "expected `#Tag(...)`, binding, or `_` when matching variant",
-                        arm.pattern.span,
-                    );
-                }
-            }
-        }
-
-        if default_arm.is_none() {
-            for tag in variant_arms.keys() {
-                if !covered.contains(tag) {
-                    self.diags.error(
-                        "E_NON_EXHAUSTIVE_MATCH",
-                        format!("non-exhaustive `match`: missing arm for `#{tag}`"),
-                        span,
-                    );
-                }
-            }
-        }
-
-        TypedExpr {
-            kind: TypedExprKind::MatchVariant {
-                scrutinee: Box::new(scrut_t),
-                arms: typed_arms,
-                default_arm,
-            },
-            ty: arm_ty.unwrap_or_else(Ty::unit),
-            span,
-        }
-    }
-
-    /// Checks `match` on a nullable `T?` (`null => ..., x => ...`).
-    pub(super) fn check_nullable_match(
-        &mut self,
-        scrut_t: TypedExpr,
-        inner_ty: Ty,
-        arms: &[ast::MatchArm],
-        expected: Option<&Ty>,
-        span: Span,
-    ) -> TypedExpr {
-        let mut null_body: Option<TypedExpr> = None;
-        let mut some_arm: Option<(Option<(LocalId, String, Ty)>, TypedExpr)> = None;
-
-        for arm in arms {
-            match &arm.pattern.kind {
-                ast::PatternKind::NullLit => {
-                    null_body = Some(self.check_expr(&arm.body, expected));
-                }
-                ast::PatternKind::Binding { is_mut, name } => {
-                    self.push_scope();
-                    let id = self.alloc_local(
-                        name.clone(),
-                        *is_mut,
-                        inner_ty.clone(),
-                        arm.pattern.span,
-                    );
-                    let body = self.check_expr(&arm.body, expected);
-                    self.pop_scope();
-                    some_arm = Some((Some((id, name.clone(), inner_ty.clone())), body));
-                }
-                ast::PatternKind::Wildcard => {
-                    let body = self.check_expr(&arm.body, expected);
-                    if null_body.is_none() {
-                        null_body = Some(body.clone());
-                    }
-                    if some_arm.is_none() {
-                        some_arm = Some((None, body));
-                    }
-                }
-                _ => {
-                    self.diags.error(
-                        "E_UNSUPPORTED_PATTERN",
-                        "expected `null`, variable binding, or `_` when matching nullable `T?`",
-                        arm.pattern.span,
-                    );
-                }
-            }
-        }
-
-        if null_body.is_none() || some_arm.is_none() {
-            self.diags.error(
-                "E_NON_EXHAUSTIVE_MATCH",
-                "non-exhaustive `match` on nullable `T?`: handle both `null` and non-null cases",
-                span,
-            );
-        }
-
-        let nb = null_body.unwrap_or_else(|| TypedExpr {
-            kind: TypedExprKind::UnitLit,
-            ty: Ty::unit(),
-            span,
-        });
-        let (sb_bind, sb) = some_arm.unwrap_or_else(|| {
-            (
-                None,
-                TypedExpr {
-                    kind: TypedExprKind::UnitLit,
-                    ty: Ty::unit(),
-                    span,
-                },
-            )
-        });
-        let joined = self.join_types(&nb.ty, &sb.ty, span);
-
-        TypedExpr {
-            kind: TypedExprKind::MatchNullable {
-                scrutinee: Box::new(scrut_t),
-                null_body: Box::new(nb),
-                some_binding: sb_bind,
-                some_body: Box::new(sb),
-            },
-            ty: joined,
-            span,
         }
     }
 }

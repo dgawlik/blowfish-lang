@@ -1,0 +1,406 @@
+//! Flow-sensitive nullability smart-cast tracking with `mut` write invalidation (`LANGUAGE.md §3.2`).
+//!
+//! Tracks proven non-null places (`x`, `cfg.port`, `a.b.c`) across:
+//! - `if p != null { ... }`, `if p == null { ... } else { ... }`, symmetric `null != p` / `null == p`
+//! - `not cond` (swaps true/false refinements)
+//! - Short-circuit `and` / `or` (e.g., `x != null and x.len() > 0`, `x == null or x.len() == 0`)
+//! - Early divergence (`if x == null { return ... }`, `break`, `continue`, `panic`, `io.exit`)
+//! - `while p != null { ... }` and `match` guards (`pat if p != null => ...`)
+//!
+//! Invalidation rules:
+//! - Any assignment `p = ...`, `p.f = ...`, `p[i] = ...`, `mut` call arg `foo(mut p)`, or
+//!   `mut self` method call `p.push(...)` immediately invalidates every active smart-cast
+//!   whose path overlaps `p` (prefix or extension).
+//! - Entering a `while` / `loop` pre-invalidates every `mut` local mutated anywhere in the loop
+//!   body so a non-null proof from before the loop cannot leak into iteration 2+.
+
+use bf_hir::LocalId;
+use bf_syntax::ast::{self, BinaryOp, Expr, ExprKind, Place, PlaceProj, Stmt, StmtKind, UnaryOp};
+use std::collections::{HashMap, HashSet};
+
+/// A statically addressable place eligible for flow-sensitive smart-casting (`x`, `x.a.b`, `x.0`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SmartPlace {
+    pub root: LocalId,
+    /// Sequence of field names or tuple-index strings (`".0"`).
+    pub fields: Vec<String>,
+}
+
+#[allow(dead_code)]
+impl SmartPlace {
+    pub(crate) fn local(root: LocalId) -> Self {
+        Self {
+            root,
+            fields: Vec::new(),
+        }
+    }
+
+    /// Returns true if writing to `written` could alter the value stored at `self`
+    /// (i.e. `written` is a prefix of `self`, or `self` is a prefix of `written`).
+    pub(crate) fn overlaps(&self, written: &SmartPlace) -> bool {
+        if self.root != written.root {
+            return false;
+        }
+        let min_len = self.fields.len().min(written.fields.len());
+        self.fields[..min_len] == written.fields[..min_len]
+    }
+}
+
+/// Active set of places proven non-null at the current program point.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SmartCastState {
+    /// Places statically proven to be non-null (narrowed from `T?` to `T`).
+    pub non_null: HashSet<SmartPlace>,
+}
+
+impl SmartCastState {
+    pub(crate) fn is_non_null(&self, place: &SmartPlace) -> bool {
+        self.non_null.contains(place)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_non_null(&mut self, place: SmartPlace) {
+        self.non_null.insert(place);
+    }
+
+    /// Applies all refinements from `other` into `self`.
+    pub(crate) fn apply_refinements(&mut self, places: &HashSet<SmartPlace>) {
+        for p in places {
+            self.non_null.insert(p.clone());
+        }
+    }
+
+    /// Invalidates all smart-casts overlapping `written` (e.g., after `x = null`, `x.f = v`, `f(mut x)`).
+    pub(crate) fn invalidate_place(&mut self, written: &SmartPlace) {
+        self.non_null.retain(|p| !p.overlaps(written));
+    }
+
+    /// Invalidates all smart-casts rooted at `root`.
+    pub(crate) fn invalidate_local(&mut self, root: LocalId) {
+        self.non_null.retain(|p| p.root != root);
+    }
+
+    /// Conservative join of two control-flow paths (intersection of proven non-null sets).
+    pub(crate) fn intersect(&self, other: &SmartCastState) -> SmartCastState {
+        SmartCastState {
+            non_null: self.non_null.intersection(&other.non_null).cloned().collect(),
+        }
+    }
+}
+
+/// Extracted true-branch and false-branch non-null refinements from a boolean condition expression.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CondRefinements {
+    pub when_true: HashSet<SmartPlace>,
+    pub when_false: HashSet<SmartPlace>,
+}
+
+impl CondRefinements {
+    pub(crate) fn invert(self) -> Self {
+        Self {
+            when_true: self.when_false,
+            when_false: self.when_true,
+        }
+    }
+}
+
+/// Extracts a `SmartPlace` from an AST expression if it is a pure local/field/tuple-index chain.
+pub(crate) fn extract_ast_smart_place(
+    expr: &Expr,
+    lookup: &dyn Fn(&str) -> Option<LocalId>,
+) -> Option<SmartPlace> {
+    let mut fields = Vec::new();
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::Ident(name) => {
+                let root = lookup(name)?;
+                fields.reverse();
+                return Some(SmartPlace { root, fields });
+            }
+            ExprKind::FieldAccess { receiver, field } => {
+                fields.push(field.node.clone());
+                cur = receiver;
+            }
+            ExprKind::TupleIndex { receiver, index } => {
+                fields.push(format!(".{}", index.node));
+                cur = receiver;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Extracts a `SmartPlace` from an AST `Place` up to the first dynamic `[idx]` projection.
+pub(crate) fn extract_place_prefix(
+    place: &Place,
+    lookup: &dyn Fn(&str) -> Option<LocalId>,
+) -> Option<SmartPlace> {
+    let root = lookup(&place.base.node)?;
+    let mut fields = Vec::new();
+    for proj in &place.projections {
+        match proj {
+            PlaceProj::Field(f) => fields.push(f.node.clone()),
+            PlaceProj::TupleIndex(idx) => fields.push(format!(".{}", idx.node)),
+            PlaceProj::Index(_) => break,
+        }
+    }
+    Some(SmartPlace { root, fields })
+}
+
+/// Analyzes a boolean condition AST expression to find nullity refinements for both true & false branches.
+pub(crate) fn analyze_cond_refinements(
+    cond: &Expr,
+    lookup: &dyn Fn(&str) -> Option<LocalId>,
+) -> CondRefinements {
+    match &cond.kind {
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => analyze_cond_refinements(expr, lookup).invert(),
+        ExprKind::Binary {
+            op: BinaryOp::Ne,
+            lhs,
+            rhs,
+        } => {
+            let mut r = CondRefinements::default();
+            if matches!(rhs.kind, ExprKind::NullLit) {
+                if let Some(p) = extract_ast_smart_place(lhs, lookup) {
+                    r.when_true.insert(p);
+                }
+            } else if matches!(lhs.kind, ExprKind::NullLit) {
+                if let Some(p) = extract_ast_smart_place(rhs, lookup) {
+                    r.when_true.insert(p);
+                }
+            }
+            r
+        }
+        ExprKind::Binary {
+            op: BinaryOp::Eq,
+            lhs,
+            rhs,
+        } => {
+            let mut r = CondRefinements::default();
+            if matches!(rhs.kind, ExprKind::NullLit) {
+                if let Some(p) = extract_ast_smart_place(lhs, lookup) {
+                    r.when_false.insert(p);
+                }
+            } else if matches!(lhs.kind, ExprKind::NullLit) {
+                if let Some(p) = extract_ast_smart_place(rhs, lookup) {
+                    r.when_false.insert(p);
+                }
+            }
+            r
+        }
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            lhs,
+            rhs,
+        } => {
+            // `a and b` is true iff both `a` and `b` are true (so `when_true` is their union).
+            // `when_false` is their intersection (if either is false, we only know facts implied by both).
+            let ra = analyze_cond_refinements(lhs, lookup);
+            let rb = analyze_cond_refinements(rhs, lookup);
+            let mut when_true = ra.when_true;
+            when_true.extend(rb.when_true);
+            let when_false = ra.when_false.intersection(&rb.when_false).cloned().collect();
+            CondRefinements {
+                when_true,
+                when_false,
+            }
+        }
+        ExprKind::Binary {
+            op: BinaryOp::Or,
+            lhs,
+            rhs,
+        } => {
+            // `a or b` is false iff both `a` and `b` are false (so `when_false` is their union).
+            let ra = analyze_cond_refinements(lhs, lookup);
+            let rb = analyze_cond_refinements(rhs, lookup);
+            let when_true = ra.when_true.intersection(&rb.when_true).cloned().collect();
+            let mut when_false = ra.when_false;
+            when_false.extend(rb.when_false);
+            CondRefinements {
+                when_true,
+                when_false,
+            }
+        }
+        _ => CondRefinements::default(),
+    }
+}
+
+/// Collects all local variable names potentially mutated inside an AST block (assignments,
+/// `mut` call args, `mut self` method calls) so loops can conservatively pre-invalidate
+/// pre-existing smart-casts before checking the loop header/body.
+pub(crate) fn collect_mutated_var_names_in_block(block: &ast::Block, out: &mut HashSet<String>) {
+    for stmt in &block.stmts {
+        collect_mutated_in_stmt(stmt, out);
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_mutated_in_expr(tail, out);
+    }
+}
+
+fn collect_mutated_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
+    match &stmt.kind {
+        StmtKind::Let { value, .. } => collect_mutated_in_expr(value, out),
+        StmtKind::Assign { target, value } => {
+            out.insert(target.base.node.clone());
+            for proj in &target.projections {
+                if let PlaceProj::Index(idx) = proj {
+                    collect_mutated_in_expr(idx, out);
+                }
+            }
+            collect_mutated_in_expr(value, out);
+        }
+        StmtKind::While { cond, body } => {
+            collect_mutated_in_expr(cond, out);
+            collect_mutated_var_names_in_block(body, out);
+        }
+        StmtKind::WhileLet {
+            scrutinee, body, ..
+        } => {
+            collect_mutated_in_expr(scrutinee, out);
+            collect_mutated_var_names_in_block(body, out);
+        }
+        StmtKind::For { iter, body, .. } => {
+            collect_mutated_in_expr(iter, out);
+            collect_mutated_var_names_in_block(body, out);
+        }
+        StmtKind::Expr(e) => collect_mutated_in_expr(e, out),
+    }
+}
+
+pub(crate) fn collect_mutated_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Call { callee, args, .. } => {
+            collect_mutated_in_expr(callee, out);
+            for a in args {
+                if a.is_mut {
+                    if let Some(root) = root_ident_of_expr(&a.expr) {
+                        out.insert(root.to_string());
+                    }
+                }
+                collect_mutated_in_expr(&a.expr, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. }
+        | ExprKind::OptMethodCall { receiver, args, .. } => {
+            // Conservatively treat any method call on a place as potentially mutating `mut self`.
+            if let Some(root) = root_ident_of_expr(receiver) {
+                out.insert(root.to_string());
+            }
+            collect_mutated_in_expr(receiver, out);
+            for a in args {
+                if a.is_mut {
+                    if let Some(root) = root_ident_of_expr(&a.expr) {
+                        out.insert(root.to_string());
+                    }
+                }
+                collect_mutated_in_expr(&a.expr, out);
+            }
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::FieldAccess { receiver: e, .. }
+        | ExprKind::TupleIndex { receiver: e, .. }
+        | ExprKind::OptFieldAccess { receiver: e, .. }
+        | ExprKind::OptTupleIndex { receiver: e, .. }
+        | ExprKind::ArrayRepeat { elem: e, .. } => collect_mutated_in_expr(e, out),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Coalesce { lhs, rhs }
+        | ExprKind::Index {
+            receiver: lhs,
+            index: rhs,
+        } => {
+            collect_mutated_in_expr(lhs, out);
+            collect_mutated_in_expr(rhs, out);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_mutated_in_expr(s, out);
+            }
+            if let Some(e) = end {
+                collect_mutated_in_expr(e, out);
+            }
+        }
+        ExprKind::Tag { args, .. } | ExprKind::TupleLit(args) | ExprKind::ArrayLit(args) => {
+            for a in args {
+                collect_mutated_in_expr(a, out);
+            }
+        }
+        ExprKind::RecordLit { base, fields } | ExprKind::NominalRecordLit { base, fields, .. } => {
+            if let Some(b) = base {
+                collect_mutated_in_expr(b, out);
+            }
+            for f in fields {
+                collect_mutated_in_expr(&f.value, out);
+            }
+        }
+        ExprKind::InterpStr(parts) => {
+            for p in parts {
+                if let ast::InterpPart::Expr(e) = p {
+                    collect_mutated_in_expr(e, out);
+                }
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Loop { body: b } | ExprKind::Closure { body: b, .. } => {
+            collect_mutated_var_names_in_block(b, out);
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_mutated_in_expr(cond, out);
+            collect_mutated_var_names_in_block(then_block, out);
+            if let Some(el) = else_branch {
+                collect_mutated_in_expr(el, out);
+            }
+        }
+        ExprKind::IfLet {
+            scrutinee,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            collect_mutated_in_expr(scrutinee, out);
+            collect_mutated_var_names_in_block(then_block, out);
+            if let Some(el) = else_branch {
+                collect_mutated_in_expr(el, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_mutated_in_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_mutated_in_expr(g, out);
+                }
+                collect_mutated_in_expr(&arm.body, out);
+            }
+        }
+        ExprKind::Break { value } | ExprKind::Return { value } => {
+            if let Some(v) = value {
+                collect_mutated_in_expr(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn root_ident_of_expr(expr: &Expr) -> Option<&str> {
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::Ident(name) => return Some(name.as_str()),
+            ExprKind::FieldAccess { receiver, .. }
+            | ExprKind::TupleIndex { receiver, .. }
+            | ExprKind::Index { receiver, .. } => cur = receiver,
+            _ => return None,
+        }
+    }
+}
+
+/// Suppresses unused import warning when `HashMap` is used by callers.
+#[allow(dead_code)]
+type _Unused = HashMap<LocalId, ()>;

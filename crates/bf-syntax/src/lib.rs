@@ -325,4 +325,76 @@ fn demo(mut xs: Vec[Int]) {
         };
         assert_eq!(f.docs, vec!["Function doc line 1", "Function doc line 2"]);
     }
+
+    #[test]
+    fn sprint3_nominal_types_rows_lacks_opt_chain_and_patterns() {
+        let prog = parse_ok(
+            r#"
+const MAX_PORT: Int = 65535
+
+pub type ServerConfig = {
+    /// Hostname
+    host: Str,
+    port?: Int,
+    tls_cert?: Str,
+}
+
+pub opaque type Account = { id: u64, balance: Int }
+pub type UserId = u64
+pub type Shape = [ #Circle(Float) | #Rect(Float, Float) ]
+pub type Box[T] = { val?: T }
+pub alias Result[T, E] = [ #Ok(T) | #Err(E) ]
+
+fn endpoint[r \ {debug}](cfg: { host: Str, port?: Int, ..r }) -> Str {
+    let p = cfg.port ?? 8080
+    cfg.host
+}
+
+fn demo(x: ServerConfig?, pair: ((Int, Str), Bool), res: [#Ok(Int) | #Empty | ..r]) {
+    let h = x?.host
+    let n = x?.host?.len()
+    let t0 = pair.0.1
+    let u = ServerConfig { host: "127.0.0.1" }
+    let u2 = ServerConfig { ..u, port: 3000 }
+    let anon = { a: 1, b: "two" }
+    let anon2 = { ..anon, a: 2 }
+    let (mut left, right) = (1, "ok")
+    let single = (42,)
+    let arr: [Int; 3] = [1, 2, 3]
+    let rep = [0; 4]
+    while let #Ok(v) = res {
+        break
+    }
+    let _ = match res {
+        #Ok(n) if n > 0 => n
+        #Empty | #Timeout => 0
+        other => 1
+    }
+    let _ = match u {
+        ServerConfig { host: "localhost", port: null, .. } => 0
+        { host, port: p, .. } if p != null => 1
+        _ => 2
+    }
+    let _ = match arr {
+        [first, ..rest] => first
+        _ => 0
+    }
+    let _ = match -3.5 {
+        -3.5 => 1
+        MAX_PORT => 2
+        _ => 3
+    }
+}
+"#,
+        );
+        assert_eq!(prog.items.len(), 9);
+        let dump = ast::format_program(&prog, None);
+        assert!(dump.contains("pub opaque type Account"));
+        assert!(dump.contains("fn endpoint[r \\ {debug}]"));
+        assert!(dump.contains("x?.host?.len()"));
+        assert!(dump.contains("pair.0.1"));
+        assert!(dump.contains("while let #Ok(v) = res"));
+        assert!(dump.contains("#Empty | #Timeout => 0"));
+        assert!(dump.contains("[first, ..rest] => first"));
+    }
 }

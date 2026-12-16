@@ -1,5 +1,4 @@
-//! Abstract Syntax Tree (AST) for Blowfish Sprint 1 (scalars, control flow, functions, effects,
-//! checked/truncating downcasts, and minimal `#Tag` matching for `try_to_*`).
+//! Abstract Syntax Tree (AST) for Blowfish.
 
 use bf_diagnostics::{Span, Spanned};
 use serde::Serialize;
@@ -14,7 +13,63 @@ pub struct Program {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Item {
     Use(UseDecl),
+    Type(TypeDecl),
+    Alias(AliasDecl),
+    Const(ConstDecl),
     Fn(FnDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum TypeParam {
+    /// Type parameter (`T` or `T: Bound1 + Bound2`).
+    Type {
+        name: Spanned<String>,
+        bounds: Vec<TypeExpr>,
+        span: Span,
+    },
+    /// Row parameter (`r` or `r \ {f, g}` with explicit lacks constraints).
+    Row {
+        name: Spanned<String>,
+        lacks: Vec<Spanned<String>>,
+        span: Span,
+    },
+    /// Const generic parameter (`const N: usize`).
+    Const {
+        name: Spanned<String>,
+        ty: TypeExpr,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TypeDecl {
+    pub docs: Vec<String>,
+    pub is_pub: bool,
+    pub is_opaque: bool,
+    pub name: Spanned<String>,
+    pub type_params: Vec<TypeParam>,
+    pub body: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AliasDecl {
+    pub docs: Vec<String>,
+    pub is_pub: bool,
+    pub name: Spanned<String>,
+    pub type_params: Vec<TypeParam>,
+    pub body: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConstDecl {
+    pub docs: Vec<String>,
+    pub is_pub: bool,
+    pub name: Spanned<String>,
+    pub ty: TypeExpr,
+    pub value: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -54,9 +109,19 @@ pub struct FnDecl {
     pub is_pub: bool,
     pub effect: Option<EffectSpec>,
     pub name: Spanned<String>,
+    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret_type: Option<TypeExpr>,
     pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RecordTypeField {
+    pub docs: Vec<String>,
+    pub name: Spanned<String>,
+    pub optional: bool,
+    pub ty: TypeExpr,
     pub span: Span,
 }
 
@@ -73,9 +138,21 @@ pub enum TypeExprKind {
         args: Vec<TypeExpr>,
     },
     Unit,
+    Tuple(Vec<TypeExpr>),
+    Array {
+        elem: Box<TypeExpr>,
+        len: usize,
+    },
+    Record {
+        fields: Vec<RecordTypeField>,
+        /// Optional open row tail (`..r`).
+        tail: Option<Spanned<String>>,
+    },
     Nullable(Box<TypeExpr>),
     Variant {
         arms: Vec<VariantTypeArm>,
+        /// Optional open variant row tail (`| ..r`).
+        tail: Option<Spanned<String>>,
     },
     Fn {
         effect: Option<EffectSpec>,
@@ -115,6 +192,7 @@ pub struct Place {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum PlaceProj {
     Field(Spanned<String>),
+    TupleIndex(Spanned<usize>),
     Index(Expr),
 }
 
@@ -122,7 +200,7 @@ pub enum PlaceProj {
 pub enum StmtKind {
     Let {
         is_mut: bool,
-        name: Spanned<String>,
+        pattern: Pattern,
         ty: Option<TypeExpr>,
         value: Expr,
     },
@@ -132,6 +210,11 @@ pub enum StmtKind {
     },
     While {
         cond: Expr,
+        body: Block,
+    },
+    WhileLet {
+        pattern: Pattern,
+        scrutinee: Expr,
         body: Block,
     },
     For {
@@ -187,6 +270,13 @@ pub struct CallArg {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RecordLitField {
+    pub name: Spanned<String>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum ExprKind {
     IntLit(u128),
     FloatLit(f64),
@@ -199,7 +289,8 @@ pub enum ExprKind {
     UnitLit,
     Ident(String),
     Path(Vec<String>),
-    /// Type reference expression for associated functions (`Vec.new[Int]()`, `Bytes.from(s)`).
+    /// Type reference expression for associated functions (`Vec.new[Int]()`, `Bytes.from(s)`),
+    /// nominal tuple/ADT constructors (`UserId(42)`, `Shape(#Circle(3.0))`), or `const` paths.
     TypeRef {
         path: Vec<String>,
         type_args: Vec<TypeExpr>,
@@ -207,6 +298,22 @@ pub enum ExprKind {
     Tag {
         name: String,
         args: Vec<Expr>,
+    },
+    TupleLit(Vec<Expr>),
+    ArrayLit(Vec<Expr>),
+    ArrayRepeat {
+        elem: Box<Expr>,
+        count: usize,
+    },
+    RecordLit {
+        base: Option<Box<Expr>>,
+        fields: Vec<RecordLitField>,
+    },
+    NominalRecordLit {
+        path: Vec<String>,
+        type_args: Vec<TypeExpr>,
+        base: Option<Box<Expr>>,
+        fields: Vec<RecordLitField>,
     },
     Unary {
         op: UnaryOp,
@@ -249,6 +356,27 @@ pub enum ExprKind {
         receiver: Box<Expr>,
         field: Spanned<String>,
     },
+    TupleIndex {
+        receiver: Box<Expr>,
+        index: Spanned<usize>,
+    },
+    /// Short-circuiting null-safe field access (`x?.field`).
+    OptFieldAccess {
+        receiver: Box<Expr>,
+        field: Spanned<String>,
+    },
+    /// Short-circuiting null-safe tuple index (`x?.0`).
+    OptTupleIndex {
+        receiver: Box<Expr>,
+        index: Spanned<usize>,
+    },
+    /// Short-circuiting null-safe method call (`x?.method(args)`).
+    OptMethodCall {
+        receiver: Box<Expr>,
+        method: Spanned<String>,
+        type_args: Vec<TypeExpr>,
+        args: Vec<CallArg>,
+    },
     Closure {
         effect: Option<EffectSpec>,
         params: Vec<Param>,
@@ -286,7 +414,17 @@ pub enum ExprKind {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    pub guard: Option<Expr>,
     pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RecordPatField {
+    pub is_mut: bool,
+    pub name: Spanned<String>,
+    /// `None` for shorthand `{ host }` or `{ mut host }`.
+    pub pattern: Option<Pattern>,
     pub span: Span,
 }
 
@@ -307,15 +445,40 @@ pub enum PatternKind {
         neg: bool,
         val: u128,
     },
+    FloatLit {
+        neg: bool,
+        val: f64,
+    },
     BoolLit(bool),
     CharLit(char),
     StrLit(String),
     NullLit,
     UnitLit,
+    ConstPath(Vec<String>),
     Tag {
         name: String,
         args: Vec<Pattern>,
     },
+    NominalTuple {
+        path: Vec<String>,
+        args: Vec<Pattern>,
+    },
+    NominalRecord {
+        path: Vec<String>,
+        fields: Vec<RecordPatField>,
+        has_rest: bool,
+    },
+    Record {
+        fields: Vec<RecordPatField>,
+        has_rest: bool,
+    },
+    Tuple(Vec<Pattern>),
+    Array {
+        elems: Vec<Pattern>,
+        /// `Some(None)` for `..`, `Some(Some(ident))` for `..rest`, `None` for exact length.
+        rest: Option<Option<Spanned<String>>>,
+    },
+    Or(Vec<Pattern>),
 }
 
 /// Formats the AST into a deterministic, human-readable text dump for `bf dump ast`.
@@ -350,6 +513,49 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
                 }
                 out.push('\n');
             }
+            Item::Type(t) => {
+                if fn_filter.is_some() {
+                    continue;
+                }
+                for doc in &t.docs {
+                    let _ = writeln!(out, "/// {doc}");
+                }
+                let vis = if t.is_pub { "pub " } else { "" };
+                let opq = if t.is_opaque { "opaque " } else { "" };
+                let _ = write!(out, "{vis}{opq}type {}", t.name.node);
+                fmt_type_params(&t.type_params, &mut out);
+                out.push_str(" = ");
+                fmt_type(&t.body, &mut out);
+                out.push('\n');
+            }
+            Item::Alias(a) => {
+                if fn_filter.is_some() {
+                    continue;
+                }
+                for doc in &a.docs {
+                    let _ = writeln!(out, "/// {doc}");
+                }
+                let vis = if a.is_pub { "pub " } else { "" };
+                let _ = write!(out, "{vis}alias {}", a.name.node);
+                fmt_type_params(&a.type_params, &mut out);
+                out.push_str(" = ");
+                fmt_type(&a.body, &mut out);
+                out.push('\n');
+            }
+            Item::Const(c) => {
+                if fn_filter.is_some() {
+                    continue;
+                }
+                for doc in &c.docs {
+                    let _ = writeln!(out, "/// {doc}");
+                }
+                let vis = if c.is_pub { "pub " } else { "" };
+                let _ = write!(out, "{vis}const {}: ", c.name.node);
+                fmt_type(&c.ty, &mut out);
+                out.push_str(" = ");
+                fmt_expr(&c.value, 0, &mut out);
+                out.push('\n');
+            }
             Item::Fn(f) => {
                 if let Some(filter) = fn_filter
                     && !filter(&f.name.node)
@@ -370,7 +576,9 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
                         }
                     },
                 };
-                let _ = write!(out, "{vis}{eff}fn {}(", f.name.node);
+                let _ = write!(out, "{vis}{eff}fn {}", f.name.node);
+                fmt_type_params(&f.type_params, &mut out);
+                out.push('(');
                 for (idx, p) in f.params.iter().enumerate() {
                     if idx > 0 {
                         out.push_str(", ");
@@ -398,9 +606,92 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
     out
 }
 
+fn fmt_type_params(params: &[TypeParam], out: &mut String) {
+    if params.is_empty() {
+        return;
+    }
+    out.push('[');
+    for (i, p) in params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        match p {
+            TypeParam::Type { name, bounds, .. } => {
+                out.push_str(&name.node);
+                if !bounds.is_empty() {
+                    out.push_str(": ");
+                    for (j, b) in bounds.iter().enumerate() {
+                        if j > 0 {
+                            out.push_str(" + ");
+                        }
+                        fmt_type(b, out);
+                    }
+                }
+            }
+            TypeParam::Row { name, lacks, .. } => {
+                out.push_str(&name.node);
+                if !lacks.is_empty() {
+                    out.push_str(" \\ {");
+                    for (j, f) in lacks.iter().enumerate() {
+                        if j > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(&f.node);
+                    }
+                    out.push('}');
+                }
+            }
+            TypeParam::Const { name, ty, .. } => {
+                let _ = write!(out, "const {}: ", name.node);
+                fmt_type(ty, out);
+            }
+        }
+    }
+    out.push(']');
+}
+
 fn fmt_type(ty: &TypeExpr, out: &mut String) {
     match &ty.kind {
         TypeExprKind::Unit => out.push_str("()"),
+        TypeExprKind::Tuple(elems) => {
+            out.push('(');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_type(e, out);
+            }
+            if elems.len() == 1 {
+                out.push(',');
+            }
+            out.push(')');
+        }
+        TypeExprKind::Array { elem, len } => {
+            out.push('[');
+            fmt_type(elem, out);
+            let _ = write!(out, "; {len}]");
+        }
+        TypeExprKind::Record { fields, tail } => {
+            out.push_str("{ ");
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&f.name.node);
+                if f.optional {
+                    out.push('?');
+                }
+                out.push_str(": ");
+                fmt_type(&f.ty, out);
+            }
+            if let Some(t) = tail {
+                if !fields.is_empty() {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "..{}", t.node);
+            }
+            out.push_str(" }");
+        }
         TypeExprKind::Nullable(inner) => {
             fmt_type(inner, out);
             out.push('?');
@@ -441,7 +732,7 @@ fn fmt_type(ty: &TypeExpr, out: &mut String) {
                 out.push(']');
             }
         }
-        TypeExprKind::Variant { arms } => {
+        TypeExprKind::Variant { arms, tail } => {
             out.push('[');
             for (i, arm) in arms.iter().enumerate() {
                 if i > 0 {
@@ -459,6 +750,12 @@ fn fmt_type(ty: &TypeExpr, out: &mut String) {
                     out.push(')');
                 }
             }
+            if let Some(t) = tail {
+                if !arms.is_empty() {
+                    out.push_str(" | ");
+                }
+                let _ = write!(out, "..{}", t.node);
+            }
             out.push(']');
         }
     }
@@ -472,15 +769,15 @@ fn fmt_block(block: &Block, indent: usize, out: &mut String) {
         match &stmt.kind {
             StmtKind::Let {
                 is_mut,
-                name,
+                pattern,
                 ty,
                 value,
             } => {
                 out.push_str("let ");
-                if *is_mut {
+                if *is_mut && !matches!(pattern.kind, PatternKind::Binding { is_mut: true, .. }) {
                     out.push_str("mut ");
                 }
-                out.push_str(&name.node);
+                fmt_pattern(pattern, out);
                 if let Some(t) = ty {
                     out.push_str(": ");
                     fmt_type(t, out);
@@ -496,6 +793,18 @@ fn fmt_block(block: &Block, indent: usize, out: &mut String) {
             StmtKind::While { cond, body } => {
                 out.push_str("while ");
                 fmt_expr(cond, indent + 1, out);
+                out.push(' ');
+                fmt_block(body, indent + 1, out);
+            }
+            StmtKind::WhileLet {
+                pattern,
+                scrutinee,
+                body,
+            } => {
+                out.push_str("while let ");
+                fmt_pattern(pattern, out);
+                out.push_str(" = ");
+                fmt_expr(scrutinee, indent + 1, out);
                 out.push(' ');
                 fmt_block(body, indent + 1, out);
             }
@@ -527,6 +836,9 @@ fn fmt_place(place: &Place, indent: usize, out: &mut String) {
             PlaceProj::Field(f) => {
                 out.push('.');
                 out.push_str(&f.node);
+            }
+            PlaceProj::TupleIndex(idx) => {
+                let _ = write!(out, ".{}", idx.node);
             }
             PlaceProj::Index(idx) => {
                 out.push('[');
@@ -608,6 +920,86 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
                 }
                 out.push(')');
             }
+        }
+        ExprKind::TupleLit(elems) => {
+            out.push('(');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_expr(e, indent, out);
+            }
+            if elems.len() == 1 {
+                out.push(',');
+            }
+            out.push(')');
+        }
+        ExprKind::ArrayLit(elems) => {
+            out.push('[');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_expr(e, indent, out);
+            }
+            out.push(']');
+        }
+        ExprKind::ArrayRepeat { elem, count } => {
+            out.push('[');
+            fmt_expr(elem, indent, out);
+            let _ = write!(out, "; {count}]");
+        }
+        ExprKind::RecordLit { base, fields } => {
+            out.push_str("{ ");
+            if let Some(b) = base {
+                out.push_str("..");
+                fmt_expr(b, indent, out);
+                if !fields.is_empty() {
+                    out.push_str(", ");
+                }
+            }
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{}: ", f.name.node);
+                fmt_expr(&f.value, indent, out);
+            }
+            out.push_str(" }");
+        }
+        ExprKind::NominalRecordLit {
+            path,
+            type_args,
+            base,
+            fields,
+        } => {
+            out.push_str(&path.join("::"));
+            if !type_args.is_empty() {
+                out.push('[');
+                for (i, t) in type_args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    fmt_type(t, out);
+                }
+                out.push(']');
+            }
+            out.push_str(" { ");
+            if let Some(b) = base {
+                out.push_str("..");
+                fmt_expr(b, indent, out);
+                if !fields.is_empty() {
+                    out.push_str(", ");
+                }
+            }
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{}: ", f.name.node);
+                fmt_expr(&f.value, indent, out);
+            }
+            out.push_str(" }");
         }
         ExprKind::Unary { op, expr } => {
             match op {
@@ -771,6 +1163,48 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
             fmt_expr(receiver, indent, out);
             let _ = write!(out, ".{}", field.node);
         }
+        ExprKind::TupleIndex { receiver, index } => {
+            fmt_expr(receiver, indent, out);
+            let _ = write!(out, ".{}", index.node);
+        }
+        ExprKind::OptFieldAccess { receiver, field } => {
+            fmt_expr(receiver, indent, out);
+            let _ = write!(out, "?.{}", field.node);
+        }
+        ExprKind::OptTupleIndex { receiver, index } => {
+            fmt_expr(receiver, indent, out);
+            let _ = write!(out, "?.{}", index.node);
+        }
+        ExprKind::OptMethodCall {
+            receiver,
+            method,
+            type_args,
+            args,
+        } => {
+            fmt_expr(receiver, indent, out);
+            let _ = write!(out, "?.{}", method.node);
+            if !type_args.is_empty() {
+                out.push('[');
+                for (i, t) in type_args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    fmt_type(t, out);
+                }
+                out.push(']');
+            }
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if a.is_mut {
+                    out.push_str("mut ");
+                }
+                fmt_expr(&a.expr, indent, out);
+            }
+            out.push(')');
+        }
         ExprKind::Block(b) => fmt_block(b, indent, out),
         ExprKind::If {
             cond,
@@ -811,6 +1245,10 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
             for arm in arms {
                 out.push_str(&pad);
                 fmt_pattern(&arm.pattern, out);
+                if let Some(g) = &arm.guard {
+                    out.push_str(" if ");
+                    fmt_expr(g, indent + 1, out);
+                }
                 out.push_str(" => ");
                 fmt_expr(&arm.body, indent + 1, out);
                 out.push('\n');
@@ -855,6 +1293,12 @@ fn fmt_pattern(pat: &Pattern, out: &mut String) {
             }
             let _ = write!(out, "{val}");
         }
+        PatternKind::FloatLit { neg, val } => {
+            if *neg {
+                out.push('-');
+            }
+            let _ = write!(out, "{val:?}");
+        }
         PatternKind::BoolLit(b) => {
             let _ = write!(out, "{b}");
         }
@@ -866,6 +1310,7 @@ fn fmt_pattern(pat: &Pattern, out: &mut String) {
         }
         PatternKind::NullLit => out.push_str("null"),
         PatternKind::UnitLit => out.push_str("()"),
+        PatternKind::ConstPath(parts) => out.push_str(&parts.join("::")),
         PatternKind::Tag { name, args } => {
             let _ = write!(out, "#{name}");
             if !args.is_empty() {
@@ -879,5 +1324,93 @@ fn fmt_pattern(pat: &Pattern, out: &mut String) {
                 out.push(')');
             }
         }
+        PatternKind::NominalTuple { path, args } => {
+            out.push_str(&path.join("::"));
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_pattern(a, out);
+            }
+            out.push(')');
+        }
+        PatternKind::NominalRecord {
+            path,
+            fields,
+            has_rest,
+        } => {
+            out.push_str(&path.join("::"));
+            out.push_str(" { ");
+            fmt_record_pat_fields(fields, *has_rest, out);
+            out.push_str(" }");
+        }
+        PatternKind::Record { fields, has_rest } => {
+            out.push_str("{ ");
+            fmt_record_pat_fields(fields, *has_rest, out);
+            out.push_str(" }");
+        }
+        PatternKind::Tuple(elems) => {
+            out.push('(');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_pattern(e, out);
+            }
+            if elems.len() == 1 {
+                out.push(',');
+            }
+            out.push(')');
+        }
+        PatternKind::Array { elems, rest } => {
+            out.push('[');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_pattern(e, out);
+            }
+            if let Some(r) = rest {
+                if !elems.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push_str("..");
+                if let Some(name) = r {
+                    out.push_str(&name.node);
+                }
+            }
+            out.push(']');
+        }
+        PatternKind::Or(pats) => {
+            for (i, p) in pats.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" | ");
+                }
+                fmt_pattern(p, out);
+            }
+        }
+    }
+}
+
+fn fmt_record_pat_fields(fields: &[RecordPatField], has_rest: bool, out: &mut String) {
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if f.is_mut {
+            out.push_str("mut ");
+        }
+        out.push_str(&f.name.node);
+        if let Some(pat) = &f.pattern {
+            out.push_str(": ");
+            fmt_pattern(pat, out);
+        }
+    }
+    if has_rest {
+        if !fields.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str("..");
     }
 }

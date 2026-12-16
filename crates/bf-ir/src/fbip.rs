@@ -1,12 +1,13 @@
 //! Stage 4 Pass 3: Perceus FBIP (Functional But In-Place) Reuse Pass (`LANGUAGE.md §8.3`).
 //!
-//! Scans each basic block for a `drop %x, RawVal[T]` followed by an `alloc_box RawVal[T](%v)`
-//! (with matching box layout and no intervening memory-freeing/escaping barrier that could leak the
-//! token), rewriting the pair into:
-//!   `%tok = drop_reuse %x, RawVal[T]`
-//!   `%out = alloc_reuse %tok, RawVal[T](%v)`
+//! Scans each basic block for a `drop %x, T` on a Perceus-boxed heap type (`RawVal[U]`, boxed
+//! record/nominal record, or boxed variant/nominal ADT) followed by a matching heap allocation
+//! (`alloc_box`, `alloc_boxed_record`, or `alloc_boxed_variant`) of the same layout with no
+//! intervening call/snapshot barrier, rewriting the pair into:
+//!   `%tok = drop_reuse %x, T`
+//!   `%out = alloc_reuse* %tok, ...`
 //!
-//! When `%x->header == 1` at runtime, `alloc_reuse` reuses `%x`'s heap cell in-place with zero
+//! When `%x->header == 1` at runtime, `alloc_reuse*` reuses `%x`'s heap cell in-place with zero
 //! `mimalloc` allocations and increments `fbip_reuses`.
 
 use crate::ir::*;
@@ -23,24 +24,34 @@ fn optimize_fbip_in_fn(f: &mut IrFunction) {
     for bb in &mut f.blocks {
         let len = bb.insts.len();
         // Track pending unpaired `Drop` indices eligible for reuse within this block:
-        // `(drop_inst_idx, elem_ty)`.
+        // `(drop_inst_idx, dropped_boxed_ty)`.
         let mut pending_drops: Vec<(usize, IrType)> = Vec::new();
         let mut pairs: Vec<(usize, usize, ValueId)> = Vec::new();
 
         for i in 0..len {
             match &bb.insts[i] {
-                IrInst::Drop {
-                    ty: IrType::RawVal(elem_ty),
-                    ..
-                } => {
-                    pending_drops.push((i, (**elem_ty).clone()));
+                IrInst::Drop { ty, .. }
+                    if matches!(ty, IrType::RawVal(_))
+                        || (ty.is_boxed()
+                            && matches!(
+                                ty,
+                                IrType::Record(_) | IrType::Variant(_) | IrType::Nominal(_)
+                            )) =>
+                {
+                    pending_drops.push((i, ty.clone()));
                 }
                 IrInst::AllocBox { elem_ty, .. } => {
-                    // Find the most recent compatible pending `Drop` of matching `RawVal[elem_ty]`.
-                    if let Some(pos) = pending_drops
-                        .iter()
-                        .rposition(|(_, d_elem)| d_elem == elem_ty)
+                    let target_ty = IrType::RawVal(Box::new(elem_ty.clone()));
+                    if let Some(pos) = pending_drops.iter().rposition(|(_, d_ty)| *d_ty == target_ty)
                     {
+                        let (drop_idx, _) = pending_drops.remove(pos);
+                        let tok = ValueId(next_val);
+                        next_val += 1;
+                        pairs.push((drop_idx, i, tok));
+                    }
+                }
+                IrInst::AllocBoxedRecord { ty, .. } | IrInst::AllocBoxedVariant { ty, .. } => {
+                    if let Some(pos) = pending_drops.iter().rposition(|(_, d_ty)| d_ty == ty) {
                         let (drop_idx, _) = pending_drops.remove(pos);
                         let tok = ValueId(next_val);
                         next_val += 1;
@@ -62,19 +73,40 @@ fn optimize_fbip_in_fn(f: &mut IrFunction) {
 
         for (drop_idx, alloc_idx, tok) in pairs {
             if let IrInst::Drop { val, ty } = bb.insts[drop_idx].clone() {
-                bb.insts[drop_idx] = IrInst::DropReuse {
-                    dst: tok,
-                    val,
-                    ty,
-                };
+                bb.insts[drop_idx] = IrInst::DropReuse { dst: tok, val, ty };
             }
-            if let IrInst::AllocBox { dst, elem_ty, val } = bb.insts[alloc_idx].clone() {
-                bb.insts[alloc_idx] = IrInst::AllocReuse {
+            match bb.insts[alloc_idx].clone() {
+                IrInst::AllocBox { dst, elem_ty, val } => {
+                    bb.insts[alloc_idx] = IrInst::AllocReuse {
+                        dst,
+                        token: tok,
+                        elem_ty,
+                        val,
+                    };
+                }
+                IrInst::AllocBoxedRecord { dst, ty, fields } => {
+                    bb.insts[alloc_idx] = IrInst::AllocReuseRecord {
+                        dst,
+                        token: tok,
+                        ty,
+                        fields,
+                    };
+                }
+                IrInst::AllocBoxedVariant {
                     dst,
-                    token: tok,
-                    elem_ty,
-                    val,
-                };
+                    ty,
+                    tag_idx,
+                    payloads,
+                } => {
+                    bb.insts[alloc_idx] = IrInst::AllocReuseVariant {
+                        dst,
+                        token: tok,
+                        ty,
+                        tag_idx,
+                        payloads,
+                    };
+                }
+                _ => {}
             }
         }
     }

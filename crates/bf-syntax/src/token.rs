@@ -88,8 +88,9 @@ pub enum TokenKind {
     Dot,      // .
     QDot,     // ?.
     QQ,       // ??
-    Question, // ?
-    Pipe,     // |
+    Question,  // ?
+    Pipe,      // |
+    Backslash, // \ (row lacks constraint `r \ {f}`)
 
     // Delimiters & Separators
     LParen,
@@ -132,6 +133,7 @@ impl TokenKind {
                 | TokenKind::FatArrow
                 | TokenKind::Colon
                 | TokenKind::Pipe
+                | TokenKind::Backslash
                 | TokenKind::LParen
                 | TokenKind::LBracket
                 | TokenKind::LBrace
@@ -216,6 +218,7 @@ impl fmt::Display for TokenKind {
             TokenKind::QQ => write!(f, "??"),
             TokenKind::Question => write!(f, "?"),
             TokenKind::Pipe => write!(f, "|"),
+            TokenKind::Backslash => write!(f, "\\"),
             TokenKind::LParen => write!(f, "("),
             TokenKind::RParen => write!(f, ")"),
             TokenKind::LBracket => write!(f, "["),

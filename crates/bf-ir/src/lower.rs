@@ -1,11 +1,11 @@
-//! HIR -> Stage 4 Perceus SSA Block-Parameter IR lowering (`pre-rc`).
+﻿//! HIR -> Stage 4 Perceus SSA Block-Parameter IR lowering (`pre-rc`).
 //!
 //! Guarantees:
-//! - Strictly left-to-right operand and argument evaluation order (`LANGUAGE.md §2.2`).
+//! - Strictly left-to-right operand and argument evaluation order (`LANGUAGE.md Â§2.2`).
 //! - Short-circuiting `and` / `or` and `??` via CFG `br_if` branches.
 //! - Pure SSA construction for `mut` bindings using explicit typed block parameters at `if`/`match`
 //!   merges and loop headers (zero PHI nodes).
-//! - Multi-value Cranelift returns for in-out `mut` function parameters (`LANGUAGE.md §3.6 & §8.4`).
+//! - Multi-value Cranelift returns for in-out `mut` function parameters (`LANGUAGE.md Â§3.6 & Â§8.4`).
 //! - Overflow-safe inclusive `for i in a..=b` loops and CoW snapshot `for x in vec/bytes` loops.
 
 use crate::ir::*;
@@ -28,6 +28,7 @@ impl Default for LowerOptions {
 
 /// Lowers a concrete Typed HIR program into Stage 4 `pre-rc` Perceus SSA IR.
 pub fn lower_program_pre_rc(hir: &HirProgram, opts: LowerOptions) -> IrModule {
+    let type_defs: Vec<IrTypeDef> = hir.type_defs.iter().map(lower_type_def).collect();
     let mut string_table = Vec::new();
     let mut string_intern: HashMap<String, StringId> = HashMap::new();
     let mut bytes_table = Vec::new();
@@ -51,6 +52,7 @@ pub fn lower_program_pre_rc(hir: &HirProgram, opts: LowerOptions) -> IrModule {
     for f in &hir.functions {
         let ir_fn = lower_function(
             f,
+            &type_defs,
             &fn_mut_param_tys,
             &mut string_table,
             &mut string_intern,
@@ -66,6 +68,7 @@ pub fn lower_program_pre_rc(hir: &HirProgram, opts: LowerOptions) -> IrModule {
         let idx = functions.len();
         let ir_fn = lower_function(
             t,
+            &type_defs,
             &fn_mut_param_tys,
             &mut string_table,
             &mut string_intern,
@@ -78,11 +81,51 @@ pub fn lower_program_pre_rc(hir: &HirProgram, opts: LowerOptions) -> IrModule {
     }
 
     IrModule {
+        type_defs,
         functions,
         main_fn: hir.main_fn.map(|id| id.0 as usize),
         expect_exit_thunks,
         string_table,
         bytes_table,
+    }
+}
+
+pub fn lower_type_def(def: &HirTypeDef) -> IrTypeDef {
+    let kind = match &def.kind {
+        HirTypeDefKind::Record { fields } => IrTypeDefKind::Record {
+            fields: fields
+                .iter()
+                .map(|f| IrRecordField {
+                    name: f.name.clone(),
+                    ty: lower_type(&f.ty),
+                    offset: f.offset,
+                })
+                .collect(),
+        },
+        HirTypeDefKind::Adt { arms } => IrTypeDefKind::Adt {
+            arms: arms
+                .iter()
+                .map(|(k, ps)| (k.clone(), ps.iter().map(lower_type).collect()))
+                .collect(),
+        },
+        HirTypeDefKind::Newtype { inner } => IrTypeDefKind::Newtype {
+            inner: lower_type(inner),
+        },
+    };
+    IrTypeDef {
+        id: def.id,
+        module: def.module.clone(),
+        name: def.name.clone(),
+        is_opaque: def.is_opaque,
+        is_recursive: def.is_recursive,
+        is_boxed: def.is_boxed,
+        has_rc: def.has_rc,
+        uses_null_niche: def.uses_null_niche,
+        size: def.size,
+        align: def.align,
+        alloc_size: def.alloc_size,
+        payload_offset: def.payload_offset,
+        kind,
     }
 }
 
@@ -108,10 +151,20 @@ pub fn lower_type(ty: &HirType) -> IrType {
         HirType::Variant(arms) => {
             let mut m = BTreeMap::new();
             for (k, v) in arms {
-                m.insert(k.clone(), v.as_ref().map(lower_type));
+                m.insert(k.clone(), v.iter().map(lower_type).collect());
             }
             IrType::Variant(m)
         }
+        HirType::Record(fields) => {
+            let mut m = BTreeMap::new();
+            for (k, v) in fields {
+                m.insert(k.clone(), lower_type(v));
+            }
+            IrType::Record(m)
+        }
+        HirType::Tuple(elems) => IrType::Tuple(elems.iter().map(lower_type).collect()),
+        HirType::Array(elem, len) => IrType::Array(Box::new(lower_type(elem)), *len),
+        HirType::Nominal(nref) => IrType::Nominal(*nref),
     }
 }
 
@@ -133,6 +186,7 @@ struct FnBuilder<'a> {
     mut_param_locals: Vec<LocalId>,
     loops: Vec<LoopTarget>,
     fn_ret_ty: IrType,
+    type_defs: &'a [IrTypeDef],
     fn_mut_param_tys: &'a [Vec<IrType>],
     string_table: &'a mut Vec<String>,
     string_intern: &'a mut HashMap<String, StringId>,
@@ -141,8 +195,10 @@ struct FnBuilder<'a> {
     opts: LowerOptions,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_function(
     f: &HirFunction,
+    type_defs: &[IrTypeDef],
     fn_mut_param_tys: &[Vec<IrType>],
     string_table: &mut Vec<String>,
     string_intern: &mut HashMap<String, StringId>,
@@ -170,6 +226,7 @@ fn lower_function(
         mut_param_locals,
         loops: Vec::new(),
         fn_ret_ty: ret_ty.clone(),
+        type_defs,
         fn_mut_param_tys,
         string_table,
         string_intern,
@@ -304,6 +361,67 @@ impl<'a> FnBuilder<'a> {
         self.emit(IrInst::ConstUnit { dst })
     }
 
+    fn emit_record_ctor(&mut self, ty: IrType, fields: Vec<(ValueId, IrType)>) -> ValueId {
+        let dst = self.fresh_val();
+        if ty.is_boxed() {
+            self.emit(IrInst::AllocBoxedRecord { dst, ty, fields })
+        } else {
+            self.emit(IrInst::MakeRecord { dst, ty, fields })
+        }
+    }
+
+    fn emit_variant_ctor(
+        &mut self,
+        ty: IrType,
+        tag_idx: u8,
+        payloads: Vec<(ValueId, IrType)>,
+    ) -> ValueId {
+        let dst = self.fresh_val();
+        if ty.is_boxed() {
+            self.emit(IrInst::AllocBoxedVariant {
+                dst,
+                ty,
+                tag_idx,
+                payloads,
+            })
+        } else {
+            self.emit(IrInst::MakeVariant {
+                dst,
+                ty,
+                tag_idx,
+                payloads,
+            })
+        }
+    }
+
+    fn record_field_tys(&self, ty: &IrType) -> Vec<IrType> {
+        match ty {
+            IrType::Record(fields) => fields.values().cloned().collect(),
+            IrType::Nominal(n) => match &self.type_defs[n.id.0 as usize].kind {
+                IrTypeDefKind::Record { fields } => fields.iter().map(|f| f.ty.clone()).collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    fn variant_or_adt_arm_payloads(&self, ty: &IrType, tag: &str) -> Option<(u8, Vec<IrType>)> {
+        let arms = match ty {
+            IrType::Variant(arms) => arms,
+            IrType::Nominal(n) => match &self.type_defs[n.id.0 as usize].kind {
+                IrTypeDefKind::Adt { arms } => arms,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        for (idx, (k, ps)) in arms.iter().enumerate() {
+            if k == tag {
+                return Some((idx as u8, ps.clone()));
+            }
+        }
+        None
+    }
+
     fn lower_block(&mut self, block: &HirBlock) -> Option<ValueId> {
         for stmt in &block.stmts {
             if self.terminated {
@@ -332,10 +450,34 @@ impl<'a> FnBuilder<'a> {
                     self.env.insert(*id, v);
                 }
             }
+            HirStmt::LetPat { pattern, value, .. } => {
+                let val_ty = lower_type(&value.ty);
+                if let Some(v) = self.lower_expr(value) {
+                    let dead_fail = self.new_block();
+                    self.lower_pattern(pattern, v, &val_ty, dead_fail);
+                    // `dead_fail` remains terminated as `Unreachable` and is pruned if unused.
+                }
+            }
             HirStmt::Assign { id, value, .. } => {
                 if let Some(v) = self.lower_expr(value) {
                     self.env.insert(*id, v);
                 }
+            }
+            HirStmt::FieldAssign {
+                target_id,
+                path,
+                value,
+                ..
+            } => {
+                let Some(leaf_v) = self.lower_expr(value) else {
+                    return;
+                };
+                if path.is_empty() {
+                    return;
+                }
+                let root_v = self.env[target_id];
+                let rebuilt = self.rebuild_field_path(root_v, path, leaf_v);
+                self.env.insert(*target_id, rebuilt);
             }
             HirStmt::IndexAssign {
                 target_id,
@@ -438,6 +580,89 @@ impl<'a> FnBuilder<'a> {
                     self.env.insert(id, pv);
                 }
             }
+            HirStmt::WhileLet {
+                pattern,
+                scrutinee,
+                body,
+                ..
+            } => {
+                let mut mutated = BTreeSet::new();
+                collect_assigned_in_expr(scrutinee, &mut mutated);
+                collect_assigned_in_block(body, &mut mutated);
+                let mutated_locals: Vec<LocalId> = mutated
+                    .into_iter()
+                    .filter(|id| self.env.contains_key(id))
+                    .collect();
+
+                let header_bb = self.new_block();
+                let fail_bb = self.new_block();
+                let exit_bb = self.new_block();
+
+                let init_args: Vec<ValueId> =
+                    mutated_locals.iter().map(|id| self.env[id]).collect();
+                self.terminate(IrTerminator::Jump {
+                    target: header_bb,
+                    args: init_args,
+                });
+
+                self.switch_to(header_bb);
+                for &id in &mutated_locals {
+                    let ty = self.local_tys[&id].clone();
+                    let pv = self.add_block_param(header_bb, ty);
+                    self.env.insert(id, pv);
+                }
+
+                let mut exit_param_vals = Vec::with_capacity(mutated_locals.len());
+                for &id in &mutated_locals {
+                    let ty = self.local_tys[&id].clone();
+                    exit_param_vals.push(self.add_block_param(exit_bb, ty));
+                }
+
+                let scrut_ty = lower_type(&scrutinee.ty);
+                let scrut_val = self.lower_expr(scrutinee);
+                let env_after_scrut = self.env.clone();
+
+                if !self.terminated {
+                    let sv = scrut_val.unwrap();
+                    self.lower_pattern(pattern, sv, &scrut_ty, fail_bb);
+                }
+
+                self.loops.push(LoopTarget {
+                    continue_bb: header_bb,
+                    break_bb: exit_bb,
+                    mutated_locals: mutated_locals.clone(),
+                    result_ty: IrType::Unit,
+                    exit_reached: true,
+                });
+
+                if !self.terminated {
+                    let _ = self.lower_block(body);
+                    if !self.terminated {
+                        let back_args: Vec<ValueId> =
+                            mutated_locals.iter().map(|id| self.env[id]).collect();
+                        self.terminate(IrTerminator::Jump {
+                            target: header_bb,
+                            args: back_args,
+                        });
+                    }
+                }
+                self.loops.pop();
+
+                self.switch_to(fail_bb);
+                let exit_args: Vec<ValueId> = mutated_locals
+                    .iter()
+                    .map(|id| env_after_scrut[id])
+                    .collect();
+                self.terminate(IrTerminator::Jump {
+                    target: exit_bb,
+                    args: exit_args,
+                });
+
+                self.switch_to(exit_bb);
+                for (id, pv) in mutated_locals.into_iter().zip(exit_param_vals) {
+                    self.env.insert(id, pv);
+                }
+            }
             HirStmt::ForRange {
                 var_id,
                 var_ty,
@@ -493,7 +718,7 @@ impl<'a> FnBuilder<'a> {
                             body,
                         );
                     }
-                    IrType::Vec(_) | IrType::Bytes => {
+                    IrType::Vec(_) | IrType::Bytes | IrType::Array(_, _) => {
                         self.lower_for_collection_snapshot(*var_id, ir_var_ty, iter_v, iter_ty, body);
                     }
                     _ => {}
@@ -703,7 +928,7 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Lowers `for item in vec/bytes` via CoW snapshot iteration (`LANGUAGE.md §3.1`):
+    /// Lowers `for item in vec/bytes` via CoW snapshot iteration (`LANGUAGE.md Â§3.1`):
     /// holds an immutable SSA handle `snap_v` across the loop so mutating the original collection
     /// binding inside the loop triggers CoW while the loop iterates the original snapshot.
     fn lower_for_collection_snapshot(
@@ -714,21 +939,41 @@ impl<'a> FnBuilder<'a> {
         coll_ty: IrType,
         body: &HirBlock,
     ) {
-        let len_op = match coll_ty {
-            IrType::Vec(_) => ReadMethodOp::VecLen,
-            IrType::Bytes => ReadMethodOp::BytesLen,
+        let len_v = match &coll_ty {
+            IrType::Vec(_) => {
+                let len_dst = self.fresh_val();
+                self.emit(IrInst::ReadMethod {
+                    dst: len_dst,
+                    op: ReadMethodOp::VecLen,
+                    receiver: snap_v,
+                    recv_ty: coll_ty.clone(),
+                    args: Vec::new(),
+                    arg_tys: Vec::new(),
+                    ret_ty: IrType::Int(IntKind::Usize),
+                })
+            }
+            IrType::Bytes => {
+                let len_dst = self.fresh_val();
+                self.emit(IrInst::ReadMethod {
+                    dst: len_dst,
+                    op: ReadMethodOp::BytesLen,
+                    receiver: snap_v,
+                    recv_ty: coll_ty.clone(),
+                    args: Vec::new(),
+                    arg_tys: Vec::new(),
+                    ret_ty: IrType::Int(IntKind::Usize),
+                })
+            }
+            IrType::Array(_, n) => {
+                let len_dst = self.fresh_val();
+                self.emit(IrInst::ConstUint {
+                    dst: len_dst,
+                    ty: IrType::Int(IntKind::Usize),
+                    val: *n as u128,
+                })
+            }
             _ => unreachable!(),
         };
-        let len_dst = self.fresh_val();
-        let len_v = self.emit(IrInst::ReadMethod {
-            dst: len_dst,
-            op: len_op,
-            receiver: snap_v,
-            recv_ty: coll_ty.clone(),
-            args: Vec::new(),
-            arg_tys: Vec::new(),
-            ret_ty: IrType::Int(IntKind::Usize),
-        });
         let zero_dst = self.fresh_val();
         let zero_v = self.emit(IrInst::ConstUint {
             dst: zero_dst,
@@ -904,6 +1149,90 @@ impl<'a> FnBuilder<'a> {
                 let dst = self.fresh_val();
                 Some(self.emit(IrInst::MakeSome { dst, inner_ty, val }))
             }
+            HirExprKind::UnwrapNullable(inner) => {
+                let val = self.lower_expr(inner)?;
+                let dst = self.fresh_val();
+                Some(self.emit(IrInst::NullableUnwrap {
+                    dst,
+                    inner_ty: ty,
+                    val,
+                }))
+            }
+            HirExprKind::OptChain {
+                scrutinee,
+                binding: (bind_id, _, bind_ty),
+                some_expr,
+            } => {
+                let scrut_ty = lower_type(&scrutinee.ty);
+                let inner_ty = match scrut_ty {
+                    IrType::Nullable(i) => *i,
+                    other => other,
+                };
+                let res_inner = match &ty {
+                    IrType::Nullable(i) => (**i).clone(),
+                    other => other.clone(),
+                };
+                let scrut_v = self.lower_expr(scrutinee)?;
+                let is_some_dst = self.fresh_val();
+                let is_some = self.emit(IrInst::NullableIsSome {
+                    dst: is_some_dst,
+                    inner_ty: inner_ty.clone(),
+                    val: scrut_v,
+                });
+
+                let env_before = self.env.clone();
+                let some_bb = self.new_block();
+                let null_bb = self.new_block();
+                self.terminate(IrTerminator::BrIf {
+                    cond: is_some,
+                    then_bb: some_bb,
+                    then_args: Vec::new(),
+                    else_bb: null_bb,
+                    else_args: Vec::new(),
+                });
+
+                self.switch_to(some_bb);
+                self.env = env_before.clone();
+                let unwrapped_dst = self.fresh_val();
+                let unwrapped = self.emit(IrInst::NullableUnwrap {
+                    dst: unwrapped_dst,
+                    inner_ty,
+                    val: scrut_v,
+                });
+                let ir_bind_ty = lower_type(bind_ty);
+                self.local_tys.insert(*bind_id, ir_bind_ty);
+                self.env.insert(*bind_id, unwrapped);
+
+                let some_expr_ty = lower_type(&some_expr.ty);
+                let some_raw = self.lower_expr(some_expr);
+                let some_exit = if !self.terminated {
+                    let sv = some_raw.unwrap();
+                    let wrapped = if matches!(some_expr_ty, IrType::Nullable(_)) {
+                        sv
+                    } else {
+                        let ms = self.fresh_val();
+                        self.emit(IrInst::MakeSome {
+                            dst: ms,
+                            inner_ty: res_inner.clone(),
+                            val: sv,
+                        })
+                    };
+                    Some((self.cur_bb, Some(wrapped), self.env.clone()))
+                } else {
+                    None
+                };
+
+                self.switch_to(null_bb);
+                self.env = env_before.clone();
+                let null_dst = self.fresh_val();
+                let null_v = self.emit(IrInst::ConstNull {
+                    dst: null_dst,
+                    inner_ty: res_inner,
+                });
+                let null_exit = Some((self.cur_bb, Some(null_v), self.env.clone()));
+
+                self.merge_two_branches(env_before, some_exit, null_exit, &ty)
+            }
             HirExprKind::Coalesce { lhs, rhs } => {
                 let lhs_ty = lower_type(&lhs.ty);
                 let inner_ty = match lhs_ty {
@@ -978,28 +1307,144 @@ impl<'a> FnBuilder<'a> {
                     end: ev,
                 }))
             }
-            HirExprKind::MakeVariant { tag, payload } => {
-                let p_val = match payload {
-                    Some(p) => {
-                        let pty = lower_type(&p.ty);
-                        let pv = self.lower_expr(p)?;
-                        Some((pv, pty))
-                    }
-                    None => None,
-                };
-                let tag_idx = ty.variant_tag_index(tag).unwrap_or(0);
-                let dst = self.fresh_val();
-                Some(self.emit(IrInst::MakeVariant {
-                    dst,
-                    ty,
-                    tag_idx,
-                    payload: p_val,
-                }))
+            HirExprKind::MakeVariant { tag, payloads } => {
+                let mut p_vals = Vec::with_capacity(payloads.len());
+                for p in payloads {
+                    let pty = lower_type(&p.ty);
+                    let pv = self.lower_expr(p)?;
+                    p_vals.push((pv, pty));
+                }
+                let tag_idx = ty.variant_or_adt_tag_index(tag, self.type_defs).unwrap_or(0);
+                Some(self.emit_variant_ctor(ty, tag_idx, p_vals))
             }
             HirExprKind::WidenVariant { expr: inner } => {
                 let src_ty = lower_type(&inner.ty);
                 let src_v = self.lower_expr(inner)?;
                 self.lower_widen_variant(src_v, &src_ty, &ty)
+            }
+            HirExprKind::MakeRecord { fields } => {
+                let mut fvals = Vec::with_capacity(fields.len());
+                for (_, fexpr) in fields {
+                    let fty = lower_type(&fexpr.ty);
+                    let fv = self.lower_expr(fexpr)?;
+                    fvals.push((fv, fty));
+                }
+                Some(self.emit_record_ctor(ty, fvals))
+            }
+            HirExprKind::RecordUpdate { base, updates } => {
+                // Evaluate `base` first, then updated field values left-to-right, then read
+                // unmodified fields from `base` right before constructing the record so
+                // `Drop(base)` lands immediately before `AllocBoxedRecord` for FBIP reuse.
+                let base_v = self.lower_expr(base)?;
+                let mut upd_map: HashMap<usize, ValueId> = HashMap::new();
+                for (idx, _, uexpr) in updates {
+                    let uv = self.lower_expr(uexpr)?;
+                    upd_map.insert(*idx, uv);
+                }
+                let field_tys = self.record_field_tys(&ty);
+                let mut fvals = Vec::with_capacity(field_tys.len());
+                for (i, fty) in field_tys.into_iter().enumerate() {
+                    let fv = if let Some(&uv) = upd_map.get(&i) {
+                        uv
+                    } else if fty.has_runtime_repr() {
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::RecordField {
+                            dst,
+                            val: base_v,
+                            container_ty: ty.clone(),
+                            field_idx: i,
+                            field_ty: fty.clone(),
+                        })
+                    } else {
+                        self.emit_unit()
+                    };
+                    fvals.push((fv, fty));
+                }
+                Some(self.emit_record_ctor(ty, fvals))
+            }
+            HirExprKind::MakeTuple(elems) => {
+                let mut evals = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let ety = lower_type(&e.ty);
+                    let ev = self.lower_expr(e)?;
+                    evals.push((ev, ety));
+                }
+                let dst = self.fresh_val();
+                Some(self.emit(IrInst::MakeTuple {
+                    dst,
+                    ty,
+                    elems: evals,
+                }))
+            }
+            HirExprKind::TupleIndex { receiver, index } => {
+                let recv_ty = lower_type(&receiver.ty);
+                let rv = self.lower_expr(receiver)?;
+                if ty.has_runtime_repr() {
+                    let dst = self.fresh_val();
+                    Some(self.emit(IrInst::TupleField {
+                        dst,
+                        val: rv,
+                        container_ty: recv_ty,
+                        index: *index,
+                        elem_ty: ty,
+                    }))
+                } else {
+                    Some(self.emit_unit())
+                }
+            }
+            HirExprKind::MakeArray(elems) => {
+                let elem_ty = match &ty {
+                    IrType::Array(e, _) => (**e).clone(),
+                    _ => IrType::Unit,
+                };
+                let mut evals = Vec::with_capacity(elems.len());
+                for e in elems {
+                    evals.push(self.lower_expr(e)?);
+                }
+                let dst = self.fresh_val();
+                Some(self.emit(IrInst::MakeArray {
+                    dst,
+                    ty,
+                    elem_ty,
+                    elems: evals,
+                }))
+            }
+            HirExprKind::WrapNominal(inner) => {
+                // Direct ADT construction fast-path (`List(#Cons(h, t))` -> `AllocBoxedVariant`)
+                // avoids building an intermediate unboxed variant and enables FBIP node reuse.
+                if let IrType::Nominal(nref) = &ty
+                    && matches!(self.type_defs[nref.id.0 as usize].kind, IrTypeDefKind::Adt { .. })
+                    && let HirExprKind::MakeVariant { tag, payloads } = &inner.kind
+                {
+                    let mut p_vals = Vec::with_capacity(payloads.len());
+                    for p in payloads {
+                        let pty = lower_type(&p.ty);
+                        let pv = self.lower_expr(p)?;
+                        p_vals.push((pv, pty));
+                    }
+                    let tag_idx = ty.variant_or_adt_tag_index(tag, self.type_defs).unwrap_or(0);
+                    return Some(self.emit_variant_ctor(ty, tag_idx, p_vals));
+                }
+                let from_ty = lower_type(&inner.ty);
+                let val = self.lower_expr(inner)?;
+                let dst = self.fresh_val();
+                Some(self.emit(IrInst::WrapNominal {
+                    dst,
+                    from_ty,
+                    to_ty: ty,
+                    val,
+                }))
+            }
+            HirExprKind::UnwrapNominal(inner) => {
+                let from_ty = lower_type(&inner.ty);
+                let val = self.lower_expr(inner)?;
+                let dst = self.fresh_val();
+                Some(self.emit(IrInst::UnwrapNominal {
+                    dst,
+                    from_ty,
+                    to_ty: ty,
+                    val,
+                }))
             }
             HirExprKind::StrConcat { lhs, rhs } => {
                 let lval = self.lower_expr(lhs)?;
@@ -1046,26 +1491,43 @@ impl<'a> FnBuilder<'a> {
                     elem_ty: ty,
                 }))
             }
-            HirExprKind::FieldAccess { receiver, field } => {
+            HirExprKind::FieldAccess {
+                receiver,
+                field,
+                field_index,
+            } => {
                 let recv_ty = lower_type(&receiver.ty);
                 let rv = self.lower_expr(receiver)?;
-                let field_idx = match field.as_str() {
-                    "allocs" => 0,
-                    "frees" => 1,
-                    "live_bytes" => 2,
-                    "fbip_reuses" => 3,
-                    "sidecars_alloc" => 4,
-                    "sidecars_freed" => 5,
-                    _ => 0,
-                };
-                let dst = self.fresh_val();
-                Some(self.emit(IrInst::StructField {
-                    dst,
-                    val: rv,
-                    ty: recv_ty,
-                    field_idx,
-                    field_ty: ty,
-                }))
+                if recv_ty == IrType::RcStats {
+                    let field_idx = match field.as_str() {
+                        "allocs" => 0,
+                        "frees" => 1,
+                        "live_bytes" => 2,
+                        "fbip_reuses" => 3,
+                        "sidecars_alloc" => 4,
+                        "sidecars_freed" => 5,
+                        _ => 0,
+                    };
+                    let dst = self.fresh_val();
+                    Some(self.emit(IrInst::StructField {
+                        dst,
+                        val: rv,
+                        ty: recv_ty,
+                        field_idx,
+                        field_ty: ty,
+                    }))
+                } else if ty.has_runtime_repr() {
+                    let dst = self.fresh_val();
+                    Some(self.emit(IrInst::RecordField {
+                        dst,
+                        val: rv,
+                        container_ty: recv_ty,
+                        field_idx: *field_index,
+                        field_ty: ty,
+                    }))
+                } else {
+                    Some(self.emit_unit())
+                }
             }
             HirExprKind::Try {
                 scrutinee,
@@ -1469,6 +1931,7 @@ impl<'a> FnBuilder<'a> {
                 arms,
                 default_arm,
             } => self.lower_match_scalar(scrutinee, arms, default_arm.as_ref(), &ty),
+            HirExprKind::Match { scrutinee, arms } => self.lower_match_general(scrutinee, arms, &ty),
             HirExprKind::Loop { body } => {
                 let mut mutated = BTreeSet::new();
                 collect_assigned_in_block(body, &mut mutated);
@@ -1632,13 +2095,11 @@ impl<'a> FnBuilder<'a> {
                     val: src_v,
                 });
                 let ok_idx = dst_ty.variant_tag_index("Ok").unwrap_or(0);
-                let mv = self.fresh_val();
-                let ok_var = self.emit(IrInst::MakeVariant {
-                    dst: mv,
-                    ty: dst_ty.clone(),
-                    tag_idx: ok_idx,
-                    payload: Some((payload, (**inner).clone())),
-                });
+                let ok_var = self.emit_variant_ctor(
+                    dst_ty.clone(),
+                    ok_idx,
+                    vec![(payload, (**inner).clone())],
+                );
                 self.terminate(IrTerminator::Jump {
                     target: merge_bb,
                     args: vec![ok_var],
@@ -1646,13 +2107,7 @@ impl<'a> FnBuilder<'a> {
 
                 self.switch_to(ov_bb);
                 let ov_idx = dst_ty.variant_tag_index("Overflow").unwrap_or(1);
-                let mv2 = self.fresh_val();
-                let ov_var = self.emit(IrInst::MakeVariant {
-                    dst: mv2,
-                    ty: dst_ty.clone(),
-                    tag_idx: ov_idx,
-                    payload: None,
-                });
+                let ov_var = self.emit_variant_ctor(dst_ty.clone(), ov_idx, Vec::new());
                 self.terminate(IrTerminator::Jump {
                     target: merge_bb,
                     args: vec![ov_var],
@@ -1668,7 +2123,7 @@ impl<'a> FnBuilder<'a> {
                     ty: src_ty.clone(),
                     val: src_v,
                 });
-                for (src_idx, (tag_name, payload_ty_opt)) in src_arms.iter().enumerate() {
+                for (src_idx, (tag_name, payload_tys)) in src_arms.iter().enumerate() {
                     let c_dst = self.fresh_val();
                     let c_val = self.emit(IrInst::ConstUint {
                         dst: c_dst,
@@ -1695,24 +2150,24 @@ impl<'a> FnBuilder<'a> {
 
                     self.switch_to(arm_bb);
                     let dst_idx = dst_ty.variant_tag_index(tag_name).unwrap_or(0);
-                    let p_opt = payload_ty_opt.as_ref().map(|pty| {
-                        let p_dst = self.fresh_val();
-                        let pv = self.emit(IrInst::VariantPayload {
-                            dst: p_dst,
-                            variant_ty: src_ty.clone(),
-                            tag_idx: src_idx as u8,
-                            payload_ty: pty.clone(),
-                            val: src_v,
-                        });
-                        (pv, pty.clone())
-                    });
-                    let mv = self.fresh_val();
-                    let widened = self.emit(IrInst::MakeVariant {
-                        dst: mv,
-                        ty: dst_ty.clone(),
-                        tag_idx: dst_idx,
-                        payload: p_opt,
-                    });
+                    let mut p_vals = Vec::with_capacity(payload_tys.len());
+                    for (p_idx, pty) in payload_tys.iter().enumerate() {
+                        let pv = if pty.has_runtime_repr() {
+                            let p_dst = self.fresh_val();
+                            self.emit(IrInst::VariantPayload {
+                                dst: p_dst,
+                                variant_ty: src_ty.clone(),
+                                tag_idx: src_idx as u8,
+                                payload_idx: p_idx,
+                                payload_ty: pty.clone(),
+                                val: src_v,
+                            })
+                        } else {
+                            self.emit_unit()
+                        };
+                        p_vals.push((pv, pty.clone()));
+                    }
+                    let widened = self.emit_variant_ctor(dst_ty.clone(), dst_idx, p_vals);
                     self.terminate(IrTerminator::Jump {
                         target: merge_bb,
                         args: vec![widened],
@@ -1725,6 +2180,200 @@ impl<'a> FnBuilder<'a> {
                 Some(res_param)
             }
             _ => Some(src_v),
+        }
+    }
+
+    /// Narrows a wider `Variant` scrutinee to a subset `Variant` type (after earlier `match` arms
+    /// have already eliminated the excluded tags).
+    fn lower_narrow_variant(
+        &mut self,
+        src_v: ValueId,
+        src_ty: &IrType,
+        dst_ty: &IrType,
+    ) -> ValueId {
+        if src_ty == dst_ty {
+            return src_v;
+        }
+        let IrType::Variant(dst_arms) = dst_ty else {
+            return src_v;
+        };
+        let merge_bb = self.new_block();
+        let res_param = self.add_block_param(merge_bb, dst_ty.clone());
+
+        let tag_dst = self.fresh_val();
+        let tag_v = self.emit(IrInst::VariantTag {
+            dst: tag_dst,
+            ty: src_ty.clone(),
+            val: src_v,
+        });
+
+        for (dst_idx, (tag_name, dst_payload_tys)) in dst_arms.iter().enumerate() {
+            let Some(src_idx) = src_ty.variant_tag_index(tag_name) else {
+                continue;
+            };
+            let c_dst = self.fresh_val();
+            let c_val = self.emit(IrInst::ConstUint {
+                dst: c_dst,
+                ty: IrType::Int(IntKind::U8),
+                val: src_idx as u128,
+            });
+            let eq_dst = self.fresh_val();
+            let eq = self.emit(IrInst::Cmp {
+                dst: eq_dst,
+                op: IrCmpOp::Eq,
+                ty: IrType::Int(IntKind::U8),
+                lhs: tag_v,
+                rhs: c_val,
+            });
+            let arm_bb = self.new_block();
+            let next_bb = self.new_block();
+            self.terminate(IrTerminator::BrIf {
+                cond: eq,
+                then_bb: arm_bb,
+                then_args: Vec::new(),
+                else_bb: next_bb,
+                else_args: Vec::new(),
+            });
+
+            self.switch_to(arm_bb);
+            let mut p_vals = Vec::with_capacity(dst_payload_tys.len());
+            for (p_idx, pty) in dst_payload_tys.iter().enumerate() {
+                let pv = if pty.has_runtime_repr() {
+                    let p_dst = self.fresh_val();
+                    self.emit(IrInst::VariantPayload {
+                        dst: p_dst,
+                        variant_ty: src_ty.clone(),
+                        tag_idx: src_idx,
+                        payload_idx: p_idx,
+                        payload_ty: pty.clone(),
+                        val: src_v,
+                    })
+                } else {
+                    self.emit_unit()
+                };
+                p_vals.push((pv, pty.clone()));
+            }
+            let narrowed = self.emit_variant_ctor(dst_ty.clone(), dst_idx as u8, p_vals);
+            self.terminate(IrTerminator::Jump {
+                target: merge_bb,
+                args: vec![narrowed],
+            });
+
+            self.switch_to(next_bb);
+        }
+        self.terminate(IrTerminator::Unreachable);
+        self.switch_to(merge_bb);
+        res_param
+    }
+
+    /// Recursively rebuilds a record/tuple path for `FieldAssign` (`a.b.c = leaf_v`), ordering
+    /// unmodified sibling reads immediately before `AllocBoxedRecord` so FBIP reuses cells in-place.
+    fn rebuild_field_path(
+        &mut self,
+        cur_val: ValueId,
+        path: &[HirFieldStep],
+        leaf_v: ValueId,
+    ) -> ValueId {
+        match &path[0] {
+            HirFieldStep::Field {
+                index,
+                container_ty,
+                field_ty,
+                ..
+            } => {
+                let ir_container = lower_type(container_ty);
+                let ir_field_ty = lower_type(field_ty);
+                let new_child = if path.len() == 1 {
+                    leaf_v
+                } else {
+                    let cur_child = if ir_field_ty.has_runtime_repr() {
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::RecordField {
+                            dst,
+                            val: cur_val,
+                            container_ty: ir_container.clone(),
+                            field_idx: *index,
+                            field_ty: ir_field_ty,
+                        })
+                    } else {
+                        self.emit_unit()
+                    };
+                    self.rebuild_field_path(cur_child, &path[1..], leaf_v)
+                };
+                let field_tys = self.record_field_tys(&ir_container);
+                let mut fvals = Vec::with_capacity(field_tys.len());
+                for (i, fty) in field_tys.into_iter().enumerate() {
+                    let fv = if i == *index {
+                        new_child
+                    } else if fty.has_runtime_repr() {
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::RecordField {
+                            dst,
+                            val: cur_val,
+                            container_ty: ir_container.clone(),
+                            field_idx: i,
+                            field_ty: fty.clone(),
+                        })
+                    } else {
+                        self.emit_unit()
+                    };
+                    fvals.push((fv, fty));
+                }
+                self.emit_record_ctor(ir_container, fvals)
+            }
+            HirFieldStep::TupleIndex {
+                index,
+                container_ty,
+                elem_ty,
+            } => {
+                let ir_container = lower_type(container_ty);
+                let ir_elem_ty = lower_type(elem_ty);
+                let new_child = if path.len() == 1 {
+                    leaf_v
+                } else {
+                    let cur_child = if ir_elem_ty.has_runtime_repr() {
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::TupleField {
+                            dst,
+                            val: cur_val,
+                            container_ty: ir_container.clone(),
+                            index: *index,
+                            elem_ty: ir_elem_ty,
+                        })
+                    } else {
+                        self.emit_unit()
+                    };
+                    self.rebuild_field_path(cur_child, &path[1..], leaf_v)
+                };
+                let elem_tys = match &ir_container {
+                    IrType::Tuple(ts) => ts.clone(),
+                    _ => Vec::new(),
+                };
+                let mut evals = Vec::with_capacity(elem_tys.len());
+                for (i, ety) in elem_tys.into_iter().enumerate() {
+                    let ev = if i == *index {
+                        new_child
+                    } else if ety.has_runtime_repr() {
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::TupleField {
+                            dst,
+                            val: cur_val,
+                            container_ty: ir_container.clone(),
+                            index: i,
+                            elem_ty: ety.clone(),
+                        })
+                    } else {
+                        self.emit_unit()
+                    };
+                    evals.push((ev, ety));
+                }
+                let dst = self.fresh_val();
+                self.emit(IrInst::MakeTuple {
+                    dst,
+                    ty: ir_container,
+                    elems: evals,
+                })
+            }
         }
     }
 
@@ -1760,13 +2409,7 @@ impl<'a> FnBuilder<'a> {
                     IrType::CheckedOverflow(_) => scrut_v,
                     IrType::Variant(_) => {
                         let ov_idx = ret_ty.variant_tag_index("Overflow").unwrap_or(0);
-                        let mv = self.fresh_val();
-                        self.emit(IrInst::MakeVariant {
-                            dst: mv,
-                            ty: ret_ty.clone(),
-                            tag_idx: ov_idx,
-                            payload: None,
-                        })
+                        self.emit_variant_ctor(ret_ty.clone(), ov_idx, Vec::new())
                     }
                     _ => scrut_v,
                 };
@@ -1823,7 +2466,7 @@ impl<'a> FnBuilder<'a> {
                         mut_outs,
                     });
                 } else {
-                    for (src_idx, (tag_name, payload_opt)) in src_arms.iter().enumerate() {
+                    for (src_idx, (tag_name, payload_tys)) in src_arms.iter().enumerate() {
                         if tag_name == "Ok" {
                             continue;
                         }
@@ -1852,25 +2495,25 @@ impl<'a> FnBuilder<'a> {
                         });
 
                         self.switch_to(fwd_bb);
-                        let p_opt = payload_opt.as_ref().map(|pty| {
-                            let p_dst = self.fresh_val();
-                            let pv = self.emit(IrInst::VariantPayload {
-                                dst: p_dst,
-                                variant_ty: src_ty.clone(),
-                                tag_idx: src_idx as u8,
-                                payload_ty: pty.clone(),
-                                val: scrut_v,
-                            });
-                            (pv, pty.clone())
-                        });
+                        let mut p_vals = Vec::with_capacity(payload_tys.len());
+                        for (p_idx, pty) in payload_tys.iter().enumerate() {
+                            let pv = if pty.has_runtime_repr() {
+                                let p_dst = self.fresh_val();
+                                self.emit(IrInst::VariantPayload {
+                                    dst: p_dst,
+                                    variant_ty: src_ty.clone(),
+                                    tag_idx: src_idx as u8,
+                                    payload_idx: p_idx,
+                                    payload_ty: pty.clone(),
+                                    val: scrut_v,
+                                })
+                            } else {
+                                self.emit_unit()
+                            };
+                            p_vals.push((pv, pty.clone()));
+                        }
                         let dst_idx = ret_ty.variant_tag_index(tag_name).unwrap_or(0);
-                        let mv = self.fresh_val();
-                        let fwd_val = self.emit(IrInst::MakeVariant {
-                            dst: mv,
-                            ty: ret_ty.clone(),
-                            tag_idx: dst_idx,
-                            payload: p_opt,
-                        });
+                        let fwd_val = self.emit_variant_ctor(ret_ty.clone(), dst_idx, p_vals);
                         let mut_outs = self.current_mut_outs();
                         self.terminate(IrTerminator::Return {
                             val: Some(fwd_val),
@@ -1890,6 +2533,7 @@ impl<'a> FnBuilder<'a> {
                         dst: p_dst,
                         variant_ty: src_ty.clone(),
                         tag_idx: ok_idx,
+                        payload_idx: 0,
                         payload_ty: ok_ty.clone(),
                         val: scrut_v,
                     }))
@@ -1956,6 +2600,7 @@ impl<'a> FnBuilder<'a> {
                         dst: p_dst,
                         variant_ty: scrut_ty.clone(),
                         tag_idx,
+                        payload_idx: 0,
                         payload_ty: ir_pty.clone(),
                         val: scrut_v,
                     })
@@ -1988,6 +2633,533 @@ impl<'a> FnBuilder<'a> {
         }
 
         self.merge_multi_branches(env_before, exits, result_ty)
+    }
+
+
+    /// Lowers general Sprint 3 `match` expressions (nested patterns, records, tuples, arrays,
+    /// nominals, or-patterns, guards, and open-variant row narrowing) into Perceus SSA blocks.
+    fn lower_match_general(
+        &mut self,
+        scrutinee: &HirExpr,
+        arms: &[HirMatchArm],
+        result_ty: &IrType,
+    ) -> Option<ValueId> {
+        let scrut_ty = lower_type(&scrutinee.ty);
+        let scrut_v = self.lower_expr(scrutinee)?;
+        let env_orig = self.env.clone();
+        let mut env_cur = env_orig.clone();
+        let mut exits: Vec<(usize, Option<ValueId>, HashMap<LocalId, ValueId>)> = Vec::new();
+
+        for arm in arms {
+            let mut guard_muts: Vec<LocalId> = Vec::new();
+            if let Some(g) = &arm.guard {
+                let mut set = BTreeSet::new();
+                collect_assigned_in_expr(g, &mut set);
+                guard_muts = set
+                    .into_iter()
+                    .filter(|id| env_cur.contains_key(id))
+                    .collect();
+            }
+
+            let next_arm_bb = self.new_block();
+            let mut next_arm_params = Vec::with_capacity(guard_muts.len());
+            for &id in &guard_muts {
+                let lty = self.local_tys[&id].clone();
+                next_arm_params.push(self.add_block_param(next_arm_bb, lty));
+            }
+
+            // If the guard can mutate outer locals, pattern-fail routes through a tiny trampoline
+            // that forwards pre-guard SSA values to `next_arm_bb` while guard-fail forwards post-guard values.
+            let pat_fail_bb = if guard_muts.is_empty() {
+                next_arm_bb
+            } else {
+                self.new_block()
+            };
+
+            self.env = env_cur.clone();
+            self.lower_pattern(&arm.pattern, scrut_v, &scrut_ty, pat_fail_bb);
+
+            if !self.terminated {
+                if let Some(guard) = &arm.guard {
+                    let g_val = self.lower_expr(guard);
+                    if !self.terminated {
+                        let gv = g_val.unwrap();
+                        let body_bb = self.new_block();
+                        let fail_args: Vec<ValueId> =
+                            guard_muts.iter().map(|id| self.env[id]).collect();
+                        self.terminate(IrTerminator::BrIf {
+                            cond: gv,
+                            then_bb: body_bb,
+                            then_args: Vec::new(),
+                            else_bb: next_arm_bb,
+                            else_args: fail_args,
+                        });
+                        self.switch_to(body_bb);
+                    }
+                }
+                if !self.terminated {
+                    let body_val = self.lower_expr(&arm.body);
+                    if !self.terminated {
+                        exits.push((self.cur_bb, body_val, self.env.clone()));
+                    }
+                }
+            }
+
+            if !guard_muts.is_empty() {
+                self.switch_to(pat_fail_bb);
+                let pre_args: Vec<ValueId> = guard_muts.iter().map(|id| env_cur[id]).collect();
+                self.terminate(IrTerminator::Jump {
+                    target: next_arm_bb,
+                    args: pre_args,
+                });
+            }
+
+            self.switch_to(next_arm_bb);
+            for (id, pv) in guard_muts.into_iter().zip(next_arm_params) {
+                env_cur.insert(id, pv);
+            }
+            self.env = env_cur.clone();
+        }
+
+        // Maranget exhaustiveness guarantees the fallthrough block is unreachable.
+        self.terminate(IrTerminator::Unreachable);
+        self.merge_multi_branches(env_orig, exits, result_ty)
+    }
+
+    /// Emits pattern-matching checks and bindings against `val: val_ty`, branching to `fail_bb`
+    /// on mismatch and leaving the builder positioned at the matched continuation block.
+    fn lower_pattern(
+        &mut self,
+        pat: &HirPattern,
+        val: ValueId,
+        val_ty: &IrType,
+        fail_bb: BlockId,
+    ) {
+        if self.terminated {
+            return;
+        }
+        match &pat.kind {
+            HirPatternKind::Wildcard | HirPatternKind::UnitLit => {}
+            HirPatternKind::Binding { id, narrow_to, .. } => {
+                if let Some(nt) = narrow_to {
+                    let target_ir = lower_type(nt);
+                    let narrowed = self.lower_narrow_variant(val, val_ty, &target_ir);
+                    self.local_tys.insert(*id, target_ir);
+                    self.env.insert(*id, narrowed);
+                } else {
+                    self.local_tys.insert(*id, val_ty.clone());
+                    self.env.insert(*id, val);
+                }
+            }
+            HirPatternKind::BoolLit(b) => {
+                let cond = if *b {
+                    val
+                } else {
+                    let d = self.fresh_val();
+                    self.emit(IrInst::Unary {
+                        dst: d,
+                        op: IrUnaryOp::Not,
+                        ty: IrType::Bool,
+                        operand: val,
+                        checked: false,
+                    })
+                };
+                let ok_bb = self.new_block();
+                self.terminate(IrTerminator::BrIf {
+                    cond,
+                    then_bb: ok_bb,
+                    then_args: Vec::new(),
+                    else_bb: fail_bb,
+                    else_args: Vec::new(),
+                });
+                self.switch_to(ok_bb);
+            }
+            HirPatternKind::IntLit(v) => {
+                let c_dst = self.fresh_val();
+                let lit = self.emit(IrInst::ConstInt {
+                    dst: c_dst,
+                    ty: val_ty.clone(),
+                    val: *v,
+                });
+                self.emit_pat_eq_check(val, lit, val_ty, fail_bb);
+            }
+            HirPatternKind::UintLit(v) => {
+                let c_dst = self.fresh_val();
+                let lit = self.emit(IrInst::ConstUint {
+                    dst: c_dst,
+                    ty: val_ty.clone(),
+                    val: *v,
+                });
+                self.emit_pat_eq_check(val, lit, val_ty, fail_bb);
+            }
+            HirPatternKind::FloatLit(v) => {
+                let c_dst = self.fresh_val();
+                let lit = self.emit(IrInst::ConstFloat {
+                    dst: c_dst,
+                    ty: val_ty.clone(),
+                    val: *v,
+                });
+                self.emit_pat_eq_check(val, lit, val_ty, fail_bb);
+            }
+            HirPatternKind::CharLit(c) => {
+                let c_dst = self.fresh_val();
+                let lit = self.emit(IrInst::ConstChar { dst: c_dst, val: *c });
+                self.emit_pat_eq_check(val, lit, val_ty, fail_bb);
+            }
+            HirPatternKind::StrLit(s) => {
+                let str_id = self.intern_string(s);
+                let c_dst = self.fresh_val();
+                let lit = self.emit(IrInst::ConstStr { dst: c_dst, str_id });
+                self.emit_pat_eq_check(val, lit, val_ty, fail_bb);
+            }
+            HirPatternKind::NullLit => {
+                let inner_ty = match val_ty {
+                    IrType::Nullable(i) => (**i).clone(),
+                    other => other.clone(),
+                };
+                let is_some_dst = self.fresh_val();
+                let is_some = self.emit(IrInst::NullableIsSome {
+                    dst: is_some_dst,
+                    inner_ty,
+                    val,
+                });
+                let ok_bb = self.new_block();
+                self.terminate(IrTerminator::BrIf {
+                    cond: is_some,
+                    then_bb: fail_bb,
+                    then_args: Vec::new(),
+                    else_bb: ok_bb,
+                    else_args: Vec::new(),
+                });
+                self.switch_to(ok_bb);
+            }
+            HirPatternKind::Some(inner_pat) => {
+                let inner_ty = match val_ty {
+                    IrType::Nullable(i) => (**i).clone(),
+                    other => other.clone(),
+                };
+                let is_some_dst = self.fresh_val();
+                let is_some = self.emit(IrInst::NullableIsSome {
+                    dst: is_some_dst,
+                    inner_ty: inner_ty.clone(),
+                    val,
+                });
+                let ok_bb = self.new_block();
+                self.terminate(IrTerminator::BrIf {
+                    cond: is_some,
+                    then_bb: ok_bb,
+                    then_args: Vec::new(),
+                    else_bb: fail_bb,
+                    else_args: Vec::new(),
+                });
+                self.switch_to(ok_bb);
+                let u_dst = self.fresh_val();
+                let unwrapped = self.emit(IrInst::NullableUnwrap {
+                    dst: u_dst,
+                    inner_ty: inner_ty.clone(),
+                    val,
+                });
+                self.lower_pattern(inner_pat, unwrapped, &inner_ty, fail_bb);
+            }
+            HirPatternKind::Tag { tag, args } => match val_ty {
+                IrType::CheckedOverflow(inner) => {
+                    let is_ok_dst = self.fresh_val();
+                    let is_ok = self.emit(IrInst::CheckedIsOk {
+                        dst: is_ok_dst,
+                        val,
+                    });
+                    let ok_bb = self.new_block();
+                    if tag == "Ok" {
+                        self.terminate(IrTerminator::BrIf {
+                            cond: is_ok,
+                            then_bb: ok_bb,
+                            then_args: Vec::new(),
+                            else_bb: fail_bb,
+                            else_args: Vec::new(),
+                        });
+                        self.switch_to(ok_bb);
+                        if let Some(arg_pat) = args.first() {
+                            let u_dst = self.fresh_val();
+                            let unwrapped = self.emit(IrInst::CheckedUnwrap {
+                                dst: u_dst,
+                                inner_ty: (**inner).clone(),
+                                val,
+                            });
+                            self.lower_pattern(arg_pat, unwrapped, inner, fail_bb);
+                        }
+                    } else {
+                        self.terminate(IrTerminator::BrIf {
+                            cond: is_ok,
+                            then_bb: fail_bb,
+                            then_args: Vec::new(),
+                            else_bb: ok_bb,
+                            else_args: Vec::new(),
+                        });
+                        self.switch_to(ok_bb);
+                    }
+                }
+                _ => {
+                    let Some((tag_idx, payload_tys)) =
+                        self.variant_or_adt_arm_payloads(val_ty, tag)
+                    else {
+                        self.terminate(IrTerminator::Jump {
+                            target: fail_bb,
+                            args: Vec::new(),
+                        });
+                        return;
+                    };
+                    let tag_dst = self.fresh_val();
+                    let tag_v = self.emit(IrInst::VariantTag {
+                        dst: tag_dst,
+                        ty: val_ty.clone(),
+                        val,
+                    });
+                    let c_dst = self.fresh_val();
+                    let c_val = self.emit(IrInst::ConstUint {
+                        dst: c_dst,
+                        ty: IrType::Int(IntKind::U8),
+                        val: tag_idx as u128,
+                    });
+                    let eq_dst = self.fresh_val();
+                    let eq = self.emit(IrInst::Cmp {
+                        dst: eq_dst,
+                        op: IrCmpOp::Eq,
+                        ty: IrType::Int(IntKind::U8),
+                        lhs: tag_v,
+                        rhs: c_val,
+                    });
+                    let ok_bb = self.new_block();
+                    self.terminate(IrTerminator::BrIf {
+                        cond: eq,
+                        then_bb: ok_bb,
+                        then_args: Vec::new(),
+                        else_bb: fail_bb,
+                        else_args: Vec::new(),
+                    });
+                    self.switch_to(ok_bb);
+                    for (p_idx, (arg_pat, pty)) in
+                        args.iter().zip(payload_tys.iter()).enumerate()
+                    {
+                        let pv = if pty.has_runtime_repr() {
+                            let p_dst = self.fresh_val();
+                            self.emit(IrInst::VariantPayload {
+                                dst: p_dst,
+                                variant_ty: val_ty.clone(),
+                                tag_idx,
+                                payload_idx: p_idx,
+                                payload_ty: pty.clone(),
+                                val,
+                            })
+                        } else {
+                            self.emit_unit()
+                        };
+                        self.lower_pattern(arg_pat, pv, pty, fail_bb);
+                    }
+                }
+            },
+            HirPatternKind::NominalWrap(inner_pat) => {
+                // Direct ADT pattern match avoids intermediate `UnwrapNominal` allocation and
+                // keeps the nominal ADT live as borrowed so FBIP reuses it in-place after match.
+                if let IrType::Nominal(nref) = val_ty
+                    && matches!(self.type_defs[nref.id.0 as usize].kind, IrTypeDefKind::Adt { .. })
+                    && matches!(inner_pat.kind, HirPatternKind::Tag { .. })
+                {
+                    self.lower_pattern(inner_pat, val, val_ty, fail_bb);
+                    return;
+                }
+                let inner_ty = lower_type(&inner_pat.ty);
+                let u_dst = self.fresh_val();
+                let unwrapped = self.emit(IrInst::UnwrapNominal {
+                    dst: u_dst,
+                    from_ty: val_ty.clone(),
+                    to_ty: inner_ty.clone(),
+                    val,
+                });
+                self.lower_pattern(inner_pat, unwrapped, &inner_ty, fail_bb);
+            }
+            HirPatternKind::Record { fields } => {
+                let rec_field_tys = self.record_field_tys(val_ty);
+                for (opt_idx, _fname, fpat) in fields {
+                    let fpat_ty = lower_type(&fpat.ty);
+                    if let Some(idx) = opt_idx {
+                        let c_fty = rec_field_tys
+                            .get(*idx)
+                            .cloned()
+                            .unwrap_or_else(|| fpat_ty.clone());
+                        let mut fv = if c_fty.has_runtime_repr() {
+                            let dst = self.fresh_val();
+                            self.emit(IrInst::RecordField {
+                                dst,
+                                val,
+                                container_ty: val_ty.clone(),
+                                field_idx: *idx,
+                                field_ty: c_fty.clone(),
+                            })
+                        } else {
+                            self.emit_unit()
+                        };
+                        // Optional field matched against a concrete record with non-null `T` field:
+                        // lift into `T?` via `MakeSome` before matching the nullable pattern.
+                        if matches!(&fpat_ty, IrType::Nullable(_))
+                            && !matches!(&c_fty, IrType::Nullable(_))
+                        {
+                            let ms = self.fresh_val();
+                            fv = self.emit(IrInst::MakeSome {
+                                dst: ms,
+                                inner_ty: c_fty,
+                                val: fv,
+                            });
+                        }
+                        self.lower_pattern(fpat, fv, &fpat_ty, fail_bb);
+                    } else {
+                        // Omitted optional field in monomorphized record: synthesize `null`.
+                        let inner_ty = match &fpat_ty {
+                            IrType::Nullable(i) => (**i).clone(),
+                            other => other.clone(),
+                        };
+                        let dst = self.fresh_val();
+                        let nv = self.emit(IrInst::ConstNull { dst, inner_ty });
+                        self.lower_pattern(fpat, nv, &fpat_ty, fail_bb);
+                    }
+                }
+            }
+            HirPatternKind::Tuple(elems) => {
+                let elem_tys = match val_ty {
+                    IrType::Tuple(ts) => ts.clone(),
+                    _ => Vec::new(),
+                };
+                for (i, epat) in elems.iter().enumerate() {
+                    let ety = elem_tys
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| lower_type(&epat.ty));
+                    let ev = if ety.has_runtime_repr() {
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::TupleField {
+                            dst,
+                            val,
+                            container_ty: val_ty.clone(),
+                            index: i,
+                            elem_ty: ety.clone(),
+                        })
+                    } else {
+                        self.emit_unit()
+                    };
+                    self.lower_pattern(epat, ev, &ety, fail_bb);
+                }
+            }
+            HirPatternKind::Array { elems, rest } => {
+                let (elem_ty, total_len) = match val_ty {
+                    IrType::Array(e, n) => ((**e).clone(), *n),
+                    _ => (IrType::Unit, elems.len()),
+                };
+                for (i, epat) in elems.iter().enumerate() {
+                    let ev = if elem_ty.has_runtime_repr() {
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::ArrayElem {
+                            dst,
+                            val,
+                            arr_ty: val_ty.clone(),
+                            index: i,
+                            elem_ty: elem_ty.clone(),
+                        })
+                    } else {
+                        self.emit_unit()
+                    };
+                    self.lower_pattern(epat, ev, &elem_ty, fail_bb);
+                }
+                if let Some((rest_id, _, rest_hty)) = rest {
+                    let rest_ty = lower_type(rest_hty);
+                    let mut rest_vals = Vec::with_capacity(total_len.saturating_sub(elems.len()));
+                    for i in elems.len()..total_len {
+                        let ev = if elem_ty.has_runtime_repr() {
+                            let dst = self.fresh_val();
+                            self.emit(IrInst::ArrayElem {
+                                dst,
+                                val,
+                                arr_ty: val_ty.clone(),
+                                index: i,
+                                elem_ty: elem_ty.clone(),
+                            })
+                        } else {
+                            self.emit_unit()
+                        };
+                        rest_vals.push(ev);
+                    }
+                    let dst = self.fresh_val();
+                    let rest_arr = self.emit(IrInst::MakeArray {
+                        dst,
+                        ty: rest_ty.clone(),
+                        elem_ty,
+                        elems: rest_vals,
+                    });
+                    self.local_tys.insert(*rest_id, rest_ty);
+                    self.env.insert(*rest_id, rest_arr);
+                }
+            }
+            HirPatternKind::Or(alts) => {
+                if alts.is_empty() {
+                    self.terminate(IrTerminator::Jump {
+                        target: fail_bb,
+                        args: Vec::new(),
+                    });
+                    return;
+                }
+                let mut bound = Vec::new();
+                collect_pattern_bindings(&alts[0], &mut bound);
+                let or_ok_bb = self.new_block();
+                let mut ok_params = Vec::with_capacity(bound.len());
+                for (_, bty) in &bound {
+                    ok_params.push(self.add_block_param(or_ok_bb, bty.clone()));
+                }
+
+                let env_start = self.env.clone();
+                for (i, alt) in alts.iter().enumerate() {
+                    let is_last = i + 1 == alts.len();
+                    let alt_fail = if is_last { fail_bb } else { self.new_block() };
+                    self.env = env_start.clone();
+                    self.lower_pattern(alt, val, val_ty, alt_fail);
+                    if !self.terminated {
+                        let args: Vec<ValueId> =
+                            bound.iter().map(|(bid, _)| self.env[bid]).collect();
+                        self.terminate(IrTerminator::Jump {
+                            target: or_ok_bb,
+                            args,
+                        });
+                    }
+                    if !is_last {
+                        self.switch_to(alt_fail);
+                    }
+                }
+
+                self.switch_to(or_ok_bb);
+                self.env = env_start;
+                for ((bid, bty), pv) in bound.into_iter().zip(ok_params) {
+                    self.local_tys.insert(bid, bty);
+                    self.env.insert(bid, pv);
+                }
+            }
+        }
+    }
+
+    fn emit_pat_eq_check(&mut self, val: ValueId, lit: ValueId, ty: &IrType, fail_bb: BlockId) {
+        let eq_dst = self.fresh_val();
+        let eq = self.emit(IrInst::Cmp {
+            dst: eq_dst,
+            op: IrCmpOp::Eq,
+            ty: ty.clone(),
+            lhs: val,
+            rhs: lit,
+        });
+        let ok_bb = self.new_block();
+        self.terminate(IrTerminator::BrIf {
+            cond: eq,
+            then_bb: ok_bb,
+            then_args: Vec::new(),
+            else_bb: fail_bb,
+            else_args: Vec::new(),
+        });
+        self.switch_to(ok_bb);
     }
 
     fn lower_match_nullable(
@@ -2428,12 +3600,63 @@ fn diff_mutated_locals(
     mutated
 }
 
+fn collect_pattern_bindings(pat: &HirPattern, out: &mut Vec<(LocalId, IrType)>) {
+    match &pat.kind {
+        HirPatternKind::Binding { id, narrow_to, .. } => {
+            let ty = narrow_to
+                .as_ref()
+                .map(lower_type)
+                .unwrap_or_else(|| lower_type(&pat.ty));
+            if !out.iter().any(|(bid, _)| bid == id) {
+                out.push((*id, ty));
+            }
+        }
+        HirPatternKind::Some(inner) | HirPatternKind::NominalWrap(inner) => {
+            collect_pattern_bindings(inner, out);
+        }
+        HirPatternKind::Tag { args, .. } | HirPatternKind::Tuple(args) => {
+            for a in args {
+                collect_pattern_bindings(a, out);
+            }
+        }
+        HirPatternKind::Record { fields } => {
+            for (_, _, fpat) in fields {
+                collect_pattern_bindings(fpat, out);
+            }
+        }
+        HirPatternKind::Array { elems, rest } => {
+            for e in elems {
+                collect_pattern_bindings(e, out);
+            }
+            if let Some((rid, _, rty)) = rest
+                && !out.iter().any(|(bid, _)| bid == rid)
+            {
+                out.push((*rid, lower_type(rty)));
+            }
+        }
+        HirPatternKind::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pattern_bindings(first, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_assigned_in_block(block: &HirBlock, out: &mut BTreeSet<LocalId>) {
     for stmt in &block.stmts {
         match stmt {
-            HirStmt::Let { value, .. } => collect_assigned_in_expr(value, out),
+            HirStmt::Let { value, .. } | HirStmt::LetPat { value, .. } => {
+                collect_assigned_in_expr(value, out)
+            }
             HirStmt::Assign { id, value, .. } => {
                 out.insert(*id);
+                collect_assigned_in_expr(value, out);
+            }
+            HirStmt::FieldAssign {
+                target_id, value, ..
+            } => {
+                out.insert(*target_id);
                 collect_assigned_in_expr(value, out);
             }
             HirStmt::IndexAssign {
@@ -2448,6 +3671,12 @@ fn collect_assigned_in_block(block: &HirBlock, out: &mut BTreeSet<LocalId>) {
             }
             HirStmt::While { cond, body, .. } => {
                 collect_assigned_in_expr(cond, out);
+                collect_assigned_in_block(body, out);
+            }
+            HirStmt::WhileLet {
+                scrutinee, body, ..
+            } => {
+                collect_assigned_in_expr(scrutinee, out);
                 collect_assigned_in_block(body, out);
             }
             HirStmt::ForRange {
@@ -2476,7 +3705,11 @@ fn collect_assigned_in_expr(expr: &HirExpr, out: &mut BTreeSet<LocalId>) {
         | HirExprKind::TruncCast { expr: e, .. }
         | HirExprKind::TryCast { expr: e, .. }
         | HirExprKind::MakeSome(e)
+        | HirExprKind::UnwrapNullable(e)
         | HirExprKind::WidenVariant { expr: e }
+        | HirExprKind::TupleIndex { receiver: e, .. }
+        | HirExprKind::WrapNominal(e)
+        | HirExprKind::UnwrapNominal(e)
         | HirExprKind::ToStr(e)
         | HirExprKind::Hash(e)
         | HirExprKind::FieldAccess { receiver: e, .. }
@@ -2485,6 +3718,15 @@ fn collect_assigned_in_expr(expr: &HirExpr, out: &mut BTreeSet<LocalId>) {
         | HirExprKind::TestingExpectExit {
             expected_code: e, ..
         } => collect_assigned_in_expr(e, out),
+
+        HirExprKind::OptChain {
+            scrutinee,
+            some_expr,
+            ..
+        } => {
+            collect_assigned_in_expr(scrutinee, out);
+            collect_assigned_in_expr(some_expr, out);
+        }
 
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Coalesce { lhs, rhs }
@@ -2509,9 +3751,25 @@ fn collect_assigned_in_expr(expr: &HirExpr, out: &mut BTreeSet<LocalId>) {
                 collect_assigned_in_expr(e, out);
             }
         }
-        HirExprKind::MakeVariant { payload, .. } => {
-            if let Some(p) = payload {
+        HirExprKind::MakeVariant { payloads, .. } => {
+            for p in payloads {
                 collect_assigned_in_expr(p, out);
+            }
+        }
+        HirExprKind::MakeRecord { fields } => {
+            for (_, f) in fields {
+                collect_assigned_in_expr(f, out);
+            }
+        }
+        HirExprKind::RecordUpdate { base, updates } => {
+            collect_assigned_in_expr(base, out);
+            for (_, _, u) in updates {
+                collect_assigned_in_expr(u, out);
+            }
+        }
+        HirExprKind::MakeTuple(elems) | HirExprKind::MakeArray(elems) => {
+            for e in elems {
+                collect_assigned_in_expr(e, out);
             }
         }
         HirExprKind::TestingAssert { cond, msg } => {
@@ -2607,6 +3865,15 @@ fn collect_assigned_in_expr(expr: &HirExpr, out: &mut BTreeSet<LocalId>) {
             }
             if let Some((_, b)) = default_arm {
                 collect_assigned_in_expr(b, out);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_assigned_in_expr(scrutinee, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_assigned_in_expr(g, out);
+                }
+                collect_assigned_in_expr(&a.body, out);
             }
         }
         HirExprKind::Break { value } | HirExprKind::Return { value } => {

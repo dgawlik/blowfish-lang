@@ -70,6 +70,48 @@ fn set_runtime_env(file_path: &Path) {
     }
 }
 
+fn load_local_modules_recursive(
+    base_dir: &Path,
+    program: &Program,
+    db: &mut SourceDb,
+    diags: &mut DiagnosticBag,
+    visited: &mut std::collections::HashSet<String>,
+    loaded: &mut Vec<(String, Program)>,
+) -> Result<(), String> {
+    let mut deps = Vec::new();
+    for item in &program.items {
+        if let bf_syntax::ast::Item::Use(u) = item
+            && let Some(first) = u.path.first()
+            && first.node != "std"
+            && visited.insert(first.node.clone())
+        {
+            deps.push(first.node.clone());
+        }
+    }
+    for mod_name in deps {
+        let mod_path = base_dir.join(format!("{mod_name}.bf"));
+        if !mod_path.exists() {
+            continue;
+        }
+        let bytes = fs::read(&mod_path)
+            .map_err(|e| format!("failed to read module `{}`: {e}", mod_path.display()))?;
+        let file_id = match db.add_bytes(mod_path.to_string_lossy(), &bytes) {
+            Ok(id) => id,
+            Err(diag) => {
+                diags.push(diag);
+                return Err(diags.render_all(db));
+            }
+        };
+        let dep_ast = bf_syntax::parse_source(db, file_id, diags);
+        if diags.has_errors() {
+            return Err(diags.render_all(db));
+        }
+        load_local_modules_recursive(base_dir, &dep_ast, db, diags, visited, loaded)?;
+        loaded.push((mod_name, dep_ast));
+    }
+    Ok(())
+}
+
 fn compile_file_at_pass(
     path: &Path,
     checked_overflow: bool,
@@ -92,7 +134,40 @@ fn compile_file_at_pass(
         return Err(diags.render_all(&db));
     }
 
-    let hir = bf_types::check_program(&ast, &mut diags);
+    let root_mod_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main")
+        .to_string();
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(root_mod_name.clone());
+    let mut dep_modules: Vec<(String, Program)> = Vec::new();
+    load_local_modules_recursive(
+        base_dir,
+        &ast,
+        &mut db,
+        &mut diags,
+        &mut visited,
+        &mut dep_modules,
+    )?;
+
+    let hir = if dep_modules.is_empty() {
+        bf_types::check_program(&ast, &mut diags)
+    } else {
+        let mut inputs: Vec<bf_types::ModuleInput<'_>> = dep_modules
+            .iter()
+            .map(|(name, prog)| bf_types::ModuleInput {
+                name: name.clone(),
+                program: prog,
+            })
+            .collect();
+        inputs.push(bf_types::ModuleInput {
+            name: root_mod_name,
+            program: &ast,
+        });
+        bf_types::check_modules(&inputs, &mut diags)
+    };
     if diags.has_errors() {
         return Err(diags.render_all(&db));
     }

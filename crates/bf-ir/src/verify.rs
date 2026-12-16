@@ -253,6 +253,18 @@ pub fn verify_function_at_pass(
                         }
                     }
                 }
+                IrInst::AllocReuseRecord { token, ty, .. }
+                | IrInst::AllocReuseVariant { token, ty, .. } => {
+                    if let Some((_, _, tty)) = defs.get(token) {
+                        let expected = IrType::ReuseToken(Box::new(ty.clone()));
+                        if *tty != expected {
+                            err(format!(
+                                "alloc_reuse token in {} has type {tty}, expected {expected}",
+                                bb.id
+                            ));
+                        }
+                    }
+                }
                 IrInst::Call {
                     callee_idx,
                     args,
@@ -553,6 +565,48 @@ fn verify_rc_and_tokens(
                         && let Err(e) = dec_owned(&mut owned, *val)
                     {
                         err(format!("RC error in {} (alloc_reuse val): {e}", bb.id));
+                    }
+                    *owned.entry(*dst).or_insert(0) += 1;
+                }
+                IrInst::AllocReuseRecord {
+                    dst, token, fields, ..
+                } => {
+                    if !live_tokens.remove(token) {
+                        err(format!(
+                            "FBIP token error in {}: alloc_reuse_record consumes invalid or already-used token {token}",
+                            bb.id
+                        ));
+                    }
+                    for &(fv, _) in fields {
+                        if is_rc(fv)
+                            && let Err(e) = dec_owned(&mut owned, fv)
+                        {
+                            err(format!("RC error in {} (alloc_reuse_record field): {e}", bb.id));
+                        }
+                    }
+                    *owned.entry(*dst).or_insert(0) += 1;
+                }
+                IrInst::AllocReuseVariant {
+                    dst,
+                    token,
+                    payloads,
+                    ..
+                } => {
+                    if !live_tokens.remove(token) {
+                        err(format!(
+                            "FBIP token error in {}: alloc_reuse_variant consumes invalid or already-used token {token}",
+                            bb.id
+                        ));
+                    }
+                    for &(pv, _) in payloads {
+                        if is_rc(pv)
+                            && let Err(e) = dec_owned(&mut owned, pv)
+                        {
+                            err(format!(
+                                "RC error in {} (alloc_reuse_variant payload): {e}",
+                                bb.id
+                            ));
+                        }
                     }
                     *owned.entry(*dst).or_insert(0) += 1;
                 }
