@@ -24,6 +24,7 @@ use std::ptr;
 
 #[repr(C)]
 pub struct TypeOps {
+    pub trace: crate::Trace,
     pub size: usize,
     pub align: usize,
     pub dup_fn: Option<unsafe extern "C" fn(*const u8, *const TypeOps)>,
@@ -181,6 +182,7 @@ macro_rules! def_int_ops {
             ($to_str_expr)(v)
         }
         pub static $static_name: TypeOps = TypeOps {
+            trace: crate::Trace::Plain,
             size: std::mem::size_of::<$ty>(),
             align: std::mem::align_of::<$ty>(),
             dup_fn: None,
@@ -294,6 +296,7 @@ unsafe extern "C" fn unit_to_str(_: *const u8, _: *const TypeOps) -> *mut BfBufH
 }
 
 pub static OPS_UNIT: TypeOps = TypeOps {
+    trace: crate::Trace::Plain,
     size: 0,
     align: 1,
     dup_fn: None,
@@ -331,6 +334,7 @@ unsafe extern "C" fn str_elem_to_str(a: *const u8, _: *const TypeOps) -> *mut Bf
 }
 
 pub static OPS_STR: TypeOps = TypeOps {
+    trace: crate::Trace::Buffer,
     size: std::mem::size_of::<*mut BfBufHeader>(),
     align: std::mem::align_of::<*mut BfBufHeader>(),
     dup_fn: Some(str_elem_dup),
@@ -363,6 +367,7 @@ unsafe extern "C" fn bytes_elem_to_str(a: *const u8, _: *const TypeOps) -> *mut 
 }
 
 pub static OPS_BYTES: TypeOps = TypeOps {
+    trace: crate::Trace::Buffer,
     size: std::mem::size_of::<BfBytes>(),
     align: std::mem::align_of::<BfBytes>(),
     dup_fn: Some(bytes_elem_dup),
@@ -401,6 +406,7 @@ unsafe extern "C" fn rc_stats_to_str(a: *const u8, _: *const TypeOps) -> *mut Bf
 }
 
 pub static OPS_RC_STATS: TypeOps = TypeOps {
+    trace: crate::Trace::Plain,
     size: std::mem::size_of::<RcStats>(),
     align: std::mem::align_of::<RcStats>(),
     dup_fn: None,
@@ -445,6 +451,7 @@ unsafe extern "C" fn vec_elem_to_str(a: *const u8, ops: *const TypeOps) -> *mut 
 
 pub fn make_vec_ops(elem_ops: *const TypeOps) -> TypeOps {
     TypeOps {
+        trace: crate::Trace::Vector,
         size: std::mem::size_of::<*mut BfBufHeader>(),
         align: std::mem::align_of::<*mut BfBufHeader>(),
         dup_fn: Some(vec_elem_dup),
@@ -486,6 +493,7 @@ unsafe extern "C" fn map_elem_to_str(a: *const u8, ops: *const TypeOps) -> *mut 
 
 pub fn make_map_ops(k_ops: *const TypeOps, v_ops: *const TypeOps) -> TypeOps {
     TypeOps {
+        trace: crate::Trace::Map,
         size: std::mem::size_of::<*mut BfBufHeader>(),
         align: std::mem::align_of::<*mut BfBufHeader>(),
         dup_fn: Some(map_elem_dup),
@@ -527,6 +535,7 @@ unsafe extern "C" fn rawval_elem_to_str(a: *const u8, ops: *const TypeOps) -> *m
 
 pub fn make_rawval_ops(elem_ops: *const TypeOps) -> TypeOps {
     TypeOps {
+        trace: crate::Trace::Cell,
         size: std::mem::size_of::<*mut u8>(),
         align: std::mem::align_of::<*mut u8>(),
         dup_fn: Some(rawval_elem_dup),
@@ -617,6 +626,7 @@ pub unsafe fn make_nullable_ops(inner_ops: *const TypeOps, uses_niche: bool) -> 
         (sz, inner.align.max(1))
     };
     TypeOps {
+        trace: crate::Trace::Nullable,
         size,
         align,
         dup_fn: if inner.dup_fn.is_some() {
@@ -690,15 +700,11 @@ unsafe extern "C" fn variant_drop(p: *mut u8, ops: *const TypeOps) {
         if obj.is_null() {
             return;
         }
-        let hdr = unsafe { &mut *(obj as *mut i64) };
-        if *hdr > 0 {
-            *hdr -= 1;
-            if *hdr == 0 {
-                unsafe {
-                    variant_drop_arm_payloads(obj, desc);
-                    bf_free(obj, desc.alloc_size);
-                }
-            }
+        unsafe {
+            crate::weak::release(obj.cast(), || {
+                variant_drop_arm_payloads(obj, desc);
+                bf_free(obj, desc.alloc_size);
+            });
         }
         return;
     }
@@ -807,6 +813,7 @@ pub fn make_variant_ops(
     desc: *const VariantOpsDesc,
 ) -> TypeOps {
     TypeOps {
+        trace: crate::Trace::Variant,
         size,
         align,
         dup_fn: if has_rc { Some(variant_dup) } else { None },
@@ -863,15 +870,11 @@ unsafe extern "C" fn record_drop(p: *mut u8, ops: *const TypeOps) {
         if obj.is_null() {
             return;
         }
-        let hdr = unsafe { &mut *(obj as *mut i64) };
-        if *hdr > 0 {
-            *hdr -= 1;
-            if *hdr == 0 {
-                unsafe {
-                    record_drop_fields(obj.add(desc.payload_offset), desc);
-                    bf_free(obj, desc.alloc_size);
-                }
-            }
+        unsafe {
+            crate::weak::release(obj.cast(), || {
+                record_drop_fields(obj.add(desc.payload_offset), desc);
+                bf_free(obj, desc.alloc_size);
+            });
         }
         return;
     }
@@ -980,6 +983,7 @@ pub fn make_record_ops(
     desc: *const RecordOpsDesc,
 ) -> TypeOps {
     TypeOps {
+        trace: crate::Trace::Record,
         size,
         align,
         dup_fn: if has_rc { Some(record_dup) } else { None },
@@ -1030,18 +1034,16 @@ unsafe extern "C" fn array_drop(p: *mut u8, ops: *const TypeOps) {
         if obj.is_null() {
             return;
         }
-        let hdr = unsafe { &mut *(obj as *mut i64) };
-        if *hdr > 0 {
-            *hdr -= 1;
-            if *hdr == 0 {
+        unsafe {
+            crate::weak::release(obj.cast(), || {
                 if eops.drop_fn.is_some() {
-                    let base = unsafe { obj.add(desc.payload_offset) };
+                    let base = obj.add(desc.payload_offset);
                     for i in 0..desc.len {
-                        unsafe { eops.drop_elem(base.add(i * desc.stride)) };
+                        eops.drop_elem(base.add(i * desc.stride));
                     }
                 }
-                unsafe { bf_free(obj, desc.alloc_size) };
-            }
+                bf_free(obj, desc.alloc_size);
+            });
         }
         return;
     }
@@ -1101,6 +1103,7 @@ pub fn make_array_ops(
     desc: *const ArrayOpsDesc,
 ) -> TypeOps {
     TypeOps {
+        trace: crate::Trace::Array,
         size,
         align,
         dup_fn: if has_rc { Some(array_dup) } else { None },
@@ -1147,15 +1150,11 @@ unsafe extern "C" fn newtype_drop(p: *mut u8, ops: *const TypeOps) {
         if obj.is_null() {
             return;
         }
-        let hdr = unsafe { &mut *(obj as *mut i64) };
-        if *hdr > 0 {
-            *hdr -= 1;
-            if *hdr == 0 {
-                unsafe {
-                    iops.drop_elem(obj.add(desc.payload_offset));
-                    bf_free(obj, desc.alloc_size);
-                }
-            }
+        unsafe {
+            crate::weak::release(obj.cast(), || {
+                iops.drop_elem(obj.add(desc.payload_offset));
+                bf_free(obj, desc.alloc_size);
+            });
         }
         return;
     }
@@ -1203,6 +1202,7 @@ pub fn make_newtype_ops(
     desc: *const NewtypeOpsDesc,
 ) -> TypeOps {
     TypeOps {
+        trace: crate::Trace::Newtype,
         size,
         align,
         dup_fn: if has_rc { Some(newtype_dup) } else { None },
@@ -1259,14 +1259,12 @@ pub unsafe extern "C" fn bf_rt_boxed_record_drop_reuse(
         return ptr::null_mut();
     }
     let desc = unsafe { &*((*ops).extra as *const RecordOpsDesc) };
-    let hdr = unsafe { &mut *(ptr as *mut i64) };
-    if *hdr == 1 {
+    if unsafe { crate::weak::header(ptr.cast()) } == 1 {
         unsafe { record_drop_fields(ptr.add(desc.payload_offset), desc) };
         ptr
-    } else if *hdr > 1 {
-        *hdr -= 1;
-        ptr::null_mut()
     } else {
+        let mut obj = ptr;
+        unsafe { record_drop((&raw mut obj).cast(), ops) };
         ptr::null_mut()
     }
 }
@@ -1282,14 +1280,12 @@ pub unsafe extern "C" fn bf_rt_boxed_variant_drop_reuse(
         return ptr::null_mut();
     }
     let desc = unsafe { &*((*ops).extra as *const VariantOpsDesc) };
-    let hdr = unsafe { &mut *(ptr as *mut i64) };
-    if *hdr == 1 {
+    if unsafe { crate::weak::header(ptr.cast()) } == 1 {
         unsafe { variant_drop_arm_payloads(ptr, desc) };
         ptr
-    } else if *hdr > 1 {
-        *hdr -= 1;
-        ptr::null_mut()
     } else {
+        let mut obj = ptr;
+        unsafe { variant_drop((&raw mut obj).cast(), ops) };
         ptr::null_mut()
     }
 }
@@ -1316,7 +1312,7 @@ pub unsafe extern "C" fn bf_rt_boxed_array_cow_write(
         bf_rt_array_oob_trap(idx, desc.len);
     }
     let eops = unsafe { &*desc.elem_ops };
-    let hdr = unsafe { *(arr_ptr as *const i64) };
+    let hdr = unsafe { crate::weak::header(arr_ptr.cast()) };
     if hdr == 1 {
         let slot = unsafe { arr_ptr.add(desc.payload_offset + idx * desc.stride) };
         unsafe {
@@ -1453,6 +1449,7 @@ unsafe extern "C" fn closure_env_dummy_to_str(_: *const u8, _: *const TypeOps) -
 
 pub fn make_closure_env_ops(desc: *const ClosureEnvOpsDesc) -> TypeOps {
     TypeOps {
+        trace: crate::Trace::Plain,
         size: std::mem::size_of::<*mut u8>(),
         align: std::mem::align_of::<*mut u8>(),
         dup_fn: None,
@@ -1473,15 +1470,13 @@ pub unsafe extern "C" fn bf_rt_closure_drop(env_ptr: *mut u8) {
     if env_ptr.is_null() {
         return;
     }
-    let hdr = unsafe { &mut *(env_ptr as *mut i64) };
-    if *hdr > 0 {
-        *hdr -= 1;
-        if *hdr == 0 {
-            let env_hdr = unsafe { &*(env_ptr as *const BfClosureEnvHeader) };
+    unsafe {
+        crate::weak::release(env_ptr.cast(), || {
+            let env_hdr = &*(env_ptr as *const BfClosureEnvHeader);
             if !env_hdr.env_ops.is_null() {
-                unsafe { (*env_hdr.env_ops).drop_elem(env_ptr) };
+                (*env_hdr.env_ops).drop_elem(env_ptr);
             }
-        }
+        });
     }
 }
 
@@ -1532,6 +1527,51 @@ unsafe extern "C" fn fn_val_to_str(a: *const u8, _: *const TypeOps) -> *mut BfBu
     unsafe { bf_rt_fn_to_str(env) }
 }
 
+/// Weak values carry the target's extra words without owning them.
+/// Only byte views add identity components. A vtable is dispatch data.
+pub fn make_weak_ops(size: usize) -> TypeOps {
+    use crate::weak::*;
+    unsafe extern "C" fn dup(p: *const u8, _: *const TypeOps) {
+        unsafe { bf_rt_weak_dup(*p.cast::<usize>()) }
+    }
+    unsafe extern "C" fn drop_value(p: *mut u8, _: *const TypeOps) {
+        unsafe { bf_rt_weak_drop(*p.cast::<usize>()) }
+    }
+    unsafe extern "C" fn display(p: *const u8, _: *const TypeOps) -> *mut BfBufHeader {
+        let alive = unsafe { bf_rt_weak_is_alive(*p.cast::<usize>()) };
+        alloc_str_from_rust(if alive != 0 {
+            "<Weak: alive>"
+        } else {
+            "<Weak: dead>"
+        })
+    }
+    unsafe extern "C" fn eq(a: *const u8, b: *const u8, ops: *const TypeOps) -> u8 {
+        let words = if unsafe { (*ops).size } == 24 { 3 } else { 1 };
+        u8::from((0..words).all(|i| unsafe { *a.cast::<u64>().add(i) == *b.cast::<u64>().add(i) }))
+    }
+    unsafe extern "C" fn hash(p: *const u8, ops: *const TypeOps) -> u64 {
+        let words = if unsafe { (*ops).size } == 24 { 3 } else { 1 };
+        let mut h = SipHash13::new();
+        for i in 0..words {
+            h.write_u64(unsafe { *p.cast::<u64>().add(i) });
+        }
+        h.finish()
+    }
+    TypeOps {
+        trace: crate::Trace::Weak,
+        size,
+        align: 8,
+        dup_fn: Some(dup),
+        drop_fn: Some(drop_value),
+        eq_fn: eq,
+        hash_fn: hash,
+        to_str_fn: display,
+        inner_a: ptr::null(),
+        inner_b: ptr::null(),
+        extra: 0,
+    }
+}
+
 /// Dynamic values store the managed environment first (the null niche).
 pub fn make_dyn_ops() -> TypeOps {
     unsafe extern "C" fn dup(p: *const u8, _: *const TypeOps) {
@@ -1544,6 +1584,7 @@ pub fn make_dyn_ops() -> TypeOps {
         unsafe { bf_rt_fn_to_str(*(p as *const *const u8)) }
     }
     TypeOps {
+        trace: crate::Trace::Dynamic,
         dup_fn: Some(dup),
         drop_fn: Some(drop_value),
         to_str_fn: display,
@@ -1553,6 +1594,7 @@ pub fn make_dyn_ops() -> TypeOps {
 
 pub fn make_fn_ops() -> TypeOps {
     TypeOps {
+        trace: crate::Trace::Function,
         size: 16,
         align: 8,
         dup_fn: Some(fn_val_dup),

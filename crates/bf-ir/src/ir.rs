@@ -7,6 +7,7 @@
 //! - First-class Perceus RC & FBIP instructions (`dup`, `drop`, `is_unique`, `drop_reuse`, `alloc_reuse`).
 
 use bf_hir::layout::{HEAP_HEADER_BYTES, UNBOXED_MAX_BYTES, align_up};
+use bf_hir::{ConcOp, HandleKind};
 use bf_hir::{
     CtorOp, EffectSet, FloatKind, HirNominalId, HirNominalRef, IntKind, Intrinsic, MutMethodOp,
     RangeKind, ReadMethodOp,
@@ -135,6 +136,9 @@ pub enum IrType {
     Vec(Box<IrType>),
     /// Perceus RC `Map[K, V]` pointer.
     Map(Box<IrType>, Box<IrType>),
+    /// One weak handle plus any slice or dispatch words from the target.
+    Weak(Box<IrType>),
+    Handle(HandleKind, Box<IrType>, Box<IrType>),
     /// Perceus RC `RawVal[T]` single-value heap box pointer.
     RawVal(Box<IrType>),
     /// Flat nullable `T?` (`0x0` niche for heap types, `{ tag: u8, val: T }` for scalars).
@@ -221,6 +225,8 @@ impl IrType {
             | IrType::ReuseToken(_)
             | IrType::ClosureEnv => (8, 8),
             IrType::Dyn(_) | IrType::Fn { .. } => (16, 8),
+            IrType::Handle(..) => (8, 8),
+            IrType::Weak(target) => target.mem_layout(),
             IrType::Bytes => (24, 8),
             IrType::RcStats => (48, 8),
             IrType::RcRawSnapshot => (56, 8),
@@ -382,6 +388,8 @@ impl IrType {
             | IrType::Bytes
             | IrType::Vec(_)
             | IrType::Map(_, _)
+            | IrType::Handle(..)
+            | IrType::Weak(_)
             | IrType::RawVal(_)
             | IrType::Dyn(_)
             | IrType::Fn { .. } => true,
@@ -414,6 +422,8 @@ impl IrType {
             | IrType::Bytes
             | IrType::Vec(_)
             | IrType::Map(_, _)
+            | IrType::Handle(..)
+            | IrType::Weak(_)
             | IrType::RawVal(_)
             | IrType::Dyn(_)
             | IrType::Fn { .. } => true,
@@ -470,6 +480,9 @@ impl fmt::Display for IrType {
             IrType::Bytes => f.write_str("bytes"),
             IrType::Vec(elem) => write!(f, "vec<{elem}>"),
             IrType::Map(k, v) => write!(f, "map<{k}, {v}>"),
+            IrType::Handle(HandleKind::Thread, msg, ret) => write!(f, "Thread[{msg}, {ret}]"),
+            IrType::Handle(kind, msg, _) => write!(f, "{kind:?}[{msg}]"),
+            IrType::Weak(elem) => write!(f, "weak<{elem}>"),
             IrType::RawVal(elem) => write!(f, "rawval<{elem}>"),
             IrType::Nullable(inner) => write!(f, "{inner}?"),
             IrType::Range(kind, None) => write!(f, "{kind}"),
@@ -622,6 +635,16 @@ pub struct IrBlock {
 
 #[derive(Debug, Clone, Serialize)]
 pub enum IrInst {
+    MarkShared {
+        val: ValueId,
+        ty: IrType,
+    },
+    ReplyNew {
+        dst: ValueId,
+        waiter: ValueId,
+        worker: ValueId,
+        ty: IrType,
+    },
     ConstInt {
         dst: ValueId,
         ty: IrType,
@@ -666,6 +689,29 @@ pub enum IrInst {
     ConstUnit {
         dst: ValueId,
     },
+    /// Only the first word is managed. Remaining words preserve a view or vtable.
+    WeakNew {
+        dst: ValueId,
+        val: ValueId,
+        target: IrType,
+    },
+    WeakUpgrade {
+        dst: ValueId,
+        val: ValueId,
+        target: IrType,
+    },
+    WeakIsAlive {
+        dst: ValueId,
+        val: ValueId,
+    },
+    WeakDup {
+        val: ValueId,
+        ty: IrType,
+    },
+    WeakDrop {
+        val: ValueId,
+        ty: IrType,
+    },
     /// Perceus biased strong RC increment (`LANGUAGE.md §8.3`).
     Dup {
         val: ValueId,
@@ -684,6 +730,7 @@ pub enum IrInst {
     },
     /// Perceus FBIP `drop_reuse`: drops children and returns reuse token if `header == 1`, else drops and returns null token.
     DropReuse {
+        observer_write: bool,
         dst: ValueId,
         val: ValueId,
         ty: IrType,
@@ -1058,7 +1105,14 @@ impl IrInst {
     /// All SSA values defined by this instruction along with their types.
     pub fn defs(&self) -> Vec<(ValueId, IrType)> {
         match self {
-            IrInst::Dup { .. } | IrInst::Drop { .. } => Vec::new(),
+            IrInst::ReplyNew {
+                dst, waiter, ty, ..
+            } => vec![(*dst, ty.clone()), (*waiter, IrType::Int(IntKind::Usize))],
+            IrInst::MarkShared { .. }
+            | IrInst::WeakDup { .. }
+            | IrInst::Dup { .. }
+            | IrInst::WeakDrop { .. }
+            | IrInst::Drop { .. } => Vec::new(),
             IrInst::MutMethod {
                 dst,
                 new_recv,
@@ -1119,6 +1173,11 @@ impl IrInst {
             }
             IrInst::NullableUnwrap { dst, inner_ty, .. } => (*dst, inner_ty.clone()),
             IrInst::ConstUnit { dst } => (*dst, IrType::Unit),
+            IrInst::WeakNew { dst, target, .. } => (*dst, IrType::Weak(Box::new(target.clone()))),
+            IrInst::WeakUpgrade { dst, target, .. } => {
+                (*dst, IrType::Nullable(Box::new(target.clone())))
+            }
+            IrInst::WeakIsAlive { dst, .. } => (*dst, IrType::Bool),
             IrInst::DropReuse { dst, ty, .. } => (*dst, IrType::ReuseToken(Box::new(ty.clone()))),
             IrInst::AllocBox { dst, elem_ty, .. } | IrInst::AllocReuse { dst, elem_ty, .. } => {
                 (*dst, IrType::RawVal(Box::new(elem_ty.clone())))
@@ -1182,7 +1241,11 @@ impl IrInst {
                 (*dst, IrType::CheckedOverflow(Box::new(to_ty.clone())))
             }
             IrInst::CheckedUnwrap { dst, inner_ty, .. } => (*dst, inner_ty.clone()),
-            IrInst::Dup { .. }
+            IrInst::ReplyNew { .. }
+            | IrInst::MarkShared { .. }
+            | IrInst::WeakDup { .. }
+            | IrInst::Dup { .. }
+            | IrInst::WeakDrop { .. }
             | IrInst::Drop { .. }
             | IrInst::MutMethod { .. }
             | IrInst::IndexWrite { .. }
@@ -1209,8 +1272,16 @@ impl IrInst {
             | IrInst::FnValue { .. }
             | IrInst::RcRawSnapshot { .. } => Vec::new(),
 
-            IrInst::Dup { val, .. } => vec![(*val, Borrowed)],
-            IrInst::Drop { val, .. } | IrInst::DropReuse { val, .. } => vec![(*val, Owned)],
+            IrInst::ReplyNew { worker: val, .. }
+            | IrInst::MarkShared { val, .. }
+            | IrInst::WeakNew { val, .. }
+            | IrInst::WeakUpgrade { val, .. }
+            | IrInst::WeakIsAlive { val, .. }
+            | IrInst::WeakDup { val, .. }
+            | IrInst::Dup { val, .. } => vec![(*val, Borrowed)],
+            IrInst::WeakDrop { val, .. }
+            | IrInst::Drop { val, .. }
+            | IrInst::DropReuse { val, .. } => vec![(*val, Owned)],
             IrInst::IsUnique { val, .. } => vec![(*val, Borrowed)],
             IrInst::AllocBox { val, .. } => vec![(*val, Owned)],
             IrInst::AllocReuse { token, val, .. } => vec![(*token, Owned), (*val, Owned)],
@@ -1286,6 +1357,34 @@ impl IrInst {
             | IrInst::Hash { val, .. }
             | IrInst::StructField { val, .. } => vec![(*val, Borrowed)],
 
+            IrInst::CtorCall {
+                op: CtorOp::Concurrent(op),
+                args,
+                ..
+            } => {
+                let transfer = matches!(
+                    op,
+                    ConcOp::Spawn { .. }
+                        | ConcOp::Send
+                        | ConcOp::TrySend
+                        | ConcOp::Ask
+                        | ConcOp::AskTimeout
+                        | ConcOp::Reply
+                );
+                args.iter()
+                    .enumerate()
+                    .map(|(i, &a)| {
+                        (
+                            a,
+                            if transfer && i + 1 == args.len() {
+                                Owned
+                            } else {
+                                Borrowed
+                            },
+                        )
+                    })
+                    .collect()
+            }
             IrInst::CtorCall { op, args, .. } => {
                 let mode = match op {
                     CtorOp::BytesFromStr | CtorOp::BytesFromVecU8 | CtorOp::RawValAlloc => Owned,
@@ -1407,7 +1506,14 @@ impl IrInst {
             | IrInst::FnValue { .. }
             | IrInst::RcRawSnapshot { .. } => Vec::new(),
 
-            IrInst::Dup { val, .. }
+            IrInst::ReplyNew { worker: val, .. }
+            | IrInst::MarkShared { val, .. }
+            | IrInst::WeakNew { val, .. }
+            | IrInst::WeakUpgrade { val, .. }
+            | IrInst::WeakIsAlive { val, .. }
+            | IrInst::WeakDup { val, .. }
+            | IrInst::Dup { val, .. }
+            | IrInst::WeakDrop { val, .. }
             | IrInst::Drop { val, .. }
             | IrInst::IsUnique { val, .. }
             | IrInst::DropReuse { val, .. }
@@ -1603,8 +1709,18 @@ impl IrFunction {
             stats.inst_count += bb.insts.len();
             for inst in &bb.insts {
                 match inst {
+                    IrInst::MarkShared { .. } => stats.mark_shared_count += 1,
+                    IrInst::WeakNew { .. }
+                    | IrInst::WeakUpgrade { .. }
+                    | IrInst::WeakIsAlive { .. }
+                    | IrInst::WeakDup { .. }
+                    | IrInst::WeakDrop { .. } => stats.weak_op_count += 1,
                     IrInst::Dup { .. } => stats.dup_count += 1,
-                    IrInst::Drop { .. } => stats.drop_count += 1,
+                    IrInst::MutMethod {
+                        op: MutMethodOp::RawValWrite,
+                        ..
+                    }
+                    | IrInst::Drop { .. } => stats.drop_count += 1,
                     IrInst::AllocReuse { .. }
                     | IrInst::AllocReuseRecord { .. }
                     | IrInst::AllocReuseVariant { .. } => stats.fbip_reuse_count += 1,

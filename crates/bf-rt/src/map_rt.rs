@@ -14,7 +14,7 @@ use std::ptr;
 
 const HDR_SIZE: usize = std::mem::size_of::<BfBufHeader>();
 
-struct MapLayout {
+pub(crate) struct MapLayout {
     states_off: usize,
     keys_off: usize,
     vals_off: usize,
@@ -22,7 +22,7 @@ struct MapLayout {
     align: usize,
 }
 
-fn map_layout(cap: usize, k_ops: &TypeOps, v_ops: &TypeOps) -> MapLayout {
+pub(crate) fn map_layout(cap: usize, k_ops: &TypeOps, v_ops: &TypeOps) -> MapLayout {
     let states_off = HDR_SIZE;
     let keys_off = align_up(states_off + cap, k_ops.align.max(1));
     let vals_off = align_up(keys_off + cap * k_ops.size, v_ops.align.max(1));
@@ -38,7 +38,7 @@ fn map_layout(cap: usize, k_ops: &TypeOps, v_ops: &TypeOps) -> MapLayout {
 }
 
 #[inline]
-unsafe fn state_ptr(m: *const BfBufHeader, idx: usize, lay: &MapLayout) -> *const u8 {
+pub(crate) unsafe fn state_ptr(m: *const BfBufHeader, idx: usize, lay: &MapLayout) -> *const u8 {
     unsafe { (m as *const u8).add(lay.states_off + idx) }
 }
 #[inline]
@@ -46,7 +46,12 @@ unsafe fn state_ptr_mut(m: *mut BfBufHeader, idx: usize, lay: &MapLayout) -> *mu
     unsafe { (m as *mut u8).add(lay.states_off + idx) }
 }
 #[inline]
-unsafe fn key_ptr(m: *const BfBufHeader, idx: usize, lay: &MapLayout, k_ops: &TypeOps) -> *const u8 {
+pub(crate) unsafe fn key_ptr(
+    m: *const BfBufHeader,
+    idx: usize,
+    lay: &MapLayout,
+    k_ops: &TypeOps,
+) -> *const u8 {
     unsafe { (m as *const u8).add(lay.keys_off + idx * k_ops.size) }
 }
 #[inline]
@@ -54,7 +59,12 @@ unsafe fn key_ptr_mut(m: *mut BfBufHeader, idx: usize, lay: &MapLayout, k_ops: &
     unsafe { (m as *mut u8).add(lay.keys_off + idx * k_ops.size) }
 }
 #[inline]
-unsafe fn val_ptr(m: *const BfBufHeader, idx: usize, lay: &MapLayout, v_ops: &TypeOps) -> *const u8 {
+pub(crate) unsafe fn val_ptr(
+    m: *const BfBufHeader,
+    idx: usize,
+    lay: &MapLayout,
+    v_ops: &TypeOps,
+) -> *const u8 {
     unsafe { (m as *const u8).add(lay.vals_off + idx * v_ops.size) }
 }
 #[inline]
@@ -98,25 +108,22 @@ pub unsafe extern "C" fn bf_rt_map_drop(
     if m.is_null() {
         return;
     }
-    let hdr = unsafe { &mut *m };
-    if hdr.header > 0 {
-        hdr.header -= 1;
-        if hdr.header == 0 {
-            let k_ops = unsafe { &*k_ops };
-            let v_ops = unsafe { &*v_ops };
+    unsafe {
+        crate::weak::release(m.cast(), || {
+            let hdr = &*m;
+            let k_ops = &*k_ops;
+            let v_ops = &*v_ops;
             let lay = map_layout(hdr.cap, k_ops, v_ops);
             if k_ops.drop_fn.is_some() || v_ops.drop_fn.is_some() {
                 for i in 0..hdr.cap {
-                    if unsafe { *state_ptr(m, i, &lay) } != 0 {
-                        unsafe {
-                            k_ops.drop_elem(key_ptr_mut(m, i, &lay, k_ops));
-                            v_ops.drop_elem(val_ptr_mut(m, i, &lay, v_ops));
-                        }
+                    if *state_ptr(m, i, &lay) != 0 {
+                        k_ops.drop_elem(key_ptr_mut(m, i, &lay, k_ops));
+                        v_ops.drop_elem(val_ptr_mut(m, i, &lay, v_ops));
                     }
                 }
             }
-            unsafe { bf_free(m as *mut u8, lay.total_size) };
-        }
+            bf_free(m as *mut u8, lay.total_size);
+        });
     }
 }
 
@@ -198,14 +205,14 @@ unsafe fn ensure_unique_map(
     k_ops: &TypeOps,
     v_ops: &TypeOps,
 ) -> *mut BfBufHeader {
-    let hdr = unsafe { &*m };
-    let needs_grow = hdr.cap == 0 || (min_entries * 10 > hdr.cap * 7);
+    let cap = unsafe { (*m).cap };
+    let needs_grow = cap == 0 || (min_entries * 10 > cap * 7);
 
-    if hdr.header == 1 && !needs_grow {
+    if unsafe { crate::weak::header(m.cast()) } == 1 && !needs_grow {
         return m;
     }
 
-    let mut new_cap = hdr.cap.max(8);
+    let mut new_cap = cap.max(8);
     while min_entries * 10 > new_cap * 7 {
         new_cap = new_cap
             .checked_mul(2)
@@ -213,11 +220,11 @@ unsafe fn ensure_unique_map(
     }
 
     let new_m = unsafe { alloc_map_buf(new_cap, k_ops, v_ops) };
-    let old_lay = map_layout(hdr.cap, k_ops, v_ops);
+    let old_lay = map_layout(cap, k_ops, v_ops);
 
-    if hdr.header == 1 {
+    if unsafe { crate::weak::header(m.cast()) } == 1 {
         // Unique grow: move entries directly into `new_m` without dup/drop!
-        for i in 0..hdr.cap {
+        for i in 0..cap {
             if unsafe { *state_ptr(m, i, &old_lay) } != 0 {
                 unsafe {
                     insert_unique_no_grow(
@@ -230,12 +237,12 @@ unsafe fn ensure_unique_map(
                 }
             }
         }
-        if hdr.cap > 0 {
+        if cap > 0 {
             unsafe { bf_free(m as *mut u8, old_lay.total_size) };
         }
     } else {
         // Shared CoW clone: dup every occupied `(key, val)` into `new_m` and drop old `m`.
-        for i in 0..hdr.cap {
+        for i in 0..cap {
             if unsafe { *state_ptr(m, i, &old_lay) } != 0 {
                 unsafe {
                     let kp = key_ptr(m, i, &old_lay, k_ops);
@@ -397,8 +404,8 @@ pub unsafe extern "C" fn bf_rt_map_clear(
 ) -> *mut BfBufHeader {
     let k_ops = unsafe { &*k_ops };
     let v_ops = unsafe { &*v_ops };
-    let hdr = unsafe { &mut *m };
-    if hdr.header == 1 {
+    if unsafe { crate::weak::header(m.cast()) } == 1 {
+        let hdr = unsafe { &mut *m };
         let lay = map_layout(hdr.cap, k_ops, v_ops);
         for i in 0..hdr.cap {
             if unsafe { *state_ptr(m, i, &lay) } != 0 {

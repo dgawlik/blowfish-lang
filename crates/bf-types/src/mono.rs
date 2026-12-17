@@ -751,6 +751,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             },
             HirType::Nullable(t) => Ty::Nullable(rec(t)),
             HirType::Vec(t) => Ty::Vec(rec(t)),
+            HirType::Handle(k, a, b) => Ty::Handle(*k, rec(a), rec(b)),
+            HirType::Weak(t) => Ty::Weak(rec(t)),
             HirType::RawVal(t) => Ty::RawVal(rec(t)),
             HirType::Map(k, v) => Ty::Map(rec(k), rec(v)),
             HirType::Array(t, n) => Ty::Array(rec(t), ConstDim::Concrete(*n)),
@@ -1098,6 +1100,32 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 Box::new(self.finalize_ty(&k, subst, span)),
                 Box::new(self.finalize_ty(&v, subst, span)),
             ),
+            Ty::Handle(k, a, b) => HirType::Handle(
+                k,
+                Box::new(self.finalize_ty(&a, subst, span)),
+                Box::new(self.finalize_ty(&b, subst, span)),
+            ),
+            Ty::Weak(inner) => {
+                let target = self.finalize_ty(&inner, subst, span);
+                // An unconstrained parameter may only become concrete at this call site.
+                if !matches!(
+                    target,
+                    HirType::Handle(HandleKind::Thread, ..)
+                        | HirType::Str
+                        | HirType::Bytes
+                        | HirType::RawVal(_)
+                        | HirType::Vec(_)
+                        | HirType::Map(_, _)
+                        | HirType::Dyn(_)
+                ) {
+                    self.tc.diags.error(
+                        "E_WEAK_TARGET",
+                        format!("Weak requires a non-null heap target, found {target}"),
+                        span,
+                    );
+                }
+                HirType::Weak(Box::new(target))
+            }
             Ty::RawVal(inner) => HirType::RawVal(Box::new(self.finalize_ty(&inner, subst, span))),
             Ty::Nullable(inner) => HirType::nullable(self.finalize_ty(&inner, subst, span)),
             Ty::Range(kind, elem) => {
@@ -2400,7 +2428,15 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 let mut hargs = Vec::with_capacity(args.len());
                 for (a, exp) in args {
                     let ce = self.finalize_ty(exp, subst, a.span);
-                    hargs.push(self.specialize_expr(a, Some(&ce), subst, depth));
+                    let arg = self.specialize_expr(a, Some(&ce), subst, depth);
+                    if matches!(
+                        op,
+                        CtorOp::Concurrent(ConcOp::Spawn { .. } | ConcOp::Ask | ConcOp::AskTimeout)
+                    ) && let HirExprKind::MakeClosure { fn_id, .. } = &arg.kind
+                    {
+                        self.edges.push((self.active, *fn_id));
+                    }
+                    hargs.push(arg);
                 }
                 HirExpr {
                     kind: HirExprKind::CtorCall {
@@ -3370,10 +3406,13 @@ fn hir_type_node_count(ty: &HirType) -> usize {
         HirType::Tuple(es) => 1 + es.iter().map(hir_type_node_count).sum::<usize>(),
         HirType::Array(e, _)
         | HirType::Vec(e)
+        | HirType::Weak(e)
         | HirType::RawVal(e)
         | HirType::Nullable(e)
         | HirType::CheckedOverflow(e) => 1 + hir_type_node_count(e),
-        HirType::Map(k, v) => 1 + hir_type_node_count(k) + hir_type_node_count(v),
+        HirType::Handle(_, k, v) | HirType::Map(k, v) => {
+            1 + hir_type_node_count(k) + hir_type_node_count(v)
+        }
         HirType::Record(fs) => 1 + fs.values().map(hir_type_node_count).sum::<usize>(),
         HirType::Variant(arms) => {
             1 + arms

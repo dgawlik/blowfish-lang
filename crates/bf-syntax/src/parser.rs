@@ -2130,6 +2130,7 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
+            TokenKind::KwSpawn | TokenKind::KwTrySpawn => self.parse_spawn(),
             TokenKind::KwEffect | TokenKind::KwFn => self.parse_closure(),
             TokenKind::PascalIdent(first) => {
                 self.bump();
@@ -2442,6 +2443,36 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_spawn(&mut self) -> Option<Expr> {
+        let start = self.span();
+        let fallible = matches!(self.bump().kind, TokenKind::KwTrySpawn);
+        let mut inbox = None;
+        let mut capacity = None;
+        if self.eat(&TokenKind::LParen).is_some() {
+            inbox = Some(self.expect_ident()?);
+            if self.eat(&TokenKind::Comma).is_some() {
+                let key = self.expect_ident()?;
+                if key.node != "cap" {
+                    self.diags
+                        .error("E_SPAWN_CAP", "expected cap after the inbox name", key.span);
+                }
+                self.expect(&TokenKind::Colon)?;
+                capacity = Some(Box::new(self.parse_expr()?));
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+        let body = self.parse_block()?;
+        Some(Expr {
+            span: start.merge(body.span),
+            kind: ExprKind::Spawn {
+                fallible,
+                inbox,
+                capacity,
+                body,
+            },
+        })
+    }
+
     fn parse_closure(&mut self) -> Option<Expr> {
         let start = self.span();
         let effect = if matches!(self.kind(), TokenKind::KwEffect) {
@@ -2518,6 +2549,8 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwNot
                 | TokenKind::DotDot
                 | TokenKind::DotDotEq
+                | TokenKind::KwSpawn
+                | TokenKind::KwTrySpawn
                 | TokenKind::KwFn
                 | TokenKind::KwEffect
                 | TokenKind::KwIf

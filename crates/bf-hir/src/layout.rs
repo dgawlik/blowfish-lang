@@ -119,6 +119,8 @@ pub fn mem_layout(ty: &HirType) -> (usize, usize) {
         HirType::Float(FloatKind::F64) => (8, 8),
         HirType::Bool => (1, 1),
         HirType::Char => (4, 4),
+        HirType::Handle(..) => (8, 8),
+        HirType::Weak(target) => mem_layout(target),
         HirType::Str | HirType::Vec(_) | HirType::Map(_, _) | HirType::RawVal(_) => (8, 8),
         HirType::Dyn(_) | HirType::Fn { .. } => (16, 8),
         HirType::Bytes => (24, 8),
@@ -315,6 +317,8 @@ pub fn type_has_rc(ty: &HirType) -> bool {
         | HirType::Bytes
         | HirType::Vec(_)
         | HirType::Map(_, _)
+        | HirType::Handle(..)
+        | HirType::Weak(_)
         | HirType::RawVal(_)
         | HirType::Dyn(_)
         | HirType::Fn { .. } => true,
@@ -523,11 +527,12 @@ pub fn patch_type_refs(ty: &mut HirType, refs_map: &HashMap<HirNominalId, crate:
             }
         }
         HirType::Vec(e)
+        | HirType::Weak(e)
         | HirType::RawVal(e)
         | HirType::Nullable(e)
         | HirType::CheckedOverflow(e)
         | HirType::Array(e, _) => patch_type_refs(e, refs_map),
-        HirType::Map(k, v) => {
+        HirType::Handle(_, k, v) | HirType::Map(k, v) => {
             patch_type_refs(k, refs_map);
             patch_type_refs(v, refs_map);
         }

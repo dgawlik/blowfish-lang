@@ -178,6 +178,49 @@ pub fn verify_function_at_pass(
 
             // Type-check key instruction operands.
             match inst {
+                IrInst::MarkShared { val, ty } => {
+                    if !ty.is_rc() || defs.get(val).is_some_and(|(_, _, actual)| actual != ty) {
+                        err(format!(
+                            "invalid mark_shared descriptor for {val} in {}",
+                            bb.id
+                        ));
+                    }
+                }
+                IrInst::WeakNew { val, target, .. } | IrInst::WeakUpgrade { val, target, .. } => {
+                    let allowed = matches!(
+                        target,
+                        IrType::Str
+                            | IrType::Bytes
+                            | IrType::Vec(_)
+                            | IrType::Map(_, _)
+                            | IrType::RawVal(_)
+                            | IrType::Handle(bf_hir::HandleKind::Thread, ..)
+                            | IrType::Dyn(_)
+                    );
+                    let expected = if matches!(inst, IrInst::WeakNew { .. }) {
+                        target.clone()
+                    } else {
+                        IrType::Weak(Box::new(target.clone()))
+                    };
+                    if !allowed || defs.get(val).is_some_and(|(_, _, ty)| ty != &expected) {
+                        err(format!(
+                            "invalid weak operation in {} on {val}, expected {expected}",
+                            bb.id
+                        ));
+                    }
+                }
+                IrInst::WeakIsAlive { val, .. } => {
+                    if !matches!(defs.get(val), Some((_, _, IrType::Weak(_)))) {
+                        err(format!("weak_is_alive requires a weak handle in {}", bb.id));
+                    }
+                }
+                IrInst::WeakDup { val, ty } | IrInst::WeakDrop { val, ty } => {
+                    let valid = matches!(ty, IrType::Weak(_))
+                        || matches!(ty, IrType::Nullable(t) if matches!(**t, IrType::Weak(_)));
+                    if !valid || defs.get(val).is_some_and(|(_, _, actual)| actual != ty) {
+                        err(format!("invalid weak RC operation on {val} in {}", bb.id));
+                    }
+                }
                 IrInst::Unary {
                     op, ty, operand, ..
                 } => {
@@ -654,7 +697,7 @@ fn verify_rc_and_tokens(
 
         for inst in &bb.insts {
             match inst {
-                IrInst::Dup { val, .. } => {
+                IrInst::WeakDup { val, .. } | IrInst::Dup { val, .. } => {
                     if is_rc(*val) {
                         if let Err(e) = check_readable(&owned, *val) {
                             err(format!("{} in {}", e, bb.id));
@@ -663,7 +706,7 @@ fn verify_rc_and_tokens(
                         }
                     }
                 }
-                IrInst::Drop { val, .. } => {
+                IrInst::WeakDrop { val, .. } | IrInst::Drop { val, .. } => {
                     if is_rc(*val) {
                         if borrowed_params.contains(val) && owned.get(val).copied().unwrap_or(0) == 0
                         {

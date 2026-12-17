@@ -22,14 +22,52 @@ fn optimize_fbip_in_fn(f: &mut IrFunction) {
     let mut next_val = f.next_value_id();
 
     for bb in &mut f.blocks {
-        let len = bb.insts.len();
+        // Keep the receiver explicit through RC insertion. Only a write to
+        // that exact receiver may preserve an observed cell. An unrelated
+        // allocation of the same type must never inherit its observers.
+        let mut expanded = Vec::with_capacity(bb.insts.len());
+        for inst in std::mem::take(&mut bb.insts) {
+            if let IrInst::MutMethod {
+                op: bf_hir::MutMethodOp::RawValWrite,
+                receiver,
+                recv_ty,
+                new_recv,
+                args,
+                dst,
+                ..
+            } = inst
+            {
+                let IrType::RawVal(elem) = &recv_ty else {
+                    unreachable!()
+                };
+                let elem_ty = (**elem).clone();
+                let token = ValueId(next_val);
+                next_val += 1;
+                expanded.push(IrInst::DropReuse {
+                    dst: token,
+                    val: receiver,
+                    ty: recv_ty,
+                    observer_write: true,
+                });
+                expanded.push(IrInst::AllocReuse {
+                    dst: new_recv,
+                    token,
+                    elem_ty,
+                    val: args[0],
+                });
+                expanded.push(IrInst::ConstUnit { dst });
+            } else {
+                expanded.push(inst);
+            }
+        }
+        bb.insts = expanded;
         // Track pending unpaired `Drop` indices eligible for reuse within this block:
         // `(drop_inst_idx, dropped_boxed_ty)`.
         let mut pending_drops: Vec<(usize, IrType)> = Vec::new();
         let mut pairs: Vec<(usize, usize, ValueId)> = Vec::new();
 
-        for i in 0..len {
-            match &bb.insts[i] {
+        for (i, inst) in bb.insts.iter().enumerate() {
+            match inst {
                 IrInst::Drop { ty, .. }
                     if matches!(ty, IrType::RawVal(_))
                         || (ty.is_boxed()
@@ -61,6 +99,15 @@ fn optimize_fbip_in_fn(f: &mut IrFunction) {
                 // Any call/snapshot/allocation boundary invalidates carrying an unconsumed token
                 // across it so `testing.rc_stats` and traps never observe leaked reuse tokens.
                 IrInst::Call { .. }
+                | IrInst::MarkShared { .. }
+                | IrInst::ReplyNew { .. }
+                | IrInst::CtorCall {
+                    op: bf_hir::CtorOp::Concurrent(_),
+                    ..
+                }
+                | IrInst::WeakNew { .. }
+                | IrInst::WeakUpgrade { .. }
+                | IrInst::DropReuse { .. }
                 | IrInst::CallIndirect { .. }
                 | IrInst::CallIntrinsic { .. }
                 | IrInst::RcRawSnapshot { .. }
@@ -74,7 +121,12 @@ fn optimize_fbip_in_fn(f: &mut IrFunction) {
 
         for (drop_idx, alloc_idx, tok) in pairs {
             if let IrInst::Drop { val, ty } = bb.insts[drop_idx].clone() {
-                bb.insts[drop_idx] = IrInst::DropReuse { dst: tok, val, ty };
+                bb.insts[drop_idx] = IrInst::DropReuse {
+                    dst: tok,
+                    val,
+                    ty,
+                    observer_write: false,
+                };
             }
             match bb.insts[alloc_idx].clone() {
                 IrInst::AllocBox { dst, elem_ty, val } => {

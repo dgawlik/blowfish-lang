@@ -140,6 +140,32 @@ fn format_inst(
         IrInst::ConstUnit { dst } => {
             let _ = write!(out, "{dst} = const.unit");
         }
+        IrInst::MarkShared { val, ty } => {
+            let _ = write!(out, "mark_shared {val}, {ty}");
+        }
+        IrInst::ReplyNew {
+            dst,
+            waiter,
+            worker,
+            ..
+        } => {
+            let _ = write!(out, "{dst}, {waiter} = reply_new {worker}");
+        }
+        IrInst::WeakNew { dst, val, target } => {
+            let _ = write!(out, "{dst} = weak_new {val}, {target}");
+        }
+        IrInst::WeakUpgrade { dst, val, target } => {
+            let _ = write!(out, "{dst} = weak_upgrade {val}, {target}");
+        }
+        IrInst::WeakIsAlive { dst, val } => {
+            let _ = write!(out, "{dst} = weak_is_alive {val}");
+        }
+        IrInst::WeakDup { val, ty } => {
+            let _ = write!(out, "weak_dup {val}, {ty}");
+        }
+        IrInst::WeakDrop { val, ty } => {
+            let _ = write!(out, "weak_drop {val}, {ty}");
+        }
         IrInst::Dup { val, ty } => {
             let _ = write!(out, "dup {val}, {ty}");
         }
@@ -149,8 +175,14 @@ fn format_inst(
         IrInst::IsUnique { dst, val, ty } => {
             let _ = write!(out, "{dst} = is_unique {val}, {ty}");
         }
-        IrInst::DropReuse { dst, val, ty } => {
-            let _ = write!(out, "{dst} = drop_reuse {val}, {ty}");
+        IrInst::DropReuse {
+            dst,
+            val,
+            ty,
+            observer_write,
+        } => {
+            let mode = if *observer_write { "_write" } else { "" };
+            let _ = write!(out, "{dst} = drop_reuse{mode} {val}, {ty}");
         }
         IrInst::AllocBox { dst, elem_ty, val } => {
             let _ = write!(out, "{dst} = alloc_box rawval<{elem_ty}>({val})");

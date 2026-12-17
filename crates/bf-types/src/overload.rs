@@ -74,6 +74,7 @@ pub(super) fn match_ty(
         }
         (Ty::Concrete(a), Ty::Concrete(b)) => a == b || crate::widening::can_widen(a, b),
         (Ty::Vec(a), Ty::Vec(b))
+        | (Ty::Weak(a), Ty::Weak(b))
         | (Ty::RawVal(a), Ty::RawVal(b))
         | (Ty::CheckedOverflow(a), Ty::CheckedOverflow(b)) => {
             match_ty(subst, nominal_defs, a, b, tv_binds, cv_binds)
@@ -84,6 +85,10 @@ pub(super) fn match_ty(
         // Site-local `T -> T?` widening
         (non_null, Ty::Nullable(b)) if !matches!(non_null, Ty::Nullable(_)) => {
             match_ty(subst, nominal_defs, non_null, b, tv_binds, cv_binds)
+        }
+        (Ty::Handle(a, ka, va), Ty::Handle(b, kb, vb)) if a == b => {
+            match_ty(subst, nominal_defs, ka, kb, tv_binds, cv_binds)
+                && match_ty(subst, nominal_defs, va, vb, tv_binds, cv_binds)
         }
         (Ty::Map(ka, va), Ty::Map(kb, vb)) => {
             match_ty(subst, nominal_defs, ka, kb, tv_binds, cv_binds)
@@ -352,10 +357,16 @@ fn subst_simple_ty(
     match subst.resolve(ty) {
         Ty::Var(id) => tv_map.get(&id).cloned().unwrap_or(Ty::Var(id)),
         Ty::Vec(i) => Ty::Vec(Box::new(subst_simple_ty(subst, &i, tv_map, cv_map))),
+        Ty::Handle(kind, a, b) => Ty::Handle(
+            kind,
+            Box::new(subst_simple_ty(subst, &a, tv_map, cv_map)),
+            Box::new(subst_simple_ty(subst, &b, tv_map, cv_map)),
+        ),
         Ty::Map(k, v) => Ty::Map(
             Box::new(subst_simple_ty(subst, &k, tv_map, cv_map)),
             Box::new(subst_simple_ty(subst, &v, tv_map, cv_map)),
         ),
+        Ty::Weak(i) => Ty::Weak(Box::new(subst_simple_ty(subst, &i, tv_map, cv_map))),
         Ty::RawVal(i) => Ty::RawVal(Box::new(subst_simple_ty(subst, &i, tv_map, cv_map))),
         Ty::Nullable(i) => Ty::nullable(subst_simple_ty(subst, &i, tv_map, cv_map)),
         Ty::Array(e, d) => Ty::Array(
@@ -412,10 +423,14 @@ pub(crate) fn subsumes(
         | (Ty::FloatLit(_), Ty::Concrete(bf_hir::HirType::Float(bf_hir::FloatKind::F64))) => true,
         (Ty::Concrete(ca), Ty::Concrete(cb)) => ca == cb,
         (Ty::Vec(ea), Ty::Vec(eb))
+        | (Ty::Weak(ea), Ty::Weak(eb))
         | (Ty::RawVal(ea), Ty::RawVal(eb))
         | (Ty::Nullable(ea), Ty::Nullable(eb))
         | (Ty::CheckedOverflow(ea), Ty::CheckedOverflow(eb)) => {
             subsumes(subst, nominal_defs, ea, eb)
+        }
+        (Ty::Handle(a, ka, va), Ty::Handle(b, kb, vb)) if a == b => {
+            subsumes(subst, nominal_defs, ka, kb) && subsumes(subst, nominal_defs, va, vb)
         }
         (Ty::Map(ka, va), Ty::Map(kb, vb)) => {
             subsumes(subst, nominal_defs, ka, kb) && subsumes(subst, nominal_defs, va, vb)

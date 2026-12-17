@@ -109,10 +109,12 @@ pub fn clif_types(ty: &IrType, type_defs: &[IrTypeDef], ptr_ty: Type) -> Vec<Typ
         IrType::Str
         | IrType::Vec(_)
         | IrType::Map(_, _)
+        | IrType::Handle(..)
         | IrType::RawVal(_)
         | IrType::ReuseToken(_)
         | IrType::ClosureEnv => vec![ptr_ty],
         IrType::Dyn(_) | IrType::Fn { .. } => vec![ptr_ty, ptr_ty],
+        IrType::Weak(target) => clif_types(target, type_defs, ptr_ty),
         IrType::Bytes => vec![ptr_ty, ptr_ty, ptr_ty],
         IrType::RcStats => vec![ptr_ty; 6],
         IrType::RcRawSnapshot => vec![ptr_ty; 7],
@@ -229,6 +231,7 @@ pub fn store_val_to_mem(
         | IrType::Str
         | IrType::Vec(_)
         | IrType::Map(_, _)
+        | IrType::Handle(..)
         | IrType::RawVal(_)
         | IrType::ReuseToken(_)
         | IrType::ClosureEnv => {
@@ -237,6 +240,9 @@ pub fn store_val_to_mem(
         IrType::Dyn(_) | IrType::Fn { .. } => {
             fb.ins().store(flags, vals[0], base_ptr, offset);
             fb.ins().store(flags, vals[1], base_ptr, offset + 8);
+        }
+        IrType::Weak(target) => {
+            store_val_to_mem(fb, target, vals, base_ptr, offset, type_defs, ptr_ty)
         }
         IrType::Bytes => {
             fb.ins().store(flags, vals[0], base_ptr, offset);
@@ -435,6 +441,7 @@ pub fn load_val_from_mem(
         IrType::Str
         | IrType::Vec(_)
         | IrType::Map(_, _)
+        | IrType::Handle(..)
         | IrType::RawVal(_)
         | IrType::ReuseToken(_)
         | IrType::ClosureEnv => vec![fb.ins().load(ptr_ty, flags, base_ptr, offset)],
@@ -442,6 +449,7 @@ pub fn load_val_from_mem(
             fb.ins().load(ptr_ty, flags, base_ptr, offset),
             fb.ins().load(ptr_ty, flags, base_ptr, offset + 8),
         ],
+        IrType::Weak(target) => load_val_from_mem(fb, target, base_ptr, offset, type_defs, ptr_ty),
         IrType::Bytes => vec![
             fb.ins().load(ptr_ty, flags, base_ptr, offset),
             fb.ins().load(ptr_ty, flags, base_ptr, offset + 8),
@@ -653,6 +661,7 @@ impl TypeOpsArena {
         // `def.has_rc` BEFORE recursing into fields/arms so wrappers like `make_nullable_ops`
         // (`Node?` inside `type Node = { next: Node? }`) compute the right layout and RC hooks!
         let mut boxed = Box::new(TypeOps {
+            trace: bf_rt::Trace::Plain,
             size: def.size as usize,
             align: (def.align as usize).max(1),
             dup_fn: if def.has_rc { OPS_STR.dup_fn } else { None },
@@ -793,6 +802,16 @@ impl TypeOpsArena {
             IrType::Bool => OPS_BOOL as *const TypeOps,
             IrType::Char => OPS_CHAR as *const TypeOps,
             IrType::Str => &OPS_STR as *const TypeOps,
+            IrType::Weak(target) => {
+                let mut ops = bf_rt::make_weak_ops(target.mem_layout().0);
+                ops.inner_a = self.get_or_build(target, type_defs);
+                self.alloc_ops(ops)
+            }
+            IrType::Handle(kind, ..) => self.alloc_ops(bf_rt::handle_ops(match kind {
+                bf_hir::HandleKind::Inbox => bf_rt::Trace::Inbox,
+                bf_hir::HandleKind::Thread => bf_rt::Trace::Thread,
+                bf_hir::HandleKind::Reply => bf_rt::Trace::Reply,
+            })),
             IrType::Bytes => &OPS_BYTES as *const TypeOps,
             IrType::Dyn(_) => self.alloc_ops(bf_rt::make_dyn_ops()),
             IrType::Fn { .. } => self.alloc_ops(make_fn_ops()),
@@ -1073,6 +1092,7 @@ impl TypeOpsArena {
                     | ((has_end as usize) << 1)
                     | ((inclusive as usize) << 2);
                 self.alloc_ops(TypeOps {
+                    trace: bf_rt::Trace::Plain,
                     size: sz,
                     align,
                     dup_fn: None,

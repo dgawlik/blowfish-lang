@@ -128,10 +128,12 @@ unsafe fn ensure_unique_for_write(b: &mut BfBytes, extra: usize) {
         .checked_add(extra)
         .unwrap_or_else(|| crate::panic_str("Bytes capacity overflow"));
 
-    let hdr = unsafe { &mut *b.buf };
-    let is_unique_full = hdr.header == 1 && b.offset == 0 && b.len == hdr.len;
+    let init_len = unsafe { (*b.buf).len };
+    let is_unique_full =
+        unsafe { crate::weak::header(b.buf.cast()) } == 1 && b.offset == 0 && b.len == init_len;
 
     if is_unique_full {
+        let hdr = unsafe { &*b.buf };
         if needed <= hdr.cap {
             return;
         }
@@ -321,10 +323,10 @@ pub unsafe extern "C" fn bf_rt_bytes_append(b: *mut BfBytes, other: *const BfByt
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_bytes_clear(b: *mut BfBytes) {
     let b = unsafe { &mut *b };
-    let hdr = unsafe { &mut *b.buf };
-    if hdr.header == 1 && b.offset == 0 && b.len == hdr.len {
+    let init_len = unsafe { (*b.buf).len };
+    if unsafe { crate::weak::header(b.buf.cast()) } == 1 && b.offset == 0 && b.len == init_len {
         // In-place clear preserves capacity and uniqueness (`LANGUAGE.md §3.1`).
-        hdr.len = 0;
+        unsafe { (*b.buf).len = 0 };
         b.len = 0;
     } else {
         unsafe { bf_rt_str_drop(b.buf) };
@@ -340,10 +342,10 @@ pub unsafe extern "C" fn bf_rt_bytes_truncate(b: *mut BfBytes, new_len: usize) {
     if new_len >= b.len {
         return;
     }
-    let hdr = unsafe { &mut *b.buf };
-    if hdr.header == 1 && b.offset == 0 && b.len == hdr.len {
+    let init_len = unsafe { (*b.buf).len };
+    if unsafe { crate::weak::header(b.buf.cast()) } == 1 && b.offset == 0 && b.len == init_len {
         // In-place truncate updates `buf.init_len` so subsequent push/append stays unique!
-        hdr.len = new_len;
+        unsafe { (*b.buf).len = new_len };
         b.len = new_len;
     } else if new_len == 0 {
         unsafe { bf_rt_str_drop(b.buf) };

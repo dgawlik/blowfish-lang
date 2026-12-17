@@ -78,13 +78,12 @@ pub unsafe extern "C" fn bf_rt_str_drop(s: *mut BfBufHeader) {
     if s.is_null() {
         return;
     }
-    let hdr = unsafe { &mut *s };
-    if hdr.header > 0 {
-        hdr.header -= 1;
-        if hdr.header == 0 {
+    unsafe {
+        crate::weak::release(s.cast(), || {
+            let hdr = &*s;
             let total = BUF_HDR_SIZE + hdr.cap;
-            unsafe { bf_free(s as *mut u8, total) };
-        }
+            bf_free(s as *mut u8, total);
+        });
     }
     // `header == 0` is immortal `.rodata` -> no-op.
 }

@@ -23,6 +23,22 @@ enum ResolvedIterStep {
 }
 
 impl<'a> TypeChecker<'a> {
+    pub(super) fn check_weak_target(&mut self, ty: &Ty, span: Span) {
+        match self.subst.resolve(ty) {
+            Ty::Var(_)
+            | Ty::RawVal(_)
+            | Ty::Vec(_)
+            | Ty::Map(_, _)
+            | Ty::Handle(HandleKind::Thread, ..)
+            | Ty::Concrete(HirType::Str | HirType::Bytes | HirType::Dyn(_)) => {}
+            _ => self.diags.error(
+                "E_WEAK_TARGET",
+                "Weak requires non-null Str, Bytes, Vec, Map, RawVal, Thread or dyn",
+                span,
+            ),
+        }
+    }
+
     /// Checks `for pat in iter { body }`: integer ranges (`a..b`, `a..=b`), CoW collections
     /// (`[T; N]`, `Vec[T]`, `Bytes`), built-in iterators, and user `Iterable`/`Iterator` types,
     /// with full irrefutable pattern destructuring.
@@ -1587,8 +1603,17 @@ impl<'a> TypeChecker<'a> {
                     span,
                 }
             }
-            ("RawVal", "alloc") => {
-                self.check_arity("RawVal.alloc", args.len(), 1, span);
+            ("Weak", "new") | ("RawVal", "alloc") => {
+                let weak = type_name == "Weak";
+                let name = if weak { "Weak.new" } else { "RawVal.alloc" };
+                self.check_arity(name, args.len(), 1, span);
+                if type_args.len() > 1 {
+                    self.diags.error(
+                        "E_TYPE_ARITY",
+                        format!("{name} takes at most one type argument"),
+                        span,
+                    );
+                }
                 let exp_elem = if type_args.len() == 1 {
                     Some(self.resolve_type_arg_as_type(&type_args[0]))
                 } else {
@@ -1613,12 +1638,18 @@ impl<'a> TypeChecker<'a> {
                         exp_elem.unwrap_or_else(|| self.subst.fresh_var()),
                     )
                 };
+                let (op, ty) = if weak {
+                    self.check_weak_target(&elem_ty, span);
+                    (CtorOp::WeakNew, Ty::Weak(Box::new(elem_ty.clone())))
+                } else {
+                    (CtorOp::RawValAlloc, Ty::RawVal(Box::new(elem_ty.clone())))
+                };
                 TypedExpr {
                     kind: TypedExprKind::CtorCall {
-                        op: CtorOp::RawValAlloc,
-                        args: vec![(val_t, elem_ty.clone())],
+                        op,
+                        args: vec![(val_t, elem_ty)],
                     },
-                    ty: Ty::RawVal(Box::new(elem_ty)),
+                    ty,
                     span,
                 }
             }
@@ -2488,6 +2519,31 @@ impl<'a> TypeChecker<'a> {
             }
             Ty::Map(k_ty, v_ty) => {
                 self.check_map_method(receiver_ast, recv, *k_ty, *v_ty, m, args, span)
+            }
+            Ty::Weak(target) if matches!(m, "upgrade" | "is_alive") => {
+                self.reject_mut_args(args);
+                self.check_arity(m, args.len(), 0, span);
+                if !type_args.is_empty() {
+                    self.diags.error(
+                        "E_TYPE_ARITY",
+                        format!("Weak.{m} takes no type arguments"),
+                        span,
+                    );
+                }
+                let (op, ty) = if m == "upgrade" {
+                    (ReadMethodOp::WeakUpgrade, Ty::nullable(*target))
+                } else {
+                    (ReadMethodOp::WeakIsAlive, Ty::Concrete(HirType::Bool))
+                };
+                Some(TypedExpr {
+                    kind: TypedExprKind::MethodCall {
+                        receiver: Box::new(recv),
+                        op,
+                        args: Vec::new(),
+                    },
+                    ty,
+                    span,
+                })
             }
             Ty::RawVal(elem_ty) => {
                 self.check_rawval_method(receiver_ast, recv, *elem_ty, m, args, span)

@@ -10,7 +10,7 @@ mod layout;
 mod rt_abi;
 
 use bf_hir::layout::{HEAP_HEADER_BYTES, align_up};
-use bf_hir::{CtorOp, FloatKind, IntKind, Intrinsic, MutMethodOp, RangeKind, ReadMethodOp};
+use bf_hir::{ConcOp, CtorOp, FloatKind, IntKind, Intrinsic, MutMethodOp, RangeKind, ReadMethodOp};
 use bf_ir::{
     BlockId, BytesId, IrBinOp, IrCmpOp, IrFunction, IrInst, IrModule, IrTerminator, IrType,
     IrTypeDef, IrTypeDefKind, IrUnaryOp, StringId, ValueId,
@@ -88,7 +88,7 @@ pub struct TestRunResult {
 /// Compiled in-memory Cranelift JIT artifact ready to execute `main`, `test_*`, or thunks.
 pub struct CompiledJit {
     _module: JITModule,
-    _type_ops: TypeOpsArena,
+    _lease: std::sync::Arc<bf_rt::WorkerLease>,
     main_ptr: Option<*const u8>,
     test_order: Vec<String>,
     test_ptrs: HashMap<String, *const u8>,
@@ -827,6 +827,7 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
         Ok(ids)
     })?;
     let mut type_ops = TypeOpsArena::default();
+    let lease = std::sync::Arc::new(bf_rt::WorkerLease::new());
 
     // Emit 8-byte-aligned immortal `.rodata` `BfBufHeader` blobs for `Str` & `Bytes` literals.
     let mut data_desc = DataDescription::new();
@@ -903,6 +904,68 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
         }
     }
 
+    // Bridge the host OS entry ABI to each distinct monomorphized closure
+    // signature. Return values are written into an aligned runtime packet.
+    let mut adapters = HashMap::new();
+    for inst in ir
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+    {
+        let IrInst::CtorCall {
+            op: CtorOp::Concurrent(ConcOp::Spawn { .. }),
+            arg_tys,
+            ..
+        } = inst
+        else {
+            continue;
+        };
+        let ty = arg_tys.last().unwrap();
+        if adapters.contains_key(ty) {
+            continue;
+        }
+        let IrType::Fn { params, ret } = ty else {
+            return Err("invalid worker closure".into());
+        };
+        let mut sig = Signature::new(c_conv);
+        sig.params.extend([AbiParam::new(ptr_ty); 4]);
+        let id = module
+            .declare_anonymous_function(&sig)
+            .map_err(|e| e.to_string())?;
+        let mut context = module.make_context();
+        context.func.signature = sig;
+        let mut builder_ctx = FunctionBuilderContext::new();
+        let mut fb = FunctionBuilder::new(&mut context.func, &mut builder_ctx);
+        let b = fb.create_block();
+        fb.append_block_params_for_function_params(b);
+        fb.switch_to_block(b);
+        fb.seal_block(b);
+        let values = fb.block_params(b).to_vec();
+        let mut fast = Signature::new(CallConv::Fast);
+        fast.params
+            .extend(vec![AbiParam::new(ptr_ty); 1 + params.len()]);
+        fast.returns.extend(
+            clif_types(ret, &ir.type_defs, ptr_ty)
+                .into_iter()
+                .map(AbiParam::new),
+        );
+        let fast = fb.import_signature(fast);
+        let call = fb
+            .ins()
+            .call_indirect(fast, values[0], &values[1..2 + params.len()]);
+        let results = fb.inst_results(call).to_vec();
+        store_val_to_mem(&mut fb, ret, &results, values[3], 0, &ir.type_defs, ptr_ty);
+        fb.ins().return_(&[]);
+        fb.finalize(isa.frontend_config());
+        verify_function(&context.func, &*isa)
+            .map_err(|e| format!("worker adapter verification: {e}"))?;
+        module
+            .define_function(id, &mut context)
+            .map_err(|e| e.to_string())?;
+        adapters.insert(ty.clone(), id);
+    }
+
     // Compile each user function, running `verify_function` and capturing pre-opt & post-opt CLIF.
     let mut clif_dumps = Vec::with_capacity(ir.functions.len());
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -918,6 +981,8 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
             &mut fb_ctx,
             &mut module,
             &fn_ids,
+            &adapters,
+            std::sync::Arc::as_ptr(&lease),
             &string_data_ids,
             &bytes_data_ids,
             &const_data_reprs,
@@ -1079,9 +1144,10 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
         .map(|id| module.get_finalized_function(id))
         .collect();
 
+    assert!(lease.set(Box::new(type_ops)).is_ok());
     Ok(CompiledJit {
         _module: module,
-        _type_ops: type_ops,
+        _lease: lease,
         main_ptr,
         test_order,
         test_ptrs,
@@ -1246,6 +1312,7 @@ fn build_test_trampoline(
     frontend_config: TargetFrontendConfig,
 ) {
     let test_ref = module.declare_func_in_func(test_id, func);
+    let dup_ref = module.declare_func_in_func(rt.rc_dup, func);
     let ops_to_str_ref = module.declare_func_in_func(rt.ops_to_str, func);
     let ops_drop_ref = module.declare_func_in_func(rt.ops_drop, func);
 
@@ -1321,7 +1388,7 @@ fn build_test_trampoline(
                 } else {
                     res[1]
                 };
-                emit_rc_dup_ptr(&mut fb, s_val);
+                emit_rc_dup_ptr(&mut fb, s_val, dup_ref);
                 fb.ins().jump(done_err_bb, &[s_val.into()]);
 
                 fb.switch_to_block(other_err_bb);
@@ -1427,7 +1494,7 @@ fn emit_exit_code_range_check(
 
 /// Inline Perceus biased strong RC increment fast path:
 /// `if ptr != 0 && *(i64*)ptr > 0 { *(i64*)ptr += 1 }`.
-fn emit_rc_dup_ptr(fb: &mut FunctionBuilder, ptr: Value) {
+fn emit_rc_dup_ptr(fb: &mut FunctionBuilder, ptr: Value, slow: FuncRef) {
     let non_null = fb.ins().icmp_imm_s(IntCC::NotEqual, ptr, 0);
     let check_bb = fb.create_block();
     let inc_bb = fb.create_block();
@@ -1435,9 +1502,18 @@ fn emit_rc_dup_ptr(fb: &mut FunctionBuilder, ptr: Value) {
     fb.ins().brif(non_null, check_bb, &[], done_bb, &[]);
 
     fb.switch_to_block(check_bb);
-    let hdr = fb.ins().load(types::I64, MemFlagsData::new(), ptr, 0);
+    let hdr = fb.ins().atomic_load(types::I64, MemFlagsData::new(), ptr);
     let is_local = fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, hdr, 0);
-    fb.ins().brif(is_local, inc_bb, &[], done_bb, &[]);
+    let nonlocal = fb.create_block();
+    fb.ins().brif(is_local, inc_bb, &[], nonlocal, &[]);
+
+    fb.switch_to_block(nonlocal);
+    let managed = fb.ins().icmp_imm_s(IntCC::SignedLessThan, hdr, 0);
+    let slow_bb = fb.create_block();
+    fb.ins().brif(managed, slow_bb, &[], done_bb, &[]);
+    fb.switch_to_block(slow_bb);
+    fb.ins().call(slow, &[ptr]);
+    fb.ins().jump(done_bb, &[]);
 
     fb.switch_to_block(inc_bb);
     let inc = fb.ins().iadd_imm_s(hdr, 1);
@@ -1565,6 +1641,8 @@ fn lower_ir_function(
     fb_ctx: &mut FunctionBuilderContext,
     module: &mut JITModule,
     fn_ids: &[FuncId],
+    adapters: &HashMap<IrType, FuncId>,
+    lease: *const bf_rt::WorkerLease,
     string_data_ids: &[(DataId, usize)],
     bytes_data_ids: &[(DataId, usize)],
     const_data_reprs: &[RodataConstRepr],
@@ -1715,6 +1793,62 @@ fn lower_ir_function(
                 // -------------------------------------------------------------
                 // Perceus RC & FBIP Instructions
                 // -------------------------------------------------------------
+                IrInst::MarkShared { val, ty } => {
+                    let slot = alloc_slot_for_type(&mut fb, ty);
+                    let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                    store_val_to_mem(&mut fb, ty, &vals[val], addr, 0, type_defs, ptr_ty);
+                    let ops = ops_const!(ty);
+                    let f = get_rt!(rt.mark_shared);
+                    fb.ins().call(f, &[addr, ops]);
+                }
+                IrInst::ReplyNew {
+                    dst,
+                    worker,
+                    waiter,
+                    ..
+                } => {
+                    let (_, slot) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
+                    let f = get_rt!(rt.reply_new);
+                    let call = fb.ins().call(f, &[vals[worker][0], slot]);
+                    vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                    vals.insert(
+                        *waiter,
+                        vec![fb.ins().load(ptr_ty, MemFlagsData::new(), slot, 0)],
+                    );
+                }
+                IrInst::WeakNew { dst, val, .. } | IrInst::WeakUpgrade { dst, val, .. } => {
+                    let upgrade = matches!(inst, IrInst::WeakUpgrade { .. });
+                    let f = get_rt!(if upgrade {
+                        rt.weak_upgrade
+                    } else {
+                        rt.weak_new
+                    });
+                    let mut words = vals[val].clone();
+                    let call = fb.ins().call(f, &[words[0]]);
+                    words[0] = fb.inst_results(call)[0];
+                    // Canonical null must not carry stale slice or vtable words.
+                    if upgrade && words.len() > 1 {
+                        let live = fb.ins().icmp_imm_s(IntCC::NotEqual, words[0], 0);
+                        let zero = fb.ins().iconst(ptr_ty, 0);
+                        for word in &mut words[1..] {
+                            *word = fb.ins().select(live, *word, zero);
+                        }
+                    }
+                    vals.insert(*dst, words);
+                }
+                IrInst::WeakIsAlive { dst, val } => {
+                    let f = get_rt!(rt.weak_is_alive);
+                    let call = fb.ins().call(f, &[vals[val][0]]);
+                    vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                }
+                IrInst::WeakDup { val, .. } | IrInst::WeakDrop { val, .. } => {
+                    let f = get_rt!(if matches!(inst, IrInst::WeakDup { .. }) {
+                        rt.weak_dup
+                    } else {
+                        rt.weak_drop
+                    });
+                    fb.ins().call(f, &[vals[val][0]]);
+                }
                 IrInst::Dup { val, ty } => {
                     emit_dup_value(
                         &mut fb,
@@ -1757,7 +1891,7 @@ fn lower_ir_function(
                     fb.ins().brif(non_null, check_bb, &[], null_bb, &[]);
 
                     fb.switch_to_block(check_bb);
-                    let hdr = fb.ins().load(types::I64, MemFlagsData::new(), ptr, 0);
+                    let hdr = fb.ins().atomic_load(types::I64, MemFlagsData::new(), ptr);
                     let is_one = fb.ins().icmp_imm_s(IntCC::Equal, hdr, 1);
                     fb.ins().jump(done_bb, &[is_one.into()]);
 
@@ -1768,10 +1902,19 @@ fn lower_ir_function(
                     fb.switch_to_block(done_bb);
                     vals.insert(*dst, vec![res_p]);
                 }
-                IrInst::DropReuse { dst, val, ty } => {
+                IrInst::DropReuse {
+                    dst,
+                    val,
+                    ty,
+                    observer_write,
+                } => {
                     let tok = match ty {
                         IrType::RawVal(elem_ty) => {
-                            let fref = get_rt!(rt.rawval_drop_reuse);
+                            let fref = get_rt!(if *observer_write {
+                                rt.rawval_write_prepare
+                            } else {
+                                rt.rawval_drop_reuse
+                            });
                             let e_ops = ops_const!(elem_ty);
                             let call = fb.ins().call(fref, &[vals[val][0], e_ops]);
                             fb.inst_results(call)[0]
@@ -2769,7 +2912,8 @@ fn lower_ir_function(
                 IrInst::ToStr { dst, val, ty } => {
                     if matches!(ty, IrType::Str) {
                         let s = vals[val][0];
-                        emit_rc_dup_ptr(&mut fb, s);
+                        let dup_ref = get_rt!(rt.rc_dup);
+                        emit_rc_dup_ptr(&mut fb, s, dup_ref);
                         vals.insert(*dst, vec![s]);
                     } else {
                         let slot = alloc_slot_for_type(&mut fb, ty);
@@ -2816,6 +2960,113 @@ fn lower_ir_function(
                     ret_ty,
                 } => {
                     let res = match op {
+                        CtorOp::Concurrent(operation) => {
+                            let (size, align) = mem_layout(ret_ty);
+                            let (_, out) = alloc_zeroed_slot(&mut fb, size, align, ptr_ty);
+                            let zero = fb.ins().iconst(ptr_ty, 0);
+                            let out_ops = ops_const!(ret_ty);
+                            if let ConcOp::Spawn { mailbox, fallible } = operation {
+                                let ty = arg_tys.last().unwrap();
+                                let IrType::Fn { ret, .. } = ty else {
+                                    unreachable!()
+                                };
+                                let worker = &vals[args.last().unwrap()];
+                                let adapter = module.declare_func_in_func(adapters[ty], fb.func);
+                                let entry = fb.ins().func_addr(ptr_ty, adapter);
+                                let cap = if !mailbox {
+                                    zero
+                                } else if args.len() == 1 {
+                                    fb.ins().iconst(ptr_ty, 64)
+                                } else {
+                                    vals[&args[0]][0]
+                                };
+                                let ret_ops = ops_const!(ret);
+                                let failure = if *fallible { out_ops } else { zero };
+                                let f = get_rt!(rt.conc_spawn);
+                                let arena = fb.ins().iconst(ptr_ty, lease as i64);
+                                let has_mailbox = fb.ins().iconst(types::I64, i64::from(*mailbox));
+                                fb.ins().call(
+                                    f,
+                                    &[
+                                        entry,
+                                        worker[0],
+                                        worker[1],
+                                        cap,
+                                        ret_ops,
+                                        out,
+                                        failure,
+                                        arena,
+                                        has_mailbox,
+                                    ],
+                                );
+                            } else {
+                                use bf_rt::MailOp;
+                                let op = match operation {
+                                    ConcOp::Send => MailOp::Send,
+                                    ConcOp::TrySend => MailOp::TrySend,
+                                    ConcOp::Ask => MailOp::Ask,
+                                    ConcOp::AskTimeout => MailOp::AskTimeout,
+                                    ConcOp::Close => MailOp::Close,
+                                    ConcOp::Join => MailOp::Join,
+                                    ConcOp::TryJoin => MailOp::TryJoin,
+                                    ConcOp::Recv => MailOp::Recv,
+                                    ConcOp::TryRecv => MailOp::TryRecv,
+                                    ConcOp::RecvTimeout => MailOp::RecvTimeout,
+                                    ConcOp::Reply => MailOp::Reply,
+                                    ConcOp::Spawn { .. } => unreachable!(),
+                                };
+                                let ms = if matches!(op, MailOp::AskTimeout | MailOp::RecvTimeout) {
+                                    vals[&args[1]][0]
+                                } else {
+                                    zero
+                                };
+                                let waiter = if matches!(op, MailOp::Ask | MailOp::AskTimeout) {
+                                    vals[&args[args.len() - 2]][0]
+                                } else {
+                                    zero
+                                };
+                                let (input, input_ops) = if matches!(
+                                    op,
+                                    MailOp::Send
+                                        | MailOp::TrySend
+                                        | MailOp::Ask
+                                        | MailOp::AskTimeout
+                                        | MailOp::Reply
+                                ) {
+                                    let ty = arg_tys.last().unwrap();
+                                    let slot = alloc_slot_for_type(&mut fb, ty);
+                                    let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                                    store_val_to_mem(
+                                        &mut fb,
+                                        ty,
+                                        &vals[args.last().unwrap()],
+                                        addr,
+                                        0,
+                                        type_defs,
+                                        ptr_ty,
+                                    );
+                                    (addr, ops_const!(ty))
+                                } else {
+                                    (zero, zero)
+                                };
+                                let id = fb.ins().iconst(types::I64, op as i64);
+                                let f = get_rt!(rt.conc_call);
+                                fb.ins().call(
+                                    f,
+                                    &[
+                                        id,
+                                        vals[&args[0]][0],
+                                        input,
+                                        input_ops,
+                                        ms,
+                                        waiter,
+                                        out,
+                                        out_ops,
+                                    ],
+                                );
+                            }
+                            load_val_from_mem(&mut fb, ret_ty, out, 0, type_defs, ptr_ty)
+                        }
                         CtorOp::BytesNew => {
                             let slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
@@ -2909,7 +3160,8 @@ fn lower_ir_function(
 
                             fb.switch_to_block(err_bb);
                             let t_err = fb.ins().iconst(types::I8, err_idx as i64);
-                            emit_rc_dup_ptr(&mut fb, s);
+                            let dup_ref = get_rt!(rt.rc_dup);
+                            emit_rc_dup_ptr(&mut fb, s, dup_ref);
                             fb.ins().jump(merge_bb, &[t_err.into(), s.into()]);
 
                             fb.switch_to_block(merge_bb);
@@ -2934,6 +3186,7 @@ fn lower_ir_function(
                             let call = fb.ins().call(fref, &[]);
                             vec![fb.inst_results(call)[0]]
                         }
+                        CtorOp::WeakNew => unreachable!("weak_new lowered separately"),
                         CtorOp::RawValAlloc => {
                             let IrType::RawVal(elem_ty) = ret_ty else {
                                 unreachable!()
@@ -3186,7 +3439,12 @@ fn lower_ir_function(
                                 fb.ins().call(fref, &[recv[0], k_ptr, out_ptr, k_ops, v_ops]);
                             let hit = fb.inst_results(call)[0];
                             let ab = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
-                            pack_ok_unit_err_variant(&mut fb, hit, ret_ty, "Missing", out_ptr, type_defs, ptr_ty, ab)
+                            pack_ok_unit_err_variant(
+                                &mut fb, hit, ret_ty, "Missing", out_ptr, type_defs, ptr_ty, ab,
+                            )
+                        }
+                        ReadMethodOp::WeakIsAlive | ReadMethodOp::WeakUpgrade => {
+                            unreachable!("weak operations lowered separately")
                         }
                         ReadMethodOp::RawValRead => {
                             let IrType::RawVal(elem_ty) = recv_ty else {
@@ -3576,11 +3834,11 @@ fn lower_ir_function(
                             (Vec::new(), vec![fb.inst_results(call)[0]])
                         }
                         MutMethodOp::RawValWrite => {
-                            // Normally lowered to `AllocBox` + FBIP reuse in `bf-ir`; fallback here.
+                            // Normally lowered to explicit reuse by FBIP in `bf-ir`; fallback here.
                             let IrType::RawVal(elem_ty) = recv_ty else {
                                 unreachable!()
                             };
-                            let drop_f = get_rt!(rt.rawval_drop_reuse);
+                            let drop_f = get_rt!(rt.rawval_write_prepare);
                             let alloc_f = get_rt!(rt.rawval_alloc_reuse);
                             let e_ops = ops_const!(elem_ty);
                             let tok_c = fb.ins().call(drop_f, &[recv[0], e_ops]);
@@ -3878,7 +4136,8 @@ fn lower_ir_function(
                     let fail_t = fb.ins().iconst(types::I8, 0);
                     let msg_v = if let Some(m) = msg {
                         let s = vals[m][0];
-                        emit_rc_dup_ptr(&mut fb, s);
+                        let dup_ref = get_rt!(rt.rc_dup);
+                        emit_rc_dup_ptr(&mut fb, s, dup_ref);
                         s
                     } else {
                         let gv = *assert_fail_gv.get_or_insert_with(|| {
@@ -4516,19 +4775,18 @@ fn emit_dup_value<F>(
         return;
     }
     if ty.is_boxed() {
-        emit_rc_dup_ptr(fb, v[0]);
+        let dup_ref = get_rt_fn(fb, rt.rc_dup);
+        emit_rc_dup_ptr(fb, v[0], dup_ref);
         return;
     }
     match ty {
-        IrType::Str
-        | IrType::Bytes
-        | IrType::Vec(_)
-        | IrType::Map(_, _)
-        | IrType::RawVal(_) => {
-            emit_rc_dup_ptr(fb, v[0]);
+        IrType::Str | IrType::Bytes | IrType::Vec(_) | IrType::Map(_, _) | IrType::RawVal(_) => {
+            let dup_ref = get_rt_fn(fb, rt.rc_dup);
+            emit_rc_dup_ptr(fb, v[0], dup_ref);
         }
         IrType::Fn { .. } => {
-            emit_rc_dup_ptr(fb, v[1]);
+            let dup_ref = get_rt_fn(fb, rt.rc_dup);
+            emit_rc_dup_ptr(fb, v[1], dup_ref);
         }
         IrType::Nullable(inner) if inner.uses_null_niche() => {
             emit_dup_value(fb, inner, v, type_defs, get_rt_fn, rt, type_ops, ptr_ty);

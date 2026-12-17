@@ -271,6 +271,7 @@ mod tests {
                     IrType::RawVal(Box::new(IrType::Int(IntKind::I64))),
                 )],
                 insts: vec![IrInst::DropReuse {
+                    observer_write: false,
                     dst: ValueId(1),
                     val: ValueId(0),
                     ty: IrType::RawVal(Box::new(IrType::Int(IntKind::I64))),

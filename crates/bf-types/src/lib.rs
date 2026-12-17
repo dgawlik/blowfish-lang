@@ -4,6 +4,7 @@
 
 pub mod aliasing;
 mod builtins;
+mod concurrency;
 mod const_eval;
 mod interfaces;
 mod meta;
@@ -124,6 +125,8 @@ pub(crate) enum Ty {
     FloatLit(u32),
     Vec(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
+    Weak(Box<Ty>),
+    Handle(HandleKind, Box<Ty>, Box<Ty>),
     RawVal(Box<Ty>),
     /// Flat nullable `T?` (`T?? == T?`, `LANGUAGE.md §3.2`).
     Nullable(Box<Ty>),
@@ -601,10 +604,16 @@ impl TypeSubst {
                 }
             }
             Ty::Vec(inner) => Ty::Vec(Box::new(self.resolve_depth(inner, depth + 1))),
+            Ty::Handle(kind, k, v) => Ty::Handle(
+                *kind,
+                Box::new(self.resolve_depth(k, depth + 1)),
+                Box::new(self.resolve_depth(v, depth + 1)),
+            ),
             Ty::Map(k, v) => Ty::Map(
                 Box::new(self.resolve_depth(k, depth + 1)),
                 Box::new(self.resolve_depth(v, depth + 1)),
             ),
+            Ty::Weak(inner) => Ty::Weak(Box::new(self.resolve_depth(inner, depth + 1))),
             Ty::RawVal(inner) => Ty::RawVal(Box::new(self.resolve_depth(inner, depth + 1))),
             Ty::Nullable(inner) => Ty::nullable(self.resolve_depth(inner, depth + 1)),
             Ty::Range(kind, elem) => Ty::Range(
@@ -791,11 +800,12 @@ impl TypeSubst {
         match self.resolve(ty) {
             Ty::Var(other) | Ty::IntLit(other) | Ty::FloatLit(other) => other == id,
             Ty::Vec(inner)
+            | Ty::Weak(inner)
             | Ty::RawVal(inner)
             | Ty::Nullable(inner)
             | Ty::CheckedOverflow(inner)
             | Ty::Array(inner, _) => self.occurs(id, &inner),
-            Ty::Map(k, v) => self.occurs(id, &k) || self.occurs(id, &v),
+            Ty::Handle(_, k, v) | Ty::Map(k, v) => self.occurs(id, &k) || self.occurs(id, &v),
             Ty::Range(_, Some(e)) => self.occurs(id, &e),
             Ty::Tuple(elems) => elems.iter().any(|e| self.occurs(id, e)),
             Ty::Nominal { args, .. } => args.iter().any(|a| self.occurs(id, a)),
@@ -897,24 +907,30 @@ impl TypeSubst {
                 Ok(Ty::FloatLit(b_id))
             }
             (Ty::Vec(ia), Ty::Vec(ib)) => Ok(Ty::Vec(Box::new(self.unify_exact(&ia, &ib)?))),
+            (Ty::Handle(a, ka, va), Ty::Handle(b, kb, vb)) if a == b => {
+                let k = self.unify_exact(&ka, &kb)?;
+                let v = self.unify_exact(&va, &vb)?;
+                Ok(Ty::Handle(a, Box::new(k), Box::new(v)))
+            }
             (Ty::Map(ka, va), Ty::Map(kb, vb)) => {
                 let k = self.unify_exact(&ka, &kb)?;
                 let v = self.unify_exact(&va, &vb)?;
                 Ok(Ty::Map(Box::new(k), Box::new(v)))
             }
+            (Ty::Weak(ia), Ty::Weak(ib)) => Ok(Ty::Weak(Box::new(self.unify_exact(&ia, &ib)?))),
             (Ty::RawVal(ia), Ty::RawVal(ib)) => {
                 Ok(Ty::RawVal(Box::new(self.unify_exact(&ia, &ib)?)))
             }
-            (Ty::Nullable(ia), Ty::Nullable(ib)) => {
-                Ok(Ty::nullable(self.unify_exact(&ia, &ib)?))
-            }
+            (Ty::Nullable(ia), Ty::Nullable(ib)) => Ok(Ty::nullable(self.unify_exact(&ia, &ib)?)),
             (Ty::Nullable(ia), Ty::Concrete(HirType::Nullable(ib)))
             | (Ty::Concrete(HirType::Nullable(ib)), Ty::Nullable(ia)) => {
                 Ok(Ty::nullable(self.unify_exact(&ia, &Ty::Concrete(*ib))?))
             }
             (Ty::Range(ka, ea), Ty::Range(kb, eb)) if ka == kb => match (ea, eb) {
                 (None, None) => Ok(Ty::Range(ka, None)),
-                (Some(ta), Some(tb)) => Ok(Ty::Range(ka, Some(Box::new(self.unify_exact(&ta, &tb)?)))),
+                (Some(ta), Some(tb)) => {
+                    Ok(Ty::Range(ka, Some(Box::new(self.unify_exact(&ta, &tb)?))))
+                }
                 _ => Err(()),
             },
             (Ty::CheckedOverflow(ia), Ty::CheckedOverflow(ib)) => {
@@ -1301,11 +1317,18 @@ impl TypeSubst {
             Ty::IntLit(_) => "{integer}".to_string(),
             Ty::FloatLit(_) => "{float}".to_string(),
             Ty::Vec(inner) => format!("Vec[{}]", self.format_ty_with_defs(&inner, defs)),
+            Ty::Handle(HandleKind::Thread, a, b) => format!(
+                "Thread[{}, {}]",
+                self.format_ty_with_defs(&a, defs),
+                self.format_ty_with_defs(&b, defs)
+            ),
+            Ty::Handle(k, a, _) => format!("{k:?}[{}]", self.format_ty_with_defs(&a, defs)),
             Ty::Map(k, v) => format!(
                 "Map[{}, {}]",
                 self.format_ty_with_defs(&k, defs),
                 self.format_ty_with_defs(&v, defs)
             ),
+            Ty::Weak(inner) => format!("Weak[{}]", self.format_ty_with_defs(&inner, defs)),
             Ty::RawVal(inner) => format!("RawVal[{}]", self.format_ty_with_defs(&inner, defs)),
             Ty::Nullable(inner) => format!("{}?", self.format_ty_with_defs(&inner, defs)),
             Ty::Range(kind, None) => kind.to_string(),
@@ -2016,6 +2039,7 @@ pub(crate) struct TypeChecker<'a> {
 
     /// Variant row vars explicitly written in annotations (`[ #A | ..r ]`), which must stay open.
     pub explicit_open_variant_rows: HashSet<u32>,
+    mailbox_defaults: Vec<(Ty, Ty)>,
     /// Tag typo safety tracking (`LANGUAGE.md §3.3`).
     pub constructed_tags: Vec<(String, Span)>,
     pub matched_tags: HashSet<String>,
@@ -2107,6 +2131,7 @@ pub fn check_modules(modules: &[ModuleInput<'_>], diags: &mut DiagnosticBag) -> 
         lifted_closures: Vec::new(),
         builtin_iters: None,
         explicit_open_variant_rows: HashSet::new(),
+        mailbox_defaults: Vec::new(),
         constructed_tags: Vec::new(),
         matched_tags: HashSet::new(),
         direct_effects: Vec::new(),
@@ -2837,6 +2862,17 @@ impl<'a> TypeChecker<'a> {
                 typed_bodies[idx] = Some(body);
             }
 
+            // Defer defaulting until all senders and match arms in the
+            // component have contributed their constraints. Never default
+            // a generic parameter from the enclosing function.
+            for (var, default) in std::mem::take(&mut self.mailbox_defaults) {
+                if let Ty::Var(id)=self.subst.resolve(&var)
+                    && !scc.iter().any(|&i| self.fn_sigs[i].explicit_params.iter().any(|p|
+                        matches!(p,GenericParamSpec::Type{var,..} if self.subst.resolve(&Ty::Var(*var))==Ty::Var(id)))) {
+                    let _=self.subst.unify_exact(&Ty::Var(id),&default);
+                }
+            }
+
             // Generalize each function in this SCC if it has explicit params or free
             // type/const/record-row/variant-row/effect-row variables!
             for &idx in &scc {
@@ -3313,11 +3349,12 @@ impl<'a> TypeChecker<'a> {
                 self.collect_effect_vars_in_ty(&ret, out);
             }
             Ty::Vec(i)
+            | Ty::Weak(i)
             | Ty::RawVal(i)
             | Ty::Nullable(i)
             | Ty::CheckedOverflow(i)
             | Ty::Array(i, _) => self.collect_effect_vars_in_ty(&i, out),
-            Ty::Map(k, v) => {
+            Ty::Handle(_, k, v) | Ty::Map(k, v) => {
                 self.collect_effect_vars_in_ty(&k, out);
                 self.collect_effect_vars_in_ty(&v, out);
             }
@@ -3574,14 +3611,14 @@ impl<'a> TypeChecker<'a> {
             Ty::Var(id) => {
                 tvars.insert(id);
             }
-            Ty::Vec(i) | Ty::RawVal(i) | Ty::Nullable(i) | Ty::CheckedOverflow(i) => {
+            Ty::Vec(i) | Ty::Weak(i) | Ty::RawVal(i) | Ty::Nullable(i) | Ty::CheckedOverflow(i) => {
                 self.collect_free_vars(&i, tvars, cvars, rrows, vrows, erows);
             }
             Ty::Array(i, dim) => {
                 self.collect_free_vars(&i, tvars, cvars, rrows, vrows, erows);
                 dim.collect_vars(cvars);
             }
-            Ty::Map(k, v) => {
+            Ty::Handle(_, k, v) | Ty::Map(k, v) => {
                 self.collect_free_vars(&k, tvars, cvars, rrows, vrows, erows);
                 self.collect_free_vars(&v, tvars, cvars, rrows, vrows, erows);
             }
@@ -3894,28 +3931,36 @@ impl<'a> TypeChecker<'a> {
     ) -> Ty {
         match self.subst.resolve(ty) {
             Ty::Var(id) => tv_map.get(&id).cloned().unwrap_or(Ty::Var(id)),
-            Ty::Vec(i) => Ty::Vec(Box::new(self.apply_scheme_subst(
-                &i, tv_map, cv_map, rr_map, vr_map, er_map,
-            ))),
+            Ty::Vec(i) => Ty::Vec(Box::new(
+                self.apply_scheme_subst(&i, tv_map, cv_map, rr_map, vr_map, er_map),
+            )),
+            Ty::Handle(kind, k, v) => Ty::Handle(
+                kind,
+                Box::new(self.apply_scheme_subst(&k, tv_map, cv_map, rr_map, vr_map, er_map)),
+                Box::new(self.apply_scheme_subst(&v, tv_map, cv_map, rr_map, vr_map, er_map)),
+            ),
             Ty::Map(k, v) => Ty::Map(
                 Box::new(self.apply_scheme_subst(&k, tv_map, cv_map, rr_map, vr_map, er_map)),
                 Box::new(self.apply_scheme_subst(&v, tv_map, cv_map, rr_map, vr_map, er_map)),
             ),
-            Ty::RawVal(i) => Ty::RawVal(Box::new(self.apply_scheme_subst(
-                &i, tv_map, cv_map, rr_map, vr_map, er_map,
-            ))),
-            Ty::Nullable(i) => Ty::nullable(self.apply_scheme_subst(
-                &i, tv_map, cv_map, rr_map, vr_map, er_map,
+            Ty::Weak(i) => Ty::Weak(Box::new(
+                self.apply_scheme_subst(&i, tv_map, cv_map, rr_map, vr_map, er_map),
             )),
+            Ty::RawVal(i) => Ty::RawVal(Box::new(
+                self.apply_scheme_subst(&i, tv_map, cv_map, rr_map, vr_map, er_map),
+            )),
+            Ty::Nullable(i) => {
+                Ty::nullable(self.apply_scheme_subst(&i, tv_map, cv_map, rr_map, vr_map, er_map))
+            }
             Ty::Range(k, e) => Ty::Range(
                 k,
                 e.map(|x| {
                     Box::new(self.apply_scheme_subst(&x, tv_map, cv_map, rr_map, vr_map, er_map))
                 }),
             ),
-            Ty::CheckedOverflow(i) => Ty::CheckedOverflow(Box::new(self.apply_scheme_subst(
-                &i, tv_map, cv_map, rr_map, vr_map, er_map,
-            ))),
+            Ty::CheckedOverflow(i) => Ty::CheckedOverflow(Box::new(
+                self.apply_scheme_subst(&i, tv_map, cv_map, rr_map, vr_map, er_map),
+            )),
             Ty::Tuple(es) => Ty::Tuple(
                 es.iter()
                     .map(|e| self.apply_scheme_subst(e, tv_map, cv_map, rr_map, vr_map, er_map))
@@ -5387,6 +5432,8 @@ impl<'a> TypeChecker<'a> {
 
     fn contains_fn_type(&self, ty: &Ty) -> bool {
         match self.subst.resolve(ty) {
+            // Weak equality and hashing inspect identity only, even for recursive targets.
+            Ty::Weak(_) => false,
             Ty::Fn { .. } | Ty::Concrete(HirType::Fn { .. }) => true,
             Ty::Vec(i)
             | Ty::RawVal(i)
@@ -5421,6 +5468,7 @@ impl<'a> TypeChecker<'a> {
 
     fn find_foreign_opaque(&self, ty: &Ty) -> Option<NominalDefId> {
         match self.subst.resolve(ty) {
+            Ty::Weak(_) => None,
             Ty::Nominal { def_id, args, .. } => {
                 let def = &self.nominal_defs[def_id.0 as usize];
                 if def.is_opaque && def.module_id != self.cur_module_id {
@@ -5730,6 +5778,42 @@ impl<'a> TypeChecker<'a> {
                         let k = self.resolve_type_arg_as_type(&args[0]);
                         let v = self.resolve_type_arg_as_type(&args[1]);
                         return Ty::Map(Box::new(k), Box::new(v));
+                    }
+                    "Thread" | "Inbox" | "Reply" => {
+                        let kind = match name {
+                            "Thread" => HandleKind::Thread,
+                            "Inbox" => HandleKind::Inbox,
+                            _ => HandleKind::Reply,
+                        };
+                        let arity = if kind == HandleKind::Thread { 2 } else { 1 };
+                        if args.len() != arity {
+                            self.diags.error(
+                                "E_TYPE_ARITY",
+                                format!("{name} expects {arity} type arguments"),
+                                te.span,
+                            );
+                            return self.subst.fresh_var();
+                        }
+                        let msg = self.resolve_type_arg_as_type(&args[0]);
+                        let ret = if arity == 2 {
+                            self.resolve_type_arg_as_type(&args[1])
+                        } else {
+                            Ty::unit()
+                        };
+                        return Ty::Handle(kind, Box::new(msg), Box::new(ret));
+                    }
+                    "Weak" => {
+                        if args.len() != 1 {
+                            self.diags.error(
+                                "E_TYPE_ARITY",
+                                format!("`Weak` expects 1 type argument, found {}", args.len()),
+                                te.span,
+                            );
+                            return Ty::Weak(Box::new(self.subst.fresh_var()));
+                        }
+                        let elem = self.resolve_type_arg_as_type(&args[0]);
+                        self.check_weak_target(&elem, te.span);
+                        return Ty::Weak(Box::new(elem));
                     }
                     "RawVal" => {
                         if args.len() != 1 {
@@ -6722,6 +6806,16 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn check_expr(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> TypedExpr {
         let value = self.check_expr_inner(expr, expected);
+        if matches!(
+            self.subst.resolve(&value.ty),
+            Ty::Handle(HandleKind::Inbox, ..)
+        ) {
+            self.diags.error(
+                "E_INBOX_ESCAPE",
+                "an inbox can only receive on its owning worker",
+                expr.span,
+            );
+        }
         if let Some(ty @ Ty::Concrete(HirType::Dyn(_))) = expected.map(|t| self.subst.resolve(t))
             && self.subst.resolve(&value.ty) != ty
             && !self.is_never(&value.ty)
@@ -6967,6 +7061,19 @@ impl<'a> TypeChecker<'a> {
                     },
                     span,
                 },
+                expr.span,
+            ),
+            ast::ExprKind::Spawn {
+                fallible,
+                inbox,
+                capacity,
+                body,
+            } => self.check_spawn(
+                *fallible,
+                inbox.as_ref(),
+                capacity.as_deref(),
+                body,
+                expected,
                 expr.span,
             ),
             ast::ExprKind::Closure {
@@ -8064,6 +8171,20 @@ impl<'a> TypeChecker<'a> {
                     };
                 }
                 let r = self.check_expr(rhs, Some(&l.ty));
+                // Mailbox pattern bindings may still be unconstrained here.
+                if matches!(self.subst.resolve(&l.ty), Ty::Var(_))
+                    && matches!(self.subst.resolve(&r.ty), Ty::Concrete(HirType::Str))
+                {
+                    self.coerce_or_error(&l.ty, &Ty::str(), lhs.span);
+                    return TypedExpr {
+                        kind: TypedExprKind::StrConcat {
+                            lhs: Box::new(l),
+                            rhs: Box::new(r),
+                        },
+                        ty: Ty::str(),
+                        span,
+                    };
+                }
                 let joined = self.join_numeric(&l.ty, &r.ty, span);
                 TypedExpr {
                     kind: TypedExprKind::Binary {
@@ -8818,7 +8939,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.collect_fn_arg_effects(&ret, concrete, has_open);
             }
-            Ty::Vec(i) | Ty::Nullable(i) | Ty::Array(i, _) | Ty::RawVal(i) => {
+            Ty::Vec(i) | Ty::Nullable(i) | Ty::Array(i, _) | Ty::Weak(i) | Ty::RawVal(i) => {
                 self.collect_fn_arg_effects(&i, concrete, has_open);
             }
             Ty::Tuple(es) => {
@@ -8940,7 +9061,15 @@ impl<'a> TypeChecker<'a> {
                 if param_is_mut {
                     self.suppress_smart_cast = true;
                 }
-                let t = self.check_expr(&arg_ast.expr, expected_ty.as_ref());
+                let t = if self.local_inbox(&arg_ast.expr)
+                    && matches!(
+                        sig.params.get(idx),
+                        Some((_, _, false, Ty::Handle(HandleKind::Inbox, ..)))
+                    ) {
+                    self.check_expr_inner(&arg_ast.expr, expected_ty.as_ref())
+                } else {
+                    self.check_expr(&arg_ast.expr, expected_ty.as_ref())
+                };
                 self.suppress_smart_cast = prev_suppress;
                 t
             };
@@ -9095,7 +9224,10 @@ impl<'a> TypeChecker<'a> {
         }
 
         // Check `receiver` ONCE for all value-method dispatch tiers!
-        let recv = self.check_expr(receiver, None);
+        let recv = self.check_expr_inner(receiver, None);
+        if let Some(call) = self.concurrent_method(&recv, &method.node, type_args, args, span) {
+            return call;
+        }
 
         // A user-defined Index read is a value. A nested mutation instead
         // passes a single in-out callback to the matching IndexMut operation.
@@ -10242,6 +10374,12 @@ fn collect_called_refs_in_expr(expr: &ast::Expr, out: &mut CalledRefs) {
                     collect_called_refs_in_expr(e, out);
                 }
             }
+        }
+        ast::ExprKind::Spawn { capacity, body, .. } => {
+            if let Some(cap) = capacity {
+                collect_called_refs_in_expr(cap, out);
+            }
+            collect_called_refs_in_block(body, out);
         }
         ast::ExprKind::Block(b)
         | ast::ExprKind::Loop { body: b }

@@ -149,6 +149,10 @@ pub fn lower_type(ty: &HirType) -> IrType {
         HirType::Bytes => IrType::Bytes,
         HirType::Vec(elem) => IrType::Vec(Box::new(lower_type(elem))),
         HirType::Map(k, v) => IrType::Map(Box::new(lower_type(k)), Box::new(lower_type(v))),
+        HirType::Handle(k, a, b) => {
+            IrType::Handle(*k, Box::new(lower_type(a)), Box::new(lower_type(b)))
+        }
+        HirType::Weak(elem) => IrType::Weak(Box::new(lower_type(elem))),
         HirType::RawVal(elem) => IrType::RawVal(Box::new(lower_type(elem))),
         HirType::Nullable(inner) => IrType::Nullable(Box::new(lower_type(inner))),
         HirType::Range(kind, elem) => {
@@ -1817,6 +1821,45 @@ impl<'a> FnBuilder<'a> {
                     arg_vals.push(self.lower_expr(a)?);
                 }
                 // `RawVal.alloc(val)` lowers to first-class `AllocBox` so FBIP can pair `drop` + `alloc_box`!
+                // Construct a one-shot reply on the sender and invoke its builder
+                // through the normal closure ABI before transferring the message.
+                if matches!(op, CtorOp::Concurrent(ConcOp::Ask | ConcOp::AskTimeout)) {
+                    let callee = arg_vals.pop().unwrap();
+                    let callee_ty = arg_tys.pop().unwrap();
+                    let IrType::Fn { params, ret } = &callee_ty else {
+                        unreachable!()
+                    };
+                    let msg = (**ret).clone();
+                    let reply = self.fresh_val();
+                    let waiter = self.fresh_val();
+                    self.emit_raw(IrInst::ReplyNew {
+                        dst: reply,
+                        waiter,
+                        worker: arg_vals[0],
+                        ty: params[0].clone(),
+                    });
+                    let dst = self.fresh_val();
+                    self.emit(IrInst::CallIndirect {
+                        dst,
+                        mut_out: None,
+                        slot: None,
+                        callee,
+                        callee_ty: callee_ty.clone(),
+                        args: vec![reply],
+                        arg_tys: params.clone(),
+                        ret_ty: msg.clone(),
+                    });
+                    arg_vals.extend([waiter, dst]);
+                    arg_tys.extend([IrType::Int(IntKind::Usize), msg]);
+                }
+                if *op == CtorOp::WeakNew {
+                    let dst = self.fresh_val();
+                    return Some(self.emit(IrInst::WeakNew {
+                        dst,
+                        val: arg_vals[0],
+                        target: arg_tys[0].clone(),
+                    }));
+                }
                 if *op == CtorOp::RawValAlloc {
                     let elem_ty = match &ty {
                         IrType::RawVal(e) => (**e).clone(),
@@ -1848,6 +1891,19 @@ impl<'a> FnBuilder<'a> {
                     arg_vals.push(self.lower_expr(a)?);
                 }
                 let dst = self.fresh_val();
+                if *op == ReadMethodOp::WeakIsAlive {
+                    return Some(self.emit(IrInst::WeakIsAlive { dst, val: rv }));
+                }
+                if *op == ReadMethodOp::WeakUpgrade {
+                    let IrType::Weak(target) = recv_ty else {
+                        unreachable!()
+                    };
+                    return Some(self.emit(IrInst::WeakUpgrade {
+                        dst,
+                        val: rv,
+                        target: *target,
+                    }));
+                }
                 Some(self.emit(IrInst::ReadMethod {
                     dst,
                     op: *op,
@@ -1879,24 +1935,6 @@ impl<'a> FnBuilder<'a> {
                     arg_vals.push(self.lower_expr(a)?);
                 }
                 let (cur_recv, parents) = self.split_place(self.env[target_id], steps);
-                // `RawVal.write(new_val)` lowers to `AllocBox` + rebind `target_id` so Perceus RC
-                // inserts `Drop(old)` right before `AllocBox`, and the FBIP pass pairs them into
-                // `DropReuse(old)` + `AllocReuse(%tok, new_val)`!
-                if *op == MutMethodOp::RawValWrite {
-                    let elem_ty = match &recv_ty {
-                        IrType::RawVal(e) => (**e).clone(),
-                        _ => arg_tys[0].clone(),
-                    };
-                    let new_cell = self.fresh_val();
-                    self.emit(IrInst::AllocBox {
-                        dst: new_cell,
-                        elem_ty,
-                        val: arg_vals[0],
-                    });
-                    let root = self.restore_place(new_cell, parents);
-                    self.env.insert(*target_id, root);
-                    return Some(self.emit_unit());
-                }
                 let dst = self.fresh_val();
                 let new_recv = self.fresh_val();
                 self.emit_raw(IrInst::MutMethod {

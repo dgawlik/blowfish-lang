@@ -45,8 +45,8 @@ flowchart LR
 - [x] **Sprint 3:** Nullability (`T?`), Nominal Types, Row Records & `#Tag` Open Variants
 - [x] **Sprint 4:** Const Generics `[T; N]`, Heap-Backed Large Arrays, Modules & Closures
 - [x] **Sprint 5:** Interfaces, Ordered Coherence, Specificity Dispatch, `dyn` & `std::meta`
-- [ ] **Sprint 6:** Swift-Style Sidecar Weak Pointers (`Weak[T]`)
-- [ ] **Sprint 7:** CoW Message-Passing Concurrency (`spawn`, `Thread`, `Inbox`, `Reply`, `mark_shared`)
+- [x] **Sprint 6:** Swift-Style Sidecar Weak Pointers (`Weak[T]`)
+- [x] **Sprint 7:** CoW Message-Passing Concurrency (`spawn`, `Thread`, `Inbox`, `Reply`, `mark_shared`)
 - [ ] **Sprint 8:** Bundles, OS Stdlib & `bf audit` JSON Capability Reporting (`RUNTIME.md`)
 - [ ] **Sprint 9:** Rust FFI (`extern "C"`, `repr(C)`, `blowfish-ffi`) & AOT Compilation
 - [ ] **Sprint 10:** Full `bf` CLI (`test`, `audit --check`, `lock`, `pack`), Build Cache & End-to-End Verification
@@ -131,6 +131,12 @@ flowchart LR
   3. `bf-types` & `bf-ir`: `std::mem::Weak[T]` target validation (non-null guaranteed heap types only; rejects OS handles/`RawPtr`), 8B `Weak[T]` / 24B `Weak[Bytes]` / 16B `Weak[dyn I]` layouts, `RawVal.write` in-place observer check (`strong_rc == +1`), separate `weak_new`/`weak_dup`/`weak_drop`/`weak_upgrade` IR ops.
 - **Verification:** Immediate payload deallocation (no zombie memory), `RawVal` observer update vs CoW on alias, `.rodata` weak refs, `Weak[Bytes]` sub-slice upgrade, `Weak[dyn Interface]` upgrade, `==`/`hash`/`to_str` identity tests.
 
+**Implementation notes**
+- The first weak handle installs a single sidecar. Its implicit weak count protects the sidecar while the last strong owner destroys the payload. Shared headers use compare-and-swap for inline updates and installation so neither can overwrite a concurrent tag.
+- Perceus releases strong owners after their last use. Keep a strong owner live through any upgrade that must succeed. Only an explicit `RawVal.write` can preserve the identity of an observed unique cell. Ordinary allocation reuse never transfers an observer.
+- The runtime supports already-shared headers. Language-level thread handles and graph promotion remain in Sprint 7.
+- Run `cargo test --test sprint6_harness` for layouts, diagnostics, Perceus dumps and leak checks. Run `cargo test -p bf-rt --test weak` for concurrent installation, final release and payload accounting.
+
 ---
 
 ### Sprint 7 — CoW Message-Passing Concurrency (`spawn`, `Thread`, `Inbox`, `Reply`, `mark_shared`)
@@ -139,6 +145,10 @@ flowchart LR
   1. `bf-ir` & `bf-codegen`: Biased atomic `dup`/`drop` slow paths (`Relaxed`/`AcqRel`), monomorphized `mark_shared %x, TypeId` (unique `header == 1` fast path, $O(1)$ amortized broadcast, sidecar/`Weak[T]` dual-counter promotion, unique-only OS-handle `internal_hits == rc` check → `AliasedHandleError` exit `101`).
   2. `bf-types` & `bf-rt`: `spawn` / `try_spawn` (fork-join `spawn { ... }` & mailbox `spawn(inbox, cap: N) { ... }`), `Thread[Msg, Ret]` (`send`, `try_send`, `ask`, `ask_timeout`, `close`, `join`, `try_join`), compile-time thread-confined `Inbox[Msg]` (`recv`, `try_recv`, `recv_timeout`, drain on exit), one-shot `Reply[R]` (`#NoReply` on drop), self-join/self-ask `DeadlockError` (`101`), `AlreadyJoinedError` (`101`).
 - **Verification:** Multi-thread stress tests (concurrent shared-immutable broadcast + lazy CoW mutation, cross-thread `Weak[T]` CAS upgrade races, bounded mailbox backpressure, `ask_timeout`/`#NoReply`, `Inbox` confinement compile errors, OS handle `AliasedHandleError` test).
+
+**Implementation notes**
+- The RC pass marks captures, messages and replies after inserting ownership operations. The worker marks its result after releasing its capture environment and before returning it to the joining thread.
+- Run `cargo test -p bf-cli --test sprint7_harness` for language tests, leak checks, IR inspection and subprocess diagnostics. Run `cargo test -p bf-rt --test transfer` for promotion and exclusive transfer tests. These use a real file in a native fixture until the Sprint 8 OS library exposes file handles to Blowfish.
 
 ---
 

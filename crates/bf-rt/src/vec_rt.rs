@@ -76,44 +76,48 @@ pub unsafe extern "C" fn bf_rt_vec_drop(v: *mut BfBufHeader, ops: *const TypeOps
     if v.is_null() {
         return;
     }
-    let hdr = unsafe { &mut *v };
-    if hdr.header > 0 {
-        hdr.header -= 1;
-        if hdr.header == 0 {
-            let ops = unsafe { &*ops };
+    unsafe {
+        crate::weak::release(v.cast(), || {
+            let hdr = &*v;
+            let ops = &*ops;
             if ops.drop_fn.is_some() {
                 for i in 0..hdr.len {
-                    unsafe { ops.drop_elem(vec_elem_ptr_mut(v, i, ops)) };
+                    ops.drop_elem(vec_elem_ptr_mut(v, i, ops));
                 }
             }
             let total = vec_alloc_size(hdr.cap, ops.size, ops.align);
-            unsafe { bf_free(v as *mut u8, total) };
-        }
+            bf_free(v as *mut u8, total);
+        });
     }
 }
 
 /// Ensures `v` is uniquely owned (`header == 1`) with capacity for at least `min_cap` elements.
 /// Returns the (possibly newly allocated) unique `*mut BfBufHeader`.
-unsafe fn ensure_unique_vec(v: *mut BfBufHeader, min_cap: usize, ops: &TypeOps) -> *mut BfBufHeader {
-    let hdr = unsafe { &*v };
-    if hdr.header == 1 {
-        if min_cap <= hdr.cap {
+unsafe fn ensure_unique_vec(
+    v: *mut BfBufHeader,
+    min_cap: usize,
+    ops: &TypeOps,
+) -> *mut BfBufHeader {
+    let cap = unsafe { (*v).cap };
+    let len = unsafe { (*v).len };
+    if unsafe { crate::weak::header(v.cast()) } == 1 {
+        if min_cap <= cap {
             return v;
         }
         // In-place 1.5x growth (min capacity 4): move elements without dup/drop!
-        let grown = hdr.cap.saturating_add(hdr.cap / 2).max(4);
+        let grown = cap.saturating_add(cap / 2).max(4);
         let new_cap = min_cap.max(grown);
         let new_v = unsafe { alloc_vec_buf(new_cap, ops) };
         unsafe {
-            (*new_v).len = hdr.len;
-            if hdr.len > 0 && ops.size > 0 {
+            (*new_v).len = len;
+            if len > 0 && ops.size > 0 {
                 ptr::copy_nonoverlapping(
                     vec_elem_ptr(v, 0, ops),
                     vec_elem_ptr_mut(new_v, 0, ops),
-                    hdr.len * ops.size,
+                    len * ops.size,
                 );
             }
-            let old_total = vec_alloc_size(hdr.cap, ops.size, ops.align);
+            let old_total = vec_alloc_size(cap, ops.size, ops.align);
             bf_free(v as *mut u8, old_total);
         }
         return new_v;
@@ -123,19 +127,19 @@ unsafe fn ensure_unique_vec(v: *mut BfBufHeader, min_cap: usize, ops: &TypeOps) 
     let new_cap = if min_cap == 0 {
         0
     } else {
-        min_cap.max(hdr.len).max(4)
+        min_cap.max(len).max(4)
     };
     let new_v = unsafe { alloc_vec_buf(new_cap, ops) };
     unsafe {
-        (*new_v).len = hdr.len;
-        if hdr.len > 0 && ops.size > 0 {
+        (*new_v).len = len;
+        if len > 0 && ops.size > 0 {
             ptr::copy_nonoverlapping(
                 vec_elem_ptr(v, 0, ops),
                 vec_elem_ptr_mut(new_v, 0, ops),
-                hdr.len * ops.size,
+                len * ops.size,
             );
             if ops.dup_fn.is_some() {
-                for i in 0..hdr.len {
+                for i in 0..len {
                     ops.dup_elem(vec_elem_ptr(new_v, i, ops));
                 }
             }
@@ -234,8 +238,8 @@ pub unsafe extern "C" fn bf_rt_vec_clear(
     ops: *const TypeOps,
 ) -> *mut BfBufHeader {
     let ops = unsafe { &*ops };
-    let hdr = unsafe { &mut *v };
-    if hdr.header == 1 {
+    if unsafe { crate::weak::header(v.cast()) } == 1 {
+        let hdr = unsafe { &mut *v };
         if ops.drop_fn.is_some() {
             for i in 0..hdr.len {
                 unsafe { ops.drop_elem(vec_elem_ptr_mut(v, i, ops)) };
@@ -256,30 +260,31 @@ pub unsafe extern "C" fn bf_rt_vec_shrink_to_fit(
     ops: *const TypeOps,
 ) -> *mut BfBufHeader {
     let ops = unsafe { &*ops };
-    let hdr = unsafe { &*v };
-    if hdr.len == 0 {
+    let cap = unsafe { (*v).cap };
+    let len = unsafe { (*v).len };
+    if len == 0 {
         unsafe { bf_rt_vec_drop(v, ops as *const TypeOps) };
         return empty_buf_ptr();
     }
-    if hdr.header == 1 && hdr.cap == hdr.len {
+    if unsafe { crate::weak::header(v.cast()) } == 1 && cap == len {
         return v;
     }
-    let new_v = unsafe { alloc_vec_buf(hdr.len, ops) };
+    let new_v = unsafe { alloc_vec_buf(len, ops) };
     unsafe {
-        (*new_v).len = hdr.len;
+        (*new_v).len = len;
         if ops.size > 0 {
             ptr::copy_nonoverlapping(
                 vec_elem_ptr(v, 0, ops),
                 vec_elem_ptr_mut(new_v, 0, ops),
-                hdr.len * ops.size,
+                len * ops.size,
             );
         }
-        if hdr.header == 1 {
-            let old_total = vec_alloc_size(hdr.cap, ops.size, ops.align);
+        if crate::weak::header(v.cast()) == 1 {
+            let old_total = vec_alloc_size(cap, ops.size, ops.align);
             bf_free(v as *mut u8, old_total);
         } else {
             if ops.dup_fn.is_some() {
-                for i in 0..hdr.len {
+                for i in 0..len {
                     ops.dup_elem(vec_elem_ptr(new_v, i, ops));
                 }
             }

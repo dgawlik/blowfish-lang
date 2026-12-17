@@ -4,7 +4,7 @@
 //! Supports Perceus FBIP `drop_reuse` + `alloc_reuse` so updating a unique `RawVal` reuses
 //! its existing heap cell in-place with zero new allocations.
 
-use crate::mem::{BfBufHeader, BfHeader, align_up, bf_alloc, bf_free, bf_rt_record_fbip_reuse};
+use crate::mem::{BfBufHeader, align_up, bf_alloc, bf_free, bf_rt_record_fbip_reuse};
 use crate::str_rt::{alloc_str_from_rust, bf_rt_str_drop, str_as_rust};
 use crate::type_ops::TypeOps;
 use std::ptr;
@@ -36,7 +36,7 @@ pub unsafe extern "C" fn bf_rt_rawval_alloc(val_ptr: *const u8, ops: *const Type
 }
 
 /// Perceus `alloc_reuse %tok, RawVal[T](%val)`: if `tok != null`, writes `val` into `tok` in-place
-/// (`header = 1`, zero heap allocation, records `fbip_reuse`); otherwise allocates a fresh box.
+/// (preserves the header, zero heap allocation, records `fbip_reuse`); otherwise allocates a fresh box.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_rawval_alloc_reuse(
     tok: *mut u8,
@@ -49,7 +49,7 @@ pub unsafe extern "C" fn bf_rt_rawval_alloc_reuse(
     bf_rt_record_fbip_reuse();
     let ops = unsafe { &*ops };
     unsafe {
-        *(tok as *mut i64) = 1;
+        // Both normal reuse and an observed write retain the existing header.
         if ops.size > 0 {
             ptr::copy_nonoverlapping(val_ptr, tok.add(rawval_val_offset(ops.align)), ops.size);
         }
@@ -65,8 +65,7 @@ pub unsafe extern "C" fn bf_rt_rawval_drop_reuse(cell: *mut u8, ops: *const Type
     if cell.is_null() {
         return ptr::null_mut();
     }
-    let hdr = unsafe { &mut *(cell as *mut BfHeader) };
-    if hdr.header == 1 {
+    if unsafe { crate::weak::header(cell.cast()) } == 1 {
         let ops = unsafe { &*ops };
         unsafe { ops.drop_elem(cell.add(rawval_val_offset(ops.align))) };
         return cell;
@@ -75,22 +74,36 @@ pub unsafe extern "C" fn bf_rt_rawval_drop_reuse(cell: *mut u8, ops: *const Type
     ptr::null_mut()
 }
 
+/// Only explicit writes may reuse an observed, thread-local strong-unique cell.
+/// The replacement is already evaluated and owned before the old value drops.
+///
+/// # Safety
+/// Consumes one owner of a cell matching ops. The caller must immediately
+/// fill a non-null result with bf_rt_rawval_alloc_reuse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_rawval_write_prepare(cell: *mut u8, ops: *const TypeOps) -> *mut u8 {
+    if unsafe { crate::weak::observer_unique(cell.cast()) } {
+        let ops = unsafe { &*ops };
+        unsafe { ops.drop_elem(cell.add(rawval_val_offset(ops.align))) };
+        cell
+    } else {
+        unsafe { bf_rt_rawval_drop(cell, ops) };
+        ptr::null_mut()
+    }
+}
+
 /// Drops one strong reference to `RawVal[T]`, dropping inner `T` and freeing when `header` hits `0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_rawval_drop(cell: *mut u8, ops: *const TypeOps) {
     if cell.is_null() {
         return;
     }
-    let hdr = unsafe { &mut *(cell as *mut BfHeader) };
-    if hdr.header > 0 {
-        hdr.header -= 1;
-        if hdr.header == 0 {
-            let ops = unsafe { &*ops };
-            unsafe {
-                ops.drop_elem(cell.add(rawval_val_offset(ops.align)));
-                bf_free(cell, rawval_alloc_size(ops.size, ops.align));
-            }
-        }
+    unsafe {
+        crate::weak::release(cell.cast(), || {
+            let ops = &*ops;
+            ops.drop_elem(cell.add(rawval_val_offset(ops.align)));
+            bf_free(cell, rawval_alloc_size(ops.size, ops.align));
+        });
     }
 }
 
@@ -121,9 +134,8 @@ pub unsafe extern "C" fn bf_rt_rawval_into_inner(
     ops: *const TypeOps,
 ) {
     let ops = unsafe { &*ops };
-    let hdr = unsafe { &mut *(cell as *mut BfHeader) };
     let val_off = rawval_val_offset(ops.align);
-    if hdr.header == 1 {
+    if unsafe { crate::weak::header(cell.cast()) } == 1 {
         unsafe {
             if ops.size > 0 {
                 ptr::copy_nonoverlapping(cell.add(val_off), out_val, ops.size);

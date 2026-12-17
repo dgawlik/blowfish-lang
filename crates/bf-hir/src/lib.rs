@@ -218,6 +218,8 @@ pub enum HirType {
     Bytes,
     Vec(Box<HirType>),
     Map(Box<HirType>, Box<HirType>),
+    Weak(Box<HirType>),
+    Handle(HandleKind, Box<HirType>, Box<HirType>),
     RawVal(Box<HirType>),
     Nullable(Box<HirType>),
     Range(RangeKind, Option<Box<HirType>>),
@@ -271,6 +273,8 @@ impl HirType {
             | HirType::Bytes
             | HirType::Vec(_)
             | HirType::Map(_, _)
+            | HirType::Handle(..)
+            | HirType::Weak(_)
             | HirType::RawVal(_)
             | HirType::Dyn(_)
             | HirType::Fn { .. } => true,
@@ -308,6 +312,9 @@ impl fmt::Display for HirType {
             HirType::Bytes => f.write_str("Bytes"),
             HirType::Vec(elem) => write!(f, "Vec[{elem}]"),
             HirType::Map(k, v) => write!(f, "Map[{k}, {v}]"),
+            HirType::Handle(HandleKind::Thread, msg, ret) => write!(f, "Thread[{msg}, {ret}]"),
+            HirType::Handle(kind, msg, _) => write!(f, "{kind:?}[{msg}]"),
+            HirType::Weak(elem) => write!(f, "Weak[{elem}]"),
             HirType::RawVal(elem) => write!(f, "RawVal[{elem}]"),
             HirType::Nullable(inner) => write!(f, "{inner}?"),
             HirType::Range(kind, None) => write!(f, "{kind}"),
@@ -729,8 +736,32 @@ pub struct HirCallArg {
 }
 
 /// Built-in associated constructors (`Vec.new`, `Bytes.from`, `Str.from_utf8`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+pub enum HandleKind {
+    Thread,
+    Inbox,
+    Reply,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ConcOp {
+    Spawn { mailbox: bool, fallible: bool },
+    Send,
+    TrySend,
+    Ask,
+    AskTimeout,
+    Close,
+    Join,
+    TryJoin,
+    Recv,
+    TryRecv,
+    RecvTimeout,
+    Reply,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum CtorOp {
+    Concurrent(ConcOp),
     BytesNew,
     BytesWithCapacity,
     BytesFromStr,
@@ -741,6 +772,7 @@ pub enum CtorOp {
     VecNew,
     VecWithCapacity,
     MapNew,
+    WeakNew,
     RawValAlloc,
 }
 
@@ -774,6 +806,8 @@ pub enum ReadMethodOp {
     MapContainsKey,
     MapGet,
     MapTryGet,
+    WeakUpgrade,
+    WeakIsAlive,
     RawValRead,
     RawValIntoInner,
     RawValClone,

@@ -1330,6 +1330,27 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
+        // A mailbox protocol is inferred from the nested #Msg patterns.
+        // Close only inferred rows. An explicitly open row still needs a fallback.
+        if !has_catch_all
+            && self
+                .find_missing_witness(&matrix, &final_scrut_ty)
+                .is_some()
+            && let Ty::Variant { arms, .. } = self.subst.resolve(&scrut_t.ty)
+            && let Some(
+                [
+                    Ty::Variant {
+                        open_var: Some(row),
+                        ..
+                    },
+                ],
+            ) = arms.get("Msg").map(Vec::as_slice)
+            && !self
+                .explicit_open_variant_rows
+                .contains(&self.subst.find_variant_row(*row))
+        {
+            self.subst.close_variant_row(*row);
+        }
         // Run Maranget exhaustiveness check!
         let check_scrut_ty = self.subst.resolve(&scrut_t.ty);
         if let Some(witness) = self.find_missing_witness(&matrix, &check_scrut_ty) {
@@ -1520,7 +1541,16 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) -> crate::TypedStmt {
         let ann_ty = ty_ann.map(|te| self.resolve_type_expr(te));
-        let val_t = self.check_expr(value, ann_ty.as_ref());
+        let val_t = if self.local_inbox(value)
+            && matches!(pattern.kind, ast::PatternKind::Binding { .. })
+            && ann_ty
+                .as_ref()
+                .is_none_or(|t| matches!(t, Ty::Handle(bf_hir::HandleKind::Inbox, ..)))
+        {
+            self.check_expr_inner(value, ann_ty.as_ref())
+        } else {
+            self.check_expr(value, ann_ty.as_ref())
+        };
         let target_ty = if let Some(at) = ann_ty {
             self.coerce_or_error(&val_t.ty, &at, value.span);
             at

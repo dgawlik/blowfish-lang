@@ -277,6 +277,7 @@ Rather than exposing raw unmanaged memory buffers, Blowfish provides runtime-bac
    - Separate, explicit non-owning weak reference backed by a lazily allocated 24-byte `SideTableEntry` (zero overhead on objects that never have weak references; zero new grammar keywords):
    - **Allowed Targets (`T`):** Non-null, guaranteed heap-boxed types: `RawVal[U]`, `Str`, `Bytes`, `Vec[U]`, `Map[K, V]`, `dyn Interface`, and `Thread[Msg, Ret]`. (Small/unboxed types wrap explicitly in `RawVal[U]`; OS handles `File`/`Socket`/`ChildProcess` and `RawPtr` are excluded so `Weak` can never smuggle concurrent OS-handle aliases across threads.)
    - **API:** `Weak.new(val: T) -> Weak[T]`, `w.upgrade() -> T?` (returns `null` once all strong references drop; unambiguous because `T` is non-null), `w.is_alive() -> Bool` (advisory).
+   - **Lifetime:** Perceus may release the last strong owner after its final use, before the end of its lexical scope. Use the owner after an upgrade when the upgrade must succeed. A successful upgrade itself owns one strong reference.
    - **Identity & Structural Ops:** `w1 == w2` and `hash(w)` compare sidecar/immortal pointer identity (plus `offset`/`len` for `Weak[Bytes]`), remaining consistent even after the referent is freed; `to_str(w)` formats as `"<Weak: alive>"` or `"<Weak: dead>"`. `Weak[T]?` uses the `0x0` null-pointer niche.
 
 ```blowfish
@@ -286,6 +287,7 @@ use std::mem::{RawVal, Weak}
 let payload = Bytes.from("large cached payload")
 let cached: Weak[Bytes] = Weak.new(payload)
 let hit = cached.upgrade()
+let payload_len = payload.len()  // Keep the owner live across the upgrade.
 if hit != null {
     io.println("Cache hit: {hit.len()} bytes")
 }
@@ -295,6 +297,7 @@ let mut box_val = RawVal.alloc(10)
 let obs: Weak[RawVal[Int]] = Weak.new(box_val)
 box_val.write(20)
 let seen = obs.upgrade()           // RawVal[Int]? -> reads 20!
+let current = box_val.read()       // Last strong use follows the upgrade.
 
 // Recursive binary tree node using `RawVal` + optional fields (`0x0` niche!)
 type TreeNode[T] = {
@@ -789,27 +792,29 @@ Blowfish uses **OS threads with typed bounded mailboxes** and **true lazy Copy-o
 - **Fork-Join Shorthand (`spawn { expr } -> Thread[Never, Ret]`):** Launches a compute OS thread without a mailbox (zero mailbox allocation).
 - **Fallible Spawn:** `try_spawn { ... }` and `try_spawn(inbox, cap: N) { ... }` return `[#Ok(Thread[Msg, Ret]) | #SpawnFailed(Str)]`.
 
+Mailbox capacity must be positive. An explicit `cap: 0` produces `#SpawnFailed` with `try_spawn` and traps with `spawn`. Use the fork-join shorthand for a worker without a mailbox. If inference leaves the message type unconstrained, it defaults to `Never`. An unconstrained reply payload defaults to `Unit`.
+
 #### 2. Mailbox & Request-Reply Operations
 - **`Thread[Msg, Ret]` (Send & Join Handle — Shareable Across Threads):**
   - `worker.send(msg) -> [#Ok(()) | #Closed]` — enqueues `msg` into `worker`'s bounded mailbox (blocks if full until space frees or the worker exits/closes).
   - `worker.try_send(msg) -> [#Ok(()) | #Full | #Closed]` — non-blocking send.
   - `worker.ask(fn(reply) { ... }) -> [#Ok(R) | #Closed | #NoReply]` — constructs a message carrying a fresh one-shot **`Reply[R]`** handle, sends it (blocking if full), and waits for the worker to invoke `reply.send(val)` (returning `#NoReply` immediately if the worker drops `reply` without replying, or `#Closed` if the mailbox is closed).
-  - `worker.ask_timeout(ms: u64, fn(reply) { ... }) -> [#Ok(R) | #Timeout | #Closed | #NoReply]` — bounded-wait request-reply.
+  - `worker.ask_timeout(ms: u64, fn(reply) { ... }) -> [#Ok(R) | #Timeout | #Closed | #NoReply]` — after the builder returns, one deadline covers both waiting for queue space and waiting for the reply.
   - `worker.close()` — closes the mailbox from the sender side (draining already-queued messages before `inbox.recv()` sees `#Closed`).
   - `worker.join() -> Ret` (and `worker.try_join() -> [#Ok(Ret) | #AlreadyJoined]`) — waits for the thread to exit and returns `Ret` zero-copy. Joining an already-joined handle traps with `AlreadyJoinedError` (exit `101`); self-joining or self-`ask`ing traps immediately with `DeadlockError` (exit `101`). Dropping the last `Thread[Msg, Ret]` without joining detaches the thread non-blockingly; returning from `main()` exits the process.
 - **`Inbox[Msg]` (Thread-Confined Receiver):**
-  - Strictly **thread-confined** to its owning `spawn(inbox)` thread (capturing `inbox` in a nested `spawn` or sending it in a message is a **compile-time error**—guaranteeing mailbox queues can never form `Inbox` reference cycles). When a thread exits, its mailbox closes and drains remaining queued messages immediately.
+  - Strictly **thread-confined** to its owning `spawn(inbox)` thread (capturing `inbox` in a nested `spawn` or sending it in a message is a **compile-time error**—guaranteeing mailbox queues can never form `Inbox` reference cycles). Local aliases and synchronous helpers with explicit `Inbox[Msg]` parameters are allowed. Closures cannot capture the inbox. When a thread exits, its mailbox closes and drains remaining queued messages immediately.
   - `inbox.recv() -> [#Msg(Msg) | #Closed]` — blocks until a message arrives or the mailbox is closed and drained.
   - `inbox.try_recv() -> [#Msg(Msg) | #Empty | #Closed]` — non-blocking receive.
   - `inbox.recv_timeout(ms: u64) -> [#Msg(Msg) | #Timeout | #Closed]` — bounded wait.
 - **`Reply[R]` (One-Shot Request-Reply Handle — Shareable Across Threads):**
-  - `reply.send(val) -> [#Ok(()) | #AlreadyReplied | #CallerGone]` — fulfills the waiting `ask` / `ask_timeout` caller (can even be forwarded to another worker thread!). Dropping all references to `Reply[R]` without calling `.send(...)` automatically wakes the caller with `#NoReply`.
+  - `reply.send(val) -> [#Ok(()) | #AlreadyReplied | #CallerGone]` — fulfills the waiting `ask` / `ask_timeout` caller (can even be forwarded to another worker thread!). If a builder forwards the reply and the original enqueue fails, a later attempt to reply returns `#CallerGone`. Dropping all references to `Reply[R]` without calling `.send(...)` automatically wakes the caller with `#NoReply`.
 
 #### 3. Lazy Cross-Thread CoW & Unique-Only OS Handles (`mark_shared`)
 Whenever a value crosses a thread boundary (`spawn` capture, `worker.send`, `worker.ask`, `reply.send`, or thread return):
 1. **Pure Data — True Zero-Copy CoW (`mark_shared`):**
    - **Unique fast path (`rc == 1`):** If Perceus liveness analysis transfers the sender's last reference and the graph is uniquely owned (`rc == 1`), it transfers **zero-copy staying thread-local non-atomic (`rc == 1`)**—zero atomic overhead even after crossing threads!
-   - **Shared broadcast path (`rc > 1`):** If the sender still holds aliases, `mark_shared` walks any thread-local (`rc > 0`) nodes once, flipping `rc` to `-rc` (**shared-immutable atomic**) and stopping immediately at already-shared (`rc < 0`) or `.rodata` (`rc == 0`) subtrees. Broadcasting a large `Bytes`, `Vec`, or `Map` to 100 workers copies **0 bytes** (and sends 2..100 finish in **$O(1)$**)! If any receiving thread later mutates a `mut` copy, Perceus sees `rc != 1` and **CoW-clones lazily on write** into a fresh thread-local `rc == 1` node.
+   - **Shared broadcast path (`rc > 1`):** If the sender still holds aliases, `mark_shared` walks any thread-local (`rc > 0`) nodes once, encoding the local count as `-(2 * rc)` (**shared-immutable atomic**) and stopping immediately at already-shared (`rc < 0`) or `.rodata` (`rc == 0`) subtrees. Broadcasting a large `Bytes`, `Vec`, or `Map` to 100 workers copies **0 bytes** (and sends 2..100 finish in **$O(1)$**)! If any receiving thread later mutates a `mut` copy, Perceus sees `rc != 1` and **CoW-clones lazily on write** into a fresh thread-local `rc == 1` node.
    - **Zero Data Races:** Shared-immutable nodes (`rc < 0`) are strictly read-only; mutation always CoW-clones first.
 2. **OS Handles (`File`, `Socket`, `ChildProcess`) & `RawPtr[T]` — Unique-Only Transfer:**
    - Because OS handles mutate kernel state rather than pure CoW memory, they **cannot** be promoted to shared-immutable (`rc < 0`).

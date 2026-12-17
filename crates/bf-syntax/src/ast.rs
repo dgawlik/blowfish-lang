@@ -456,6 +456,12 @@ pub enum ExprKind {
         type_args: Vec<TypeArg>,
         args: Vec<CallArg>,
     },
+    Spawn {
+        fallible: bool,
+        inbox: Option<Spanned<String>>,
+        capacity: Option<Box<Expr>>,
+        body: Block,
+    },
     Closure {
         effect: Option<EffectSpec>,
         params: Vec<Param>,
@@ -1299,6 +1305,25 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
                 fmt_expr(&a.expr, indent, out);
             }
             out.push(')');
+        }
+        ExprKind::Spawn {
+            fallible,
+            inbox,
+            capacity,
+            body,
+        } => {
+            out.push_str(if *fallible { "try_spawn" } else { "spawn" });
+            if let Some(name) = inbox {
+                out.push('(');
+                out.push_str(&name.node);
+                if let Some(cap) = capacity {
+                    out.push_str(", cap: ");
+                    fmt_expr(cap, indent, out);
+                }
+                out.push(')');
+            }
+            out.push(' ');
+            fmt_block(body, indent, out);
         }
         ExprKind::Closure {
             effect,

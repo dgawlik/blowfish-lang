@@ -203,6 +203,21 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
                 }
             }
 
+            // Mark after duplicating any still-live sender alias. The final
+            // operand of a transferring operation is always the owned packet.
+            if let IrInst::CtorCall {
+                op: bf_hir::CtorOp::Concurrent(_),
+                args,
+                ..
+            } = &inst
+                && let Some(&(val, ParamMode::Owned)) = rc_uses.last()
+                && args.last() == Some(&val)
+            {
+                new_insts.push(IrInst::MarkShared {
+                    val,
+                    ty: val_types[&val].clone(),
+                });
+            }
             let defs = inst.defs();
             new_insts.push(inst);
 
@@ -298,6 +313,29 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
             IrTerminator::BrIf { .. } | IrTerminator::Unreachable => {}
         }
 
+        // Nullable weak values use the same zero-handle niche. Aggregate
+        // fields are handled recursively by their runtime type descriptors.
+        let weak = |ty: &IrType| {
+            matches!(ty, IrType::Weak(_))
+                || matches!(ty, IrType::Nullable(t) if matches!(**t, IrType::Weak(_)))
+        };
+        for inst in &mut new_insts {
+            match inst {
+                IrInst::Dup { val, ty } if weak(ty) => {
+                    *inst = IrInst::WeakDup {
+                        val: *val,
+                        ty: ty.clone(),
+                    }
+                }
+                IrInst::Drop { val, ty } if weak(ty) => {
+                    *inst = IrInst::WeakDrop {
+                        val: *val,
+                        ty: ty.clone(),
+                    }
+                }
+                _ => {}
+            }
+        }
         bb.insts = new_insts;
     }
 }

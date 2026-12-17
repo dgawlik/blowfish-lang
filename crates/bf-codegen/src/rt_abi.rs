@@ -31,6 +31,16 @@ pub struct RuntimeFuncs {
     pub try_int_to_int: FuncId,
 
     // Sprint 2 Perceus RC, stats, and generic TypeOps dispatch
+    pub weak_new: FuncId,
+    pub weak_dup: FuncId,
+    pub weak_drop: FuncId,
+    pub weak_upgrade: FuncId,
+    pub weak_is_alive: FuncId,
+    pub rawval_write_prepare: FuncId,
+    pub mark_shared: FuncId,
+    pub conc_spawn: FuncId,
+    pub reply_new: FuncId,
+    pub conc_call: FuncId,
     pub rc_dup: FuncId,
     pub rc_raw_snapshot: FuncId,
     pub rc_stats_diff: FuncId,
@@ -181,6 +191,16 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_int128_to_f32);
     sym!(bf_rt_try_int_to_int);
 
+    sym!(bf_rt_weak_new);
+    sym!(bf_rt_weak_dup);
+    sym!(bf_rt_weak_drop);
+    sym!(bf_rt_weak_upgrade);
+    sym!(bf_rt_weak_is_alive);
+    sym!(bf_rt_rawval_write_prepare);
+    sym!(bf_rt_mark_shared);
+    sym!(bf_rt_conc_spawn);
+    sym!(bf_rt_reply_new);
+    sym!(bf_rt_conc_call);
     sym!(bf_rt_rc_dup);
     sym!(bf_rt_rc_raw_snapshot);
     sym!(bf_rt_rc_stats_diff);
@@ -392,6 +412,34 @@ where
         int128_to_f32,
         try_int_to_int,
 
+        weak_new: decl_ext(module, "bf_rt_weak_new", c_conv, &[p], &[p])?,
+        weak_dup: decl_ext(module, "bf_rt_weak_dup", c_conv, &[p], &[])?,
+        weak_drop: decl_ext(module, "bf_rt_weak_drop", c_conv, &[p], &[])?,
+        weak_upgrade: decl_ext(module, "bf_rt_weak_upgrade", c_conv, &[p], &[p])?,
+        weak_is_alive: decl_ext(module, "bf_rt_weak_is_alive", c_conv, &[p], &[I8])?,
+        rawval_write_prepare: decl_ext(
+            module,
+            "bf_rt_rawval_write_prepare",
+            c_conv,
+            &[p, p],
+            &[p],
+        )?,
+        mark_shared: decl_ext(module, "bf_rt_mark_shared", c_conv, &[p, p], &[])?,
+        conc_spawn: decl_ext(
+            module,
+            "bf_rt_conc_spawn",
+            c_conv,
+            &[p, p, p, p, p, p, p, p, I64],
+            &[],
+        )?,
+        reply_new: decl_ext(module, "bf_rt_reply_new", c_conv, &[p, p], &[p])?,
+        conc_call: decl_ext(
+            module,
+            "bf_rt_conc_call",
+            c_conv,
+            &[I64, p, p, p, I64, p, p, p],
+            &[],
+        )?,
         rc_dup: decl_ext(module, "bf_rt_rc_dup", c_conv, &[p], &[])?,
         rc_raw_snapshot: decl_ext(module, "bf_rt_rc_raw_snapshot", c_conv, &[p], &[])?,
         rc_stats_diff: decl_ext(module, "bf_rt_rc_stats_diff", c_conv, &[p, p, p], &[])?,

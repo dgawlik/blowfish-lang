@@ -3,7 +3,7 @@
 //! Header layout (`LANGUAGE.md §4 & §8.2`):
 //! - `header > 0` (`1, 2, ...`): thread-local inline non-atomic RC (`header == 1` is unique).
 //! - `header == 0`: immortal static `.rodata` sentinel (no-op on `dup`/`drop`; never unique).
-//! - `header < 0`: reserved for Sprint 6/7 shared-immutable atomic RC (even) and sidecar table (odd).
+//! - `header < 0`: shared-immutable atomic RC (even) and sidecar table (odd).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -59,8 +59,8 @@ static STAT_FREES: AtomicUsize = AtomicUsize::new(0);
 static STAT_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 static STAT_FREED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static STAT_FBIP_REUSES: AtomicUsize = AtomicUsize::new(0);
-static STAT_SIDECARS_ALLOC: AtomicUsize = AtomicUsize::new(0);
-static STAT_SIDECARS_FREED: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static STAT_SIDECARS_ALLOC: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static STAT_SIDECARS_FREED: AtomicUsize = AtomicUsize::new(0);
 
 /// Aligns `offset` up to `align` (must be a power of two).
 #[inline]
@@ -198,11 +198,7 @@ pub unsafe extern "C" fn bf_rt_rc_dup(ptr: *mut BfHeader) {
     if ptr.is_null() {
         return;
     }
-    let hdr = unsafe { &mut (*ptr).header };
-    if *hdr > 0 {
-        *hdr += 1;
-    }
-    // `header == 0` is immortal `.rodata` (no-op).
+    unsafe { crate::weak::retain(ptr) };
 }
 
 /// Checks thread-local inline uniqueness (`ptr != null && ptr->header == 1`).
@@ -214,7 +210,7 @@ pub unsafe extern "C" fn bf_rt_rc_is_unique(ptr: *const BfHeader) -> u8 {
     if ptr.is_null() {
         return 0;
     }
-    let h = unsafe { (*ptr).header };
+    let h = unsafe { crate::weak::header(ptr) };
     if h == 1 { 1 } else { 0 }
 }
 

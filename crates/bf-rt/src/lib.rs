@@ -2,24 +2,30 @@
 //! RC/Leak stats, SipHash-1-3, `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `RawVal[T]`, `std::testing`).
 
 pub mod bytes_rt;
+pub mod concurrency;
 pub mod hash;
 pub mod map_rt;
 pub mod mem;
 pub mod rawval_rt;
 pub mod str_rt;
 pub mod testing_rt;
+pub mod transfer;
 pub mod type_ops;
 pub mod vec_rt;
+pub mod weak;
 
 pub use bytes_rt::*;
+pub use concurrency::*;
 pub use hash::*;
 pub use map_rt::*;
 pub use mem::*;
 pub use rawval_rt::*;
 pub use str_rt::*;
 pub use testing_rt::*;
+pub use transfer::*;
 pub use type_ops::*;
 pub use vec_rt::*;
+pub use weak::*;
 
 use std::io::{self, Write};
 use std::sync::Once;
