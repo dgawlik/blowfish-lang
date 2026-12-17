@@ -52,7 +52,10 @@ fn perceus_pass_by_pass_dump_and_fbip_stats() {
     let pre_json: serde_json::Value = serde_json::from_slice(&pre.stdout).unwrap();
     assert_eq!(pre_json["pass"], "pre-rc");
     let pre_fns = pre_json["functions"].as_array().unwrap();
-    let pre_len = pre_fns.iter().find(|f| f["name"] == "str_byte_len").unwrap();
+    let pre_len = pre_fns
+        .iter()
+        .find(|f| f["name"] == "str_byte_len")
+        .unwrap();
     assert!(pre_len["ir"].as_str().unwrap().contains("owned %v0: str"));
     assert_eq!(pre_len["stats"]["dup_count"], 0);
     assert_eq!(pre_len["stats"]["drop_count"], 0);
@@ -125,9 +128,8 @@ fn sprint2_bf_test_suite_check_leaks() {
         "`bf test tests/sprint2 --check-leaks --json` failed!\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 
-    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-        panic!("invalid JSON from `bf test --json`: {e}\nraw:\n{stdout}")
-    });
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON from `bf test --json`: {e}\nraw:\n{stdout}"));
     assert_eq!(report["check_leaks"], true);
     assert_eq!(report["failed"], 0, "expected 0 failures:\n{stdout}");
     let total = report["total"].as_u64().unwrap();
@@ -171,26 +173,28 @@ fn test_c_passes_after_crash() {
     testing.assert_eq("ok", "ok")?
     #Ok(())
 }
+
+effect fn test_d_prints_stdout() {
+    io.println("hello from test")
+}
 "#,
     )
     .unwrap();
 
     // Full run: panic & assert failure are isolated; `test_c_passes_after_crash` still passes!
     let out = run_bf(&["test", test_file.to_str().unwrap(), "--json"]);
-    assert!(!out.status.success(), "suite with failing tests must exit 1");
+    assert!(
+        !out.status.success(),
+        "suite with failing tests must exit 1"
+    );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["total"], 3);
-    assert_eq!(report["passed"], 1);
+    assert_eq!(report["total"], 4);
+    assert_eq!(report["passed"], 2);
     assert_eq!(report["failed"], 2);
     let tests = report["tests"].as_array().unwrap();
     assert_eq!(tests[0]["name"], "test_a_panics");
     assert_eq!(tests[0]["status"], "failed");
-    assert!(
-        tests[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("101")
-    );
+    assert!(tests[0]["message"].as_str().unwrap().contains("101"));
     assert_eq!(tests[1]["name"], "test_b_fails_assert");
     assert_eq!(tests[1]["status"], "failed");
     assert!(
@@ -201,6 +205,26 @@ fn test_c_passes_after_crash() {
     );
     assert_eq!(tests[2]["name"], "test_c_passes_after_crash");
     assert_eq!(tests[2]["status"], "passed");
+    assert_eq!(tests[3]["name"], "test_d_prints_stdout");
+    assert_eq!(tests[3]["status"], "passed");
+    assert_eq!(
+        normalize_newlines(tests[3]["stdout"].as_str().unwrap()),
+        "hello from test\n"
+    );
+
+    // Default (non-JSON) mode prints test stdout directly after the test result line!
+    let human = run_bf(&[
+        "test",
+        test_file.to_str().unwrap(),
+        "--filter",
+        "prints_stdout",
+    ]);
+    assert!(human.status.success());
+    let human_out = normalize_newlines(&String::from_utf8_lossy(&human.stdout));
+    assert!(
+        human_out.contains("hello from test\n"),
+        "expected test stdout to be printed by default, got:\n{human_out}"
+    );
 
     // `--filter passes` runs only the passing test and exits 0!
     let filtered = run_bf(&[
@@ -284,7 +308,12 @@ effect fn main() {
         b"use std::testing\r\nfn test_crlf_norm() {\r\n    let x = 7\r\n    let s1 = \"a\r\nb\"\r\n    let s2 = \"a\r\n{x}\r\nb\"\r\n    testing.assert_eq(s1, \"a\\nb\")?\r\n    testing.assert_eq(s2, \"a\\n7\\nb\")?\r\n    #Ok(())\r\n}\r\n",
     )
     .unwrap();
-    let crlf_out = run_bf(&["test", crlf_file.to_str().unwrap(), "--check-leaks", "--json"]);
+    let crlf_out = run_bf(&[
+        "test",
+        crlf_file.to_str().unwrap(),
+        "--check-leaks",
+        "--json",
+    ]);
     assert!(
         crlf_out.status.success(),
         "CRLF normalization test failed:\nstdout:\n{}\nstderr:\n{}",

@@ -630,6 +630,10 @@ struct TestCaseReport {
     duration_ms: u64,
     message: Option<String>,
     rc_stats: Option<RcStatsReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stdout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stderr: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -748,6 +752,8 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     duration_ms: 0,
                     message: Some(err_msg),
                     rc_stats: None,
+                    stdout: None,
+                    stderr: None,
                 });
                 continue;
             }
@@ -801,8 +807,20 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     duration_ms,
                     message: Some(format!("failed to spawn test worker: {e}")),
                     rc_stats: None,
+                    stdout: None,
+                    stderr: None,
                 },
                 Ok(out) => {
+                    let captured_stdout = if out.stdout.is_empty() {
+                        None
+                    } else {
+                        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+                    };
+                    let captured_stderr = if out.stderr.is_empty() {
+                        None
+                    } else {
+                        Some(String::from_utf8_lossy(&out.stderr).into_owned())
+                    };
                     if let Ok(json_text) = fs::read_to_string(&result_file) {
                         let _ = fs::remove_file(&result_file);
                         match serde_json::from_str::<TestRunResult>(&json_text) {
@@ -833,6 +851,8 @@ fn cmd_test(args: &[String]) -> ExitCode {
                                     duration_ms,
                                     message: msg,
                                     rc_stats: Some(res.rc_stats),
+                                    stdout: captured_stdout,
+                                    stderr: captured_stderr,
                                 }
                             }
                             Err(e) => TestCaseReport {
@@ -842,11 +862,17 @@ fn cmd_test(args: &[String]) -> ExitCode {
                                 duration_ms,
                                 message: Some(format!("corrupted worker result JSON: {e}")),
                                 rc_stats: None,
+                                stdout: captured_stdout,
+                                stderr: captured_stderr,
                             },
                         }
                     } else {
                         let code = out.status.code().unwrap_or(-1);
-                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let stderr = captured_stderr
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
                         let msg = if stderr.is_empty() {
                             format!("worker terminated with exit code {code}")
                         } else {
@@ -859,6 +885,8 @@ fn cmd_test(args: &[String]) -> ExitCode {
                             duration_ms,
                             message: Some(msg),
                             rc_stats: None,
+                            stdout: captured_stdout,
+                            stderr: None,
                         }
                     }
                 }
@@ -879,6 +907,18 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     "test {}::{} ... {} ({}ms)",
                     report.file, report.name, tag, report.duration_ms
                 );
+                if let Some(s) = &report.stdout {
+                    print!("{s}");
+                    if !s.ends_with('\n') {
+                        println!();
+                    }
+                }
+                if let Some(s) = &report.stderr {
+                    eprint!("{s}");
+                    if !s.ends_with('\n') {
+                        eprintln!();
+                    }
+                }
                 if let Some(m) = &report.message {
                     eprintln!("  {m}");
                 }
