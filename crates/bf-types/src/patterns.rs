@@ -1,12 +1,13 @@
 //! Full Sprint 3 pattern typechecking, or-pattern binding validation, open-variant row narrowing,
 //! and Maranget pattern-matrix exhaustiveness & unreachability analysis (`LANGUAGE.md §3.5`).
 
+use crate::const_eval::ConstDim;
 use crate::{
-    ConstValue, LocalBinding, NominalBodyKind, NominalDefId, RecordFieldTy, Ty, TypeChecker,
-    TypedBlock, TypedExpr, TypedExprKind, TypedMatchArm, TypedPattern, TypedPatternKind,
+    LocalBinding, NominalBodyKind, NominalDefId, RecordFieldTy, Ty, TypeChecker, TypedBlock,
+    TypedExpr, TypedExprKind, TypedMatchArm, TypedPattern, TypedPatternKind,
 };
 use bf_diagnostics::Span;
-use bf_hir::{HirType, IntKind, LocalId};
+use bf_hir::{HirConstVal, HirType, IntKind, LocalId};
 use bf_syntax::ast;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -338,7 +339,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             ast::PatternKind::ConstPath(path) => {
-                if let Some((cty, cval)) = self.resolve_const_path(path, pat.span) {
+                if let Some((cty, cval, _)) = self.resolve_const_path(path, pat.span) {
                     if self.subst.unify_exact(&resolved_ty, &cty).is_err() {
                         let s1 = self.subst.format_ty(&cty);
                         let s2 = self.subst.format_ty(&resolved_ty);
@@ -349,15 +350,28 @@ impl<'a> TypeChecker<'a> {
                         );
                     }
                     let kind = match cval {
-                        ConstValue::Int(v) => TypedPatternKind::IntLit {
+                        HirConstVal::Int(v) => TypedPatternKind::IntLit {
                             neg: v < 0,
                             val: v.unsigned_abs(),
                         },
-                        ConstValue::Uint(v) => TypedPatternKind::IntLit { neg: false, val: v },
-                        ConstValue::Float(v) => TypedPatternKind::FloatLit(v),
-                        ConstValue::Bool(b) => TypedPatternKind::BoolLit(b),
-                        ConstValue::Char(c) => TypedPatternKind::CharLit(c),
-                        ConstValue::Str(s) => TypedPatternKind::StrLit(s),
+                        HirConstVal::Uint(v) => TypedPatternKind::IntLit { neg: false, val: v },
+                        HirConstVal::Float(v) => TypedPatternKind::FloatLit(v),
+                        HirConstVal::Bool(b) => TypedPatternKind::BoolLit(b),
+                        HirConstVal::Char(c) => TypedPatternKind::CharLit(c),
+                        HirConstVal::Str(s) => TypedPatternKind::StrLit(s),
+                        HirConstVal::Unit => TypedPatternKind::UnitLit,
+                        HirConstVal::Null => TypedPatternKind::NullLit,
+                        _ => {
+                            self.diags.error(
+                                "E_UNSUPPORTED_PATTERN",
+                                format!(
+                                    "composite constant `{}` cannot be used as a match pattern",
+                                    path.join("::")
+                                ),
+                                pat.span,
+                            );
+                            TypedPatternKind::Wildcard
+                        }
                     };
                     TypedPattern {
                         kind,
@@ -554,9 +568,15 @@ impl<'a> TypeChecker<'a> {
                 let fresh_args: Vec<Ty> = (0..self.nominal_defs[def_id.0 as usize].type_params.len())
                     .map(|_| self.subst.fresh_var())
                     .collect();
+                let fresh_cargs: Vec<ConstDim> = (0..self.nominal_defs[def_id.0 as usize]
+                    .const_param_vars
+                    .len())
+                    .map(|_| self.subst.fresh_const_var())
+                    .collect();
                 let nom_ty = Ty::Nominal {
                     def_id,
                     args: fresh_args.clone(),
+                    const_args: fresh_cargs.clone(),
                 };
                 if self.subst.unify_exact(&resolved_ty, &nom_ty).is_err() {
                     let s1 = self.subst.format_ty(&nom_ty);
@@ -573,7 +593,12 @@ impl<'a> TypeChecker<'a> {
                     };
                 }
                 let resolved_args: Vec<Ty> = fresh_args.iter().map(|a| self.subst.resolve(a)).collect();
-                let inner_ty = match self.instantiate_nominal_body(def_id, &resolved_args) {
+                let resolved_cargs: Vec<ConstDim> = fresh_cargs
+                    .iter()
+                    .map(|c| self.subst.resolve_const_dim_lossy(c))
+                    .collect();
+                let inner_ty =
+                    match self.instantiate_nominal_body(def_id, &resolved_args, &resolved_cargs) {
                     NominalBodyKind::Newtype(inner) => inner,
                     NominalBodyKind::Adt(arms) => Ty::Variant {
                         arms,
@@ -647,9 +672,15 @@ impl<'a> TypeChecker<'a> {
                 let fresh_args: Vec<Ty> = (0..self.nominal_defs[def_id.0 as usize].type_params.len())
                     .map(|_| self.subst.fresh_var())
                     .collect();
+                let fresh_cargs: Vec<ConstDim> = (0..self.nominal_defs[def_id.0 as usize]
+                    .const_param_vars
+                    .len())
+                    .map(|_| self.subst.fresh_const_var())
+                    .collect();
                 let nom_ty = Ty::Nominal {
                     def_id,
                     args: fresh_args.clone(),
+                    const_args: fresh_cargs.clone(),
                 };
                 if self.subst.unify_exact(&resolved_ty, &nom_ty).is_err() {
                     let s1 = self.subst.format_ty(&nom_ty);
@@ -666,8 +697,12 @@ impl<'a> TypeChecker<'a> {
                     };
                 }
                 let resolved_args: Vec<Ty> = fresh_args.iter().map(|a| self.subst.resolve(a)).collect();
+                let resolved_cargs: Vec<ConstDim> = fresh_cargs
+                    .iter()
+                    .map(|c| self.subst.resolve_const_dim_lossy(c))
+                    .collect();
                 let NominalBodyKind::Record(nom_fields) =
-                    self.instantiate_nominal_body(def_id, &resolved_args)
+                    self.instantiate_nominal_body(def_id, &resolved_args, &resolved_cargs)
                 else {
                     self.diags.error(
                         "E_TYPE_MISMATCH",
@@ -732,7 +767,11 @@ impl<'a> TypeChecker<'a> {
                 // Structural record pattern `{ host, port: p, .. }` matches anonymous records
                 // AND public fields of non-opaque nominal records (`LANGUAGE.md §3.5`).
                 match resolved_ty.clone() {
-                    Ty::Nominal { def_id, args } => {
+                    Ty::Nominal {
+                        def_id,
+                        args,
+                        const_args,
+                    } => {
                         if !self.check_nominal_row_accessible(def_id, pat.span) {
                             return TypedPattern {
                                 kind: TypedPatternKind::Wildcard,
@@ -741,7 +780,7 @@ impl<'a> TypeChecker<'a> {
                             };
                         }
                         let NominalBodyKind::Record(nom_fields) =
-                            self.instantiate_nominal_body(def_id, &args)
+                            self.instantiate_nominal_body(def_id, &args, &const_args)
                         else {
                             let s = self.subst.format_ty(&resolved_ty);
                             self.diags.error(
@@ -987,25 +1026,48 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             ast::PatternKind::Array { elems, rest } => match resolved_ty.clone() {
-                Ty::Array(elem_ty, len) => {
-                    if rest.is_none() && elems.len() != len {
-                        self.diags.error(
-                            "E_PATTERN_ARITY",
-                            format!(
-                                "array pattern has {} elements, expected exact length {len}",
-                                elems.len()
-                            ),
-                            pat.span,
-                        );
-                    } else if rest.is_some() && elems.len() > len {
-                        self.diags.error(
-                            "E_PATTERN_ARITY",
-                            format!(
-                                "array pattern has {} prefix elements, exceeding array length {len}",
-                                elems.len()
-                            ),
-                            pat.span,
-                        );
+                Ty::Array(elem_ty, len_dim) => {
+                    let len_dim = self.subst.resolve_const_dim_lossy(&len_dim);
+                    match &len_dim {
+                        ConstDim::Concrete(len) => {
+                            if rest.is_none() && elems.len() != *len {
+                                self.diags.error(
+                                    "E_PATTERN_ARITY",
+                                    format!(
+                                        "array pattern has {} elements, expected exact length {len}",
+                                        elems.len()
+                                    ),
+                                    pat.span,
+                                );
+                            } else if rest.is_some() && elems.len() > *len {
+                                self.diags.error(
+                                    "E_PATTERN_ARITY",
+                                    format!(
+                                        "array pattern has {} prefix elements, exceeding array length {len}",
+                                        elems.len()
+                                    ),
+                                    pat.span,
+                                );
+                            }
+                        }
+                        _ => {
+                            if rest.is_none() {
+                                if self
+                                    .subst
+                                    .unify_const_dim(&len_dim, &ConstDim::Concrete(elems.len()))
+                                    .is_err()
+                                {
+                                    self.diags.error(
+                                        "E_PATTERN_ARITY",
+                                        format!(
+                                            "array pattern has {} elements, incompatible with length `{len_dim}`",
+                                            elems.len()
+                                        ),
+                                        pat.span,
+                                    );
+                                }
+                            }
+                        }
                     }
                     let mut checked_elems = Vec::new();
                     for p in elems {
@@ -1022,15 +1084,29 @@ impl<'a> TypeChecker<'a> {
                         if bindings.contains_key(&rname.node) {
                             self.diags.error(
                                 "E_DUPLICATE_BINDING",
-                                format!("duplicate identifier `{}` bound in the same pattern", rname.node),
+                                format!(
+                                    "duplicate identifier `{}` bound in the same pattern",
+                                    rname.node
+                                ),
                                 rname.span,
                             );
                         }
                         let id = reuse_ids
                             .and_then(|m| m.get(&rname.node).copied())
                             .unwrap_or_else(|| self.alloc_local());
-                        let rem_len = len.saturating_sub(elems.len());
-                        let rty = Ty::Array(elem_ty.clone(), rem_len);
+                        let rem_dim = match &len_dim {
+                            ConstDim::Concrete(len) => {
+                                ConstDim::Concrete(len.saturating_sub(elems.len()))
+                            }
+                            other => {
+                                let sub = ConstDim::Sub(
+                                    Box::new(other.clone()),
+                                    Box::new(ConstDim::Concrete(elems.len())),
+                                );
+                                self.subst.resolve_const_dim_lossy(&sub)
+                            }
+                        };
+                        let rty = Ty::Array(elem_ty.clone(), rem_dim);
                         bindings.insert(rname.node.clone(), (id, false, rty.clone(), rname.span));
                         Some((id, rname.node.clone(), rty))
                     } else {
@@ -1607,7 +1683,7 @@ impl<'a> TypeChecker<'a> {
             }
             TypedPatternKind::Array { elems, .. } => {
                 let len = match self.subst.resolve(&pat.ty) {
-                    Ty::Array(_, l) => l,
+                    Ty::Array(_, ConstDim::Concrete(l)) => l,
                     _ => elems.len(),
                 };
                 let mut padded = self.expand_exh_tuple(elems);
@@ -1724,7 +1800,15 @@ impl<'a> TypeChecker<'a> {
                 let n = elems.len();
                 (vec![(ExhCtor::Product(n), elems)], true)
             }
-            Ty::Array(elem_ty, len) => {
+            Ty::Array(elem_ty, dim) => {
+                let len = match dim {
+                    ConstDim::Concrete(l) => l,
+                    _ => return (Vec::new(), false),
+                };
+                if len > 64 {
+                    // Avoid huge exhaustiveness product expansion on `[u8; 4096]`
+                    return (Vec::new(), false);
+                }
                 (vec![(ExhCtor::Product(len), vec![*elem_ty; len])], true)
             }
             Ty::Record { fields, .. } => {
@@ -1732,7 +1816,11 @@ impl<'a> TypeChecker<'a> {
                 let n = tys.len();
                 (vec![(ExhCtor::Product(n), tys)], true)
             }
-            Ty::Nominal { def_id, args } => match self.instantiate_nominal_body(def_id, &args) {
+            Ty::Nominal {
+                def_id,
+                args,
+                const_args,
+            } => match self.instantiate_nominal_body(def_id, &args, &const_args) {
                 NominalBodyKind::Record(fs) => {
                     let tys: Vec<Ty> = fs.into_iter().map(|(_, rf)| rf.ty).collect();
                     let n = tys.len();

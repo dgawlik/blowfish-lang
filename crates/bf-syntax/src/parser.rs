@@ -380,8 +380,19 @@ impl<'a> Parser<'a> {
 
         while self.eat(&TokenKind::ColonColon).is_some() {
             if self.eat(&TokenKind::LBrace).is_some() {
-                if !matches!(self.kind(), TokenKind::RBrace) {
+                self.skip_newlines();
+                if matches!(self.kind(), TokenKind::RBrace) {
+                    self.diags.error(
+                        "E_PARSE_EXPECTED",
+                        "empty import group `{}` is not allowed",
+                        self.span(),
+                    );
+                } else {
                     loop {
+                        self.skip_newlines();
+                        if matches!(self.kind(), TokenKind::RBrace | TokenKind::Eof) {
+                            break;
+                        }
                         let name = self.expect_any_ident()?;
                         let item_alias = if self.eat(&TokenKind::KwAs).is_some() {
                             Some(self.expect_any_ident()?)
@@ -392,14 +403,17 @@ impl<'a> Parser<'a> {
                             name,
                             alias: item_alias,
                         });
+                        self.skip_newlines();
                         if self.eat(&TokenKind::Comma).is_none() {
                             break;
                         }
+                        self.skip_newlines();
                         if matches!(self.kind(), TokenKind::RBrace) {
                             break;
                         }
                     }
                 }
+                self.skip_newlines();
                 if let Some(rb) = self.expect(&TokenKind::RBrace) {
                     end = rb.span;
                 }
@@ -461,7 +475,21 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect(&TokenKind::KwFn)?;
-        let name = self.expect_ident()?;
+        // Parse optional associated type path (`fn Type.func` or `fn mod::Type.func`).
+        let mut assoc_type = None;
+        let name = if matches!(self.kind(), TokenKind::PascalIdent(_))
+            || self.looks_like_assoc_fn_path()
+        {
+            let mut tpath = vec![self.expect_any_ident()?];
+            while self.eat(&TokenKind::ColonColon).is_some() {
+                tpath.push(self.expect_any_ident()?);
+            }
+            self.expect(&TokenKind::Dot)?;
+            assoc_type = Some(tpath);
+            self.expect_ident()?
+        } else {
+            self.expect_ident()?
+        };
         let type_params = self.parse_type_params()?;
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
@@ -504,6 +532,7 @@ impl<'a> Parser<'a> {
             docs,
             is_pub,
             effect,
+            assoc_type,
             name,
             type_params,
             params,
@@ -511,6 +540,32 @@ impl<'a> Parser<'a> {
             body,
             span,
         })
+    }
+
+    /// Lookahead for `fn mod::Type.func`: `Ident (:: (Ident|PascalIdent))* .`.
+    fn looks_like_assoc_fn_path(&self) -> bool {
+        let mut idx = self.pos;
+        if !matches!(
+            self.tokens.get(idx).map(|t| &t.kind),
+            Some(TokenKind::Ident(_) | TokenKind::PascalIdent(_))
+        ) {
+            return false;
+        }
+        idx += 1;
+        while matches!(
+            self.tokens.get(idx).map(|t| &t.kind),
+            Some(TokenKind::ColonColon)
+        ) {
+            idx += 1;
+            if !matches!(
+                self.tokens.get(idx).map(|t| &t.kind),
+                Some(TokenKind::Ident(_) | TokenKind::PascalIdent(_))
+            ) {
+                return false;
+            }
+            idx += 1;
+        }
+        matches!(self.tokens.get(idx).map(|t| &t.kind), Some(TokenKind::Dot))
     }
 
     fn parse_type_expr(&mut self) -> Option<TypeExpr> {
@@ -712,21 +767,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let elem = self.parse_type_expr()?;
                     self.expect(&TokenKind::Semi)?;
-                    let len_tok = self.cur().clone();
-                    let len = match len_tok.kind {
-                        TokenKind::IntLit(v) if v <= usize::MAX as u128 => {
-                            self.bump();
-                            v as usize
-                        }
-                        other => {
-                            self.diags.error(
-                                "E_PARSE_TYPE",
-                                format!("expected integer array length, found `{other}`"),
-                                len_tok.span,
-                            );
-                            return None;
-                        }
-                    };
+                    let len = self.parse_const_expr()?;
                     let end = self.expect(&TokenKind::RBracket)?.span;
                     Some(TypeExpr {
                         kind: TypeExprKind::Array {
@@ -749,7 +790,7 @@ impl<'a> Parser<'a> {
                 if self.eat(&TokenKind::LBracket).is_some() {
                     if !matches!(self.kind(), TokenKind::RBracket) {
                         loop {
-                            args.push(self.parse_type_expr()?);
+                            args.push(self.parse_type_arg()?);
                             if self.eat(&TokenKind::Comma).is_none() {
                                 break;
                             }
@@ -780,6 +821,8 @@ impl<'a> Parser<'a> {
 
     fn parse_block(&mut self) -> Option<Block> {
         let start = self.expect(&TokenKind::LBrace)?.span;
+        let prev_header = self.in_header_expr;
+        self.in_header_expr = false;
         let mut stmts = Vec::new();
         let mut tail_expr: Option<Box<Expr>> = None;
 
@@ -825,6 +868,7 @@ impl<'a> Parser<'a> {
             stmts.push(stmt);
         }
 
+        self.in_header_expr = prev_header;
         let end = self
             .expect(&TokenKind::RBrace)
             .map(|t| t.span)
@@ -1262,7 +1306,7 @@ impl<'a> Parser<'a> {
                         };
                         continue;
                     }
-                    let member = self.expect_ident()?;
+                    let member = self.expect_any_ident()?;
                     if matches!(self.kind(), TokenKind::LBracket) && self.looks_like_type_args_call()
                     {
                         let type_args = self.parse_type_arg_list()?;
@@ -1316,7 +1360,7 @@ impl<'a> Parser<'a> {
                         };
                         continue;
                     }
-                    let member = self.expect_ident()?;
+                    let member = self.expect_any_ident()?;
                     if matches!(self.kind(), TokenKind::LBracket) && self.looks_like_type_args_call()
                     {
                         let type_args = self.parse_type_arg_list()?;
@@ -1438,6 +1482,33 @@ impl<'a> Parser<'a> {
         false
     }
 
+    /// Checks if `[` starts a balanced `[...]` type-arg list immediately followed by `.`.
+    fn looks_like_type_args_dot(&self) -> bool {
+        if !matches!(self.kind(), TokenKind::LBracket) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut idx = self.pos;
+        while idx < self.tokens.len() {
+            match self.tokens[idx].kind {
+                TokenKind::LBracket => depth += 1,
+                TokenKind::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return matches!(
+                            self.tokens.get(idx + 1).map(|t| &t.kind),
+                            Some(TokenKind::Dot)
+                        );
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
+    }
+
     /// Checks if `[` starts a balanced `[...]` type-arg list immediately followed by `{`.
     fn looks_like_type_args_brace(&self) -> bool {
         if !matches!(self.kind(), TokenKind::LBracket) {
@@ -1545,12 +1616,216 @@ impl<'a> Parser<'a> {
         Some((base, fields, end))
     }
 
-    fn parse_type_arg_list(&mut self) -> Option<Vec<TypeExpr>> {
+    /// Parses a compile-time `ConstExpr` used in `[T; N + 1]`, `[val; N]`, and `TypeArgs`.
+    fn parse_const_expr(&mut self) -> Option<ConstExpr> {
+        self.parse_const_add()
+    }
+
+    fn parse_const_add(&mut self) -> Option<ConstExpr> {
+        let mut lhs = self.parse_const_mul()?;
+        loop {
+            let op = match self.kind() {
+                TokenKind::Plus => BinaryOp::Add,
+                TokenKind::Minus => BinaryOp::Sub,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_const_mul()?;
+            let span = lhs.span.merge(rhs.span);
+            lhs = ConstExpr {
+                kind: ConstExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_const_mul(&mut self) -> Option<ConstExpr> {
+        let mut lhs = self.parse_const_unary()?;
+        loop {
+            let op = match self.kind() {
+                TokenKind::Star => BinaryOp::Mul,
+                TokenKind::Slash => BinaryOp::Div,
+                TokenKind::Percent => BinaryOp::Rem,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_const_unary()?;
+            let span = lhs.span.merge(rhs.span);
+            lhs = ConstExpr {
+                kind: ConstExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_const_unary(&mut self) -> Option<ConstExpr> {
+        let start = self.span();
+        if self.eat(&TokenKind::Minus).is_some() {
+            let inner = self.parse_const_unary()?;
+            let span = start.merge(inner.span);
+            return Some(ConstExpr {
+                kind: ConstExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(inner),
+                },
+                span,
+            });
+        }
+        self.parse_const_primary()
+    }
+
+    fn parse_const_primary(&mut self) -> Option<ConstExpr> {
+        let tok = self.cur().clone();
+        match tok.kind {
+            TokenKind::IntLit(v) => {
+                self.bump();
+                Some(ConstExpr {
+                    kind: ConstExprKind::IntLit(v),
+                    span: tok.span,
+                })
+            }
+            TokenKind::Ident(first) | TokenKind::PascalIdent(first) => {
+                self.bump();
+                let mut path = vec![first];
+                let mut end = tok.span;
+                while self.eat(&TokenKind::ColonColon).is_some() {
+                    let seg = self.expect_any_ident()?;
+                    end = seg.span;
+                    path.push(seg.node);
+                }
+                Some(ConstExpr {
+                    kind: ConstExprKind::Path(path),
+                    span: tok.span.merge(end),
+                })
+            }
+            TokenKind::LParen => {
+                self.bump();
+                let inner = self.parse_const_expr()?;
+                let rp = self.expect(&TokenKind::RParen)?;
+                Some(ConstExpr {
+                    kind: inner.kind,
+                    span: tok.span.merge(rp.span),
+                })
+            }
+            other => {
+                self.diags.error(
+                    "E_PARSE_TYPE",
+                    format!("expected const expression, found `{other}`"),
+                    tok.span,
+                );
+                None
+            }
+        }
+    }
+
+    /// Lookahead deciding whether a generic argument in `[...]` is a `ConstExpr` rather than a `TypeExpr`.
+    fn looks_like_const_type_arg(&self) -> bool {
+        match self.kind() {
+            TokenKind::IntLit(_) | TokenKind::Minus => true,
+            TokenKind::LParen => {
+                // Distinguish `(N + 1)` / `(4)` from tuple/unit type `(Int, Str)` / `()`.
+                let mut idx = self.pos + 1;
+                let mut depth = 1usize;
+                if matches!(
+                    self.tokens.get(idx).map(|t| &t.kind),
+                    Some(TokenKind::IntLit(_) | TokenKind::Minus)
+                ) {
+                    return true;
+                }
+                while idx < self.tokens.len() && depth > 0 {
+                    match self.tokens[idx].kind {
+                        TokenKind::LParen => depth += 1,
+                        TokenKind::RParen => depth -= 1,
+                        TokenKind::Plus
+                        | TokenKind::Minus
+                        | TokenKind::Star
+                        | TokenKind::Slash
+                        | TokenKind::Percent => return true,
+                        TokenKind::Comma if depth == 1 => return false,
+                        TokenKind::Eof => return false,
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                // Check if followed by a const binary op after closing `)`
+                matches!(
+                    self.tokens.get(idx).map(|t| &t.kind),
+                    Some(
+                        TokenKind::Plus
+                            | TokenKind::Minus
+                            | TokenKind::Star
+                            | TokenKind::Slash
+                            | TokenKind::Percent
+                    )
+                )
+            }
+            TokenKind::Ident(_) | TokenKind::PascalIdent(_) => {
+                // Path followed by arithmetic op (`N + 1`, `mod::LEN * 2`) is a `ConstExpr`.
+                let mut idx = self.pos + 1;
+                while matches!(
+                    self.tokens.get(idx).map(|t| &t.kind),
+                    Some(TokenKind::ColonColon)
+                ) {
+                    idx += 2;
+                }
+                matches!(
+                    self.tokens.get(idx).map(|t| &t.kind),
+                    Some(
+                        TokenKind::Plus
+                            | TokenKind::Minus
+                            | TokenKind::Star
+                            | TokenKind::Slash
+                            | TokenKind::Percent
+                    )
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_type_arg(&mut self) -> Option<TypeArg> {
+        if matches!(self.kind(), TokenKind::Lt) {
+            let start = self.bump().span;
+            let mut tags = Vec::new();
+            if !matches!(self.kind(), TokenKind::Gt) {
+                loop {
+                    tags.push(self.expect_ident()?);
+                    if self.eat(&TokenKind::Comma).is_none() {
+                        break;
+                    }
+                    if matches!(self.kind(), TokenKind::Gt) {
+                        break;
+                    }
+                }
+            }
+            let end = self.expect(&TokenKind::Gt)?.span;
+            return Some(TypeArg::EffectRow {
+                tags,
+                span: start.merge(end),
+            });
+        }
+        if self.looks_like_const_type_arg() {
+            return Some(TypeArg::Const(self.parse_const_expr()?));
+        }
+        Some(TypeArg::Type(self.parse_type_expr()?))
+    }
+
+    fn parse_type_arg_list(&mut self) -> Option<Vec<TypeArg>> {
         self.expect(&TokenKind::LBracket)?;
         let mut args = Vec::new();
         if !matches!(self.kind(), TokenKind::RBracket) {
             loop {
-                args.push(self.parse_type_expr()?);
+                args.push(self.parse_type_arg()?);
                 if self.eat(&TokenKind::Comma).is_none() {
                     break;
                 }
@@ -1564,12 +1839,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call_arg_list(&mut self) -> Option<(Vec<CallArg>, Span)> {
+        let prev_header = self.in_header_expr;
+        self.in_header_expr = false;
         let mut args = Vec::new();
         if !matches!(self.kind(), TokenKind::RParen) {
             loop {
                 let arg_start = self.span();
                 let is_mut = self.eat(&TokenKind::KwMut).is_some();
-                let expr = self.parse_expr()?;
+                let Some(expr) = self.parse_expr() else {
+                    self.in_header_expr = prev_header;
+                    return None;
+                };
                 let span = arg_start.merge(expr.span);
                 args.push(CallArg { is_mut, expr, span });
                 if self.eat(&TokenKind::Comma).is_none() {
@@ -1580,15 +1860,22 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        self.in_header_expr = prev_header;
         let rp = self.expect(&TokenKind::RParen)?;
         Some((args, rp.span))
     }
 
     fn parse_expr_arg_list(&mut self) -> Option<(Vec<Expr>, Span)> {
+        let prev_header = self.in_header_expr;
+        self.in_header_expr = false;
         let mut args = Vec::new();
         if !matches!(self.kind(), TokenKind::RParen) {
             loop {
-                args.push(self.parse_expr()?);
+                let Some(e) = self.parse_expr() else {
+                    self.in_header_expr = prev_header;
+                    return None;
+                };
+                args.push(e);
                 if self.eat(&TokenKind::Comma).is_none() {
                     break;
                 }
@@ -1597,6 +1884,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        self.in_header_expr = prev_header;
         let rp = self.expect(&TokenKind::RParen)?;
         Some((args, rp.span))
     }
@@ -1749,6 +2037,19 @@ impl<'a> Parser<'a> {
                         });
                     }
                 }
+                if matches!(self.kind(), TokenKind::LBracket)
+                    && self.looks_like_type_args_dot()
+                {
+                    let type_args = self.parse_type_arg_list()?;
+                    let end_span = self.tokens[self.pos.saturating_sub(1)].span;
+                    return Some(Expr {
+                        kind: ExprKind::TypeRef {
+                            path: parts,
+                            type_args,
+                        },
+                        span: tok.span.merge(end_span),
+                    });
+                }
                 Some(Expr {
                     kind: ExprKind::TypeRef {
                         path: parts,
@@ -1800,6 +2101,19 @@ impl<'a> Parser<'a> {
                                     span: tok.span.merge(rb_span),
                                 });
                             }
+                        }
+                        if matches!(self.kind(), TokenKind::LBracket)
+                            && self.looks_like_type_args_dot()
+                        {
+                            let type_args = self.parse_type_arg_list()?;
+                            let end_span = self.tokens[self.pos.saturating_sub(1)].span;
+                            return Some(Expr {
+                                kind: ExprKind::TypeRef {
+                                    path: parts,
+                                    type_args,
+                                },
+                                span: tok.span.merge(end_span),
+                            });
                         }
                         Some(Expr {
                             kind: ExprKind::TypeRef {
@@ -1891,21 +2205,9 @@ impl<'a> Parser<'a> {
                 }
                 let first = self.parse_expr()?;
                 if self.eat(&TokenKind::Semi).is_some() {
-                    let count_tok = self.cur().clone();
-                    let count = match count_tok.kind {
-                        TokenKind::IntLit(v) if v <= usize::MAX as u128 => {
-                            self.bump();
-                            v as usize
-                        }
-                        other => {
-                            self.in_header_expr = prev_header;
-                            self.diags.error(
-                                "E_PARSE_EXPR",
-                                format!("expected integer repeat count, found `{other}`"),
-                                count_tok.span,
-                            );
-                            return None;
-                        }
+                    let Some(count) = self.parse_const_expr() else {
+                        self.in_header_expr = prev_header;
+                        return None;
                     };
                     self.in_header_expr = prev_header;
                     let rb = self.expect(&TokenKind::RBracket)?;

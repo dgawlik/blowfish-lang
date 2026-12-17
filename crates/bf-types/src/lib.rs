@@ -4,14 +4,17 @@
 
 pub mod aliasing;
 mod builtins;
+mod const_eval;
 mod mono;
+mod overload;
 mod patterns;
 mod smart_cast;
 pub mod widening;
 
-use bf_diagnostics::{DiagnosticBag, Span};
+use bf_diagnostics::{DiagnosticBag, SourceId, Span};
 use bf_hir::*;
 use bf_syntax::ast::{self, BinaryOp, UnaryOp};
+use const_eval::ConstDim;
 use smart_cast::{SmartCastState, analyze_cond_refinements, extract_ast_smart_place};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use widening::{can_widen, numeric_join};
@@ -44,6 +47,29 @@ pub(crate) enum NominalBodyKind {
     Newtype(Ty),
 }
 
+/// Ordered explicit generic parameter specification for functions, nominal types, and aliases.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) enum GenericParamSpec {
+    Type {
+        name: String,
+        var: u32,
+    },
+    Const {
+        name: String,
+        var: u32,
+    },
+    Row {
+        name: String,
+        var: u32,
+        lacks: BTreeSet<String>,
+    },
+    Effect {
+        name: String,
+        var: u32,
+    },
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct NominalDef {
@@ -55,6 +81,10 @@ pub(crate) struct NominalDef {
     pub type_params: Vec<String>,
     /// HM `Ty::Var` IDs representing the nominal type's generic type parameters inside `body`.
     pub type_param_vars: Vec<u32>,
+    /// HM `ConstDim::Var` IDs representing the nominal type's `const N: usize` parameters inside `body`.
+    pub const_param_vars: Vec<u32>,
+    /// Ordered explicit generic params (`Type` and `Const`) matching declaration syntax.
+    pub explicit_params: Vec<GenericParamSpec>,
     pub body: NominalBodyKind,
     pub span: Span,
 }
@@ -67,24 +97,17 @@ struct AliasEntry {
     decl: ast::AliasDecl,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum ConstValue {
-    Int(i128),
-    Uint(u128),
-    Float(f64),
-    Bool(bool),
-    Char(char),
-    Str(String),
-}
-
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
-struct ConstEntry {
-    module_id: ModuleId,
-    is_pub: bool,
-    ty: Ty,
-    value: ConstValue,
-    span: Span,
+pub(crate) struct ConstEntry {
+    pub module_id: ModuleId,
+    pub name: String,
+    pub is_pub: bool,
+    pub ty: Ty,
+    pub value: HirConstVal,
+    /// Optional index into `rodata_consts` for composite / `Str` / `Bytes` constants.
+    pub rodata_id: Option<usize>,
+    pub span: Span,
 }
 
 /// Internal HM type representation with unification variables & row tails.
@@ -116,11 +139,18 @@ pub(crate) enum Ty {
         tail: Option<u32>,
     },
     Tuple(Vec<Ty>),
-    Array(Box<Ty>, usize),
-    /// Nominal `type` or `opaque type` applied to generic arguments (`User`, `TreeNode[Int]`).
+    Array(Box<Ty>, ConstDim),
+    /// Nominal `type` or `opaque type` applied to generic type & const arguments (`User`, `Matrix[Int, 4, 4]`).
     Nominal {
         def_id: NominalDefId,
         args: Vec<Ty>,
+        const_args: Vec<ConstDim>,
+    },
+    /// First-class function / closure type with an HM effect row variable (`LANGUAGE.md §3.7, §5.3`).
+    Fn {
+        params: Vec<Ty>,
+        ret: Box<Ty>,
+        effect: u32,
     },
 }
 
@@ -187,6 +217,7 @@ pub(crate) enum RecordRowState {
     Nominal {
         def_id: NominalDefId,
         args: Vec<Ty>,
+        const_args: Vec<ConstDim>,
         fields: BTreeMap<String, RecordFieldTy>,
     },
 }
@@ -201,13 +232,28 @@ pub(crate) enum VariantRowState {
     Closed(BTreeMap<String, Vec<Ty>>),
 }
 
-/// Union-find / substitution table for HM type variables, record row variables, and variant row variables.
+/// Union-find state for a first-class function effect row (`<>`, `<io>`, or polymorphic `e`).
+#[derive(Debug, Clone)]
+pub(crate) enum EffectRowState {
+    /// Open polymorphic effect row variable `e` (pure if `concrete` remains empty).
+    Open {
+        concrete: EffectSet,
+    },
+    /// Fixed closed effect ceiling/row (e.g., `Closed({})` for pure `fn(...)`, `Closed({io})` for `effect<io> fn`).
+    Closed(EffectSet),
+    Link(u32),
+}
+
+/// Union-find / substitution table for HM type, const, record-row, variant-row, and effect-row variables.
 #[derive(Default)]
 pub(crate) struct TypeSubst {
     next_var: u32,
     pub bindings: HashMap<u32, Ty>,
+    pub const_bindings: HashMap<u32, ConstDim>,
+    pub deferred_const_eqs: Vec<(ConstDim, ConstDim, Span)>,
     pub record_rows: HashMap<u32, RecordRowState>,
     pub variant_rows: HashMap<u32, VariantRowState>,
+    pub effect_rows: HashMap<u32, EffectRowState>,
     /// Tracks open-variant row narrowing: `narrowed_root -> (parent_row_id, excluded_tags)`.
     pub variant_narrow_links: HashMap<u32, (u32, BTreeSet<String>)>,
 }
@@ -229,6 +275,213 @@ impl TypeSubst {
 
     pub(crate) fn fresh_float_lit(&mut self) -> Ty {
         Ty::FloatLit(self.fresh_var_id())
+    }
+
+    pub(crate) fn fresh_const_var(&mut self) -> ConstDim {
+        ConstDim::Var(self.fresh_var_id())
+    }
+
+    pub(crate) fn fresh_effect_row_open(&mut self, initial: EffectSet) -> u32 {
+        let id = self.fresh_var_id();
+        self.effect_rows
+            .insert(id, EffectRowState::Open { concrete: initial });
+        id
+    }
+
+    pub(crate) fn fresh_effect_row_closed(&mut self, set: EffectSet) -> u32 {
+        let id = self.fresh_var_id();
+        self.effect_rows.insert(id, EffectRowState::Closed(set));
+        id
+    }
+
+    pub(crate) fn find_effect_row(&self, mut id: u32) -> u32 {
+        let mut hops = 0;
+        while let Some(EffectRowState::Link(next)) = self.effect_rows.get(&id) {
+            if *next == id || hops > 128 {
+                break;
+            }
+            id = *next;
+            hops += 1;
+        }
+        id
+    }
+
+    /// Returns `(concrete_effects, is_open)` for an effect row variable.
+    pub(crate) fn effect_row_info(&self, id: u32) -> (EffectSet, bool) {
+        let root = self.find_effect_row(id);
+        match self.effect_rows.get(&root) {
+            Some(EffectRowState::Open { concrete }) => (concrete.clone(), true),
+            Some(EffectRowState::Closed(set)) => (set.clone(), false),
+            _ => (EffectSet::new(), true),
+        }
+    }
+
+    pub(crate) fn add_effect_to_row(&mut self, id: u32, eff: EffectTag) -> Result<(), EffectTag> {
+        let root = self.find_effect_row(id);
+        match self.effect_rows.get_mut(&root) {
+            Some(EffectRowState::Open { concrete }) => {
+                concrete.insert(eff);
+                Ok(())
+            }
+            Some(EffectRowState::Closed(set)) => {
+                if set.contains(&eff) {
+                    Ok(())
+                } else {
+                    Err(eff)
+                }
+            }
+            _ => {
+                let mut concrete = EffectSet::new();
+                concrete.insert(eff);
+                self.effect_rows
+                    .insert(root, EffectRowState::Open { concrete });
+                Ok(())
+            }
+        }
+    }
+
+    /// Exact effect row unification (used inside invariant positions like `Vec[fn(...) -> ...]`).
+    pub(crate) fn unify_effect_rows(&mut self, a: u32, b: u32) -> Result<u32, ()> {
+        let ra = self.find_effect_row(a);
+        let rb = self.find_effect_row(b);
+        if ra == rb {
+            return Ok(ra);
+        }
+        let sa = self.effect_rows.get(&ra).cloned();
+        let sb = self.effect_rows.get(&rb).cloned();
+        match (sa, sb) {
+            (Some(EffectRowState::Closed(ea)), Some(EffectRowState::Closed(eb))) => {
+                if ea == eb {
+                    self.effect_rows.insert(rb, EffectRowState::Link(ra));
+                    Ok(ra)
+                } else {
+                    Err(())
+                }
+            }
+            (Some(EffectRowState::Closed(ec)), Some(EffectRowState::Open { concrete })) => {
+                if !concrete.is_subset(&ec) {
+                    return Err(());
+                }
+                self.effect_rows.insert(rb, EffectRowState::Link(ra));
+                Ok(ra)
+            }
+            (Some(EffectRowState::Open { concrete }), Some(EffectRowState::Closed(ec))) => {
+                if !concrete.is_subset(&ec) {
+                    return Err(());
+                }
+                self.effect_rows.insert(ra, EffectRowState::Link(rb));
+                Ok(rb)
+            }
+            (
+                Some(EffectRowState::Open { concrete: mut ea }),
+                Some(EffectRowState::Open { concrete: eb }),
+            ) => {
+                ea.extend(eb);
+                self.effect_rows
+                    .insert(ra, EffectRowState::Open { concrete: ea });
+                self.effect_rows.insert(rb, EffectRowState::Link(ra));
+                Ok(ra)
+            }
+            _ => {
+                self.effect_rows.insert(rb, EffectRowState::Link(ra));
+                Ok(ra)
+            }
+        }
+    }
+
+    /// Site-local effect subtyping (`actual <= expected`): allows passing a pure `fn` into an
+    /// `effect<io> fn` or effect-polymorphic `effect<e> fn`, while rejecting effectful `fn` into pure `fn`.
+    pub(crate) fn unify_effect_sub(&mut self, actual: u32, expected: u32) -> Result<(), ()> {
+        let ra = self.find_effect_row(actual);
+        let re = self.find_effect_row(expected);
+        if ra == re {
+            return Ok(());
+        }
+        let (ea, a_open) = self.effect_row_info(ra);
+        let (ee, e_open) = self.effect_row_info(re);
+        if !e_open {
+            // Expected is closed (e.g. pure `<>` or `effect<io>`): actual's effects must be subset!
+            if !ea.is_subset(&ee) {
+                return Err(());
+            }
+            if a_open {
+                // Constrain open `actual` so it can never exceed closed `expected`.
+                self.effect_rows.insert(ra, EffectRowState::Link(re));
+            }
+            Ok(())
+        } else if !a_open {
+            // Actual is closed (e.g. pure `<>` or `<io>`), expected is open `e`:
+            // propagate actual's concrete effects into `e` (keeping `e` pure if `ea` is empty!).
+            let mut merged = ee;
+            merged.extend(ea);
+            self.effect_rows
+                .insert(re, EffectRowState::Open { concrete: merged });
+            Ok(())
+        } else {
+            // Both open: link together so effects flow between them!
+            let mut merged = ea;
+            merged.extend(ee);
+            self.effect_rows
+                .insert(re, EffectRowState::Open { concrete: merged });
+            self.effect_rows.insert(ra, EffectRowState::Link(re));
+            Ok(())
+        }
+    }
+
+    pub(crate) fn resolve_const_dim_lossy(&self, dim: &ConstDim) -> ConstDim {
+        dim.resolve_and_simplify(&self.const_bindings)
+            .unwrap_or_else(|_| dim.clone())
+    }
+
+    pub(crate) fn unify_const_dim(&mut self, a: &ConstDim, b: &ConstDim) -> Result<ConstDim, ()> {
+        let ra = a.resolve_and_simplify(&self.const_bindings).map_err(|_| ())?;
+        let rb = b.resolve_and_simplify(&self.const_bindings).map_err(|_| ())?;
+        if ra == rb {
+            return Ok(ra);
+        }
+        match (&ra, &rb) {
+            (ConstDim::Var(id), other) | (other, ConstDim::Var(id)) => {
+                if other.contains_var(*id) {
+                    return Err(());
+                }
+                self.const_bindings.insert(*id, other.clone());
+                Ok(other.clone())
+            }
+            // Linear solve: `Var(v) + k == Concrete(c)` => `v = c - k`
+            (ConstDim::Add(lhs, rhs), ConstDim::Concrete(c))
+            | (ConstDim::Concrete(c), ConstDim::Add(lhs, rhs)) => {
+                if let (ConstDim::Var(v), ConstDim::Concrete(k)) = (lhs.as_ref(), rhs.as_ref()) {
+                    let solved = c.checked_sub(*k).ok_or(())?;
+                    self.const_bindings.insert(*v, ConstDim::Concrete(solved));
+                    return Ok(ConstDim::Concrete(*c));
+                }
+                Err(())
+            }
+            // Linear solve: `Var(v) - k == Concrete(c)` => `v = c + k`
+            (ConstDim::Sub(lhs, rhs), ConstDim::Concrete(c))
+            | (ConstDim::Concrete(c), ConstDim::Sub(lhs, rhs)) => {
+                if let (ConstDim::Var(v), ConstDim::Concrete(k)) = (lhs.as_ref(), rhs.as_ref()) {
+                    let solved = c.checked_add(*k).ok_or(())?;
+                    self.const_bindings.insert(*v, ConstDim::Concrete(solved));
+                    return Ok(ConstDim::Concrete(*c));
+                }
+                Err(())
+            }
+            (ConstDim::Concrete(x), ConstDim::Concrete(y)) => {
+                if x == y {
+                    Ok(ConstDim::Concrete(*x))
+                } else {
+                    Err(())
+                }
+            }
+            // Both symbolic compound expressions (e.g. `(N + 1)` vs `(M + 1)` or `(A + B)` vs `(B + A)`):
+            // defer exact verification to Stage 3 monomorphization when all const vars are concrete!
+            _ => {
+                self.deferred_const_eqs
+                    .push((ra.clone(), rb, Span::dummy(SourceId(0))));
+                Ok(ra)
+            }
+        }
     }
 
     pub(crate) fn fresh_record_row(&mut self, lacks: BTreeSet<String>) -> u32 {
@@ -365,13 +618,36 @@ impl TypeSubst {
                     .map(|e| self.resolve_depth(e, depth + 1))
                     .collect(),
             ),
-            Ty::Array(elem, len) => Ty::Array(Box::new(self.resolve_depth(elem, depth + 1)), *len),
-            Ty::Nominal { def_id, args } => Ty::Nominal {
+            Ty::Array(elem, len) => Ty::Array(
+                Box::new(self.resolve_depth(elem, depth + 1)),
+                self.resolve_const_dim_lossy(len),
+            ),
+            Ty::Nominal {
+                def_id,
+                args,
+                const_args,
+            } => Ty::Nominal {
                 def_id: *def_id,
                 args: args
                     .iter()
                     .map(|a| self.resolve_depth(a, depth + 1))
                     .collect(),
+                const_args: const_args
+                    .iter()
+                    .map(|c| self.resolve_const_dim_lossy(c))
+                    .collect(),
+            },
+            Ty::Fn {
+                params,
+                ret,
+                effect,
+            } => Ty::Fn {
+                params: params
+                    .iter()
+                    .map(|p| self.resolve_depth(p, depth + 1))
+                    .collect(),
+                ret: Box::new(self.resolve_depth(ret, depth + 1)),
+                effect: self.find_effect_row(*effect),
             },
             Ty::Record { fields, tail } => {
                 let mut merged: BTreeMap<String, RecordFieldTy> = fields
@@ -398,6 +674,7 @@ impl TypeSubst {
                         Some(RecordRowState::Nominal {
                             def_id,
                             args,
+                            const_args,
                             fields: nom_fields,
                         }) => {
                             let extends_with_new_field = merged
@@ -409,6 +686,10 @@ impl TypeSubst {
                                     args: args
                                         .iter()
                                         .map(|a| self.resolve_depth(a, depth + 1))
+                                        .collect(),
+                                    const_args: const_args
+                                        .iter()
+                                        .map(|c| self.resolve_const_dim_lossy(c))
                                         .collect(),
                                 };
                             }
@@ -513,6 +794,9 @@ impl TypeSubst {
             Ty::Range(_, Some(e)) => self.occurs(id, &e),
             Ty::Tuple(elems) => elems.iter().any(|e| self.occurs(id, e)),
             Ty::Nominal { args, .. } => args.iter().any(|a| self.occurs(id, a)),
+            Ty::Fn { params, ret, .. } => {
+                params.iter().any(|p| self.occurs(id, p)) || self.occurs(id, &ret)
+            }
             Ty::Record { fields, .. } => fields.values().any(|f| self.occurs(id, &f.ty)),
             Ty::Variant { arms, .. } => arms
                 .values()
@@ -639,26 +923,58 @@ impl TypeSubst {
                 }
                 Ok(Ty::Tuple(res))
             }
-            (Ty::Array(ea, la), Ty::Array(eb, lb)) if la == lb => {
-                Ok(Ty::Array(Box::new(self.unify_exact(&ea, &eb)?), la))
+            (Ty::Array(ea, la), Ty::Array(eb, lb)) => {
+                let l = self.unify_const_dim(&la, &lb)?;
+                Ok(Ty::Array(Box::new(self.unify_exact(&ea, &eb)?), l))
             }
             (
                 Ty::Nominal {
                     def_id: da,
                     args: aa,
+                    const_args: ca,
                 },
                 Ty::Nominal {
                     def_id: db,
                     args: ab,
+                    const_args: cb,
                 },
-            ) if da == db && aa.len() == ab.len() => {
+            ) if da == db && aa.len() == ab.len() && ca.len() == cb.len() => {
                 let mut res = Vec::with_capacity(aa.len());
                 for (x, y) in aa.iter().zip(ab.iter()) {
                     res.push(self.unify_exact(x, y)?);
                 }
+                let mut cres = Vec::with_capacity(ca.len());
+                for (x, y) in ca.iter().zip(cb.iter()) {
+                    cres.push(self.unify_const_dim(x, y)?);
+                }
                 Ok(Ty::Nominal {
                     def_id: da,
                     args: res,
+                    const_args: cres,
+                })
+            }
+            (
+                Ty::Fn {
+                    params: pa,
+                    ret: ra,
+                    effect: ea,
+                },
+                Ty::Fn {
+                    params: pb,
+                    ret: rb,
+                    effect: eb,
+                },
+            ) if pa.len() == pb.len() => {
+                let mut params = Vec::with_capacity(pa.len());
+                for (x, y) in pa.iter().zip(pb.iter()) {
+                    params.push(self.unify_exact(x, y)?);
+                }
+                let ret = self.unify_exact(&ra, &rb)?;
+                let eff = self.unify_effect_rows(ea, eb)?;
+                Ok(Ty::Fn {
+                    params,
+                    ret: Box::new(ret),
+                    effect: eff,
                 })
             }
             (
@@ -1005,20 +1321,51 @@ impl TypeSubst {
             Ty::Array(elem, len) => {
                 format!("[{}; {len}]", self.format_ty_with_defs(&elem, defs))
             }
-            Ty::Nominal { def_id, args } => {
+            Ty::Nominal {
+                def_id,
+                args,
+                const_args,
+            } => {
                 let name = defs
                     .get(def_id.0 as usize)
                     .map(|d| d.name.as_str())
                     .unwrap_or("Nominal");
-                if args.is_empty() {
+                if args.is_empty() && const_args.is_empty() {
                     name.to_string()
                 } else {
-                    let as_s: Vec<String> = args
+                    let mut as_s: Vec<String> = args
                         .iter()
                         .map(|a| self.format_ty_with_defs(a, defs))
                         .collect();
+                    for c in &const_args {
+                        as_s.push(c.to_string());
+                    }
                     format!("{name}[{}]", as_s.join(", "))
                 }
+            }
+            Ty::Fn {
+                params,
+                ret,
+                effect,
+            } => {
+                let (effs, is_open) = self.effect_row_info(effect);
+                let eff_prefix = if !is_open && effs.is_empty() {
+                    String::new()
+                } else if effs.is_empty() {
+                    "effect ".to_string()
+                } else {
+                    let tags: Vec<&str> = effs.iter().map(|e| e.as_str()).collect();
+                    format!("effect<{}> ", tags.join(", "))
+                };
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|p| self.format_ty_with_defs(p, defs))
+                    .collect();
+                format!(
+                    "{eff_prefix}fn({}) -> {}",
+                    ps.join(", "),
+                    self.format_ty_with_defs(&ret, defs)
+                )
             }
             Ty::Record { fields, tail } => {
                 let mut parts: Vec<String> = fields
@@ -1090,8 +1437,19 @@ pub(crate) struct TypedBlock {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) enum TypedFieldStep {
-    Field { name: String, span: Span },
-    TupleIndex { index: usize, span: Span },
+    Field {
+        name: String,
+        span: Span,
+    },
+    TupleIndex {
+        index: usize,
+        span: Span,
+    },
+    Index {
+        index: Box<TypedExpr>,
+        index_expected: Ty,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1224,11 +1582,14 @@ pub(crate) struct TypedCallArg {
 }
 
 /// Recorded scheme instantiation at a polymorphic call site, consumed by Stage 3 Monomorphizer.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CallInst {
     pub type_vars: Vec<(u32, Ty)>,
+    pub const_vars: Vec<(u32, ConstDim)>,
     pub record_rows: Vec<(u32, u32)>,
     pub variant_rows: Vec<(u32, u32)>,
+    pub effect_rows: Vec<(u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1288,6 +1649,53 @@ pub(crate) enum TypedExprKind {
     MakeArray {
         elems: Vec<TypedExpr>,
         elem_ty: Ty,
+    },
+    MakeArrayRepeat {
+        elem: Box<TypedExpr>,
+        elem_ty: Ty,
+        count: ConstDim,
+    },
+    /// Compile-time `const N: usize` generic parameter evaluated to `usize` in Stage 3.
+    ConstParam(ConstDim),
+    /// Reference to an immortal `.rodata` `const` entry (`header == 0`).
+    ConstRef {
+        const_id: usize,
+    },
+    /// Constructs a closure value capturing outer values by immutable CoW snapshot.
+    MakeClosure {
+        fn_id: FnId,
+        captures: Vec<TypedExpr>,
+    },
+    /// First-class named function value (lowered to an adapter thunk + `.rodata` name meta).
+    FnValue {
+        target_fn: FnId,
+        call_inst: Option<CallInst>,
+        display_name: String,
+    },
+    /// Loads captured value at `index` inside a closure body.
+    LoadCapture {
+        index: usize,
+    },
+    /// Indirect call through a first-class function / closure value.
+    CallIndirect {
+        callee: Box<TypedExpr>,
+        args: Vec<(TypedExpr, Ty)>,
+    },
+    /// Higher-order `.map(f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]`.
+    CollectionMap {
+        receiver: Box<TypedExpr>,
+        func: Box<TypedExpr>,
+    },
+    /// Higher-order `.filter(f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]`.
+    CollectionFilter {
+        receiver: Box<TypedExpr>,
+        func: Box<TypedExpr>,
+    },
+    /// Higher-order `.fold(init, f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]`.
+    CollectionFold {
+        receiver: Box<TypedExpr>,
+        init: Box<TypedExpr>,
+        func: Box<TypedExpr>,
     },
     WrapNominal {
         inner: Box<TypedExpr>,
@@ -1415,10 +1823,13 @@ pub(crate) enum TypedExprKind {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FnScheme {
     pub type_vars: Vec<u32>,
+    pub const_vars: Vec<u32>,
     /// `(row_var_id, lacks_fields)`
     pub record_rows: Vec<(u32, BTreeSet<String>)>,
     /// `(vrow_id, optional (parent_vrow_id, excluded_tags))`
     pub variant_rows: Vec<(u32, Option<(u32, BTreeSet<String>)>)>,
+    /// Open effect row variables (for higher-order effect polymorphism).
+    pub effect_rows: Vec<u32>,
 }
 
 #[allow(dead_code)]
@@ -1427,15 +1838,79 @@ pub(crate) struct FnSig {
     pub id: FnId,
     pub module_id: ModuleId,
     pub name: String,
+    pub display_name: String,
+    pub assoc_type: Option<NominalDefId>,
     pub is_pub: bool,
+    pub is_closure: bool,
+    pub capture_tys: Vec<Ty>,
     pub is_effectful: bool,
     pub effect_ceiling: Option<EffectSet>,
-    pub explicit_type_param_vars: Vec<u32>,
+    /// Effect row variables appearing in callback parameters (enabling pure calls when passed pure closures).
+    pub effect_param_vars: Vec<u32>,
+    pub explicit_params: Vec<GenericParamSpec>,
     pub params: Vec<(LocalId, String, bool, Ty)>,
     pub ret_ty: Ty,
     pub is_polymorphic: bool,
     pub scheme: FnScheme,
     pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedImport {
+    Nominal(NominalDefId),
+    Alias(ModuleId, String),
+    Const(ModuleId, String),
+    Fns(Vec<FnId>),
+    Module(ModuleId),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CaptureSource {
+    /// Captured directly from an outer local variable in the immediately enclosing frame.
+    OuterLocal(LocalId, String),
+    /// Chained capture from an outer closure's capture slot `index`.
+    OuterCapture(usize),
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct ClosureCapture {
+    pub source: CaptureSource,
+    pub origin_local: LocalId,
+    pub name: String,
+    pub ty: Ty,
+    pub outer_is_mut: bool,
+}
+
+#[allow(dead_code)]
+pub(crate) struct ClosureFrame {
+    pub scope_floor: usize,
+    pub loop_floor: usize,
+    pub is_effectful: bool,
+    pub effect_ceiling: Option<EffectSet>,
+    pub effect_row_id: u32,
+    pub ret_ty: Ty,
+    pub captures: Vec<ClosureCapture>,
+    pub capture_by_origin: HashMap<(usize, LocalId), usize>,
+    pub direct_effects: EffectSet,
+    pub called_fns: Vec<(FnId, Span)>,
+    pub prev_next_local_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstEvalState {
+    InProgress,
+    Done,
+}
+
+/// Built-in nominal iterator definitions (`VecIter[T]`, `ArrayIter[T, N]`, `BytesIter`, `RangeIter[T]`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BuiltinIterDefs {
+    pub vec_iter: NominalDefId,
+    pub array_iter: NominalDefId,
+    pub bytes_iter: NominalDefId,
+    pub range_iter: NominalDefId,
 }
 
 #[derive(Clone)]
@@ -1458,12 +1933,14 @@ struct ShadowWarningCandidate {
     inner_scope_depth: usize,
 }
 
-/// Active type/row parameter scope while resolving a `type`, `alias`, or `fn` signature.
+/// Active type/const/row/effect parameter scope while resolving a `type`, `alias`, or `fn` signature.
 #[derive(Default, Clone)]
 struct TypeParamScope {
     type_vars: HashMap<String, u32>,
+    const_vars: HashMap<String, u32>,
     record_rows: HashMap<String, u32>,
     variant_rows: HashMap<String, u32>,
+    effect_rows: HashMap<String, u32>,
 }
 
 pub(crate) struct TypeChecker<'a> {
@@ -1471,22 +1948,38 @@ pub(crate) struct TypeChecker<'a> {
     pub diags: &'a mut DiagnosticBag,
     pub module_names: Vec<String>,
     pub cur_module_id: ModuleId,
+    pub root_module_id: ModuleId,
 
-    // Per-module symbol tables
+    // Per-module symbol & export tables
     mod_by_name: HashMap<String, ModuleId>,
     /// Per-module `use` namespaces (`short_name -> full_path`).
     imported_modules: Vec<HashMap<String, Vec<String>>>,
-    /// Per-module imported items (`local_name -> (source_module_id, orig_name)`).
-    imported_items: Vec<HashMap<String, (ModuleId, String)>>,
+    /// Per-module imported non-function items (`local_name -> ResolvedImport`).
+    imported_items: Vec<HashMap<String, ResolvedImport>>,
+    /// Per-module merged UFCS / free-function overload imports (`local_name -> Vec<FnId>`).
+    imported_fns: Vec<HashMap<String, Vec<FnId>>>,
+    /// Per-module public exports (direct `pub` items + transitive `pub use` re-exports).
+    module_exports: Vec<HashMap<String, ResolvedImport>>,
 
     pub nominal_defs: Vec<NominalDef>,
     nominal_by_mod_name: HashMap<(ModuleId, String), NominalDefId>,
     aliases_by_mod_name: HashMap<(ModuleId, String), AliasEntry>,
     alias_expanding: Vec<(ModuleId, String)>,
     consts_by_mod_name: HashMap<(ModuleId, String), ConstEntry>,
+    const_asts_by_mod_name: HashMap<(ModuleId, String), ast::ConstDecl>,
+    const_eval_state: HashMap<(ModuleId, String), ConstEvalState>,
+    /// Immortal `.rodata` constants emitted into `HirProgram.rodata_consts` (`(name, ty, val)`).
+    pub rodata_consts: Vec<(String, Ty, HirConstVal)>,
 
     pub fn_sigs: Vec<FnSig>,
-    fn_by_mod_name: HashMap<(ModuleId, String), FnId>,
+    /// Free functions per `(ModuleId, name)` supporting UFCS overloading on distinct receivers.
+    fn_by_mod_name: HashMap<(ModuleId, String), Vec<FnId>>,
+    /// Flat associated functions (`fn Type.func`) scoped to `Type`'s `NominalDefId`.
+    assoc_fns: HashMap<(NominalDefId, String), FnId>,
+    /// Lifted closure bodies appended during Pass 2 (`(FnId, TypedBlock)`).
+    lifted_closures: Vec<(FnId, TypedBlock)>,
+    /// Built-in nominal iterator types (`VecIter`, `ArrayIter`, `BytesIter`, `RangeIter`).
+    pub builtin_iters: Option<BuiltinIterDefs>,
 
     /// Variant row vars explicitly written in annotations (`[ #A | ..r ]`), which must stay open.
     pub explicit_open_variant_rows: HashSet<u32>,
@@ -1505,6 +1998,7 @@ pub(crate) struct TypeChecker<'a> {
     next_local_id: u32,
     pub scopes: Vec<HashMap<String, LocalBinding>>,
     pub loops: Vec<LoopContext>,
+    pub closure_frames: Vec<ClosureFrame>,
     pub smart_casts: SmartCastState,
     /// When true (inside `p == null` / `p != null` comparison), suppress smart-cast unwrapping.
     suppress_smart_cast: bool,
@@ -1542,21 +2036,31 @@ pub fn check_modules(modules: &[ModuleInput<'_>], diags: &mut DiagnosticBag) -> 
         mod_by_name.insert(m.name.clone(), ModuleId(i as u32));
     }
 
+    let root_module_id = ModuleId(mod_count.saturating_sub(1) as u32);
     let mut checker = TypeChecker {
         subst: TypeSubst::default(),
         diags,
         module_names,
         cur_module_id: ModuleId(0),
+        root_module_id,
         mod_by_name,
         imported_modules,
         imported_items: vec![HashMap::new(); mod_count],
+        imported_fns: vec![HashMap::new(); mod_count],
+        module_exports: vec![HashMap::new(); mod_count],
         nominal_defs: Vec::new(),
         nominal_by_mod_name: HashMap::new(),
         aliases_by_mod_name: HashMap::new(),
         alias_expanding: Vec::new(),
         consts_by_mod_name: HashMap::new(),
+        const_asts_by_mod_name: HashMap::new(),
+        const_eval_state: HashMap::new(),
+        rodata_consts: Vec::new(),
         fn_sigs: Vec::new(),
         fn_by_mod_name: HashMap::new(),
+        assoc_fns: HashMap::new(),
+        lifted_closures: Vec::new(),
+        builtin_iters: None,
         explicit_open_variant_rows: HashSet::new(),
         constructed_tags: Vec::new(),
         matched_tags: HashSet::new(),
@@ -1568,6 +2072,7 @@ pub fn check_modules(modules: &[ModuleInput<'_>], diags: &mut DiagnosticBag) -> 
         next_local_id: 0,
         scopes: Vec::new(),
         loops: Vec::new(),
+        closure_frames: Vec::new(),
         smart_casts: SmartCastState::default(),
         suppress_smart_cast: false,
         type_param_scope: TypeParamScope::default(),
@@ -1578,13 +2083,184 @@ pub fn check_modules(modules: &[ModuleInput<'_>], diags: &mut DiagnosticBag) -> 
 }
 
 impl<'a> TypeChecker<'a> {
+    fn seed_builtin_iter_defs(&mut self) {
+        let mod0 = ModuleId(0);
+        // 1. `VecIter[T] = { data: Vec[T], idx: usize }`
+        let t_vec = self.subst.fresh_var_id();
+        let vec_iter = NominalDefId(self.nominal_defs.len() as u32);
+        self.nominal_defs.push(NominalDef {
+            id: vec_iter,
+            module_id: mod0,
+            name: "VecIter".to_string(),
+            is_pub: true,
+            is_opaque: false,
+            type_params: vec!["T".to_string()],
+            type_param_vars: vec![t_vec],
+            const_param_vars: Vec::new(),
+            explicit_params: vec![GenericParamSpec::Type {
+                name: "T".to_string(),
+                var: t_vec,
+            }],
+            body: NominalBodyKind::Record(vec![
+                (
+                    "data".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::Vec(Box::new(Ty::Var(t_vec))),
+                        optional: false,
+                    },
+                ),
+                (
+                    "idx".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::int(IntKind::Usize),
+                        optional: false,
+                    },
+                ),
+            ]),
+            span: Span::dummy(SourceId(0)),
+        });
+
+        // 2. `ArrayIter[T, const N: usize] = { data: [T; N], idx: usize }`
+        let t_arr = self.subst.fresh_var_id();
+        let n_arr = self.subst.fresh_var_id();
+        let array_iter = NominalDefId(self.nominal_defs.len() as u32);
+        self.nominal_defs.push(NominalDef {
+            id: array_iter,
+            module_id: mod0,
+            name: "ArrayIter".to_string(),
+            is_pub: true,
+            is_opaque: false,
+            type_params: vec!["T".to_string()],
+            type_param_vars: vec![t_arr],
+            const_param_vars: vec![n_arr],
+            explicit_params: vec![
+                GenericParamSpec::Type {
+                    name: "T".to_string(),
+                    var: t_arr,
+                },
+                GenericParamSpec::Const {
+                    name: "N".to_string(),
+                    var: n_arr,
+                },
+            ],
+            body: NominalBodyKind::Record(vec![
+                (
+                    "data".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::Array(Box::new(Ty::Var(t_arr)), ConstDim::Var(n_arr)),
+                        optional: false,
+                    },
+                ),
+                (
+                    "idx".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::int(IntKind::Usize),
+                        optional: false,
+                    },
+                ),
+            ]),
+            span: Span::dummy(SourceId(0)),
+        });
+
+        // 3. `BytesIter = { data: Bytes, idx: usize }`
+        let bytes_iter = NominalDefId(self.nominal_defs.len() as u32);
+        self.nominal_defs.push(NominalDef {
+            id: bytes_iter,
+            module_id: mod0,
+            name: "BytesIter".to_string(),
+            is_pub: true,
+            is_opaque: false,
+            type_params: Vec::new(),
+            type_param_vars: Vec::new(),
+            const_param_vars: Vec::new(),
+            explicit_params: Vec::new(),
+            body: NominalBodyKind::Record(vec![
+                (
+                    "data".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::bytes(),
+                        optional: false,
+                    },
+                ),
+                (
+                    "idx".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::int(IntKind::Usize),
+                        optional: false,
+                    },
+                ),
+            ]),
+            span: Span::dummy(SourceId(0)),
+        });
+
+        // 4. `RangeIter[T] = { cur: T, end: T, inclusive: Bool, exhausted: Bool }`
+        let t_rng = self.subst.fresh_var_id();
+        let range_iter = NominalDefId(self.nominal_defs.len() as u32);
+        self.nominal_defs.push(NominalDef {
+            id: range_iter,
+            module_id: mod0,
+            name: "RangeIter".to_string(),
+            is_pub: true,
+            is_opaque: false,
+            type_params: vec!["T".to_string()],
+            type_param_vars: vec![t_rng],
+            const_param_vars: Vec::new(),
+            explicit_params: vec![GenericParamSpec::Type {
+                name: "T".to_string(),
+                var: t_rng,
+            }],
+            body: NominalBodyKind::Record(vec![
+                (
+                    "cur".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::Var(t_rng),
+                        optional: false,
+                    },
+                ),
+                (
+                    "end".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::Var(t_rng),
+                        optional: false,
+                    },
+                ),
+                (
+                    "inclusive".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::bool(),
+                        optional: false,
+                    },
+                ),
+                (
+                    "exhausted".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::bool(),
+                        optional: false,
+                    },
+                ),
+            ]),
+            span: Span::dummy(SourceId(0)),
+        });
+
+        self.builtin_iters = Some(BuiltinIterDefs {
+            vec_iter,
+            array_iter,
+            bytes_iter,
+            range_iter,
+        });
+    }
+
     fn run_modules(&mut self, modules: &[ModuleInput<'_>]) -> HirProgram {
+        self.seed_builtin_iter_defs();
+
         // =====================================================================
-        // Pass 0: Collect `use`, `alias`, nominal `type` placeholders, and `const` ASTs
+        // Pass 0: Collect `use`, `alias`, nominal `type` placeholders, `const` ASTs, and `fn` stubs
         // =====================================================================
+        let mut use_asts: Vec<(ModuleId, &ast::UseDecl)> = Vec::new();
         let mut type_asts: Vec<(NominalDefId, ModuleId, &ast::TypeDecl)> = Vec::new();
-        let mut const_asts: Vec<(ModuleId, &ast::ConstDecl)> = Vec::new();
+        let mut const_order: Vec<(ModuleId, String)> = Vec::new();
         let mut fn_asts: Vec<(ModuleId, &ast::FnDecl)> = Vec::new();
+        let mut pending_assoc_fns: Vec<(ModuleId, FnId, &ast::FnDecl)> = Vec::new();
 
         for (m_idx, m_in) in modules.iter().enumerate() {
             let mod_id = ModuleId(m_idx as u32);
@@ -1593,40 +2269,7 @@ impl<'a> TypeChecker<'a> {
             for item in &m_in.program.items {
                 match item {
                     ast::Item::Use(u) => {
-                        let parts: Vec<String> = u.path.iter().map(|s| s.node.clone()).collect();
-                        if u.group.is_empty() {
-                            let alias = u
-                                .alias
-                                .as_ref()
-                                .map(|a| a.node.clone())
-                                .unwrap_or_else(|| parts.last().cloned().unwrap_or_default());
-                            self.imported_modules[m_idx].insert(alias.clone(), parts.clone());
-                            // If `use other_mod::Item`, also register direct item import.
-                            if parts.len() >= 2 {
-                                let mod_key = parts[..parts.len() - 1].join("::");
-                                if let Some(&src_mod) = self.mod_by_name.get(&mod_key) {
-                                    self.imported_items[m_idx]
-                                        .insert(alias, (src_mod, parts.last().unwrap().clone()));
-                                }
-                            }
-                        } else {
-                            let mod_key = parts.join("::");
-                            let src_mod_opt = self.mod_by_name.get(&mod_key).copied();
-                            for it in &u.group {
-                                let mut full = parts.clone();
-                                full.push(it.name.node.clone());
-                                let alias = it
-                                    .alias
-                                    .as_ref()
-                                    .map(|a| a.node.clone())
-                                    .unwrap_or_else(|| it.name.node.clone());
-                                self.imported_modules[m_idx].insert(alias.clone(), full);
-                                if let Some(src_mod) = src_mod_opt {
-                                    self.imported_items[m_idx]
-                                        .insert(alias, (src_mod, it.name.node.clone()));
-                                }
-                            }
-                        }
+                        use_asts.push((mod_id, u));
                     }
                     ast::Item::Type(td) => {
                         let key = (mod_id, td.name.node.clone());
@@ -1643,10 +2286,37 @@ impl<'a> TypeChecker<'a> {
                         let def_id = NominalDefId(self.nominal_defs.len() as u32);
                         let mut type_params = Vec::new();
                         let mut type_param_vars = Vec::new();
+                        let mut const_param_vars = Vec::new();
+                        let mut explicit_params = Vec::new();
                         for tp in &td.type_params {
-                            if let ast::TypeParam::Type { name, .. } = tp {
-                                type_params.push(name.node.clone());
-                                type_param_vars.push(self.subst.fresh_var_id());
+                            match tp {
+                                ast::TypeParam::Type { name, .. } => {
+                                    let vid = self.subst.fresh_var_id();
+                                    type_params.push(name.node.clone());
+                                    type_param_vars.push(vid);
+                                    explicit_params.push(GenericParamSpec::Type {
+                                        name: name.node.clone(),
+                                        var: vid,
+                                    });
+                                }
+                                ast::TypeParam::Const { name, .. } => {
+                                    let cid = self.subst.fresh_var_id();
+                                    const_param_vars.push(cid);
+                                    explicit_params.push(GenericParamSpec::Const {
+                                        name: name.node.clone(),
+                                        var: cid,
+                                    });
+                                }
+                                ast::TypeParam::Row { name, lacks, .. } => {
+                                    let lack_set: BTreeSet<String> =
+                                        lacks.iter().map(|s| s.node.clone()).collect();
+                                    let rid = self.subst.fresh_record_row(lack_set.clone());
+                                    explicit_params.push(GenericParamSpec::Row {
+                                        name: name.node.clone(),
+                                        var: rid,
+                                        lacks: lack_set,
+                                    });
+                                }
                             }
                         }
                         self.nominal_defs.push(NominalDef {
@@ -1657,10 +2327,16 @@ impl<'a> TypeChecker<'a> {
                             is_opaque: td.is_opaque,
                             type_params,
                             type_param_vars,
+                            const_param_vars,
+                            explicit_params,
                             body: NominalBodyKind::Newtype(Ty::unit()),
                             span: td.span,
                         });
                         self.nominal_by_mod_name.insert(key, def_id);
+                        if td.is_pub {
+                            self.module_exports[m_idx]
+                                .insert(td.name.node.clone(), ResolvedImport::Nominal(def_id));
+                        }
                         type_asts.push((def_id, mod_id, td));
                     }
                     ast::Item::Alias(ad) => {
@@ -1683,30 +2359,59 @@ impl<'a> TypeChecker<'a> {
                                 decl: ad.clone(),
                             },
                         );
+                        if ad.is_pub {
+                            self.module_exports[m_idx].insert(
+                                ad.name.node.clone(),
+                                ResolvedImport::Alias(mod_id, ad.name.node.clone()),
+                            );
+                        }
                     }
                     ast::Item::Const(cd) => {
-                        const_asts.push((mod_id, cd));
-                    }
-                    ast::Item::Fn(f) => {
-                        let key = (mod_id, f.name.node.clone());
-                        if self.fn_by_mod_name.contains_key(&key) {
+                        let key = (mod_id, cd.name.node.clone());
+                        if self.const_asts_by_mod_name.contains_key(&key) {
                             self.diags.error(
-                                "E_DUPLICATE_FN",
-                                format!("duplicate function definition `{}`", f.name.node),
-                                f.name.span,
+                                "E_DUPLICATE_CONST",
+                                format!("duplicate const definition `{}`", cd.name.node),
+                                cd.name.span,
                             );
                             continue;
                         }
+                        self.const_asts_by_mod_name.insert(key.clone(), cd.clone());
+                        if cd.is_pub {
+                            self.module_exports[m_idx].insert(
+                                cd.name.node.clone(),
+                                ResolvedImport::Const(mod_id, cd.name.node.clone()),
+                            );
+                        }
+                        const_order.push(key);
+                    }
+                    ast::Item::Fn(f) => {
                         let id = FnId(self.fn_sigs.len() as u32);
-                        self.fn_by_mod_name.insert(key, id);
+                        let display_name = match &f.assoc_type {
+                            Some(tp) => {
+                                let p: Vec<&str> = tp.iter().map(|s| s.node.as_str()).collect();
+                                format!("{}.{}", p.join("::"), f.name.node)
+                            }
+                            None => f.name.node.clone(),
+                        };
+                        let stored_name = if f.assoc_type.is_some() {
+                            display_name.clone()
+                        } else {
+                            f.name.node.clone()
+                        };
                         self.fn_sigs.push(FnSig {
                             id,
                             module_id: mod_id,
-                            name: f.name.node.clone(),
+                            name: stored_name,
+                            display_name,
+                            assoc_type: None,
                             is_pub: f.is_pub,
+                            is_closure: false,
+                            capture_tys: Vec::new(),
                             is_effectful: f.effect.is_some(),
                             effect_ceiling: None,
-                            explicit_type_param_vars: Vec::new(),
+                            effect_param_vars: Vec::new(),
+                            explicit_params: Vec::new(),
                             params: Vec::new(),
                             ret_ty: Ty::unit(),
                             is_polymorphic: false,
@@ -1716,27 +2421,98 @@ impl<'a> TypeChecker<'a> {
                         self.direct_effects.push(EffectSet::new());
                         self.call_graph.push(Vec::new());
                         fn_asts.push((mod_id, f));
+                        if f.assoc_type.is_some() {
+                            pending_assoc_fns.push((mod_id, id, f));
+                        } else {
+                            let key = (mod_id, f.name.node.clone());
+                            self.fn_by_mod_name.entry(key).or_default().push(id);
+                            if f.is_pub {
+                                match self.module_exports[m_idx].get_mut(&f.name.node) {
+                                    Some(ResolvedImport::Fns(v)) => v.push(id),
+                                    _ => {
+                                        self.module_exports[m_idx].insert(
+                                            f.name.node.clone(),
+                                            ResolvedImport::Fns(vec![id]),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
+        // Bind flat associated functions (`fn Type.func`) to their nominal type in the same module.
+        for (mod_id, fn_id, f) in pending_assoc_fns {
+            let assoc_path = f.assoc_type.as_ref().unwrap();
+            let target_name = if assoc_path.len() == 1 {
+                assoc_path[0].node.clone()
+            } else {
+                assoc_path.last().unwrap().node.clone()
+            };
+            if assoc_path.len() > 1 {
+                self.diags.error(
+                    "E_ASSOC_FOREIGN_TYPE",
+                    format!(
+                        "associated function `{}.{}` must be declared in the defining module of `{target_name}`",
+                        assoc_path.iter().map(|s| s.node.as_str()).collect::<Vec<_>>().join("::"),
+                        f.name.node
+                    ),
+                    f.span,
+                );
+                continue;
+            }
+            if let Some(&def_id) = self.nominal_by_mod_name.get(&(mod_id, target_name.clone())) {
+                if self.assoc_fns.contains_key(&(def_id, f.name.node.clone())) {
+                    self.diags.error(
+                        "E_DUPLICATE_FN",
+                        format!(
+                            "duplicate associated function `{target_name}.{}`",
+                            f.name.node
+                        ),
+                        f.name.span,
+                    );
+                } else {
+                    self.assoc_fns.insert((def_id, f.name.node.clone()), fn_id);
+                    self.fn_sigs[fn_id.0 as usize].assoc_type = Some(def_id);
+                }
+            } else {
+                self.diags.error(
+                    "E_UNKNOWN_TYPE",
+                    format!(
+                        "cannot declare associated function `{target_name}.{}`: nominal type `{target_name}` is not defined in module `{}`",
+                        f.name.node, self.module_names[mod_id.0 as usize]
+                    ),
+                    f.span,
+                );
+            }
+        }
+
+        // =====================================================================
+        // Pass 0.5: Fixed-point `use` & transitive `pub use` export resolution
+        // =====================================================================
+        self.resolve_all_uses(&use_asts);
+
         // =====================================================================
         // Pass 1: Resolve nominal `type` bodies, validate aliases, evaluate `const`s,
-        //         and resolve `fn` signatures
+        //         and resolve `fn` signatures + check UFCS overload signature collisions
         // =====================================================================
         // Validate every alias expands without cycles (even if unused!).
         let alias_keys: Vec<(ModuleId, String)> = self.aliases_by_mod_name.keys().cloned().collect();
         for (mod_id, aname) in alias_keys {
             self.cur_module_id = mod_id;
             let entry = self.aliases_by_mod_name[&(mod_id, aname.clone())].clone();
-            let dummy_args: Vec<Ty> = entry
-                .decl
-                .type_params
-                .iter()
-                .map(|_| self.subst.fresh_var())
-                .collect();
-            let _ = self.expand_alias(mod_id, &aname, &dummy_args, entry.decl.span);
+            let mut dummy_targs = Vec::new();
+            let mut dummy_cargs = Vec::new();
+            for tp in &entry.decl.type_params {
+                match tp {
+                    ast::TypeParam::Type { .. } => dummy_targs.push(self.subst.fresh_var()),
+                    ast::TypeParam::Const { .. } => dummy_cargs.push(self.subst.fresh_const_var()),
+                    ast::TypeParam::Row { .. } => {}
+                }
+            }
+            let _ = self.expand_alias(mod_id, &aname, &dummy_targs, &dummy_cargs, entry.decl.span);
         }
 
         for (def_id, mod_id, td) in type_asts {
@@ -1744,8 +2520,21 @@ impl<'a> TypeChecker<'a> {
             let mut tp_scope = TypeParamScope::default();
             {
                 let def = &self.nominal_defs[def_id.0 as usize];
-                for (name, &vid) in def.type_params.iter().zip(def.type_param_vars.iter()) {
-                    tp_scope.type_vars.insert(name.clone(), vid);
+                for gp in &def.explicit_params {
+                    match gp {
+                        GenericParamSpec::Type { name, var } => {
+                            tp_scope.type_vars.insert(name.clone(), *var);
+                        }
+                        GenericParamSpec::Const { name, var } => {
+                            tp_scope.const_vars.insert(name.clone(), *var);
+                        }
+                        GenericParamSpec::Row { name, var, .. } => {
+                            tp_scope.record_rows.insert(name.clone(), *var);
+                        }
+                        GenericParamSpec::Effect { name, var } => {
+                            tp_scope.effect_rows.insert(name.clone(), *var);
+                        }
+                    }
                 }
             }
             self.type_param_scope = tp_scope;
@@ -1754,45 +2543,64 @@ impl<'a> TypeChecker<'a> {
             self.nominal_defs[def_id.0 as usize].body = body;
         }
 
-        for (mod_id, cd) in const_asts {
+        // Dependency-ordered checked `const` evaluation (`E_CONST_EVAL` on cycles/overflow/underflow).
+        for (mod_id, cname) in const_order {
             self.cur_module_id = mod_id;
-            let ty = self.resolve_type_expr(&cd.ty);
-            if let Some(val) = self.eval_const_expr(&cd.value, &ty) {
-                self.consts_by_mod_name.insert(
-                    (mod_id, cd.name.node.clone()),
-                    ConstEntry {
-                        module_id: mod_id,
-                        is_pub: cd.is_pub,
-                        ty,
-                        value: val,
-                        span: cd.span,
-                    },
-                );
-            }
+            let span = self.const_asts_by_mod_name[&(mod_id, cname.clone())].span;
+            let _ = self.ensure_const_evaluated(mod_id, &cname, span);
         }
 
-        // Resolve function signatures (binding explicit type/row params + lacks constraints).
+        // Resolve function signatures (binding explicit type/const/row/effect params + lacks constraints).
         for (idx, (mod_id, f)) in fn_asts.iter().enumerate() {
             self.cur_module_id = *mod_id;
             let mut tp_scope = TypeParamScope::default();
-            let mut explicit_vars = Vec::new();
+            let mut explicit_params = Vec::new();
             for tp in &f.type_params {
                 match tp {
                     ast::TypeParam::Type { name, .. } => {
                         let vid = self.subst.fresh_var_id();
                         tp_scope.type_vars.insert(name.node.clone(), vid);
-                        explicit_vars.push(vid);
+                        explicit_params.push(GenericParamSpec::Type {
+                            name: name.node.clone(),
+                            var: vid,
+                        });
                     }
                     ast::TypeParam::Row { name, lacks, .. } => {
                         let lack_set: BTreeSet<String> =
                             lacks.iter().map(|s| s.node.clone()).collect();
-                        let rid = self.subst.fresh_record_row(lack_set);
+                        let rid = self.subst.fresh_record_row(lack_set.clone());
                         tp_scope.record_rows.insert(name.node.clone(), rid);
+                        // Also allow lowercase param `e` (with no lacks) to act as an effect variable
+                        // when referenced in `effect<e> fn(...)`.
+                        if lack_set.is_empty() {
+                            let eid = self.subst.fresh_effect_row_open(EffectSet::new());
+                            tp_scope.effect_rows.insert(name.node.clone(), eid);
+                        }
+                        explicit_params.push(GenericParamSpec::Row {
+                            name: name.node.clone(),
+                            var: rid,
+                            lacks: lack_set,
+                        });
                     }
-                    ast::TypeParam::Const { name, .. } => {
-                        let vid = self.subst.fresh_var_id();
-                        tp_scope.type_vars.insert(name.node.clone(), vid);
-                        explicit_vars.push(vid);
+                    ast::TypeParam::Const { name, ty, .. } => {
+                        let cty = self.resolve_type_expr(ty);
+                        if !matches!(self.subst.resolve(&cty), Ty::Concrete(HirType::Int(IntKind::Usize))) {
+                            self.diags.error(
+                                "E_CONST_TYPE",
+                                format!(
+                                    "const generic parameter `{}` must have type `usize`, found `{}`",
+                                    name.node,
+                                    self.subst.format_ty(&cty)
+                                ),
+                                ty.span,
+                            );
+                        }
+                        let cid = self.subst.fresh_var_id();
+                        tp_scope.const_vars.insert(name.node.clone(), cid);
+                        explicit_params.push(GenericParamSpec::Const {
+                            name: name.node.clone(),
+                            var: cid,
+                        });
                     }
                 }
             }
@@ -1804,6 +2612,9 @@ impl<'a> TypeChecker<'a> {
                     for tag in tags {
                         if let Some(et) = EffectTag::from_name(&tag.node) {
                             set.insert(et);
+                        } else if self.type_param_scope.effect_rows.contains_key(&tag.node) {
+                            // Effect polymorphism variable `effect<e> fn` -> open ceiling
+                            return set;
                         } else {
                             self.diags.error(
                                 "E_UNKNOWN_EFFECT",
@@ -1815,6 +2626,15 @@ impl<'a> TypeChecker<'a> {
                     set
                 })
             });
+            // If `effect<e> fn` mentioned an effect row variable, treat ceiling as unconstrained (open).
+            let effect_ceiling = if let Some(e) = &f.effect
+                && let Some(tags) = &e.explicit_tags
+                && tags.iter().any(|t| self.type_param_scope.effect_rows.contains_key(&t.node))
+            {
+                None
+            } else {
+                effect_ceiling
+            };
 
             let mut seen_params = HashSet::new();
             let mut params = Vec::new();
@@ -1840,12 +2660,22 @@ impl<'a> TypeChecker<'a> {
             };
             self.type_param_scope = TypeParamScope::default();
 
+            let mut eff_param_vars = BTreeSet::new();
+            for (_, _, _, pty) in &params {
+                self.collect_effect_vars_in_ty(pty, &mut eff_param_vars);
+            }
+
             let sig = &mut self.fn_sigs[idx];
             sig.effect_ceiling = effect_ceiling;
-            sig.explicit_type_param_vars = explicit_vars;
+            sig.effect_param_vars = eff_param_vars.into_iter().collect();
+            sig.explicit_params = explicit_params;
             sig.params = params;
             sig.ret_ty = ret_ty;
         }
+
+        // Validate overload sets: reject duplicate identical receiver signatures within a module
+        // (`E_DUPLICATE_FN`) and across merged cross-module imports (`E_IMPORT_COLLISION`).
+        self.validate_overload_collisions();
 
         // =====================================================================
         // Pass 2: Typecheck function bodies in callee-first SCC topological order
@@ -1855,7 +2685,25 @@ impl<'a> TypeChecker<'a> {
         let mut typed_bodies: Vec<Option<TypedBlock>> = vec![None; fn_asts.len()];
 
         for scc in sccs {
-            // Check every function in this SCC
+            // Pre-generalize explicitly-annotated const-generic functions (`fn f[const N: usize](...) -> R`)
+            // before checking their bodies so self-recursive calls with modified const expressions
+            // (`[0; N + 1]` / `[h, ..t]`) instantiate fresh const vars and are deterministically caught
+            // as `E_POLY_RECURSION` in Stage 3 (while type-only recursive HM functions like `fn nest[T]`
+            // still fail the HM occurs check with `E_TYPE_MISMATCH`).
+            for &idx in &scc {
+                let f_ast = fn_asts[idx].1;
+                let has_const_param = f_ast
+                    .type_params
+                    .iter()
+                    .any(|tp| matches!(tp, ast::TypeParam::Const { .. }));
+                if has_const_param
+                    && f_ast.ret_type.is_some()
+                    && f_ast.params.iter().all(|p| p.ty.is_some())
+                {
+                    self.generalize_fn_if_polymorphic(idx, f_ast);
+                }
+            }
+
             for &idx in &scc {
                 let (mod_id, f_ast) = fn_asts[idx];
                 self.cur_module_id = mod_id;
@@ -1864,22 +2712,33 @@ impl<'a> TypeChecker<'a> {
                 self.next_local_id = self.fn_sigs[idx].params.len() as u32;
                 self.scopes.clear();
                 self.loops.clear();
+                self.closure_frames.clear();
                 self.smart_casts = SmartCastState::default();
                 self.shadow_candidates.clear();
                 self.outer_mut_used_after_shadow.clear();
 
-                // Populate type param scope for explicit generic annotations inside body
+                // Populate type/const/row/effect param scope from ordered `explicit_params`
                 let mut body_tp = TypeParamScope::default();
-                for (tp, &vid) in f_ast
-                    .type_params
-                    .iter()
-                    .filter_map(|t| match t {
-                        ast::TypeParam::Type { name, .. } => Some(name.node.clone()),
-                        _ => None,
-                    })
-                    .zip(self.fn_sigs[idx].explicit_type_param_vars.iter())
-                {
-                    body_tp.type_vars.insert(tp, vid);
+                for gp in &self.fn_sigs[idx].explicit_params {
+                    match gp {
+                        GenericParamSpec::Type { name, var } => {
+                            body_tp.type_vars.insert(name.clone(), *var);
+                        }
+                        GenericParamSpec::Const { name, var } => {
+                            body_tp.const_vars.insert(name.clone(), *var);
+                        }
+                        GenericParamSpec::Row { name, var, lacks } => {
+                            body_tp.record_rows.insert(name.clone(), *var);
+                            if lacks.is_empty() {
+                                // Reuse any matching effect row variable if present
+                                let eid = self.subst.fresh_effect_row_open(EffectSet::new());
+                                body_tp.effect_rows.insert(name.clone(), eid);
+                            }
+                        }
+                        GenericParamSpec::Effect { name, var } => {
+                            body_tp.effect_rows.insert(name.clone(), *var);
+                        }
+                    }
                 }
                 self.type_param_scope = body_tp;
 
@@ -1914,15 +2773,14 @@ impl<'a> TypeChecker<'a> {
                 typed_bodies[idx] = Some(body);
             }
 
-            // Generalize each function in this SCC if it has explicit type params or free
-            // type/record-row/variant-row variables in its parameter types!
+            // Generalize each function in this SCC if it has explicit params or free
+            // type/const/record-row/variant-row/effect-row variables!
             for &idx in &scc {
                 self.generalize_fn_if_polymorphic(idx, fn_asts[idx].1);
             }
         }
 
-        // Tag typo safety warning (`LANGUAGE.md §3.3`): warn if a private helper constructs
-        // a tag that is never matched anywhere in the compilation unit.
+        // Tag typo safety warning (`LANGUAGE.md §3.3`)
         let mut nominal_adt_tags: HashSet<String> = HashSet::new();
         for def in &self.nominal_defs {
             if let NominalBodyKind::Adt(arms) = &def.body {
@@ -1933,8 +2791,10 @@ impl<'a> TypeChecker<'a> {
         }
         let mut warned_tags = HashSet::new();
         for (tag, span) in &self.constructed_tags {
+            let is_implicit_iter_done = tag == "Done" && self.matched_tags.contains("Next");
             if !self.matched_tags.contains(tag)
                 && !nominal_adt_tags.contains(tag)
+                && !is_implicit_iter_done
                 && warned_tags.insert(tag.clone())
             {
                 self.diags.warning(
@@ -1988,10 +2848,16 @@ impl<'a> TypeChecker<'a> {
         // =====================================================================
         // Pass 4: Stage 3 Monomorphizer + Concrete Hybrid Layout Lowering
         // =====================================================================
-        let final_bodies: Vec<TypedBlock> = typed_bodies
+        let mut final_bodies: Vec<TypedBlock> = typed_bodies
             .into_iter()
             .map(|b| b.expect("every function body must be checked"))
             .collect();
+        // Append lifted closure bodies so `final_bodies.len() == self.fn_sigs.len()`.
+        let lifted = std::mem::take(&mut self.lifted_closures);
+        for (cid, cbody) in lifted {
+            debug_assert_eq!(cid.0 as usize, final_bodies.len());
+            final_bodies.push(cbody);
+        }
         let raw_thunks = std::mem::take(&mut self.expect_exit_thunks);
         let program = mono::Monomorphizer::run(self, final_bodies, inferred_effects, raw_thunks);
 
@@ -2000,16 +2866,446 @@ impl<'a> TypeChecker<'a> {
         program
     }
 
+    fn resolve_all_uses(&mut self, use_asts: &[(ModuleId, &ast::UseDecl)]) {
+        // Track unresolved errors until fixed-point finishes so multi-hop `pub use` chains resolve first!
+        let mut done: Vec<bool> = vec![false; use_asts.len()];
+        loop {
+            let mut progress = false;
+            for (i, &(mod_id, u)) in use_asts.iter().enumerate() {
+                if done[i] {
+                    continue;
+                }
+                let parts: Vec<String> = u.path.iter().map(|s| s.node.clone()).collect();
+                if parts.first().map(|s| s.as_str()) == Some("std") {
+                    // Built-in `std::*` namespace
+                    if u.group.is_empty() {
+                        let alias = u
+                            .alias
+                            .as_ref()
+                            .map(|a| a.node.clone())
+                            .unwrap_or_else(|| parts.last().cloned().unwrap_or_default());
+                        self.imported_modules[mod_id.0 as usize].insert(alias, parts);
+                    } else {
+                        for it in &u.group {
+                            let mut full = parts.clone();
+                            full.push(it.name.node.clone());
+                            let alias = it
+                                .alias
+                                .as_ref()
+                                .map(|a| a.node.clone())
+                                .unwrap_or_else(|| it.name.node.clone());
+                            self.imported_modules[mod_id.0 as usize].insert(alias, full);
+                        }
+                    }
+                    done[i] = true;
+                    progress = true;
+                    continue;
+                }
+
+                if u.group.is_empty() {
+                    let alias = u
+                        .alias
+                        .as_ref()
+                        .map(|a| a.node.clone())
+                        .unwrap_or_else(|| parts.last().cloned().unwrap_or_default());
+                    // Case 1: Whole path is a module (`use net::http`, `use math::vector as vec`).
+                    if let Some(target_mod) = self.resolve_module_path_via_exports(&parts) {
+                        let target_parts: Vec<String> = self.module_names[target_mod.0 as usize]
+                            .split("::")
+                            .map(|s| s.to_string())
+                            .collect();
+                        self.imported_modules[mod_id.0 as usize].insert(alias.clone(), target_parts);
+                        if u.is_pub {
+                            self.module_exports[mod_id.0 as usize]
+                                .insert(alias, ResolvedImport::Module(target_mod));
+                        }
+                        done[i] = true;
+                        progress = true;
+                        continue;
+                    }
+                    // Case 2: `use mod_path::Item [as Alias]`.
+                    if parts.len() >= 2 {
+                        let mod_parts = &parts[..parts.len() - 1];
+                        let item_name = parts.last().unwrap();
+                        if let Some(src_mod) = self.resolve_module_path_via_exports(mod_parts) {
+                            if let Some(exported) =
+                                self.module_exports[src_mod.0 as usize].get(item_name).cloned()
+                            {
+                                self.register_imported_item(
+                                    mod_id,
+                                    u.is_pub,
+                                    &alias,
+                                    exported,
+                                );
+                                done[i] = true;
+                                progress = true;
+                            }
+                        }
+                    }
+                } else {
+                    // Grouped import: `use a::b::{C, d as e}`
+                    if let Some(src_mod) = self.resolve_module_path_via_exports(&parts) {
+                        let mut all_resolved = true;
+                        for it in &u.group {
+                            if !self.module_exports[src_mod.0 as usize].contains_key(&it.name.node) {
+                                all_resolved = false;
+                                break;
+                            }
+                        }
+                        if all_resolved {
+                            for it in &u.group {
+                                let exported = self.module_exports[src_mod.0 as usize]
+                                    [&it.name.node]
+                                    .clone();
+                                let alias = it
+                                    .alias
+                                    .as_ref()
+                                    .map(|a| a.node.clone())
+                                    .unwrap_or_else(|| it.name.node.clone());
+                                self.register_imported_item(mod_id, u.is_pub, &alias, exported);
+                            }
+                            done[i] = true;
+                            progress = true;
+                        }
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        // Emit diagnostics for any remaining unresolved `use` declarations!
+        for (i, &(mod_id, u)) in use_asts.iter().enumerate() {
+            if done[i] {
+                continue;
+            }
+            let parts: Vec<String> = u.path.iter().map(|s| s.node.clone()).collect();
+            if u.group.is_empty() {
+                if parts.len() >= 2 {
+                    let mod_parts = &parts[..parts.len() - 1];
+                    let item_name = parts.last().unwrap();
+                    if let Some(src_mod) = self.resolve_module_path_via_exports(mod_parts) {
+                        if self.has_private_item_in_module(src_mod, item_name) {
+                            self.diags.error(
+                                "E_PRIVATE_ITEM",
+                                format!(
+                                    "item `{item_name}` is private to module `{}`",
+                                    self.module_names[src_mod.0 as usize]
+                                ),
+                                u.span,
+                            );
+                        } else {
+                            self.diags.error(
+                                "E_UNKNOWN_IMPORT",
+                                format!(
+                                    "module `{}` has no exported item `{item_name}`",
+                                    self.module_names[src_mod.0 as usize]
+                                ),
+                                u.span,
+                            );
+                        }
+                    } else {
+                        self.diags.error(
+                            "E_UNKNOWN_MODULE",
+                            format!("unknown module `{}`", parts.join("::")),
+                            u.span,
+                        );
+                    }
+                } else {
+                    self.diags.error(
+                        "E_UNKNOWN_MODULE",
+                        format!("unknown module `{}`", parts.join("::")),
+                        u.span,
+                    );
+                }
+            } else if let Some(src_mod) = self.resolve_module_path_via_exports(&parts) {
+                for it in &u.group {
+                    if let Some(exported) =
+                        self.module_exports[src_mod.0 as usize].get(&it.name.node).cloned()
+                    {
+                        let alias = it
+                            .alias
+                            .as_ref()
+                            .map(|a| a.node.clone())
+                            .unwrap_or_else(|| it.name.node.clone());
+                        self.register_imported_item(mod_id, u.is_pub, &alias, exported);
+                    } else if self.has_private_item_in_module(src_mod, &it.name.node) {
+                        self.diags.error(
+                            "E_PRIVATE_ITEM",
+                            format!(
+                                "item `{}` is private to module `{}`",
+                                it.name.node, self.module_names[src_mod.0 as usize]
+                            ),
+                            it.name.span,
+                        );
+                    } else {
+                        self.diags.error(
+                            "E_UNKNOWN_IMPORT",
+                            format!(
+                                "module `{}` has no exported item `{}`",
+                                self.module_names[src_mod.0 as usize], it.name.node
+                            ),
+                            it.name.span,
+                        );
+                    }
+                }
+            } else {
+                self.diags.error(
+                    "E_UNKNOWN_MODULE",
+                    format!("unknown module `{}`", parts.join("::")),
+                    u.span,
+                );
+            }
+        }
+    }
+
+    fn resolve_module_path_via_exports(&self, parts: &[String]) -> Option<ModuleId> {
+        let joined = parts.join("::");
+        if let Some(&id) = self.mod_by_name.get(&joined) {
+            return Some(id);
+        }
+        // Walk through `pub use` re-exported modules (`a::reexported_mod`).
+        if parts.len() >= 2 {
+            let prefix = &parts[..parts.len() - 1];
+            let last = parts.last().unwrap();
+            if let Some(parent_mod) = self.resolve_module_path_via_exports(prefix)
+                && let Some(ResolvedImport::Module(m)) =
+                    self.module_exports[parent_mod.0 as usize].get(last)
+            {
+                return Some(*m);
+            }
+        }
+        None
+    }
+
+    fn has_private_item_in_module(&self, mod_id: ModuleId, name: &str) -> bool {
+        let key = (mod_id, name.to_string());
+        self.nominal_by_mod_name.contains_key(&key)
+            || self.aliases_by_mod_name.contains_key(&key)
+            || self.const_asts_by_mod_name.contains_key(&key)
+            || self.fn_by_mod_name.contains_key(&key)
+    }
+
+    fn register_imported_item(
+        &mut self,
+        mod_id: ModuleId,
+        is_pub: bool,
+        alias: &str,
+        item: ResolvedImport,
+    ) {
+        let m = mod_id.0 as usize;
+        match &item {
+            ResolvedImport::Fns(ids) => {
+                let entry = self.imported_fns[m].entry(alias.to_string()).or_default();
+                for &id in ids {
+                    if !entry.contains(&id) {
+                        entry.push(id);
+                    }
+                }
+                if is_pub {
+                    match self.module_exports[m].get_mut(alias) {
+                        Some(ResolvedImport::Fns(exp_v)) => {
+                            for &id in ids {
+                                if !exp_v.contains(&id) {
+                                    exp_v.push(id);
+                                }
+                            }
+                        }
+                        _ => {
+                            self.module_exports[m]
+                                .insert(alias.to_string(), ResolvedImport::Fns(ids.clone()));
+                        }
+                    }
+                }
+            }
+            ResolvedImport::Module(target_mod) => {
+                let target_parts: Vec<String> = self.module_names[target_mod.0 as usize]
+                    .split("::")
+                    .map(|s| s.to_string())
+                    .collect();
+                self.imported_modules[m].insert(alias.to_string(), target_parts);
+                if is_pub {
+                    self.module_exports[m]
+                        .insert(alias.to_string(), ResolvedImport::Module(*target_mod));
+                }
+            }
+            _ => {
+                self.imported_items[m].insert(alias.to_string(), item.clone());
+                if is_pub {
+                    self.module_exports[m].insert(alias.to_string(), item);
+                }
+            }
+        }
+    }
+
+    fn validate_overload_collisions(&mut self) {
+        // 1. Check duplicate identical receiver signatures within each module's own `fn` definitions.
+        let local_sets: Vec<((ModuleId, String), Vec<FnId>)> = self
+            .fn_by_mod_name
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for ((_, name), ids) in local_sets {
+            for i in 0..ids.len() {
+                for j in (i + 1)..ids.len() {
+                    let a = &self.fn_sigs[ids[i].0 as usize];
+                    let b = &self.fn_sigs[ids[j].0 as usize];
+                    let pa = a.params.first().map(|(_, _, _, t)| t);
+                    let pb = b.params.first().map(|(_, _, _, t)| t);
+                    if overload::receiver_signatures_collide(&self.subst, &self.nominal_defs, pa, pb)
+                    {
+                        self.diags.error(
+                            "E_DUPLICATE_FN",
+                            format!(
+                                "duplicate function definition `{name}` with identical receiver signature"
+                            ),
+                            b.span,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Check cross-module imported UFCS overload collisions (`E_IMPORT_COLLISION`).
+        let mod_count = self.module_names.len();
+        for m in 0..mod_count {
+            let mod_id = ModuleId(m as u32);
+            let imported: Vec<(String, Vec<FnId>)> = self.imported_fns[m]
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (name, imp_ids) in imported {
+                let mut combined = imp_ids.clone();
+                if let Some(local_ids) = self.fn_by_mod_name.get(&(mod_id, name.clone())) {
+                    for &lid in local_ids {
+                        if !combined.contains(&lid) {
+                            combined.push(lid);
+                        }
+                    }
+                }
+                for i in 0..combined.len() {
+                    for j in (i + 1)..combined.len() {
+                        let a = &self.fn_sigs[combined[i].0 as usize];
+                        let b = &self.fn_sigs[combined[j].0 as usize];
+                        if a.module_id == b.module_id {
+                            continue;
+                        }
+                        let pa = a.params.first().map(|(_, _, _, t)| t);
+                        let pb = b.params.first().map(|(_, _, _, t)| t);
+                        if overload::receiver_signatures_collide(
+                            &self.subst,
+                            &self.nominal_defs,
+                            pa,
+                            pb,
+                        ) {
+                            self.diags.error(
+                                "E_IMPORT_COLLISION",
+                                format!(
+                                    "conflicting imported overloads for `{name}` with identical receiver signature (disambiguate with `use ... as ...`)"
+                                ),
+                                b.span,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_effect_vars_in_ty(&self, ty: &Ty, out: &mut BTreeSet<u32>) {
+        match self.subst.resolve(ty) {
+            Ty::Fn {
+                params,
+                ret,
+                effect,
+            } => {
+                let (_, is_open) = self.subst.effect_row_info(effect);
+                if is_open {
+                    out.insert(self.subst.find_effect_row(effect));
+                }
+                for p in params {
+                    self.collect_effect_vars_in_ty(&p, out);
+                }
+                self.collect_effect_vars_in_ty(&ret, out);
+            }
+            Ty::Vec(i)
+            | Ty::RawVal(i)
+            | Ty::Nullable(i)
+            | Ty::CheckedOverflow(i)
+            | Ty::Array(i, _) => self.collect_effect_vars_in_ty(&i, out),
+            Ty::Map(k, v) => {
+                self.collect_effect_vars_in_ty(&k, out);
+                self.collect_effect_vars_in_ty(&v, out);
+            }
+            Ty::Tuple(es) => {
+                for e in es {
+                    self.collect_effect_vars_in_ty(&e, out);
+                }
+            }
+            Ty::Nominal { args, .. } => {
+                for a in args {
+                    self.collect_effect_vars_in_ty(&a, out);
+                }
+            }
+            Ty::Record { fields, .. } => {
+                for rf in fields.values() {
+                    self.collect_effect_vars_in_ty(&rf.ty, out);
+                }
+            }
+            Ty::Variant { arms, .. } => {
+                for ps in arms.values() {
+                    for p in ps {
+                        self.collect_effect_vars_in_ty(p, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Computes Tarjan's SCCs over static AST function calls in callee-first topological order.
     fn compute_call_sccs(&self, fn_asts: &[(ModuleId, &ast::FnDecl)]) -> Vec<Vec<usize>> {
         let n = fn_asts.len();
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (idx, (mod_id, f)) in fn_asts.iter().enumerate() {
-            let mut called_names = HashSet::new();
-            collect_called_ident_names_in_block(&f.body, &mut called_names);
-            for cname in called_names {
-                if let Some(target_id) = self.lookup_fn_id_in_module(*mod_id, &cname) {
-                    edges[idx].push(target_id.0 as usize);
+            let mut refs = CalledRefs::default();
+            collect_called_refs_in_block(&f.body, &mut refs);
+            let mut seen = HashSet::new();
+            for cname in refs.idents {
+                for target_id in self.lookup_fn_candidates_in_module(*mod_id, &cname) {
+                    if seen.insert(target_id.0 as usize) {
+                        edges[idx].push(target_id.0 as usize);
+                    }
+                }
+            }
+            for (prefix, fname) in refs.qualified {
+                if let Some(src_mod) = self.resolve_module_prefix_in(*mod_id, &prefix) {
+                    if let Some(ids) = self.fn_by_mod_name.get(&(src_mod, fname.clone())) {
+                        for &target_id in ids {
+                            if seen.insert(target_id.0 as usize) {
+                                edges[idx].push(target_id.0 as usize);
+                            }
+                        }
+                    }
+                    if let Some(ResolvedImport::Fns(ids)) =
+                        self.module_exports[src_mod.0 as usize].get(&fname)
+                    {
+                        for &target_id in ids {
+                            if seen.insert(target_id.0 as usize) {
+                                edges[idx].push(target_id.0 as usize);
+                            }
+                        }
+                    }
+                }
+            }
+            for (type_path, mname) in refs.assoc {
+                if let Some(def_id) = self.lookup_nominal_path_readonly(*mod_id, &type_path)
+                    && let Some(&target_id) = self.assoc_fns.get(&(def_id, mname))
+                {
+                    if seen.insert(target_id.0 as usize) {
+                        edges[idx].push(target_id.0 as usize);
+                    }
                 }
             }
         }
@@ -2074,8 +3370,10 @@ impl<'a> TypeChecker<'a> {
 
     fn generalize_fn_if_polymorphic(&mut self, idx: usize, f_ast: &ast::FnDecl) {
         let mut param_tvars = BTreeSet::new();
+        let mut param_cvars = BTreeSet::new();
         let mut param_rrows = BTreeSet::new();
         let mut param_vrows = BTreeSet::new();
+        let mut param_erows = BTreeSet::new();
 
         let param_tys: Vec<Ty> = self.fn_sigs[idx]
             .params
@@ -2083,26 +3381,63 @@ impl<'a> TypeChecker<'a> {
             .map(|(_, _, _, t)| t.clone())
             .collect();
         for pt in &param_tys {
-            self.collect_free_vars(pt, &mut param_tvars, &mut param_rrows, &mut param_vrows);
+            self.collect_free_vars(
+                pt,
+                &mut param_tvars,
+                &mut param_cvars,
+                &mut param_rrows,
+                &mut param_vrows,
+                &mut param_erows,
+            );
         }
 
         let has_explicit = !f_ast.type_params.is_empty();
-        if !has_explicit && param_tvars.is_empty() && param_rrows.is_empty() && param_vrows.is_empty()
+        if !has_explicit
+            && param_tvars.is_empty()
+            && param_cvars.is_empty()
+            && param_rrows.is_empty()
+            && param_vrows.is_empty()
+            && param_erows.is_empty()
         {
             return;
         }
 
-        // Collect all free vars across both params and ret_ty!
+        // Collect all free vars across explicit params, params, and ret_ty!
         let ret_ty = self.fn_sigs[idx].ret_ty.clone();
         let mut all_tvars = param_tvars;
+        let mut all_cvars = param_cvars;
         let mut all_rrows = param_rrows;
         let mut all_vrows = param_vrows;
-        for &v in &self.fn_sigs[idx].explicit_type_param_vars {
-            if let Ty::Var(root_v) = self.subst.resolve(&Ty::Var(v)) {
-                all_tvars.insert(root_v);
+        let mut all_erows = param_erows;
+
+        let explicit_params = self.fn_sigs[idx].explicit_params.clone();
+        for gp in &explicit_params {
+            match gp {
+                GenericParamSpec::Type { var, .. } => {
+                    if let Ty::Var(root_v) = self.subst.resolve(&Ty::Var(*var)) {
+                        all_tvars.insert(root_v);
+                    }
+                }
+                GenericParamSpec::Const { var, .. } => {
+                    let dim = self.subst.resolve_const_dim_lossy(&ConstDim::Var(*var));
+                    dim.collect_vars(&mut all_cvars);
+                }
+                GenericParamSpec::Row { var, .. } => {
+                    all_rrows.insert(self.subst.find_record_row(*var));
+                }
+                GenericParamSpec::Effect { var, .. } => {
+                    all_erows.insert(self.subst.find_effect_row(*var));
+                }
             }
         }
-        self.collect_free_vars(&ret_ty, &mut all_tvars, &mut all_rrows, &mut all_vrows);
+        self.collect_free_vars(
+            &ret_ty,
+            &mut all_tvars,
+            &mut all_cvars,
+            &mut all_rrows,
+            &mut all_vrows,
+            &mut all_erows,
+        );
 
         // Also include any parent variant rows referenced by narrowed variant rows!
         let vrows_snapshot: Vec<u32> = all_vrows.iter().copied().collect();
@@ -2125,8 +3460,10 @@ impl<'a> TypeChecker<'a> {
         sig.is_polymorphic = true;
         sig.scheme = FnScheme {
             type_vars: all_tvars.into_iter().collect(),
+            const_vars: all_cvars.into_iter().collect(),
             record_rows,
             variant_rows,
+            effect_rows: all_erows.into_iter().collect(),
         };
     }
 
@@ -2134,36 +3471,59 @@ impl<'a> TypeChecker<'a> {
         &self,
         ty: &Ty,
         tvars: &mut BTreeSet<u32>,
+        cvars: &mut BTreeSet<u32>,
         rrows: &mut BTreeSet<u32>,
         vrows: &mut BTreeSet<u32>,
+        erows: &mut BTreeSet<u32>,
     ) {
         match self.subst.resolve(ty) {
             Ty::Var(id) => {
                 tvars.insert(id);
             }
-            Ty::Vec(i)
-            | Ty::RawVal(i)
-            | Ty::Nullable(i)
-            | Ty::CheckedOverflow(i)
-            | Ty::Array(i, _) => self.collect_free_vars(&i, tvars, rrows, vrows),
-            Ty::Map(k, v) => {
-                self.collect_free_vars(&k, tvars, rrows, vrows);
-                self.collect_free_vars(&v, tvars, rrows, vrows);
+            Ty::Vec(i) | Ty::RawVal(i) | Ty::Nullable(i) | Ty::CheckedOverflow(i) => {
+                self.collect_free_vars(&i, tvars, cvars, rrows, vrows, erows);
             }
-            Ty::Range(_, Some(e)) => self.collect_free_vars(&e, tvars, rrows, vrows),
+            Ty::Array(i, dim) => {
+                self.collect_free_vars(&i, tvars, cvars, rrows, vrows, erows);
+                dim.collect_vars(cvars);
+            }
+            Ty::Map(k, v) => {
+                self.collect_free_vars(&k, tvars, cvars, rrows, vrows, erows);
+                self.collect_free_vars(&v, tvars, cvars, rrows, vrows, erows);
+            }
+            Ty::Range(_, Some(e)) => self.collect_free_vars(&e, tvars, cvars, rrows, vrows, erows),
             Ty::Tuple(es) => {
                 for e in es {
-                    self.collect_free_vars(&e, tvars, rrows, vrows);
+                    self.collect_free_vars(&e, tvars, cvars, rrows, vrows, erows);
                 }
             }
-            Ty::Nominal { args, .. } => {
+            Ty::Nominal {
+                args, const_args, ..
+            } => {
                 for a in args {
-                    self.collect_free_vars(&a, tvars, rrows, vrows);
+                    self.collect_free_vars(&a, tvars, cvars, rrows, vrows, erows);
+                }
+                for c in const_args {
+                    c.collect_vars(cvars);
+                }
+            }
+            Ty::Fn {
+                params,
+                ret,
+                effect,
+            } => {
+                for p in params {
+                    self.collect_free_vars(&p, tvars, cvars, rrows, vrows, erows);
+                }
+                self.collect_free_vars(&ret, tvars, cvars, rrows, vrows, erows);
+                let (_, is_open) = self.subst.effect_row_info(effect);
+                if is_open {
+                    erows.insert(self.subst.find_effect_row(effect));
                 }
             }
             Ty::Record { fields, tail } => {
                 for rf in fields.values() {
-                    self.collect_free_vars(&rf.ty, tvars, rrows, vrows);
+                    self.collect_free_vars(&rf.ty, tvars, cvars, rrows, vrows, erows);
                 }
                 if let Some(r) = tail {
                     rrows.insert(self.subst.find_record_row(r));
@@ -2172,7 +3532,7 @@ impl<'a> TypeChecker<'a> {
             Ty::Variant { arms, open_var } => {
                 for ps in arms.values() {
                     for p in ps {
-                        self.collect_free_vars(p, tvars, rrows, vrows);
+                        self.collect_free_vars(p, tvars, cvars, rrows, vrows, erows);
                     }
                 }
                 if let Some(v) = open_var {
@@ -2183,10 +3543,64 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    fn resolve_type_arg_as_type(&mut self, arg: &ast::TypeArg) -> Ty {
+        match arg {
+            ast::TypeArg::Type(te) => self.resolve_type_expr(te),
+            ast::TypeArg::Const(ce) => {
+                self.diags.error(
+                    "E_TYPE_MISMATCH",
+                    "expected a type argument, found a const expression",
+                    ce.span,
+                );
+                self.subst.fresh_var()
+            }
+            ast::TypeArg::EffectRow { span: sp, .. } => {
+                self.diags.error(
+                    "E_TYPE_MISMATCH",
+                    "expected a type argument, found an effect row",
+                    *sp,
+                );
+                self.subst.fresh_var()
+            }
+        }
+    }
+
+    fn resolve_type_arg_as_const(&mut self, arg: &ast::TypeArg) -> ConstDim {
+        match arg {
+            ast::TypeArg::Const(ce) => self.resolve_const_dim_ast(ce),
+            ast::TypeArg::Type(te) => {
+                // `N` parsed as a 1-segment `Named` type expression in ambiguous position
+                if let ast::TypeExprKind::Named { path, args } = &te.kind
+                    && args.is_empty()
+                {
+                    let ce = ast::ConstExpr {
+                        kind: ast::ConstExprKind::Path(path.clone()),
+                        span: te.span,
+                    };
+                    return self.resolve_const_dim_ast(&ce);
+                }
+                self.diags.error(
+                    "E_CONST_EVAL",
+                    "expected a `usize` const generic argument, found a type",
+                    te.span,
+                );
+                self.subst.fresh_const_var()
+            }
+            ast::TypeArg::EffectRow { span: sp, .. } => {
+                self.diags.error(
+                    "E_CONST_EVAL",
+                    "expected a `usize` const generic argument, found an effect row",
+                    *sp,
+                );
+                self.subst.fresh_const_var()
+            }
+        }
+    }
+
     fn instantiate_fn_scheme(
         &mut self,
         callee_idx: usize,
-        explicit_type_args: &[ast::TypeExpr],
+        explicit_type_args: &[ast::TypeArg],
         span: Span,
     ) -> (Vec<(bool, Ty)>, Ty, Option<CallInst>) {
         let sig = self.fn_sigs[callee_idx].clone();
@@ -2214,31 +3628,66 @@ impl<'a> TypeChecker<'a> {
         for &v in &sig.scheme.type_vars {
             tv_map.insert(v, self.subst.fresh_var());
         }
-        // Apply any explicit call-site type arguments (`id[Int](42)`, `swap[Int, Str](p)`).
+        let mut cv_map: HashMap<u32, ConstDim> = HashMap::new();
+        for &c in &sig.scheme.const_vars {
+            cv_map.insert(c, self.subst.fresh_const_var());
+        }
+        let mut er_map: HashMap<u32, u32> = HashMap::new();
+        for &e in &sig.scheme.effect_rows {
+            let (base_tags, is_open) = self.subst.effect_row_info(e);
+            let fresh_e = if is_open {
+                self.subst.fresh_effect_row_open(base_tags)
+            } else {
+                self.subst.fresh_effect_row_closed(base_tags)
+            };
+            er_map.insert(e, fresh_e);
+        }
+
+        // Apply any explicit call-site type/const arguments (`id[Int](42)`, `zeros[u8, 64]()`).
+        let explicit_non_row: Vec<&GenericParamSpec> = sig
+            .explicit_params
+            .iter()
+            .filter(|gp| {
+                matches!(
+                    gp,
+                    GenericParamSpec::Type { .. } | GenericParamSpec::Const { .. }
+                )
+            })
+            .collect();
         if !explicit_type_args.is_empty() {
-            if explicit_type_args.len() != sig.explicit_type_param_vars.len() {
+            if explicit_type_args.len() != explicit_non_row.len() {
                 self.diags.error(
                     "E_TYPE_ARITY",
                     format!(
-                        "function `{}` expects {} type argument(s), found {}",
+                        "function `{}` expects {} generic argument(s), found {}",
                         sig.name,
-                        sig.explicit_type_param_vars.len(),
+                        explicit_non_row.len(),
                         explicit_type_args.len()
                     ),
                     span,
                 );
             } else {
-                for (&v, te) in sig
-                    .explicit_type_param_vars
-                    .iter()
-                    .zip(explicit_type_args.iter())
-                {
-                    let resolved = self.resolve_type_expr(te);
-                    let root_v = match self.subst.resolve(&Ty::Var(v)) {
-                        Ty::Var(rv) => rv,
-                        _ => v,
-                    };
-                    tv_map.insert(root_v, resolved);
+                for (gp, targ) in explicit_non_row.iter().zip(explicit_type_args.iter()) {
+                    match gp {
+                        GenericParamSpec::Type { var, .. } => {
+                            let resolved = self.resolve_type_arg_as_type(targ);
+                            let root_v = match self.subst.resolve(&Ty::Var(*var)) {
+                                Ty::Var(rv) => rv,
+                                _ => *var,
+                            };
+                            tv_map.insert(root_v, resolved);
+                        }
+                        GenericParamSpec::Const { var, .. } => {
+                            let dim = self.resolve_type_arg_as_const(targ);
+                            let root_c =
+                                match self.subst.resolve_const_dim_lossy(&ConstDim::Var(*var)) {
+                                    ConstDim::Var(rc) => rc,
+                                    _ => *var,
+                                };
+                            cv_map.insert(root_c, dim);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -2250,7 +3699,6 @@ impl<'a> TypeChecker<'a> {
         }
 
         let mut vr_map: HashMap<u32, u32> = HashMap::new();
-        // First allocate fresh open variant rows for all non-narrowed scheme variant rows.
         for (v, link) in &sig.scheme.variant_rows {
             if link.is_none() {
                 let fresh_v = self.subst.fresh_var_id();
@@ -2264,7 +3712,11 @@ impl<'a> TypeChecker<'a> {
                         (
                             k,
                             ps.into_iter()
-                                .map(|p| self.apply_scheme_subst(&p, &tv_map, &rr_map, &vr_map))
+                                .map(|p| {
+                                    self.apply_scheme_subst(
+                                        &p, &tv_map, &cv_map, &rr_map, &vr_map, &er_map,
+                                    )
+                                })
                                 .collect(),
                         )
                     })
@@ -2275,7 +3727,6 @@ impl<'a> TypeChecker<'a> {
                 vr_map.insert(*v, fresh_v);
             }
         }
-        // Then allocate narrowed variant rows preserving their parent narrowing link!
         for (v, link) in &sig.scheme.variant_rows {
             if let Some((parent, excluded)) = link {
                 let mapped_parent = vr_map.get(parent).copied().unwrap_or(*parent);
@@ -2292,10 +3743,14 @@ impl<'a> TypeChecker<'a> {
             .params
             .iter()
             .map(|(_, _, is_mut, ty)| {
-                (*is_mut, self.apply_scheme_subst(ty, &tv_map, &rr_map, &vr_map))
+                (
+                    *is_mut,
+                    self.apply_scheme_subst(ty, &tv_map, &cv_map, &rr_map, &vr_map, &er_map),
+                )
             })
             .collect();
-        let inst_ret = self.apply_scheme_subst(&sig.ret_ty, &tv_map, &rr_map, &vr_map);
+        let inst_ret =
+            self.apply_scheme_subst(&sig.ret_ty, &tv_map, &cv_map, &rr_map, &vr_map, &er_map);
 
         let call_inst = CallInst {
             type_vars: sig
@@ -2303,6 +3758,12 @@ impl<'a> TypeChecker<'a> {
                 .type_vars
                 .iter()
                 .map(|v| (*v, tv_map[v].clone()))
+                .collect(),
+            const_vars: sig
+                .scheme
+                .const_vars
+                .iter()
+                .map(|c| (*c, cv_map[c].clone()))
                 .collect(),
             record_rows: sig
                 .scheme
@@ -2316,6 +3777,12 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .map(|(v, _)| (*v, vr_map[v]))
                 .collect(),
+            effect_rows: sig
+                .scheme
+                .effect_rows
+                .iter()
+                .map(|e| (*e, er_map[e]))
+                .collect(),
         };
 
         (inst_params, inst_ret, Some(call_inst))
@@ -2325,45 +3792,78 @@ impl<'a> TypeChecker<'a> {
         &self,
         ty: &Ty,
         tv_map: &HashMap<u32, Ty>,
+        cv_map: &HashMap<u32, ConstDim>,
         rr_map: &HashMap<u32, u32>,
         vr_map: &HashMap<u32, u32>,
+        er_map: &HashMap<u32, u32>,
     ) -> Ty {
         match self.subst.resolve(ty) {
             Ty::Var(id) => tv_map.get(&id).cloned().unwrap_or(Ty::Var(id)),
-            Ty::Vec(i) => Ty::Vec(Box::new(
-                self.apply_scheme_subst(&i, tv_map, rr_map, vr_map),
-            )),
+            Ty::Vec(i) => Ty::Vec(Box::new(self.apply_scheme_subst(
+                &i, tv_map, cv_map, rr_map, vr_map, er_map,
+            ))),
             Ty::Map(k, v) => Ty::Map(
-                Box::new(self.apply_scheme_subst(&k, tv_map, rr_map, vr_map)),
-                Box::new(self.apply_scheme_subst(&v, tv_map, rr_map, vr_map)),
+                Box::new(self.apply_scheme_subst(&k, tv_map, cv_map, rr_map, vr_map, er_map)),
+                Box::new(self.apply_scheme_subst(&v, tv_map, cv_map, rr_map, vr_map, er_map)),
             ),
-            Ty::RawVal(i) => Ty::RawVal(Box::new(
-                self.apply_scheme_subst(&i, tv_map, rr_map, vr_map),
+            Ty::RawVal(i) => Ty::RawVal(Box::new(self.apply_scheme_subst(
+                &i, tv_map, cv_map, rr_map, vr_map, er_map,
+            ))),
+            Ty::Nullable(i) => Ty::nullable(self.apply_scheme_subst(
+                &i, tv_map, cv_map, rr_map, vr_map, er_map,
             )),
-            Ty::Nullable(i) => Ty::nullable(self.apply_scheme_subst(&i, tv_map, rr_map, vr_map)),
             Ty::Range(k, e) => Ty::Range(
                 k,
-                e.map(|x| Box::new(self.apply_scheme_subst(&x, tv_map, rr_map, vr_map))),
+                e.map(|x| {
+                    Box::new(self.apply_scheme_subst(&x, tv_map, cv_map, rr_map, vr_map, er_map))
+                }),
             ),
-            Ty::CheckedOverflow(i) => Ty::CheckedOverflow(Box::new(
-                self.apply_scheme_subst(&i, tv_map, rr_map, vr_map),
-            )),
+            Ty::CheckedOverflow(i) => Ty::CheckedOverflow(Box::new(self.apply_scheme_subst(
+                &i, tv_map, cv_map, rr_map, vr_map, er_map,
+            ))),
             Ty::Tuple(es) => Ty::Tuple(
                 es.iter()
-                    .map(|e| self.apply_scheme_subst(e, tv_map, rr_map, vr_map))
+                    .map(|e| self.apply_scheme_subst(e, tv_map, cv_map, rr_map, vr_map, er_map))
                     .collect(),
             ),
             Ty::Array(e, n) => Ty::Array(
-                Box::new(self.apply_scheme_subst(&e, tv_map, rr_map, vr_map)),
-                n,
+                Box::new(self.apply_scheme_subst(&e, tv_map, cv_map, rr_map, vr_map, er_map)),
+                n.substitute_vars(cv_map),
             ),
-            Ty::Nominal { def_id, args } => Ty::Nominal {
+            Ty::Nominal {
+                def_id,
+                args,
+                const_args,
+            } => Ty::Nominal {
                 def_id,
                 args: args
                     .iter()
-                    .map(|a| self.apply_scheme_subst(a, tv_map, rr_map, vr_map))
+                    .map(|a| self.apply_scheme_subst(a, tv_map, cv_map, rr_map, vr_map, er_map))
+                    .collect(),
+                const_args: const_args
+                    .iter()
+                    .map(|c| c.substitute_vars(cv_map))
                     .collect(),
             },
+            Ty::Fn {
+                params,
+                ret,
+                effect,
+            } => {
+                let root_e = self.subst.find_effect_row(effect);
+                Ty::Fn {
+                    params: params
+                        .iter()
+                        .map(|p| {
+                            self.apply_scheme_subst(p, tv_map, cv_map, rr_map, vr_map, er_map)
+                        })
+                        .collect(),
+                    ret: Box::new(self.apply_scheme_subst(
+                        &ret, tv_map, cv_map, rr_map, vr_map, er_map,
+                    )),
+                    effect: er_map.get(&root_e).copied().unwrap_or(root_e),
+                }
+            }
             Ty::Record { fields, tail } => Ty::Record {
                 fields: fields
                     .into_iter()
@@ -2371,7 +3871,9 @@ impl<'a> TypeChecker<'a> {
                         (
                             k,
                             RecordFieldTy {
-                                ty: self.apply_scheme_subst(&rf.ty, tv_map, rr_map, vr_map),
+                                ty: self.apply_scheme_subst(
+                                    &rf.ty, tv_map, cv_map, rr_map, vr_map, er_map,
+                                ),
                                 optional: rf.optional,
                             },
                         )
@@ -2389,7 +3891,11 @@ impl<'a> TypeChecker<'a> {
                         (
                             k,
                             ps.into_iter()
-                                .map(|p| self.apply_scheme_subst(&p, tv_map, rr_map, vr_map))
+                                .map(|p| {
+                                    self.apply_scheme_subst(
+                                        &p, tv_map, cv_map, rr_map, vr_map, er_map,
+                                    )
+                                })
                                 .collect(),
                         )
                     })
@@ -2477,7 +3983,6 @@ impl<'a> TypeChecker<'a> {
         }
         let resolved = self.resolve_type_expr(&f.ty);
         if f.optional {
-            // Also catch transparent alias to `T?` written directly on an optional field (unless via generic param)
             if !matches!(f.ty.kind, ast::TypeExprKind::Nullable(_))
                 && !self.is_type_param_expr(&f.ty)
                 && matches!(
@@ -2514,40 +4019,864 @@ impl<'a> TypeChecker<'a> {
         )
     }
 
-    fn eval_const_expr(&mut self, expr: &ast::Expr, expected: &Ty) -> Option<ConstValue> {
+    /// Resolves an AST `ConstExpr` (from `[T; N + 1]`, `[0; N]`, or `Matrix[Int, R, C]`) into a
+    /// simplified `ConstDim`, evaluating `const` items and emitting `E_CONST_EVAL` on overflow/underflow.
+    pub(crate) fn resolve_const_dim_ast(&mut self, ce: &ast::ConstExpr) -> ConstDim {
+        match &ce.kind {
+            ast::ConstExprKind::IntLit(v) => {
+                if *v > usize::MAX as u128 {
+                    self.diags.error(
+                        "E_CONST_EVAL",
+                        format!("const dimension `{v}` overflows `usize`"),
+                        ce.span,
+                    );
+                    ConstDim::Concrete(0)
+                } else {
+                    ConstDim::Concrete(*v as usize)
+                }
+            }
+            ast::ConstExprKind::Path(path) => {
+                if path.len() == 1 {
+                    if let Some(&cid) = self.type_param_scope.const_vars.get(&path[0]) {
+                        return self.subst.resolve_const_dim_lossy(&ConstDim::Var(cid));
+                    }
+                }
+                if let Some((cty, cval, _)) = self.resolve_const_path(path, ce.span) {
+                    match cval {
+                        HirConstVal::Uint(v) if v <= usize::MAX as u128 => {
+                            return ConstDim::Concrete(v as usize);
+                        }
+                        HirConstVal::Int(v) if v >= 0 && (v as u128) <= usize::MAX as u128 => {
+                            return ConstDim::Concrete(v as usize);
+                        }
+                        _ => {
+                            self.diags.error(
+                                "E_CONST_EVAL",
+                                format!(
+                                    "const `{}` of type `{}` is not a valid non-negative `usize` dimension",
+                                    path.join("::"),
+                                    self.subst.format_ty(&cty)
+                                ),
+                                ce.span,
+                            );
+                            return ConstDim::Concrete(0);
+                        }
+                    }
+                }
+                self.diags.error(
+                    "E_CONST_EVAL",
+                    format!(
+                        "unknown const generic parameter or constant `{}`",
+                        path.join("::")
+                    ),
+                    ce.span,
+                );
+                ConstDim::Concrete(0)
+            }
+            ast::ConstExprKind::Unary {
+                op: UnaryOp::Neg, ..
+            } => {
+                self.diags.error(
+                    "E_CONST_EVAL",
+                    "negative value is not valid in `usize` const dimension expression",
+                    ce.span,
+                );
+                ConstDim::Concrete(0)
+            }
+            ast::ConstExprKind::Unary {
+                op: UnaryOp::Not, ..
+            } => {
+                self.diags.error(
+                    "E_CONST_EVAL",
+                    "`!` is not valid in `usize` const dimension expression",
+                    ce.span,
+                );
+                ConstDim::Concrete(0)
+            }
+            ast::ConstExprKind::Binary { op, lhs, rhs } => {
+                let l = self.resolve_const_dim_ast(lhs);
+                let r = self.resolve_const_dim_ast(rhs);
+                let raw = match op {
+                    BinaryOp::Add => ConstDim::Add(Box::new(l), Box::new(r)),
+                    BinaryOp::Sub => ConstDim::Sub(Box::new(l), Box::new(r)),
+                    BinaryOp::Mul => ConstDim::Mul(Box::new(l), Box::new(r)),
+                    BinaryOp::Div => ConstDim::Div(Box::new(l), Box::new(r)),
+                    BinaryOp::Rem => ConstDim::Mod(Box::new(l), Box::new(r)),
+                    _ => {
+                        self.diags.error(
+                            "E_CONST_EVAL",
+                            "unsupported operator in `usize` const dimension expression",
+                            ce.span,
+                        );
+                        return ConstDim::Concrete(0);
+                    }
+                };
+                match raw.resolve_and_simplify(&self.subst.const_bindings) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        self.diags.error("E_CONST_EVAL", msg, ce.span);
+                        ConstDim::Concrete(0)
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_const_evaluated(
+        &mut self,
+        mod_id: ModuleId,
+        name: &str,
+        span: Span,
+    ) -> Option<ConstEntry> {
+        let key = (mod_id, name.to_string());
+        if let Some(entry) = self.consts_by_mod_name.get(&key) {
+            return Some(entry.clone());
+        }
+        match self.const_eval_state.get(&key).copied() {
+            Some(ConstEvalState::InProgress) => {
+                self.diags.error(
+                    "E_CONST_EVAL",
+                    format!("cyclic dependency while evaluating const `{name}`"),
+                    span,
+                );
+                return None;
+            }
+            Some(ConstEvalState::Done) => return self.consts_by_mod_name.get(&key).cloned(),
+            None => {}
+        }
+        let cd = self.const_asts_by_mod_name.get(&key)?.clone();
+        self.const_eval_state
+            .insert(key.clone(), ConstEvalState::InProgress);
+        let saved_mod = self.cur_module_id;
+        let saved_tp = self.type_param_scope.clone();
+        self.cur_module_id = mod_id;
+        self.type_param_scope = TypeParamScope::default();
+
+        let ty = self.resolve_type_expr(&cd.ty);
+        let resolved_ty = self.subst.resolve(&ty);
+        let val_opt = self.eval_const_expr(&cd.value, &resolved_ty);
+
+        self.cur_module_id = saved_mod;
+        self.type_param_scope = saved_tp;
+        self.const_eval_state
+            .insert(key.clone(), ConstEvalState::Done);
+
+        if let Some(val) = val_opt {
+            let needs_rodata = !matches!(
+                val,
+                HirConstVal::Int(_)
+                    | HirConstVal::Uint(_)
+                    | HirConstVal::Float(_)
+                    | HirConstVal::Bool(_)
+                    | HirConstVal::Char(_)
+                    | HirConstVal::Unit
+            );
+            let rodata_id = if needs_rodata {
+                let id = self.rodata_consts.len();
+                let full_name = format!("{}_{}", self.module_names[mod_id.0 as usize], name);
+                self.rodata_consts
+                    .push((full_name, resolved_ty.clone(), val.clone()));
+                Some(id)
+            } else {
+                None
+            };
+            let entry = ConstEntry {
+                module_id: mod_id,
+                name: name.to_string(),
+                is_pub: cd.is_pub,
+                ty: resolved_ty,
+                value: val,
+                rodata_id,
+                span: cd.span,
+            };
+            self.consts_by_mod_name.insert(key, entry.clone());
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    fn eval_const_expr(&mut self, expr: &ast::Expr, expected: &Ty) -> Option<HirConstVal> {
         let res_ty = self.subst.resolve(expected);
+        // Handle `T -> T?` wrapping for const expressions
+        if let Ty::Nullable(inner) = &res_ty {
+            if matches!(expr.kind, ast::ExprKind::NullLit) {
+                return Some(HirConstVal::Null);
+            }
+            let inner_v = self.eval_const_expr(expr, inner)?;
+            return Some(HirConstVal::Some(Box::new(inner_v)));
+        }
+        if let Ty::Concrete(HirType::Nullable(inner)) = &res_ty {
+            if matches!(expr.kind, ast::ExprKind::NullLit) {
+                return Some(HirConstVal::Null);
+            }
+            let inner_v = self.eval_const_expr(expr, &Ty::Concrete((**inner).clone()))?;
+            return Some(HirConstVal::Some(Box::new(inner_v)));
+        }
+
         match &expr.kind {
+            ast::ExprKind::UnitLit => {
+                if matches!(res_ty, Ty::Concrete(HirType::Unit) | Ty::Var(_)) {
+                    Some(HirConstVal::Unit)
+                } else {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "`()` does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    None
+                }
+            }
+            ast::ExprKind::NullLit => {
+                self.diags.error(
+                    "E_TYPE_MISMATCH",
+                    format!(
+                        "`null` does not match non-nullable const type `{}`",
+                        self.subst.format_ty(&res_ty)
+                    ),
+                    expr.span,
+                );
+                None
+            }
             ast::ExprKind::IntLit(v) => match res_ty {
-                Ty::Concrete(HirType::Int(k)) if !k.is_signed() => Some(ConstValue::Uint(*v)),
-                Ty::Concrete(HirType::Int(_)) => Some(ConstValue::Int(*v as i128)),
+                Ty::Concrete(HirType::Int(k)) if !k.is_signed() => {
+                    if let Err(msg) = const_eval::check_unsigned_range(*v, k) {
+                        self.diags.error("E_CONST_EVAL", msg, expr.span);
+                        return None;
+                    }
+                    Some(HirConstVal::Uint(*v))
+                }
+                Ty::Concrete(HirType::Int(k)) => {
+                    if *v > i128::MAX as u128 {
+                        self.diags.error(
+                            "E_CONST_EVAL",
+                            format!("const integer `{v}` out of range for `{k}`"),
+                            expr.span,
+                        );
+                        return None;
+                    }
+                    let sv = *v as i128;
+                    if let Err(msg) = const_eval::check_signed_range(sv, k) {
+                        self.diags.error("E_CONST_EVAL", msg, expr.span);
+                        return None;
+                    }
+                    Some(HirConstVal::Int(sv))
+                }
+                Ty::Concrete(HirType::Float(_)) => Some(HirConstVal::Float(*v as f64)),
                 _ => {
                     self.diags.error(
                         "E_TYPE_MISMATCH",
-                        format!("integer literal does not match const type `{}`", self.subst.format_ty(&res_ty)),
+                        format!(
+                            "integer literal does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
                         expr.span,
                     );
                     None
                 }
             },
-            ast::ExprKind::Unary {
-                op: UnaryOp::Neg,
-                expr: inner,
-            } => match &inner.kind {
-                ast::ExprKind::IntLit(v) => Some(ConstValue::Int(-(*v as i128))),
-                ast::ExprKind::FloatLit(v) => Some(ConstValue::Float(-*v)),
+            ast::ExprKind::FloatLit(v) => match res_ty {
+                Ty::Concrete(HirType::Float(_)) => Some(HirConstVal::Float(*v)),
                 _ => {
-                    self.diags.error("E_CONST_EVAL", "unsupported const unary expression", expr.span);
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "float literal does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
                     None
                 }
             },
-            ast::ExprKind::FloatLit(v) => Some(ConstValue::Float(*v)),
-            ast::ExprKind::BoolLit(b) => Some(ConstValue::Bool(*b)),
-            ast::ExprKind::CharLit(c) => Some(ConstValue::Char(*c)),
-            ast::ExprKind::StrLit(s) => Some(ConstValue::Str(s.clone())),
+            ast::ExprKind::BoolLit(b) => match res_ty {
+                Ty::Concrete(HirType::Bool) => Some(HirConstVal::Bool(*b)),
+                _ => {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "boolean literal does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    None
+                }
+            },
+            ast::ExprKind::CharLit(c) => match res_ty {
+                Ty::Concrete(HirType::Char) => Some(HirConstVal::Char(*c)),
+                _ => {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "char literal does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    None
+                }
+            },
+            ast::ExprKind::StrLit(s) => match res_ty {
+                Ty::Concrete(HirType::Str) => Some(HirConstVal::Str(s.clone())),
+                _ => {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "string literal does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    None
+                }
+            },
+            ast::ExprKind::BytesLit(b) => match res_ty {
+                Ty::Concrete(HirType::Bytes) => Some(HirConstVal::Bytes(b.clone())),
+                _ => {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "bytes literal does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    None
+                }
+            },
+            ast::ExprKind::TypeRef { path, .. } | ast::ExprKind::Path(path) => {
+                if let Some((cty, cval, _)) = self.resolve_const_path(path, expr.span) {
+                    if self.subst.resolve(&cty) != res_ty {
+                        // Allow lossless widening between int/float consts
+                        if let (
+                            Ty::Concrete(HirType::Int(src_k)),
+                            Ty::Concrete(HirType::Int(dst_k)),
+                        ) = (self.subst.resolve(&cty), &res_ty)
+                        {
+                            if can_widen(&HirType::Int(src_k), &HirType::Int(*dst_k)) {
+                                return match cval {
+                                    HirConstVal::Int(v) => Some(if dst_k.is_signed() {
+                                        HirConstVal::Int(v)
+                                    } else {
+                                        HirConstVal::Uint(v as u128)
+                                    }),
+                                    HirConstVal::Uint(v) => Some(if dst_k.is_signed() {
+                                        HirConstVal::Int(v as i128)
+                                    } else {
+                                        HirConstVal::Uint(v)
+                                    }),
+                                    other => Some(other),
+                                };
+                            }
+                        }
+                        self.diags.error(
+                            "E_TYPE_MISMATCH",
+                            format!(
+                                "const `{}` has type `{}`, expected `{}`",
+                                path.join("::"),
+                                self.subst.format_ty(&cty),
+                                self.subst.format_ty(&res_ty)
+                            ),
+                            expr.span,
+                        );
+                        return None;
+                    }
+                    Some(cval)
+                } else {
+                    self.diags.error(
+                        "E_CONST_EVAL",
+                        format!("unknown constant `{}`", path.join("::")),
+                        expr.span,
+                    );
+                    None
+                }
+            }
+            ast::ExprKind::Ident(name) => {
+                if let Some((cty, cval, _)) = self.resolve_const_path(&[name.clone()], expr.span) {
+                    if self.subst.resolve(&cty) != res_ty {
+                        self.diags.error(
+                            "E_TYPE_MISMATCH",
+                            format!(
+                                "const `{name}` has type `{}`, expected `{}`",
+                                self.subst.format_ty(&cty),
+                                self.subst.format_ty(&res_ty)
+                            ),
+                            expr.span,
+                        );
+                        return None;
+                    }
+                    Some(cval)
+                } else {
+                    self.diags.error(
+                        "E_CONST_EVAL",
+                        format!("unknown constant `{name}` in const initializer"),
+                        expr.span,
+                    );
+                    None
+                }
+            }
+            ast::ExprKind::FieldAccess { receiver, field } => {
+                // `mod.CONST`
+                if let ast::ExprKind::Ident(m) = &receiver.kind
+                    && let Some((cty, cval, _)) =
+                        self.resolve_const_path(&[m.clone(), field.node.clone()], expr.span)
+                {
+                    if self.subst.resolve(&cty) != res_ty {
+                        self.diags.error(
+                            "E_TYPE_MISMATCH",
+                            format!(
+                                "const `{m}.{}` has type `{}`, expected `{}`",
+                                field.node,
+                                self.subst.format_ty(&cty),
+                                self.subst.format_ty(&res_ty)
+                            ),
+                            expr.span,
+                        );
+                        return None;
+                    }
+                    return Some(cval);
+                }
+                self.diags.error(
+                    "E_CONST_EVAL",
+                    "unsupported field access in const initializer",
+                    expr.span,
+                );
+                None
+            }
+            ast::ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => {
+                if let ast::ExprKind::IntLit(v) = inner.kind {
+                    if let Ty::Concrete(HirType::Int(k)) = res_ty {
+                        if !k.is_signed() {
+                            self.diags.error(
+                                "E_CONST_EVAL",
+                                format!("cannot negate unsigned const type `{k}`"),
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        let max_neg_mag = k.min_signed().unsigned_abs();
+                        if v > max_neg_mag {
+                            self.diags.error(
+                                "E_CONST_EVAL",
+                                format!("const integer `-{v}` out of range for `{k}`"),
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        let sv = if v == max_neg_mag {
+                            k.min_signed()
+                        } else {
+                            -(v as i128)
+                        };
+                        return Some(HirConstVal::Int(sv));
+                    }
+                }
+                let iv = self.eval_const_expr(inner, &res_ty)?;
+                match (iv, res_ty) {
+                    (HirConstVal::Int(v), Ty::Concrete(HirType::Int(k))) => {
+                        let Some(neg) = v.checked_neg() else {
+                            self.diags.error("E_CONST_EVAL", "const negation overflow", expr.span);
+                            return None;
+                        };
+                        if let Err(msg) = const_eval::check_signed_range(neg, k) {
+                            self.diags.error("E_CONST_EVAL", msg, expr.span);
+                            return None;
+                        }
+                        Some(HirConstVal::Int(neg))
+                    }
+                    (HirConstVal::Float(v), Ty::Concrete(HirType::Float(_))) => {
+                        Some(HirConstVal::Float(-v))
+                    }
+                    _ => {
+                        self.diags.error(
+                            "E_CONST_EVAL",
+                            "unsupported const unary `-` expression",
+                            expr.span,
+                        );
+                        None
+                    }
+                }
+            }
+            ast::ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+            } => match self.eval_const_expr(inner, &Ty::bool())? {
+                HirConstVal::Bool(b) => Some(HirConstVal::Bool(!b)),
+                _ => None,
+            },
+            ast::ExprKind::Binary { op, lhs, rhs } => match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                    match res_ty {
+                        Ty::Concrete(HirType::Int(k)) => {
+                            let lv = self.eval_const_expr(lhs, &res_ty)?;
+                            let rv = self.eval_const_expr(rhs, &res_ty)?;
+                            match const_eval::eval_const_int_binop(*op, &lv, &rv, k) {
+                                Ok(v) => Some(v),
+                                Err(msg) => {
+                                    self.diags.error("E_CONST_EVAL", msg, expr.span);
+                                    None
+                                }
+                            }
+                        }
+                        Ty::Concrete(HirType::Float(_)) => {
+                            let (HirConstVal::Float(a), HirConstVal::Float(b)) = (
+                                self.eval_const_expr(lhs, &res_ty)?,
+                                self.eval_const_expr(rhs, &res_ty)?,
+                            ) else {
+                                return None;
+                            };
+                            let r = match op {
+                                BinaryOp::Add => a + b,
+                                BinaryOp::Sub => a - b,
+                                BinaryOp::Mul => a * b,
+                                BinaryOp::Div => a / b,
+                                BinaryOp::Rem => a % b,
+                                _ => unreachable!(),
+                            };
+                            Some(HirConstVal::Float(r))
+                        }
+                        Ty::Concrete(HirType::Str) if *op == BinaryOp::Add => {
+                            let (HirConstVal::Str(a), HirConstVal::Str(b)) = (
+                                self.eval_const_expr(lhs, &res_ty)?,
+                                self.eval_const_expr(rhs, &res_ty)?,
+                            ) else {
+                                return None;
+                            };
+                            Some(HirConstVal::Str(format!("{a}{b}")))
+                        }
+                        _ => {
+                            self.diags.error(
+                                "E_CONST_EVAL",
+                                "unsupported binary operator in const expression",
+                                expr.span,
+                            );
+                            None
+                        }
+                    }
+                }
+                BinaryOp::And | BinaryOp::Or => {
+                    let (HirConstVal::Bool(a), HirConstVal::Bool(b)) = (
+                        self.eval_const_expr(lhs, &Ty::bool())?,
+                        self.eval_const_expr(rhs, &Ty::bool())?,
+                    ) else {
+                        return None;
+                    };
+                    Some(HirConstVal::Bool(if *op == BinaryOp::And {
+                        a && b
+                    } else {
+                        a || b
+                    }))
+                }
+                _ => {
+                    self.diags.error(
+                        "E_CONST_EVAL",
+                        "unsupported binary operator in const expression",
+                        expr.span,
+                    );
+                    None
+                }
+            },
+            ast::ExprKind::ArrayLit(elems) => {
+                let Ty::Array(elem_ty, dim) = res_ty else {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "array literal does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                };
+                if let ConstDim::Concrete(n) = dim
+                    && elems.len() != n
+                {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "const array length mismatch: expected {n} elements, found {}",
+                            elems.len()
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                }
+                let mut vals = Vec::with_capacity(elems.len());
+                for e in elems {
+                    vals.push(self.eval_const_expr(e, &elem_ty)?);
+                }
+                Some(HirConstVal::Array(vals))
+            }
+            ast::ExprKind::ArrayRepeat { elem, count } => {
+                let Ty::Array(elem_ty, dim) = res_ty else {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "array repeat literal does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                };
+                let cdim = self.resolve_const_dim_ast(count);
+                let ConstDim::Concrete(cnt) = cdim else {
+                    self.diags.error(
+                        "E_CONST_EVAL",
+                        "const array repeat count must evaluate to a concrete `usize`",
+                        count.span,
+                    );
+                    return None;
+                };
+                if let ConstDim::Concrete(n) = dim
+                    && cnt != n
+                {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!("const array length mismatch: expected {n}, found {cnt}"),
+                        expr.span,
+                    );
+                    return None;
+                }
+                let ev = self.eval_const_expr(elem, &elem_ty)?;
+                Some(HirConstVal::Array(vec![ev; cnt]))
+            }
+            ast::ExprKind::TupleLit(elems) => {
+                let Ty::Tuple(etys) = res_ty else {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "tuple literal does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                };
+                if elems.len() != etys.len() {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "const tuple arity mismatch: expected {}, found {}",
+                            etys.len(),
+                            elems.len()
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                }
+                let mut vals = Vec::with_capacity(elems.len());
+                for (e, t) in elems.iter().zip(etys.iter()) {
+                    vals.push(self.eval_const_expr(e, t)?);
+                }
+                Some(HirConstVal::Tuple(vals))
+            }
+            ast::ExprKind::RecordLit { base: None, fields } => {
+                let Ty::Record {
+                    fields: exp_fields,
+                    tail: None,
+                } = res_ty
+                else {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "record literal does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                };
+                let mut by_name: HashMap<String, HirConstVal> = HashMap::new();
+                for f in fields {
+                    let Some(rf) = exp_fields.get(&f.name.node) else {
+                        self.diags.error(
+                            "E_UNKNOWN_FIELD",
+                            format!("unknown field `{}` in const record literal", f.name.node),
+                            f.name.span,
+                        );
+                        return None;
+                    };
+                    let v = self.eval_const_expr(&f.value, &rf.ty)?;
+                    by_name.insert(f.name.node.clone(), v);
+                }
+                let mut ordered = Vec::with_capacity(exp_fields.len());
+                for (fname, rf) in &exp_fields {
+                    if let Some(v) = by_name.remove(fname) {
+                        ordered.push((fname.clone(), v));
+                    } else if rf.optional {
+                        ordered.push((fname.clone(), HirConstVal::Null));
+                    } else {
+                        self.diags.error(
+                            "E_MISSING_FIELD",
+                            format!("missing field `{fname}` in const record literal"),
+                            expr.span,
+                        );
+                        return None;
+                    }
+                }
+                Some(HirConstVal::Record(ordered))
+            }
+            ast::ExprKind::NominalRecordLit {
+                path,
+                base: None,
+                fields,
+                ..
+            } => {
+                let Ty::Nominal {
+                    def_id,
+                    args,
+                    const_args,
+                } = res_ty
+                else {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "nominal record literal `{}` does not match const type `{}`",
+                            path.join("::"),
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                };
+                let Some(lit_def) = self.lookup_nominal_path(path, expr.span) else {
+                    return None;
+                };
+                if lit_def != def_id {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "nominal record `{}` does not match expected type `{}`",
+                            path.join("::"),
+                            self.nominal_defs[def_id.0 as usize].name
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                }
+                if !self.check_nominal_internals_accessible(def_id, expr.span, "construct") {
+                    return None;
+                }
+                let NominalBodyKind::Record(nom_fields) =
+                    self.instantiate_nominal_body(def_id, &args, &const_args)
+                else {
+                    return None;
+                };
+                let mut by_name: HashMap<String, HirConstVal> = HashMap::new();
+                for f in fields {
+                    let Some((_, rf)) = nom_fields.iter().find(|(n, _)| n == &f.name.node) else {
+                        self.diags.error(
+                            "E_UNKNOWN_FIELD",
+                            format!("unknown field `{}` in const nominal record", f.name.node),
+                            f.name.span,
+                        );
+                        return None;
+                    };
+                    let v = self.eval_const_expr(&f.value, &rf.ty)?;
+                    by_name.insert(f.name.node.clone(), v);
+                }
+                let mut ordered = Vec::with_capacity(nom_fields.len());
+                for (fname, rf) in &nom_fields {
+                    if let Some(v) = by_name.remove(fname) {
+                        ordered.push((fname.clone(), v));
+                    } else if rf.optional {
+                        ordered.push((fname.clone(), HirConstVal::Null));
+                    } else {
+                        self.diags.error(
+                            "E_MISSING_FIELD",
+                            format!("missing field `{fname}` in const nominal record"),
+                            expr.span,
+                        );
+                        return None;
+                    }
+                }
+                Some(HirConstVal::Record(ordered))
+            }
+            ast::ExprKind::Call { callee, args, .. } => {
+                // Nominal newtype/ADT const constructor: `UserId(42)`, `Shape(#Circle(1.0))`
+                if let ast::ExprKind::TypeRef { path, .. } = &callee.kind
+                    && let Ty::Nominal {
+                        def_id,
+                        args: targs,
+                        const_args,
+                    } = res_ty
+                    && self.lookup_nominal_path(path, expr.span) == Some(def_id)
+                    && args.len() == 1
+                {
+                    if !self.check_nominal_internals_accessible(def_id, expr.span, "construct") {
+                        return None;
+                    }
+                    let inner_ty = match self.instantiate_nominal_body(def_id, &targs, &const_args)
+                    {
+                        NominalBodyKind::Newtype(t) => t,
+                        NominalBodyKind::Adt(arms) => Ty::Variant {
+                            arms,
+                            open_var: None,
+                        },
+                        NominalBodyKind::Record(_) => return None,
+                    };
+                    return self.eval_const_expr(&args[0].expr, &inner_ty);
+                }
+                self.diags.error(
+                    "E_CONST_EVAL",
+                    "function calls are not allowed in `const` initializers",
+                    expr.span,
+                );
+                None
+            }
+            ast::ExprKind::Tag { name, args } => {
+                let Ty::Variant { arms, .. } = res_ty else {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "variant `#{name}` does not match const type `{}`",
+                            self.subst.format_ty(&res_ty)
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                };
+                let Some(payload_tys) = arms.get(name) else {
+                    self.diags.error(
+                        "E_UNKNOWN_TAG",
+                        format!("variant const type has no tag `#{name}`"),
+                        expr.span,
+                    );
+                    return None;
+                };
+                if args.len() != payload_tys.len() {
+                    self.diags.error(
+                        "E_ARITY_MISMATCH",
+                        format!(
+                            "tag `#{name}` expects {} payload(s), found {}",
+                            payload_tys.len(),
+                            args.len()
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                }
+                let mut payloads = Vec::with_capacity(args.len());
+                for (a, t) in args.iter().zip(payload_tys.iter()) {
+                    payloads.push(self.eval_const_expr(a, t)?);
+                }
+                Some(HirConstVal::Variant {
+                    tag: name.clone(),
+                    payloads,
+                })
+            }
             _ => {
                 self.diags.error(
                     "E_CONST_EVAL",
-                    "const initializer must be a scalar or string literal in Sprint 3",
+                    "expression cannot be evaluated at compile time in `const` initializer",
                     expr.span,
                 );
                 None
@@ -2555,55 +4884,113 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    pub(crate) fn resolve_const_path(&mut self, path: &[String], span: Span) -> Option<(Ty, ConstValue)> {
+    pub(crate) fn resolve_const_path(
+        &mut self,
+        path: &[String],
+        span: Span,
+    ) -> Option<(Ty, HirConstVal, Option<usize>)> {
         if path.len() == 1 {
             let name = &path[0];
-            if let Some(entry) = self.consts_by_mod_name.get(&(self.cur_module_id, name.clone())) {
-                return Some((entry.ty.clone(), entry.value.clone()));
+            if self
+                .const_asts_by_mod_name
+                .contains_key(&(self.cur_module_id, name.clone()))
+            {
+                let entry = self.ensure_const_evaluated(self.cur_module_id, name, span)?;
+                return Some((entry.ty, entry.value, entry.rodata_id));
             }
-            if let Some((src_mod, orig)) = self.imported_items[self.cur_module_id.0 as usize]
+            if let Some(ResolvedImport::Const(src_mod, orig)) = self.imported_items
+                [self.cur_module_id.0 as usize]
                 .get(name)
                 .cloned()
             {
-                if let Some(entry) = self.consts_by_mod_name.get(&(src_mod, orig.clone())).cloned() {
-                    if !entry.is_pub && src_mod != self.cur_module_id {
-                        self.diags.error(
-                            "E_PRIVATE_ITEM",
-                            format!("const `{orig}` is private to module `{}`", self.module_names[src_mod.0 as usize]),
-                            span,
-                        );
-                    }
-                    return Some((entry.ty, entry.value));
-                }
+                let entry = self.ensure_const_evaluated(src_mod, &orig, span)?;
+                return Some((entry.ty, entry.value, entry.rodata_id));
             }
             None
         } else {
             let mod_key = path[..path.len() - 1].join("::");
             let item = path.last().unwrap();
             let src_mod = self.resolve_module_prefix(&mod_key)?;
-            let entry = self.consts_by_mod_name.get(&(src_mod, item.clone())).cloned()?;
-            if !entry.is_pub && src_mod != self.cur_module_id {
-                self.diags.error(
-                    "E_PRIVATE_ITEM",
-                    format!("const `{item}` is private to module `{}`", self.module_names[src_mod.0 as usize]),
-                    span,
-                );
+            // Check direct or re-exported const
+            if let Some(ResolvedImport::Const(orig_mod, orig_name)) =
+                self.module_exports[src_mod.0 as usize].get(item).cloned()
+            {
+                let entry = self.ensure_const_evaluated(orig_mod, &orig_name, span)?;
+                return Some((entry.ty, entry.value, entry.rodata_id));
             }
-            Some((entry.ty, entry.value))
+            if self
+                .const_asts_by_mod_name
+                .contains_key(&(src_mod, item.clone()))
+            {
+                let entry = self.ensure_const_evaluated(src_mod, item, span)?;
+                if !entry.is_pub && src_mod != self.cur_module_id {
+                    self.diags.error(
+                        "E_PRIVATE_ITEM",
+                        format!(
+                            "const `{item}` is private to module `{}`",
+                            self.module_names[src_mod.0 as usize]
+                        ),
+                        span,
+                    );
+                }
+                return Some((entry.ty, entry.value, entry.rodata_id));
+            }
+            None
         }
     }
 
     fn resolve_module_prefix(&self, mod_key: &str) -> Option<ModuleId> {
-        if let Some(&id) = self.mod_by_name.get(mod_key) {
-            return Some(id);
-        }
-        if let Some(full) = self.imported_modules[self.cur_module_id.0 as usize].get(mod_key) {
+        self.resolve_module_prefix_in(self.cur_module_id, mod_key)
+    }
+
+    fn resolve_module_prefix_in(&self, in_mod: ModuleId, mod_key: &str) -> Option<ModuleId> {
+        if let Some(full) = self.imported_modules[in_mod.0 as usize].get(mod_key) {
             let joined = full.join("::");
             if let Some(&id) = self.mod_by_name.get(&joined) {
                 return Some(id);
             }
         }
-        None
+        if let Some(&id) = self.mod_by_name.get(mod_key) {
+            return Some(id);
+        }
+        let parts: Vec<String> = mod_key.split("::").map(|s| s.to_string()).collect();
+        if parts.len() >= 2
+            && let Some(full) = self.imported_modules[in_mod.0 as usize].get(&parts[0])
+        {
+            let mut combined = full.clone();
+            combined.extend_from_slice(&parts[1..]);
+            if let Some(id) = self.resolve_module_path_via_exports(&combined) {
+                return Some(id);
+            }
+        }
+        self.resolve_module_path_via_exports(&parts)
+    }
+
+    fn lookup_nominal_path_readonly(&self, in_mod: ModuleId, path: &[String]) -> Option<NominalDefId> {
+        if path.len() == 1 {
+            let name = &path[0];
+            if let Some(&id) = self.nominal_by_mod_name.get(&(in_mod, name.clone())) {
+                return Some(id);
+            }
+            if let Some(ResolvedImport::Nominal(id)) =
+                self.imported_items[in_mod.0 as usize].get(name)
+            {
+                return Some(*id);
+            }
+            None
+        } else {
+            let mod_key = path[..path.len() - 1].join("::");
+            let item = path.last().unwrap();
+            let src_mod = self.resolve_module_prefix_in(in_mod, &mod_key)?;
+            if let Some(ResolvedImport::Nominal(id)) =
+                self.module_exports[src_mod.0 as usize].get(item)
+            {
+                return Some(*id);
+            }
+            self.nominal_by_mod_name
+                .get(&(src_mod, item.clone()))
+                .copied()
+        }
     }
 
     pub(crate) fn lookup_nominal_path(&mut self, path: &[String], span: Span) -> Option<NominalDefId> {
@@ -2612,29 +4999,23 @@ impl<'a> TypeChecker<'a> {
             if let Some(&id) = self.nominal_by_mod_name.get(&(self.cur_module_id, name.clone())) {
                 return Some(id);
             }
-            if let Some((src_mod, orig)) = self.imported_items[self.cur_module_id.0 as usize]
+            if let Some(ResolvedImport::Nominal(id)) = self.imported_items
+                [self.cur_module_id.0 as usize]
                 .get(name)
                 .cloned()
             {
-                if let Some(&id) = self.nominal_by_mod_name.get(&(src_mod, orig.clone())) {
-                    if !self.nominal_defs[id.0 as usize].is_pub && src_mod != self.cur_module_id {
-                        self.diags.error(
-                            "E_PRIVATE_ITEM",
-                            format!(
-                                "type `{orig}` is private to module `{}`",
-                                self.module_names[src_mod.0 as usize]
-                            ),
-                            span,
-                        );
-                    }
-                    return Some(id);
-                }
+                return Some(id);
             }
             None
         } else {
             let mod_key = path[..path.len() - 1].join("::");
             let item = path.last().unwrap();
             let src_mod = self.resolve_module_prefix(&mod_key)?;
+            if let Some(ResolvedImport::Nominal(id)) =
+                self.module_exports[src_mod.0 as usize].get(item).cloned()
+            {
+                return Some(id);
+            }
             let &id = self.nominal_by_mod_name.get(&(src_mod, item.clone()))?;
             if !self.nominal_defs[id.0 as usize].is_pub && src_mod != self.cur_module_id {
                 self.diags.error(
@@ -2656,29 +5037,23 @@ impl<'a> TypeChecker<'a> {
             if self.aliases_by_mod_name.contains_key(&(self.cur_module_id, name.clone())) {
                 return Some((self.cur_module_id, name.clone()));
             }
-            if let Some((src_mod, orig)) = self.imported_items[self.cur_module_id.0 as usize]
+            if let Some(ResolvedImport::Alias(src_mod, orig)) = self.imported_items
+                [self.cur_module_id.0 as usize]
                 .get(name)
                 .cloned()
             {
-                if let Some(entry) = self.aliases_by_mod_name.get(&(src_mod, orig.clone())) {
-                    if !entry.is_pub && src_mod != self.cur_module_id {
-                        self.diags.error(
-                            "E_PRIVATE_ITEM",
-                            format!(
-                                "alias `{orig}` is private to module `{}`",
-                                self.module_names[src_mod.0 as usize]
-                            ),
-                            span,
-                        );
-                    }
-                    return Some((src_mod, orig));
-                }
+                return Some((src_mod, orig));
             }
             None
         } else {
             let mod_key = path[..path.len() - 1].join("::");
             let item = path.last().unwrap();
             let src_mod = self.resolve_module_prefix(&mod_key)?;
+            if let Some(ResolvedImport::Alias(orig_mod, orig_name)) =
+                self.module_exports[src_mod.0 as usize].get(item).cloned()
+            {
+                return Some((orig_mod, orig_name));
+            }
             let entry = self.aliases_by_mod_name.get(&(src_mod, item.clone()))?;
             if !entry.is_pub && src_mod != self.cur_module_id {
                 self.diags.error(
@@ -2699,6 +5074,7 @@ impl<'a> TypeChecker<'a> {
         mod_id: ModuleId,
         name: &str,
         args: &[Ty],
+        const_args: &[ConstDim],
         span: Span,
     ) -> Ty {
         let key = (mod_id, name.to_string());
@@ -2711,7 +5087,7 @@ impl<'a> TypeChecker<'a> {
             return self.subst.fresh_var();
         }
         let entry = self.aliases_by_mod_name[&key].clone();
-        let expected_params: Vec<String> = entry
+        let expected_types: Vec<String> = entry
             .decl
             .type_params
             .iter()
@@ -2720,13 +5096,22 @@ impl<'a> TypeChecker<'a> {
                 _ => None,
             })
             .collect();
-        if args.len() != expected_params.len() {
+        let expected_consts: Vec<String> = entry
+            .decl
+            .type_params
+            .iter()
+            .filter_map(|tp| match tp {
+                ast::TypeParam::Const { name, .. } => Some(name.node.clone()),
+                _ => None,
+            })
+            .collect();
+        if args.len() != expected_types.len() || const_args.len() != expected_consts.len() {
             self.diags.error(
                 "E_TYPE_ARITY",
                 format!(
-                    "alias `{name}` expects {} type argument(s), found {}",
-                    expected_params.len(),
-                    args.len()
+                    "alias `{name}` expects {} generic argument(s), found {}",
+                    expected_types.len() + expected_consts.len(),
+                    args.len() + const_args.len()
                 ),
                 span,
             );
@@ -2738,11 +5123,17 @@ impl<'a> TypeChecker<'a> {
         let saved_tp = self.type_param_scope.clone();
         self.cur_module_id = mod_id;
         let mut inner_tp = TypeParamScope::default();
-        let mut sub_map = HashMap::new();
-        for (pname, arg_ty) in expected_params.iter().zip(args.iter()) {
+        let mut tv_map = HashMap::new();
+        for (pname, arg_ty) in expected_types.iter().zip(args.iter()) {
             let vid = self.subst.fresh_var_id();
             inner_tp.type_vars.insert(pname.clone(), vid);
-            sub_map.insert(vid, arg_ty.clone());
+            tv_map.insert(vid, arg_ty.clone());
+        }
+        let mut cv_map = HashMap::new();
+        for (cname, cdim) in expected_consts.iter().zip(const_args.iter()) {
+            let cid = self.subst.fresh_var_id();
+            inner_tp.const_vars.insert(cname.clone(), cid);
+            cv_map.insert(cid, cdim.clone());
         }
         self.type_param_scope = inner_tp;
         let body_ty = self.resolve_type_expr(&entry.decl.body);
@@ -2750,27 +5141,42 @@ impl<'a> TypeChecker<'a> {
         self.cur_module_id = saved_mod;
         self.alias_expanding.pop();
 
-        self.apply_scheme_subst(&body_ty, &sub_map, &HashMap::new(), &HashMap::new())
+        self.apply_scheme_subst(
+            &body_ty,
+            &tv_map,
+            &cv_map,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
     }
 
     pub(crate) fn instantiate_nominal_body(
         &self,
         def_id: NominalDefId,
         args: &[Ty],
+        const_args: &[ConstDim],
     ) -> NominalBodyKind {
         let def = &self.nominal_defs[def_id.0 as usize];
         let mut tv_map = HashMap::new();
         for (&vid, arg) in def.type_param_vars.iter().zip(args.iter()) {
             tv_map.insert(vid, arg.clone());
         }
+        let mut cv_map = HashMap::new();
+        for (&cid, carg) in def.const_param_vars.iter().zip(const_args.iter()) {
+            cv_map.insert(cid, carg.clone());
+        }
         let empty_rr = HashMap::new();
         let empty_vr = HashMap::new();
+        let empty_er = HashMap::new();
         match &def.body {
             NominalBodyKind::Record(fields) => NominalBodyKind::Record(
                 fields
                     .iter()
                     .map(|(n, rf)| {
-                        let mut ft = self.apply_scheme_subst(&rf.ty, &tv_map, &empty_rr, &empty_vr);
+                        let mut ft = self.apply_scheme_subst(
+                            &rf.ty, &tv_map, &cv_map, &empty_rr, &empty_vr, &empty_er,
+                        );
                         if rf.optional {
                             ft = Ty::nullable(ft);
                         }
@@ -2790,15 +5196,19 @@ impl<'a> TypeChecker<'a> {
                         (
                             tag.clone(),
                             ps.iter()
-                                .map(|p| self.apply_scheme_subst(p, &tv_map, &empty_rr, &empty_vr))
+                                .map(|p| {
+                                    self.apply_scheme_subst(
+                                        p, &tv_map, &cv_map, &empty_rr, &empty_vr, &empty_er,
+                                    )
+                                })
                                 .collect(),
                         )
                     })
                     .collect(),
             ),
-            NominalBodyKind::Newtype(inner) => {
-                NominalBodyKind::Newtype(self.apply_scheme_subst(inner, &tv_map, &empty_rr, &empty_vr))
-            }
+            NominalBodyKind::Newtype(inner) => NominalBodyKind::Newtype(self.apply_scheme_subst(
+                inner, &tv_map, &cv_map, &empty_rr, &empty_vr, &empty_er,
+            )),
         }
     }
 
@@ -2864,9 +5274,57 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Rejects `==`/`!=` or `hash` on function/closure types (`LANGUAGE.md §5.2`).
+    pub(crate) fn check_not_fn_type_for_op(&mut self, ty: &Ty, span: Span, op_desc: &str) {
+        if self.contains_fn_type(ty) {
+            self.diags.error(
+                "E_TYPE_MISMATCH",
+                format!(
+                    "cannot {op_desc} function/closure type `{}` (functions do not support equality or hashing)",
+                    self.subst.format_ty_with_defs(ty, &self.nominal_defs)
+                ),
+                span,
+            );
+        }
+    }
+
+    fn contains_fn_type(&self, ty: &Ty) -> bool {
+        match self.subst.resolve(ty) {
+            Ty::Fn { .. } | Ty::Concrete(HirType::Fn { .. }) => true,
+            Ty::Vec(i)
+            | Ty::RawVal(i)
+            | Ty::Nullable(i)
+            | Ty::CheckedOverflow(i)
+            | Ty::Array(i, _) => self.contains_fn_type(&i),
+            Ty::Map(k, v) => self.contains_fn_type(&k) || self.contains_fn_type(&v),
+            Ty::Tuple(es) => es.iter().any(|e| self.contains_fn_type(e)),
+            Ty::Nominal { def_id, args, const_args } => {
+                if args.iter().any(|a| self.contains_fn_type(a)) {
+                    return true;
+                }
+                match self.instantiate_nominal_body(def_id, &args, &const_args) {
+                    NominalBodyKind::Newtype(inner) => self.contains_fn_type(&inner),
+                    NominalBodyKind::Record(fs) => {
+                        fs.iter().any(|(_, rf)| self.contains_fn_type(&rf.ty))
+                    }
+                    NominalBodyKind::Adt(arms) => arms
+                        .values()
+                        .any(|ps| ps.iter().any(|p| self.contains_fn_type(p))),
+                }
+            }
+            Ty::Record { fields, .. } => {
+                fields.values().any(|rf| self.contains_fn_type(&rf.ty))
+            }
+            Ty::Variant { arms, .. } => arms
+                .values()
+                .any(|ps| ps.iter().any(|p| self.contains_fn_type(p))),
+            _ => false,
+        }
+    }
+
     fn find_foreign_opaque(&self, ty: &Ty) -> Option<NominalDefId> {
         match self.subst.resolve(ty) {
-            Ty::Nominal { def_id, args } => {
+            Ty::Nominal { def_id, args, .. } => {
                 let def = &self.nominal_defs[def_id.0 as usize];
                 if def.is_opaque && def.module_id != self.cur_module_id {
                     return Some(def_id);
@@ -2899,58 +5357,140 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn lookup_fn_id_in_module(&self, mod_id: ModuleId, name: &str) -> Option<FnId> {
-        if let Some(&id) = self.fn_by_mod_name.get(&(mod_id, name.to_string())) {
-            return Some(id);
-        }
-        if let Some((src_mod, orig)) = self.imported_items[mod_id.0 as usize].get(name) {
-            return self.fn_by_mod_name.get(&(*src_mod, orig.clone())).copied();
-        }
-        None
-    }
-
-    fn lookup_fn_for_call(&mut self, name: &str, span: Span) -> Option<FnId> {
-        if let Some(&id) = self
-            .fn_by_mod_name
-            .get(&(self.cur_module_id, name.to_string()))
-        {
-            return Some(id);
-        }
-        if let Some((src_mod, orig)) = self.imported_items[self.cur_module_id.0 as usize]
-            .get(name)
-            .cloned()
-        {
-            if let Some(&id) = self.fn_by_mod_name.get(&(src_mod, orig.clone())) {
-                if !self.fn_sigs[id.0 as usize].is_pub && src_mod != self.cur_module_id {
-                    self.diags.error(
-                        "E_PRIVATE_ITEM",
-                        format!(
-                            "function `{orig}` is private to module `{}`",
-                            self.module_names[src_mod.0 as usize]
-                        ),
-                        span,
-                    );
+    fn lookup_fn_candidates_in_module(&self, mod_id: ModuleId, name: &str) -> Vec<FnId> {
+        let mut out = Vec::new();
+        if let Some(ids) = self.fn_by_mod_name.get(&(mod_id, name.to_string())) {
+            for &id in ids {
+                if !out.contains(&id) {
+                    out.push(id);
                 }
-                return Some(id);
             }
         }
-        None
+        if let Some(ids) = self.imported_fns[mod_id.0 as usize].get(name) {
+            for &id in ids {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
     }
 
-    fn lookup_module_fn(&mut self, mod_name: &str, fn_name: &str, span: Span) -> Option<FnId> {
-        let src_mod = self.resolve_module_prefix(mod_name)?;
-        let &id = self.fn_by_mod_name.get(&(src_mod, fn_name.to_string()))?;
-        if !self.fn_sigs[id.0 as usize].is_pub && src_mod != self.cur_module_id {
+    pub(crate) fn lookup_fn_candidates(&self, name: &str) -> Vec<FnId> {
+        self.lookup_fn_candidates_in_module(self.cur_module_id, name)
+    }
+
+    fn lookup_module_fns(&mut self, mod_name: &str, fn_name: &str, span: Span) -> Vec<FnId> {
+        let Some(src_mod) = self.resolve_module_prefix(mod_name) else {
+            return Vec::new();
+        };
+        if let Some(ResolvedImport::Fns(ids)) =
+            self.module_exports[src_mod.0 as usize].get(fn_name).cloned()
+        {
+            return ids;
+        }
+        if let Some(ids) = self.fn_by_mod_name.get(&(src_mod, fn_name.to_string())).cloned() {
+            if src_mod != self.cur_module_id
+                && ids.iter().all(|id| !self.fn_sigs[id.0 as usize].is_pub)
+            {
+                self.diags.error(
+                    "E_PRIVATE_ITEM",
+                    format!(
+                        "function `{fn_name}` is private to module `{}`",
+                        self.module_names[src_mod.0 as usize]
+                    ),
+                    span,
+                );
+            }
+            return ids;
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn lookup_assoc_fn(
+        &mut self,
+        def_id: NominalDefId,
+        method: &str,
+        span: Span,
+    ) -> Option<FnId> {
+        let &id = self.assoc_fns.get(&(def_id, method.to_string()))?;
+        let sig = &self.fn_sigs[id.0 as usize];
+        if !sig.is_pub && sig.module_id != self.cur_module_id {
             self.diags.error(
                 "E_PRIVATE_ITEM",
                 format!(
-                    "function `{fn_name}` is private to module `{}`",
-                    self.module_names[src_mod.0 as usize]
+                    "associated function `{}` is private to module `{}`",
+                    sig.display_name, self.module_names[sig.module_id.0 as usize]
                 ),
                 span,
             );
         }
         Some(id)
+    }
+
+    /// Splits a call-site or type-site `&[ast::TypeArg]` into `(type_args, const_args)` matching
+    /// `explicit_params` of a nominal type or alias.
+    pub(crate) fn split_nominal_type_args(
+        &mut self,
+        def_id: NominalDefId,
+        args: &[ast::TypeArg],
+        span: Span,
+        allow_empty_infer: bool,
+    ) -> (Vec<Ty>, Vec<ConstDim>) {
+        let explicit = self.nominal_defs[def_id.0 as usize].explicit_params.clone();
+        let non_row: Vec<&GenericParamSpec> = explicit
+            .iter()
+            .filter(|gp| {
+                matches!(
+                    gp,
+                    GenericParamSpec::Type { .. } | GenericParamSpec::Const { .. }
+                )
+            })
+            .collect();
+        if allow_empty_infer && args.is_empty() {
+            let mut targs = Vec::new();
+            let mut cargs = Vec::new();
+            for gp in non_row {
+                match gp {
+                    GenericParamSpec::Type { .. } => targs.push(self.subst.fresh_var()),
+                    GenericParamSpec::Const { .. } => cargs.push(self.subst.fresh_const_var()),
+                    _ => {}
+                }
+            }
+            return (targs, cargs);
+        }
+        if args.len() != non_row.len() {
+            self.diags.error(
+                "E_TYPE_ARITY",
+                format!(
+                    "type `{}` expects {} generic argument(s), found {}",
+                    self.nominal_defs[def_id.0 as usize].name,
+                    non_row.len(),
+                    args.len()
+                ),
+                span,
+            );
+            let mut targs = Vec::new();
+            let mut cargs = Vec::new();
+            for gp in non_row {
+                match gp {
+                    GenericParamSpec::Type { .. } => targs.push(self.subst.fresh_var()),
+                    GenericParamSpec::Const { .. } => cargs.push(self.subst.fresh_const_var()),
+                    _ => {}
+                }
+            }
+            return (targs, cargs);
+        }
+        let mut targs = Vec::new();
+        let mut cargs = Vec::new();
+        for (gp, a) in non_row.iter().zip(args.iter()) {
+            match gp {
+                GenericParamSpec::Type { .. } => targs.push(self.resolve_type_arg_as_type(a)),
+                GenericParamSpec::Const { .. } => cargs.push(self.resolve_type_arg_as_const(a)),
+                _ => {}
+            }
+        }
+        (targs, cargs)
     }
 
     // =========================================================================
@@ -2964,7 +5504,9 @@ impl<'a> TypeChecker<'a> {
                 Ty::Tuple(elems.iter().map(|e| self.resolve_type_expr(e)).collect())
             }
             ast::TypeExprKind::Array { elem, len } => {
-                Ty::Array(Box::new(self.resolve_type_expr(elem)), *len)
+                let elem_ty = self.resolve_type_expr(elem);
+                let dim = self.resolve_const_dim_ast(len);
+                Ty::Array(Box::new(elem_ty), dim)
             }
             ast::TypeExprKind::Nullable(inner) => {
                 let inner_ty = self.resolve_type_expr(inner);
@@ -2994,7 +5536,6 @@ impl<'a> TypeChecker<'a> {
                             id
                         }
                     };
-                    // Row lacks constraint: `..r` automatically lacks all explicitly named fields in `{ f: T, ..r }`!
                     for fname in map.keys() {
                         let _ = self.subst.add_record_row_lacks(rid, fname.clone());
                     }
@@ -3014,36 +5555,42 @@ impl<'a> TypeChecker<'a> {
                 }
                 // 2. Check transparent `alias`
                 if let Some((amod, aname)) = self.lookup_alias_path(path, te.span) {
-                    let resolved_args: Vec<Ty> =
-                        args.iter().map(|a| self.resolve_type_expr(a)).collect();
-                    return self.expand_alias(amod, &aname, &resolved_args, te.span);
+                    let alias_params = self.aliases_by_mod_name[&(amod, aname.clone())]
+                        .decl
+                        .type_params
+                        .clone();
+                    let mut targs = Vec::new();
+                    let mut cargs = Vec::new();
+                    let non_row: Vec<&ast::TypeParam> = alias_params
+                        .iter()
+                        .filter(|p| !matches!(p, ast::TypeParam::Row { .. }))
+                        .collect();
+                    if args.len() == non_row.len() {
+                        for (tp, a) in non_row.iter().zip(args.iter()) {
+                            match tp {
+                                ast::TypeParam::Type { .. } => {
+                                    targs.push(self.resolve_type_arg_as_type(a))
+                                }
+                                ast::TypeParam::Const { .. } => {
+                                    cargs.push(self.resolve_type_arg_as_const(a))
+                                }
+                                ast::TypeParam::Row { .. } => {}
+                            }
+                        }
+                    } else {
+                        for a in args {
+                            targs.push(self.resolve_type_arg_as_type(a));
+                        }
+                    }
+                    return self.expand_alias(amod, &aname, &targs, &cargs, te.span);
                 }
                 // 3. Check nominal `type` / `opaque type`
                 if let Some(def_id) = self.lookup_nominal_path(path, te.span) {
-                    let expected_n = self.nominal_defs[def_id.0 as usize].type_params.len();
-                    if args.len() != expected_n {
-                        self.diags.error(
-                            "E_TYPE_ARITY",
-                            format!(
-                                "type `{}` expects {} type argument(s), found {}",
-                                self.nominal_defs[def_id.0 as usize].name,
-                                expected_n,
-                                args.len()
-                            ),
-                            te.span,
-                        );
-                        let fresh: Vec<Ty> =
-                            (0..expected_n).map(|_| self.subst.fresh_var()).collect();
-                        return Ty::Nominal {
-                            def_id,
-                            args: fresh,
-                        };
-                    }
-                    let resolved_args: Vec<Ty> =
-                        args.iter().map(|a| self.resolve_type_expr(a)).collect();
+                    let (targs, cargs) = self.split_nominal_type_args(def_id, args, te.span, false);
                     return Ty::Nominal {
                         def_id,
-                        args: resolved_args,
+                        args: targs,
+                        const_args: cargs,
                     };
                 }
 
@@ -3059,7 +5606,7 @@ impl<'a> TypeChecker<'a> {
                             );
                             return Ty::Vec(Box::new(self.subst.fresh_var()));
                         }
-                        let elem = self.resolve_type_expr(&args[0]);
+                        let elem = self.resolve_type_arg_as_type(&args[0]);
                         return Ty::Vec(Box::new(elem));
                     }
                     "Map" => {
@@ -3074,8 +5621,8 @@ impl<'a> TypeChecker<'a> {
                                 Box::new(self.subst.fresh_var()),
                             );
                         }
-                        let k = self.resolve_type_expr(&args[0]);
-                        let v = self.resolve_type_expr(&args[1]);
+                        let k = self.resolve_type_arg_as_type(&args[0]);
+                        let v = self.resolve_type_arg_as_type(&args[1]);
                         return Ty::Map(Box::new(k), Box::new(v));
                     }
                     "RawVal" => {
@@ -3087,7 +5634,7 @@ impl<'a> TypeChecker<'a> {
                             );
                             return Ty::RawVal(Box::new(self.subst.fresh_var()));
                         }
-                        let elem = self.resolve_type_expr(&args[0]);
+                        let elem = self.resolve_type_arg_as_type(&args[0]);
                         return Ty::RawVal(Box::new(elem));
                     }
                     "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive" => {
@@ -3099,7 +5646,7 @@ impl<'a> TypeChecker<'a> {
                             _ => RangeKind::ToInclusive,
                         };
                         let elem = if args.len() == 1 {
-                            self.resolve_type_expr(&args[0])
+                            self.resolve_type_arg_as_type(&args[0])
                         } else {
                             self.diags.error(
                                 "E_TYPE_ARITY",
@@ -3191,20 +5738,127 @@ impl<'a> TypeChecker<'a> {
                     open_var,
                 }
             }
-            ast::TypeExprKind::Fn { .. } => {
-                self.diags.error(
-                    "E_UNSUPPORTED_TYPE",
-                    "first-class function types are implemented in Sprint 4",
-                    te.span,
-                );
-                self.subst.fresh_var()
+            ast::TypeExprKind::Fn {
+                effect,
+                params,
+                ret,
+            } => {
+                let resolved_params: Vec<Ty> =
+                    params.iter().map(|p| self.resolve_type_expr(p)).collect();
+                let resolved_ret = match ret {
+                    Some(r) => self.resolve_type_expr(r),
+                    None => Ty::unit(),
+                };
+                let eff_id = match effect {
+                    None => self.subst.fresh_effect_row_closed(EffectSet::new()),
+                    Some(eff_ann) => match &eff_ann.explicit_tags {
+                        None => self.subst.fresh_effect_row_open(EffectSet::new()),
+                        Some(tags) => {
+                            let mut concrete = EffectSet::new();
+                            let mut open_var_id = None;
+                            for t in tags {
+                                if let Some(et) = EffectTag::from_name(&t.node) {
+                                    concrete.insert(et);
+                                } else if let Some(&eid) =
+                                    self.type_param_scope.effect_rows.get(&t.node)
+                                {
+                                    open_var_id = Some(eid);
+                                } else {
+                                    self.diags.error(
+                                        "E_UNKNOWN_EFFECT",
+                                        format!("unknown effect tag `{}`", t.node),
+                                        t.span,
+                                    );
+                                }
+                            }
+                            if let Some(eid) = open_var_id {
+                                for et in concrete {
+                                    let _ = self.subst.add_effect_to_row(eid, et);
+                                }
+                                eid
+                            } else {
+                                self.subst.fresh_effect_row_closed(concrete)
+                            }
+                        }
+                    },
+                };
+                Ty::Fn {
+                    params: resolved_params,
+                    ret: Box::new(resolved_ret),
+                    effect: eff_id,
+                }
             }
         }
     }
 
     // =========================================================================
-    // Scope & Local Helpers
+    // Scope, Closure Capture & Local Helpers
     // =========================================================================
+
+    pub(crate) fn cur_scope_floor(&self) -> usize {
+        self.closure_frames.last().map_or(0, |f| f.scope_floor)
+    }
+
+    pub(crate) fn cur_loop_floor(&self) -> usize {
+        self.closure_frames.last().map_or(0, |f| f.loop_floor)
+    }
+
+    pub(crate) fn cur_is_effectful(&self) -> bool {
+        if let Some(frame) = self.closure_frames.last() {
+            frame.is_effectful
+        } else {
+            self.fn_sigs[self.cur_fn_idx].is_effectful
+        }
+    }
+
+    pub(crate) fn cur_callable_name(&self) -> String {
+        if self.closure_frames.is_empty() {
+            self.fn_sigs[self.cur_fn_idx].name.clone()
+        } else {
+            "<closure>".to_string()
+        }
+    }
+
+    pub(crate) fn record_direct_effect(&mut self, tag: EffectTag) {
+        if let Some(frame) = self.closure_frames.last_mut() {
+            frame.direct_effects.insert(tag);
+        } else {
+            self.direct_effects[self.cur_fn_idx].insert(tag);
+        }
+    }
+
+    pub(crate) fn record_call_edge(&mut self, callee_id: FnId, span: Span) {
+        if let Some(frame) = self.closure_frames.last_mut() {
+            frame.called_fns.push((callee_id, span));
+        } else {
+            self.call_graph[self.cur_fn_idx].push((callee_id, span));
+        }
+    }
+
+    /// Computes concrete effects directly or transitively performed by an already-checked function
+    /// (excluding open callback effect parameters).
+    pub(crate) fn fn_own_concrete_effects(&self, start: FnId) -> EffectSet {
+        let mut out = EffectSet::new();
+        let mut visited = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let idx = id.0 as usize;
+            if let Some(effs) = self.direct_effects.get(idx) {
+                for &e in effs {
+                    out.insert(e);
+                }
+            }
+            if let Some(callees) = self.call_graph.get(idx) {
+                for &(cid, _) in callees {
+                    stack.push(cid);
+                }
+            }
+        }
+        out
+    }
 
     pub(crate) fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
@@ -3221,9 +5875,23 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn register_shadow_check(&mut self, name: &str, span: Span) {
+        // Warn when shadowing a user-imported module alias (`use net; let net = 42`).
+        if let Some(mod_path) = self.imported_modules[self.cur_module_id.0 as usize].get(name)
+            && mod_path.first().map(|s| s.as_str()) != Some("std")
+        {
+            self.diags.warning(
+                "W_SHADOW_IMPORT",
+                format!(
+                    "local binding `{name}` shadows imported module alias `{name}` (`{}`)",
+                    mod_path.join("::")
+                ),
+                span,
+            );
+        }
+        let floor = self.cur_scope_floor();
         let depth = self.scopes.len().saturating_sub(1);
-        if depth > 0 {
-            for scope in self.scopes[..depth].iter().rev() {
+        if depth > floor {
+            for scope in self.scopes[floor..depth].iter().rev() {
                 if let Some(outer) = scope.get(name) {
                     if outer.is_mut {
                         self.shadow_candidates.push(ShadowWarningCandidate {
@@ -3260,10 +5928,84 @@ impl<'a> TypeChecker<'a> {
         id
     }
 
-    pub(crate) fn lookup_local(&mut self, name: &str) -> Option<LocalBinding> {
+    /// Resolves `name` as either a local binding in the current function/closure or a captured
+    /// outer binding (automatically chaining captures across nested closures).
+    pub(crate) fn lookup_local_or_capture(&mut self, name: &str) -> Option<(TypedExprKind, Ty, bool)> {
+        let floor = self.cur_scope_floor();
         let cur_depth = self.scopes.len().saturating_sub(1);
-        for scope in self.scopes.iter().rev() {
+        let mut found: Option<(usize, LocalBinding)> = None;
+        for (idx, scope) in self.scopes.iter().enumerate().rev() {
             if let Some(b) = scope.get(name) {
+                found = Some((idx, b.clone()));
+                break;
+            }
+        }
+        let (found_idx, b) = found?;
+        if found_idx >= floor {
+            for cand in &self.shadow_candidates {
+                if cand.outer_id == b.id && cur_depth < cand.inner_scope_depth {
+                    self.outer_mut_used_after_shadow.insert(b.id);
+                }
+            }
+            return Some((TypedExprKind::Local(b.id, b.name), b.ty, true));
+        }
+
+        // Captured from an outer function or enclosing closure! Chain through all intervening frames.
+        let first_frame = self
+            .closure_frames
+            .iter()
+            .position(|f| f.scope_floor > found_idx)?;
+        let mut prev_cap_idx = 0usize;
+        let origin_key = (found_idx, b.id);
+        for fi in first_frame..self.closure_frames.len() {
+            if let Some(&existing) = self.closure_frames[fi].capture_by_origin.get(&origin_key) {
+                prev_cap_idx = existing;
+            } else {
+                let source = if fi == first_frame {
+                    CaptureSource::OuterLocal(b.id, b.name.clone())
+                } else {
+                    CaptureSource::OuterCapture(prev_cap_idx)
+                };
+                let cap_idx = self.closure_frames[fi].captures.len();
+                self.closure_frames[fi].captures.push(ClosureCapture {
+                    source,
+                    origin_local: b.id,
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    outer_is_mut: b.is_mut,
+                });
+                self.closure_frames[fi]
+                    .capture_by_origin
+                    .insert(origin_key, cap_idx);
+                prev_cap_idx = cap_idx;
+            }
+        }
+        Some((TypedExprKind::LoadCapture { index: prev_cap_idx }, b.ty, false))
+    }
+
+    /// Looks up a local binding strictly within the current function/closure frame for mutation.
+    /// If `name` resolves to an outer variable outside the active closure, emits `E_MUT_CLOSURE_CAPTURE`.
+    pub(crate) fn lookup_local_for_mutation(
+        &mut self,
+        name: &str,
+        span: Span,
+    ) -> Option<LocalBinding> {
+        let floor = self.cur_scope_floor();
+        let cur_depth = self.scopes.len().saturating_sub(1);
+        for (idx, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(b) = scope.get(name) {
+                if idx < floor {
+                    self.diags.error(
+                        "E_MUT_CLOSURE_CAPTURE",
+                        format!(
+                            "cannot mutate captured outer variable `{name}` inside a closure (closures capture outer values by immutable CoW snapshot)"
+                        ),
+                        span,
+                    );
+                    let mut dummy = b.clone();
+                    dummy.is_mut = true;
+                    return Some(dummy);
+                }
                 for cand in &self.shadow_candidates {
                     if cand.outer_id == b.id && cur_depth < cand.inner_scope_depth {
                         self.outer_mut_used_after_shadow.insert(b.id);
@@ -3275,13 +6017,391 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn lookup_local(&mut self, name: &str) -> Option<LocalBinding> {
+        let floor = self.cur_scope_floor();
+        let cur_depth = self.scopes.len().saturating_sub(1);
+        for (idx, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(b) = scope.get(name) {
+                if idx >= floor {
+                    for cand in &self.shadow_candidates {
+                        if cand.outer_id == b.id && cur_depth < cand.inner_scope_depth {
+                            self.outer_mut_used_after_shadow.insert(b.id);
+                        }
+                    }
+                }
+                return Some(b.clone());
+            }
+        }
+        None
+    }
+
     pub(crate) fn lookup_local_readonly(&self, name: &str) -> Option<&LocalBinding> {
+        let floor = self.cur_scope_floor();
+        for scope in self.scopes[floor..].iter().rev() {
+            if let Some(b) = scope.get(name) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn lookup_any_lexical_readonly(&self, name: &str) -> Option<&LocalBinding> {
         for scope in self.scopes.iter().rev() {
             if let Some(b) = scope.get(name) {
                 return Some(b);
             }
         }
         None
+    }
+
+    pub(crate) fn const_to_typed_expr(
+        &self,
+        ty: Ty,
+        val: HirConstVal,
+        rodata_id: Option<usize>,
+        span: Span,
+    ) -> TypedExpr {
+        if let Some(const_id) = rodata_id {
+            return TypedExpr {
+                kind: TypedExprKind::ConstRef { const_id },
+                ty,
+                span,
+            };
+        }
+        let kind = match val {
+            HirConstVal::Int(v) => TypedExprKind::IntLit {
+                neg: v < 0,
+                raw: v.unsigned_abs(),
+            },
+            HirConstVal::Uint(v) => TypedExprKind::IntLit { neg: false, raw: v },
+            HirConstVal::Float(v) => TypedExprKind::FloatLit(v),
+            HirConstVal::Bool(b) => TypedExprKind::BoolLit(b),
+            HirConstVal::Char(c) => TypedExprKind::CharLit(c),
+            HirConstVal::Str(s) => TypedExprKind::StrLit(s),
+            HirConstVal::Bytes(b) => TypedExprKind::BytesLit(b),
+            HirConstVal::Unit => TypedExprKind::UnitLit,
+            HirConstVal::Null => TypedExprKind::NullLit,
+            _ => TypedExprKind::UnitLit,
+        };
+        TypedExpr { kind, ty, span }
+    }
+
+    /// Converts a resolved function `FnId` into a first-class `FnValue` expression.
+    pub(crate) fn build_fn_value_expr(
+        &mut self,
+        target_fn: FnId,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> TypedExpr {
+        let (inst_params, inst_ret, call_inst) =
+            self.instantiate_fn_scheme(target_fn.0 as usize, &[], span);
+        // Reject taking a function value with `mut` parameters as a first-class value (closures/fn values are by-value).
+        if inst_params.iter().any(|(is_mut, _)| *is_mut) {
+            self.diags.error(
+                "E_INVALID_FN_VALUE",
+                format!(
+                    "cannot use function `{}` with `mut` parameters as a first-class function value",
+                    self.fn_sigs[target_fn.0 as usize].display_name
+                ),
+                span,
+            );
+        }
+        let param_tys: Vec<Ty> = inst_params.into_iter().map(|(_, t)| t).collect();
+        let own_effs = self.fn_own_concrete_effects(target_fn);
+        let eff_id = if self.fn_sigs[target_fn.0 as usize].is_effectful {
+            if own_effs.is_empty() && !self.fn_sigs[target_fn.0 as usize].effect_param_vars.is_empty()
+            {
+                self.subst.fresh_effect_row_open(EffectSet::new())
+            } else {
+                self.subst.fresh_effect_row_closed(own_effs)
+            }
+        } else {
+            self.subst.fresh_effect_row_closed(EffectSet::new())
+        };
+        let fn_ty = Ty::Fn {
+            params: param_tys,
+            ret: Box::new(inst_ret),
+            effect: eff_id,
+        };
+        if let Some(exp) = expected {
+            if let Ty::Fn { .. } = self.subst.resolve(exp) {
+                self.coerce_or_error(&fn_ty, exp, span);
+            }
+        }
+        let display_name = self.fn_sigs[target_fn.0 as usize].display_name.clone();
+        TypedExpr {
+            kind: TypedExprKind::FnValue {
+                target_fn,
+                call_inst,
+                display_name,
+            },
+            ty: self.subst.resolve(&fn_ty),
+            span,
+        }
+    }
+
+    /// Runs UFCS / free-function overload resolution over `cands` for receiver type `recv_ty`.
+    pub(crate) fn resolve_fn_overload(
+        &self,
+        cands: &[FnId],
+        recv_ty: &Ty,
+    ) -> overload::OverloadResolution {
+        let pairs: Vec<(FnId, Option<Ty>)> = cands
+            .iter()
+            .map(|&id| {
+                let p0 = self.fn_sigs[id.0 as usize]
+                    .params
+                    .first()
+                    .map(|(_, _, _, t)| t.clone());
+                (id, p0)
+            })
+            .collect();
+        overload::resolve_overload(&self.subst, &self.nominal_defs, &pairs, recv_ty)
+    }
+
+    /// Typechecks a standalone closure literal (`fn(x) { ... }`, `effect fn(x) { ... }`, `effect<io> fn(x) { ... }`).
+    fn check_closure_expr(
+        &mut self,
+        effect: Option<&ast::EffectSpec>,
+        params: &[ast::Param],
+        ret_type: Option<&ast::TypeExpr>,
+        body: &ast::Block,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> TypedExpr {
+        // Extract expected param/ret types from bidirectional context (including through `T?`).
+        let exp_fn_parts: Option<(Vec<Ty>, Ty, u32)> = expected.and_then(|e| {
+            let r = self.subst.resolve(e);
+            match r {
+                Ty::Fn {
+                    params,
+                    ret,
+                    effect,
+                } => Some((params, *ret, effect)),
+                Ty::Nullable(inner) => match self.subst.resolve(&inner) {
+                    Ty::Fn {
+                        params,
+                        ret,
+                        effect,
+                    } => Some((params, *ret, effect)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        });
+
+        let is_effectful = effect.is_some();
+        let effect_ceiling = effect.and_then(|e| {
+            e.explicit_tags.as_ref().map(|tags| {
+                let mut set = EffectSet::new();
+                for tag in tags {
+                    if let Some(et) = EffectTag::from_name(&tag.node) {
+                        set.insert(et);
+                    } else if !self.type_param_scope.effect_rows.contains_key(&tag.node) {
+                        self.diags.error(
+                            "E_UNKNOWN_EFFECT",
+                            format!("unknown effect tag `{}`", tag.node),
+                            tag.span,
+                        );
+                    }
+                }
+                set
+            })
+        });
+        let effect_ceiling = if let Some(e) = effect
+            && let Some(tags) = &e.explicit_tags
+            && tags
+                .iter()
+                .any(|t| self.type_param_scope.effect_rows.contains_key(&t.node))
+        {
+            None
+        } else {
+            effect_ceiling
+        };
+
+        let mut param_specs = Vec::with_capacity(params.len());
+        let mut param_tys = Vec::with_capacity(params.len());
+        let mut seen_params = HashSet::new();
+        for (i, p) in params.iter().enumerate() {
+            if !seen_params.insert(p.name.node.clone()) {
+                self.diags.error(
+                    "E_DUPLICATE_BINDING",
+                    format!("duplicate closure parameter `{}`", p.name.node),
+                    p.name.span,
+                );
+            }
+            if p.is_mut {
+                self.diags.error(
+                    "E_INVALID_CLOSURE_PARAM",
+                    format!(
+                        "closure parameter `{}` cannot be `mut` (closures take parameters by value)",
+                        p.name.node
+                    ),
+                    p.span,
+                );
+            }
+            let pty = match &p.ty {
+                Some(te) => self.resolve_type_expr(te),
+                None => exp_fn_parts
+                    .as_ref()
+                    .and_then(|(eps, _, _)| eps.get(i).cloned())
+                    .unwrap_or_else(|| self.subst.fresh_var()),
+            };
+            param_tys.push(pty.clone());
+            param_specs.push((LocalId(i as u32), p.name.node.clone(), false, pty));
+        }
+
+        let ret_ty = match ret_type {
+            Some(te) => self.resolve_type_expr(te),
+            None => exp_fn_parts
+                .as_ref()
+                .map(|(_, er, _)| er.clone())
+                .unwrap_or_else(|| self.subst.fresh_var()),
+        };
+
+        let eff_row_id = self.subst.fresh_effect_row_closed(EffectSet::new());
+
+        // Save outer per-function state so closure local IDs start cleanly at 0 and smart-casts do not collide.
+        let prev_next_local_id = self.next_local_id;
+        let prev_ret_ty = std::mem::replace(&mut self.cur_ret_ty, ret_ty.clone());
+        let prev_smart_casts = std::mem::take(&mut self.smart_casts);
+        let prev_shadow_cands = std::mem::take(&mut self.shadow_candidates);
+        let prev_outer_mut_used = std::mem::take(&mut self.outer_mut_used_after_shadow);
+
+        self.next_local_id = params.len() as u32;
+        let scope_floor = self.scopes.len();
+        let loop_floor = self.loops.len();
+
+        self.closure_frames.push(ClosureFrame {
+            scope_floor,
+            loop_floor,
+            is_effectful,
+            effect_ceiling: effect_ceiling.clone(),
+            effect_row_id: eff_row_id,
+            ret_ty: ret_ty.clone(),
+            captures: Vec::new(),
+            capture_by_origin: HashMap::new(),
+            direct_effects: EffectSet::new(),
+            called_fns: Vec::new(),
+            prev_next_local_id,
+        });
+
+        self.push_scope();
+        for (id, name, is_mut, ty) in &param_specs {
+            self.scopes.last_mut().unwrap().insert(
+                name.clone(),
+                LocalBinding {
+                    id: *id,
+                    name: name.clone(),
+                    is_mut: *is_mut,
+                    ty: ty.clone(),
+                },
+            );
+        }
+
+        let body_t = self.check_block(body, Some(&ret_ty));
+        let body_ty = body_t.ty.clone();
+        if self.is_never(&body_ty) && matches!(self.subst.resolve(&ret_ty), Ty::Var(_)) {
+            let _ = self.subst.unify_exact(&ret_ty, &Ty::never());
+        } else {
+            self.coerce_or_error(&body_ty, &ret_ty, body.span);
+        }
+
+        self.pop_scope();
+        self.emit_shadow_warnings();
+
+        let frame = self.closure_frames.pop().unwrap();
+        self.next_local_id = frame.prev_next_local_id;
+        self.cur_ret_ty = prev_ret_ty;
+        self.smart_casts = prev_smart_casts;
+        self.shadow_candidates = prev_shadow_cands;
+        self.outer_mut_used_after_shadow = prev_outer_mut_used;
+
+        // Compute the closure's total concrete effects (direct + called functions).
+        let mut total_effs = frame.direct_effects.clone();
+        for &(cid, _) in &frame.called_fns {
+            for e in self.fn_own_concrete_effects(cid) {
+                total_effs.insert(e);
+            }
+        }
+        if let Some(ceiling) = &frame.effect_ceiling {
+            for eff in &total_effs {
+                if !ceiling.contains(eff) {
+                    self.diags.error(
+                        "E_EFFECT_CEILING",
+                        format!(
+                            "closure infers effect `{eff}`, which is not allowed by its declared `effect<...>` ceiling"
+                        ),
+                        span,
+                    );
+                }
+            }
+        }
+        // Record inferred effects on the closure's effect row.
+        self.subst
+            .effect_rows
+            .insert(eff_row_id, EffectRowState::Closed(total_effs));
+
+        // Lift closure into a dedicated `FnSig` + `lifted_closures` entry.
+        let closure_fn_id = FnId(self.fn_sigs.len() as u32);
+        let capture_tys: Vec<Ty> = frame.captures.iter().map(|c| c.ty.clone()).collect();
+        let capture_exprs: Vec<TypedExpr> = frame
+            .captures
+            .iter()
+            .map(|c| {
+                let kind = match &c.source {
+                    CaptureSource::OuterLocal(lid, lname) => {
+                        TypedExprKind::Local(*lid, lname.clone())
+                    }
+                    CaptureSource::OuterCapture(outer_idx) => {
+                        TypedExprKind::LoadCapture { index: *outer_idx }
+                    }
+                };
+                TypedExpr {
+                    kind,
+                    ty: c.ty.clone(),
+                    span,
+                }
+            })
+            .collect();
+
+        let closure_name = format!("__closure_{}", closure_fn_id.0);
+        self.fn_sigs.push(FnSig {
+            id: closure_fn_id,
+            module_id: self.cur_module_id,
+            name: closure_name,
+            display_name: "<closure>".to_string(),
+            assoc_type: None,
+            is_pub: false,
+            is_closure: true,
+            capture_tys,
+            is_effectful: frame.is_effectful,
+            effect_ceiling: frame.effect_ceiling,
+            effect_param_vars: Vec::new(),
+            explicit_params: Vec::new(),
+            params: param_specs,
+            ret_ty: self.subst.resolve(&ret_ty),
+            is_polymorphic: false,
+            scheme: FnScheme::default(),
+            span,
+        });
+        self.direct_effects.push(frame.direct_effects);
+        self.call_graph.push(frame.called_fns);
+        self.lifted_closures.push((closure_fn_id, body_t));
+
+        TypedExpr {
+            kind: TypedExprKind::MakeClosure {
+                fn_id: closure_fn_id,
+                captures: capture_exprs,
+            },
+            ty: Ty::Fn {
+                params: param_tys,
+                ret: Box::new(self.subst.resolve(&ret_ty)),
+                effect: eff_row_id,
+            },
+            span,
+        }
     }
 
     fn emit_shadow_warnings(&mut self) {
@@ -3403,7 +6523,7 @@ impl<'a> TypeChecker<'a> {
                 if !target.projections.is_empty() {
                     return self.check_index_assign(target, value, stmt.span);
                 }
-                let binding = self.lookup_local(&target.base.node);
+                let binding = self.lookup_local_for_mutation(&target.base.node, target.base.span);
                 let (id, target_ty) = match binding {
                     Some(b) => {
                         if !b.is_mut {
@@ -3544,25 +6664,24 @@ impl<'a> TypeChecker<'a> {
                 ty: Ty::unit(),
                 span: expr.span,
             },
-            ast::ExprKind::TypeRef { path, .. } => {
-                // Const item path (`MAX_PORT`, `mod::MAX_PORT`)
-                if let Some((cty, cval)) = self.resolve_const_path(path, expr.span) {
-                    let kind = match cval {
-                        ConstValue::Int(v) => TypedExprKind::IntLit {
-                            neg: v < 0,
-                            raw: v.unsigned_abs(),
-                        },
-                        ConstValue::Uint(v) => TypedExprKind::IntLit { neg: false, raw: v },
-                        ConstValue::Float(v) => TypedExprKind::FloatLit(v),
-                        ConstValue::Bool(b) => TypedExprKind::BoolLit(b),
-                        ConstValue::Char(c) => TypedExprKind::CharLit(c),
-                        ConstValue::Str(s) => TypedExprKind::StrLit(s),
-                    };
+            ast::ExprKind::TypeRef { path, type_args } => {
+                // 1. Active `const N: usize` generic parameter in expression position (`0..N`, `N + 1`).
+                if path.len() == 1
+                    && type_args.is_empty()
+                    && let Some(&cid) = self.type_param_scope.const_vars.get(&path[0])
+                {
+                    let dim = self.subst.resolve_const_dim_lossy(&ConstDim::Var(cid));
                     return TypedExpr {
-                        kind,
-                        ty: cty,
+                        kind: TypedExprKind::ConstParam(dim),
+                        ty: Ty::int(IntKind::Usize),
                         span: expr.span,
                     };
+                }
+                // 2. Const item path (`MAX_PORT`, `mod::MAX_PORT`, `.rodata` composite consts)
+                if type_args.is_empty()
+                    && let Some((cty, cval, rodata_id)) = self.resolve_const_path(path, expr.span)
+                {
+                    return self.const_to_typed_expr(cty, cval, rodata_id, expr.span);
                 }
                 self.diags.error(
                     "E_UNEXPECTED_TYPE_REF",
@@ -3645,7 +6764,7 @@ impl<'a> TypeChecker<'a> {
                         elems: telems,
                         elem_ty: elem_ty.clone(),
                     },
-                    ty: Ty::Array(Box::new(elem_ty), len),
+                    ty: Ty::Array(Box::new(elem_ty), ConstDim::Concrete(len)),
                     span: expr.span,
                 }
             }
@@ -3661,13 +6780,14 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     te.ty.clone()
                 };
-                let elems = vec![te; *count];
+                let count_dim = self.resolve_const_dim_ast(count);
                 TypedExpr {
-                    kind: TypedExprKind::MakeArray {
-                        elems,
+                    kind: TypedExprKind::MakeArrayRepeat {
+                        elem: Box::new(te),
                         elem_ty: elem_ty.clone(),
+                        count: count_dim.clone(),
                     },
-                    ty: Ty::Array(Box::new(elem_ty), *count),
+                    ty: Ty::Array(Box::new(elem_ty), count_dim),
                     span: expr.span,
                 }
             }
@@ -3716,18 +6836,19 @@ impl<'a> TypeChecker<'a> {
                 },
                 expr.span,
             ),
-            ast::ExprKind::Closure { .. } => {
-                self.diags.error(
-                    "E_UNSUPPORTED_CLOSURE",
-                    "standalone closures are implemented in Sprint 4 (closures are currently supported as arguments to `testing.rc_stats`, `testing.assert_no_leaks`, and `testing.expect_exit`)",
-                    expr.span,
-                );
-                TypedExpr {
-                    kind: TypedExprKind::UnitLit,
-                    ty: self.subst.fresh_var(),
-                    span: expr.span,
-                }
-            }
+            ast::ExprKind::Closure {
+                effect,
+                params,
+                ret_type,
+                body,
+            } => self.check_closure_expr(
+                effect.as_ref(),
+                params,
+                ret_type.as_ref(),
+                body,
+                expected,
+                expr.span,
+            ),
             ast::ExprKind::Coalesce { lhs, rhs } => {
                 self.check_coalesce_expr(lhs, rhs, expected, expr.span)
             }
@@ -3747,33 +6868,58 @@ impl<'a> TypeChecker<'a> {
             }
             ast::ExprKind::Try(inner) => self.check_try_expr(inner, expr.span),
             ast::ExprKind::Ident(name) => {
-                if let Some(b) = self.lookup_local(name) {
+                if let Some((kind, ty, is_local)) = self.lookup_local_or_capture(name) {
                     let local_expr = TypedExpr {
-                        kind: TypedExprKind::Local(b.id, b.name),
-                        ty: b.ty,
+                        kind,
+                        ty,
                         span: expr.span,
                     };
-                    self.maybe_apply_smart_cast(expr, local_expr)
-                } else if let Some((cty, cval)) =
-                    self.resolve_const_path(&[name.clone()], expr.span)
-                {
-                    let kind = match cval {
-                        ConstValue::Int(v) => TypedExprKind::IntLit {
-                            neg: v < 0,
-                            raw: v.unsigned_abs(),
-                        },
-                        ConstValue::Uint(v) => TypedExprKind::IntLit { neg: false, raw: v },
-                        ConstValue::Float(v) => TypedExprKind::FloatLit(v),
-                        ConstValue::Bool(b) => TypedExprKind::BoolLit(b),
-                        ConstValue::Char(c) => TypedExprKind::CharLit(c),
-                        ConstValue::Str(s) => TypedExprKind::StrLit(s),
-                    };
+                    if is_local {
+                        self.maybe_apply_smart_cast(expr, local_expr)
+                    } else {
+                        local_expr
+                    }
+                } else if let Some(&cid) = self.type_param_scope.const_vars.get(name) {
+                    let dim = self.subst.resolve_const_dim_lossy(&ConstDim::Var(cid));
                     TypedExpr {
-                        kind,
-                        ty: cty,
+                        kind: TypedExprKind::ConstParam(dim),
+                        ty: Ty::int(IntKind::Usize),
                         span: expr.span,
                     }
+                } else if let Some((cty, cval, rodata_id)) =
+                    self.resolve_const_path(&[name.clone()], expr.span)
+                {
+                    self.const_to_typed_expr(cty, cval, rodata_id, expr.span)
                 } else {
+                    let cands = self.lookup_fn_candidates(name);
+                    if !cands.is_empty() {
+                        let chosen = if cands.len() == 1 {
+                            cands[0]
+                        } else if let Some(exp) = expected
+                            && let Ty::Fn { params, .. } = self.subst.resolve(exp)
+                            && let Some(p0) = params.first()
+                        {
+                            match self.resolve_fn_overload(&cands, p0) {
+                                overload::OverloadResolution::Unique(id) => id,
+                                _ => {
+                                    self.diags.error(
+                                        "E_AMBIGUOUS_CALL",
+                                        format!("ambiguous function value `{name}` (multiple overloads in scope)"),
+                                        expr.span,
+                                    );
+                                    cands[0]
+                                }
+                            }
+                        } else {
+                            self.diags.error(
+                                "E_AMBIGUOUS_CALL",
+                                format!("ambiguous function value `{name}` (multiple overloads in scope; annotate expected function type)"),
+                                expr.span,
+                            );
+                            cands[0]
+                        };
+                        return self.build_fn_value_expr(chosen, expected, expr.span);
+                    }
                     self.diags.error(
                         "E_UNKNOWN_IDENT",
                         format!("undefined variable `{name}`"),
@@ -3787,23 +6933,16 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             ast::ExprKind::Path(parts) => {
-                if let Some((cty, cval)) = self.resolve_const_path(parts, expr.span) {
-                    let kind = match cval {
-                        ConstValue::Int(v) => TypedExprKind::IntLit {
-                            neg: v < 0,
-                            raw: v.unsigned_abs(),
-                        },
-                        ConstValue::Uint(v) => TypedExprKind::IntLit { neg: false, raw: v },
-                        ConstValue::Float(v) => TypedExprKind::FloatLit(v),
-                        ConstValue::Bool(b) => TypedExprKind::BoolLit(b),
-                        ConstValue::Char(c) => TypedExprKind::CharLit(c),
-                        ConstValue::Str(s) => TypedExprKind::StrLit(s),
-                    };
-                    return TypedExpr {
-                        kind,
-                        ty: cty,
-                        span: expr.span,
-                    };
+                if let Some((cty, cval, rodata_id)) = self.resolve_const_path(parts, expr.span) {
+                    return self.const_to_typed_expr(cty, cval, rodata_id, expr.span);
+                }
+                if parts.len() >= 2 {
+                    let mod_key = parts[..parts.len() - 1].join("::");
+                    let fn_name = parts.last().unwrap();
+                    let cands = self.lookup_module_fns(&mod_key, fn_name, expr.span);
+                    if !cands.is_empty() {
+                        return self.build_fn_value_expr(cands[0], expected, expr.span);
+                    }
                 }
                 self.diags.error(
                     "E_UNKNOWN_IDENT",
@@ -3932,7 +7071,6 @@ impl<'a> TypeChecker<'a> {
                     let else_t = self.check_expr(el_ast, expected);
                     let else_sc = self.smart_casts.clone();
 
-                    // Propagate surviving smart-casts when one branch diverges (`Never`)!
                     if self.is_never(&then_t.ty) && !self.is_never(&else_t.ty) {
                         self.smart_casts = else_sc;
                     } else if self.is_never(&else_t.ty) && !self.is_never(&then_t.ty) {
@@ -3953,8 +7091,6 @@ impl<'a> TypeChecker<'a> {
                     }
                 } else {
                     let else_sc = self.smart_casts.clone();
-                    // `if x == null { return ... }` -> `then_t` diverges, so `else_sc` (with `x != null`!)
-                    // flows directly into the remainder of the enclosing block!
                     if self.is_never(&then_t.ty) {
                         self.smart_casts = else_sc;
                     } else {
@@ -4011,10 +7147,10 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             ast::ExprKind::Break { value } => {
-                if self.loops.is_empty() {
+                if self.loops.len() <= self.cur_loop_floor() {
                     self.diags.error(
                         "E_BREAK_OUTSIDE_LOOP",
-                        "`break` can only be used inside `loop` or `while`",
+                        "`break` cannot target a loop outside the current function/closure",
                         expr.span,
                     );
                     return TypedExpr {
@@ -4047,10 +7183,10 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             ast::ExprKind::Continue => {
-                if self.loops.is_empty() {
+                if self.loops.len() <= self.cur_loop_floor() {
                     self.diags.error(
                         "E_CONTINUE_OUTSIDE_LOOP",
-                        "`continue` can only be used inside `loop` or `while`",
+                        "`continue` cannot target a loop outside the current function/closure",
                         expr.span,
                     );
                 }
@@ -4183,7 +7319,6 @@ impl<'a> TypeChecker<'a> {
                             self.coerce_or_error(&val_t.ty, &existing.ty, f.value.span);
                             updates.push((f.name.node.clone(), val_t));
                         } else {
-                            // Row extension `{ ..x, new_field: val }`: enforce `tail \ {new_field}`!
                             if let Some(rid) = tail {
                                 if self
                                     .subst
@@ -4223,9 +7358,11 @@ impl<'a> TypeChecker<'a> {
                         span,
                     };
                 }
-                Ty::Nominal { def_id, args } => {
-                    // Per `LANGUAGE.md §3.3`, `{ ..nom, f: v }` produces an anonymous structural record
-                    // (only allowed on non-opaque nominal records!).
+                Ty::Nominal {
+                    def_id,
+                    args,
+                    const_args,
+                } => {
                     if !self.check_nominal_row_accessible(def_id, base_ast.span) {
                         return TypedExpr {
                             kind: TypedExprKind::UnitLit,
@@ -4234,7 +7371,7 @@ impl<'a> TypeChecker<'a> {
                         };
                     }
                     let NominalBodyKind::Record(nom_fields) =
-                        self.instantiate_nominal_body(def_id, &args)
+                        self.instantiate_nominal_body(def_id, &args, &const_args)
                     else {
                         self.diags.error(
                             "E_TYPE_MISMATCH",
@@ -4357,7 +7494,7 @@ impl<'a> TypeChecker<'a> {
     fn check_nominal_record_lit(
         &mut self,
         path: &[String],
-        type_args: &[ast::TypeExpr],
+        type_args: &[ast::TypeArg],
         base: Option<&ast::Expr>,
         fields: &[ast::RecordLitField],
         span: Span,
@@ -4382,30 +7519,15 @@ impl<'a> TypeChecker<'a> {
             };
         }
 
-        let expected_tp_len = self.nominal_defs[def_id.0 as usize].type_params.len();
-        let nom_args: Vec<Ty> = if type_args.is_empty() {
-            (0..expected_tp_len).map(|_| self.subst.fresh_var()).collect()
-        } else {
-            if type_args.len() != expected_tp_len {
-                self.diags.error(
-                    "E_TYPE_ARITY",
-                    format!(
-                        "nominal type `{}` expects {} type argument(s), found {}",
-                        self.nominal_defs[def_id.0 as usize].name,
-                        expected_tp_len,
-                        type_args.len()
-                    ),
-                    span,
-                );
-            }
-            type_args.iter().map(|t| self.resolve_type_expr(t)).collect()
-        };
+        let (nom_args, nom_cargs) = self.split_nominal_type_args(def_id, type_args, span, true);
         let nom_ty = Ty::Nominal {
             def_id,
             args: nom_args.clone(),
+            const_args: nom_cargs.clone(),
         };
 
-        let NominalBodyKind::Record(nom_fields) = self.instantiate_nominal_body(def_id, &nom_args)
+        let NominalBodyKind::Record(nom_fields) =
+            self.instantiate_nominal_body(def_id, &nom_args, &nom_cargs)
         else {
             self.diags.error(
                 "E_TYPE_MISMATCH",
@@ -4532,15 +7654,23 @@ impl<'a> TypeChecker<'a> {
                 }
                 Ty::int(IntKind::Usize)
             }
-            Ty::Nominal { def_id, args } => {
+            Ty::Nominal {
+                def_id,
+                args,
+                const_args,
+            } => {
                 if !self.check_nominal_internals_accessible(
                     def_id,
                     span,
-                    if for_mutation { "mutate field of" } else { "read field of" },
+                    if for_mutation {
+                        "mutate field of"
+                    } else {
+                        "read field of"
+                    },
                 ) {
                     return self.subst.fresh_var();
                 }
-                match self.instantiate_nominal_body(def_id, &args) {
+                match self.instantiate_nominal_body(def_id, &args, &const_args) {
                     NominalBodyKind::Record(fields) => {
                         if let Some((_, rf)) = fields.into_iter().find(|(n, _)| n == field) {
                             rf.ty
@@ -4573,7 +7703,6 @@ impl<'a> TypeChecker<'a> {
                 if let Some(rf) = fields.get(field) {
                     rf.ty.clone()
                 } else if let Some(rid) = tail {
-                    // Open record row: constrain row to contain `field: ?T`!
                     let fty = self.subst.fresh_var();
                     let mut extra = BTreeMap::new();
                     extra.insert(
@@ -4616,7 +7745,6 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Ty::Var(_) => {
-                // HM row inference on unannotated parameter (`fn greet(entity) { entity.name }`)!
                 let fty = self.subst.fresh_var();
                 let mut fields = BTreeMap::new();
                 fields.insert(
@@ -4647,6 +7775,39 @@ impl<'a> TypeChecker<'a> {
                 );
                 self.subst.fresh_var()
             }
+        }
+    }
+
+    /// Probes whether `recv_ty` has a field named `field` whose type is a callable `Ty::Fn`
+    /// without emitting any diagnostics (for Tier 1 callable-field dispatch).
+    fn probe_callable_record_field(&self, recv_ty: &Ty, field: &str) -> Option<Ty> {
+        match self.subst.resolve(recv_ty) {
+            Ty::Record { fields, .. } => {
+                let rf = fields.get(field)?;
+                match self.subst.resolve(&rf.ty) {
+                    ft @ Ty::Fn { .. } => Some(ft),
+                    _ => None,
+                }
+            }
+            Ty::Nominal {
+                def_id,
+                args,
+                const_args,
+            } => {
+                let def = &self.nominal_defs[def_id.0 as usize];
+                if def.is_opaque && def.module_id != self.cur_module_id {
+                    return None;
+                }
+                if let NominalBodyKind::Record(fields) =
+                    self.instantiate_nominal_body(def_id, &args, &const_args)
+                    && let Some((_, rf)) = fields.into_iter().find(|(n, _)| n == field)
+                    && let ft @ Ty::Fn { .. } = self.subst.resolve(&rf.ty)
+                {
+                    return Some(ft);
+                }
+                None
+            }
+            _ => None,
         }
     }
 
@@ -4733,7 +7894,6 @@ impl<'a> TypeChecker<'a> {
                 let l = self.check_expr(lhs, Some(&bool_ty));
                 self.coerce_or_error(&l.ty, &bool_ty, lhs.span);
 
-                // Short-circuit smart-cast narrowing (`x != null and x.len() > 0`, `x == null or x.len() == 0`)!
                 let refinements = self.analyze_cond_refinements_in_scope(lhs);
                 let saved_sc = self.smart_casts.clone();
                 if op == BinaryOp::And {
@@ -4817,6 +7977,7 @@ impl<'a> TypeChecker<'a> {
                         "E_OPAQUE_EQUALITY",
                         "compare for equality",
                     );
+                    self.check_not_fn_type_for_op(&joined, span, "compare for equality");
                 }
                 TypedExpr {
                     kind: TypedExprKind::Binary {
@@ -4860,15 +8021,217 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Typechecks an indirect call through a first-class function or closure value.
+    pub(crate) fn check_indirect_call(
+        &mut self,
+        callee_t: TypedExpr,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> TypedExpr {
+        self.reject_mut_args(args);
+        let resolved = self.subst.resolve(&callee_t.ty);
+        match resolved {
+            Ty::Fn {
+                params,
+                ret,
+                effect,
+            } => {
+                let (tags, is_open) = self.subst.effect_row_info(effect);
+                if !self.cur_is_effectful() && (!tags.is_empty() || is_open) {
+                    self.diags.error(
+                        "E_EFFECT_IN_PURE_FN",
+                        format!(
+                            "cannot invoke effectful function value inside pure function `{}`",
+                            self.cur_callable_name()
+                        ),
+                        span,
+                    );
+                }
+                for tag in tags {
+                    self.record_direct_effect(tag);
+                }
+                if args.len() != params.len() {
+                    self.diags.error(
+                        "E_ARITY_MISMATCH",
+                        format!(
+                            "function value expects {} argument(s), found {}",
+                            params.len(),
+                            args.len()
+                        ),
+                        span,
+                    );
+                }
+                let mut typed_args = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let exp = params.get(i);
+                    let ta = self.check_expr(&a.expr, exp);
+                    if let Some(e) = exp {
+                        self.coerce_or_error(&ta.ty, e, a.span);
+                        typed_args.push((ta, e.clone()));
+                    } else {
+                        let t = ta.ty.clone();
+                        typed_args.push((ta, t));
+                    }
+                }
+                TypedExpr {
+                    kind: TypedExprKind::CallIndirect {
+                        callee: Box::new(callee_t),
+                        args: typed_args,
+                    },
+                    ty: self.subst.resolve(&ret),
+                    span,
+                }
+            }
+            Ty::Var(_) => {
+                let mut typed_args = Vec::with_capacity(args.len());
+                let mut param_tys = Vec::with_capacity(args.len());
+                for a in args {
+                    let ta = self.check_expr(&a.expr, None);
+                    param_tys.push(ta.ty.clone());
+                    let t = ta.ty.clone();
+                    typed_args.push((ta, t));
+                }
+                let ret_ty = self.subst.fresh_var();
+                let eff_id = if self.cur_is_effectful() {
+                    self.subst.fresh_effect_row_open(EffectSet::new())
+                } else {
+                    self.subst.fresh_effect_row_closed(EffectSet::new())
+                };
+                let fn_ty = Ty::Fn {
+                    params: param_tys,
+                    ret: Box::new(ret_ty.clone()),
+                    effect: eff_id,
+                };
+                let _ = self.subst.unify_exact(&callee_t.ty, &fn_ty);
+                TypedExpr {
+                    kind: TypedExprKind::CallIndirect {
+                        callee: Box::new(callee_t),
+                        args: typed_args,
+                    },
+                    ty: self.subst.resolve(&ret_ty),
+                    span,
+                }
+            }
+            other => {
+                self.diags.error(
+                    "E_INVALID_CALLEE",
+                    format!(
+                        "cannot call value of non-function type `{}`",
+                        self.subst.format_ty_with_defs(&other, &self.nominal_defs)
+                    ),
+                    callee_t.span,
+                );
+                for a in args {
+                    let _ = self.check_expr(&a.expr, None);
+                }
+                TypedExpr {
+                    kind: TypedExprKind::UnitLit,
+                    ty: self.subst.fresh_var(),
+                    span,
+                }
+            }
+        }
+    }
+
+    fn check_overloaded_call_candidates(
+        &mut self,
+        cands: &[FnId],
+        name: &str,
+        type_args: &[ast::TypeArg],
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> TypedExpr {
+        if cands.len() == 1 {
+            return self.check_user_fn_call(cands[0], name, type_args, args, span);
+        }
+        // Multiple overloads in scope: check arg0 ONCE to dispatch via specificity partial order.
+        if let Some(a0) = args.first() {
+            let a0_t = self.check_expr(&a0.expr, None);
+            match self.resolve_fn_overload(cands, &a0_t.ty) {
+                overload::OverloadResolution::Unique(chosen) => {
+                    return self.check_user_fn_call_inner(
+                        chosen,
+                        name,
+                        type_args,
+                        args,
+                        Some((&a0.expr, a0_t, a0.is_mut)),
+                        span,
+                    );
+                }
+                overload::OverloadResolution::Ambiguous(ambig) => {
+                    let list = ambig
+                        .iter()
+                        .map(|id| {
+                            let s = &self.fn_sigs[id.0 as usize];
+                            format!("{}::{}", self.module_names[s.module_id.0 as usize], s.name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.diags.error(
+                        "E_AMBIGUOUS_CALL",
+                        format!(
+                            "ambiguous call to `{name}` for receiver `{}` (equally specific candidates: {list})",
+                            self.subst.format_ty_with_defs(&a0_t.ty, &self.nominal_defs)
+                        ),
+                        span,
+                    );
+                    return TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: self.subst.fresh_var(),
+                        span,
+                    };
+                }
+                overload::OverloadResolution::None => {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "no matching overload of `{name}` for argument type `{}`",
+                            self.subst.format_ty_with_defs(&a0_t.ty, &self.nominal_defs)
+                        ),
+                        span,
+                    );
+                    return TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: self.subst.fresh_var(),
+                        span,
+                    };
+                }
+            }
+        }
+        // 0-arg call: pick candidate with 0 params if unique
+        let zero_cands: Vec<FnId> = cands
+            .iter()
+            .copied()
+            .filter(|id| self.fn_sigs[id.0 as usize].params.is_empty())
+            .collect();
+        if zero_cands.len() == 1 {
+            return self.check_user_fn_call(zero_cands[0], name, type_args, args, span);
+        }
+        self.diags.error(
+            "E_AMBIGUOUS_CALL",
+            format!("ambiguous 0-argument call to `{name}`"),
+            span,
+        );
+        TypedExpr {
+            kind: TypedExprKind::UnitLit,
+            ty: self.subst.fresh_var(),
+            span,
+        }
+    }
+
     fn check_call(
         &mut self,
         callee: &ast::Expr,
-        type_args: &[ast::TypeExpr],
+        type_args: &[ast::TypeArg],
         args: &[ast::CallArg],
         span: Span,
     ) -> TypedExpr {
         // 1. Nominal newtype or nominal ADT constructor: `UserId(42)`, `Shape(#Circle(3.0))`, `Box[Int](42)`
-        if let ast::ExprKind::TypeRef { path, type_args: ref_targs } = &callee.kind {
+        if let ast::ExprKind::TypeRef {
+            path,
+            type_args: ref_targs,
+        } = &callee.kind
+        {
             let eff_targs = if !type_args.is_empty() {
                 type_args
             } else {
@@ -4890,159 +8253,182 @@ impl<'a> TypeChecker<'a> {
             if parts.len() >= 2 {
                 let mod_key = parts[..parts.len() - 1].join("::");
                 let fn_name = parts.last().unwrap();
-                if let Some(callee_id) = self.lookup_module_fn(&mod_key, fn_name, callee.span) {
-                    return self.check_user_fn_call(callee_id, fn_name, type_args, args, span);
+                let cands = self.lookup_module_fns(&mod_key, fn_name, callee.span);
+                if !cands.is_empty() {
+                    return self.check_overloaded_call_candidates(
+                        &cands, fn_name, type_args, args, span,
+                    );
                 }
             }
         }
 
-        let ast::ExprKind::Ident(name) = &callee.kind else {
-            self.diags.error(
-                "E_INVALID_CALLEE",
-                "indirect function calls are implemented in Sprint 4",
-                callee.span,
-            );
-            return TypedExpr {
-                kind: TypedExprKind::UnitLit,
-                ty: self.subst.fresh_var(),
-                span,
-            };
-        };
+        // 3. Direct identifier call: local/captured closure value, built-in intrinsic, or user function
+        if let ast::ExprKind::Ident(name) = &callee.kind {
+            // If `name` is bound as a local or captured variable, perform an indirect call!
+            // Disambiguate `fns[0](4)` / `fns[i](4)` (which the parser parses as `Call` with 1
+            // `type_arg` because `[...]` is immediately followed by `(`) back into `(fns[idx])(args)`!
+            if self.lookup_any_lexical_readonly(name).is_some() {
+                if !type_args.is_empty() {
+                    if type_args.len() == 1
+                        && let Some(idx_expr) = type_arg_as_index_expr(&type_args[0])
+                    {
+                        let indexed = self.check_index_expr(callee, &idx_expr, callee.span);
+                        return self.check_indirect_call(indexed, args, span);
+                    }
+                    self.diags.error(
+                        "E_UNSUPPORTED_TYPE_ARGS",
+                        "cannot pass explicit type arguments to an indirect function value call",
+                        callee.span,
+                    );
+                }
+                let callee_t = self.check_expr(callee, None);
+                return self.check_indirect_call(callee_t, args, span);
+            }
 
-        // 3. Built-in pure intrinsics: `hash`, `to_str`, `panic`, `bit_*`, `shl`, `shr`.
-        match name.as_str() {
-            "hash" => {
-                self.reject_mut_args(args);
-                self.check_arity("hash", args.len(), 1, span);
-                if let Some(a) = args.first() {
-                    let ta = self.check_expr(&a.expr, None);
-                    self.check_not_foreign_opaque_for_op(&ta.ty, span, "E_OPAQUE_HASH", "hash");
+            // Built-in pure intrinsics: `hash`, `to_str`, `panic`, `bit_*`, `shl`, `shr`.
+            match name.as_str() {
+                "hash" => {
+                    self.reject_mut_args(args);
+                    self.check_arity("hash", args.len(), 1, span);
+                    if let Some(a) = args.first() {
+                        let ta = self.check_expr(&a.expr, None);
+                        self.check_not_foreign_opaque_for_op(
+                            &ta.ty,
+                            span,
+                            "E_OPAQUE_HASH",
+                            "hash",
+                        );
+                        self.check_not_fn_type_for_op(&ta.ty, span, "hash");
+                        return TypedExpr {
+                            kind: TypedExprKind::Hash(Box::new(ta)),
+                            ty: Ty::int(IntKind::U64),
+                            span,
+                        };
+                    }
                     return TypedExpr {
-                        kind: TypedExprKind::Hash(Box::new(ta)),
+                        kind: TypedExprKind::UnitLit,
                         ty: Ty::int(IntKind::U64),
                         span,
                     };
                 }
-                return TypedExpr {
-                    kind: TypedExprKind::UnitLit,
-                    ty: Ty::int(IntKind::U64),
-                    span,
-                };
-            }
-            "to_str" => {
-                self.reject_mut_args(args);
-                self.check_arity("to_str", args.len(), 1, span);
-                if let Some(a) = args.first() {
-                    let ta = self.check_expr(&a.expr, None);
+                "to_str" => {
+                    self.reject_mut_args(args);
+                    self.check_arity("to_str", args.len(), 1, span);
+                    if let Some(a) = args.first() {
+                        let ta = self.check_expr(&a.expr, None);
+                        return TypedExpr {
+                            kind: TypedExprKind::ToStr(Box::new(ta)),
+                            ty: Ty::str(),
+                            span,
+                        };
+                    }
                     return TypedExpr {
-                        kind: TypedExprKind::ToStr(Box::new(ta)),
+                        kind: TypedExprKind::StrLit(String::new()),
                         ty: Ty::str(),
                         span,
                     };
                 }
-                return TypedExpr {
-                    kind: TypedExprKind::StrLit(String::new()),
-                    ty: Ty::str(),
-                    span,
-                };
-            }
-            "panic" => {
-                self.reject_mut_args(args);
-                if args.len() != 1 {
-                    self.diags.error(
-                        "E_ARITY_MISMATCH",
-                        format!("`panic` expects 1 argument (`Str`), found {}", args.len()),
-                        span,
-                    );
-                }
-                let mut targs = Vec::new();
-                if let Some(a) = args.first() {
-                    let ta = self.check_expr(&a.expr, Some(&Ty::str()));
-                    self.coerce_or_error(&ta.ty, &Ty::str(), a.span);
-                    targs.push(ta);
-                }
-                return TypedExpr {
-                    kind: TypedExprKind::CallIntrinsic {
-                        intrinsic: Intrinsic::Panic,
-                        args: targs,
-                    },
-                    ty: Ty::never(),
-                    span,
-                };
-            }
-            "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr" => {
-                self.reject_mut_args(args);
-                let intr = match name.as_str() {
-                    "bit_and" => Intrinsic::BitAnd,
-                    "bit_or" => Intrinsic::BitOr,
-                    "bit_xor" => Intrinsic::BitXor,
-                    "shl" => Intrinsic::Shl,
-                    _ => Intrinsic::Shr,
-                };
-                if args.len() != 2 {
-                    self.diags.error(
-                        "E_ARITY_MISMATCH",
-                        format!("`{name}` expects 2 integer arguments, found {}", args.len()),
-                        span,
-                    );
+                "panic" => {
+                    self.reject_mut_args(args);
+                    if args.len() != 1 {
+                        self.diags.error(
+                            "E_ARITY_MISMATCH",
+                            format!("`panic` expects 1 argument (`Str`), found {}", args.len()),
+                            span,
+                        );
+                    }
+                    let mut targs = Vec::new();
+                    if let Some(a) = args.first() {
+                        let ta = self.check_expr(&a.expr, Some(&Ty::str()));
+                        self.coerce_or_error(&ta.ty, &Ty::str(), a.span);
+                        targs.push(ta);
+                    }
                     return TypedExpr {
-                        kind: TypedExprKind::UnitLit,
-                        ty: self.subst.fresh_var(),
+                        kind: TypedExprKind::CallIntrinsic {
+                            intrinsic: Intrinsic::Panic,
+                            args: targs,
+                        },
+                        ty: Ty::never(),
                         span,
                     };
                 }
-                let a = self.check_expr(&args[0].expr, None);
-                let b = self.check_expr(&args[1].expr, Some(&a.ty));
-                let ty = if matches!(intr, Intrinsic::Shl | Intrinsic::Shr) {
+                "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr" => {
+                    self.reject_mut_args(args);
+                    let intr = match name.as_str() {
+                        "bit_and" => Intrinsic::BitAnd,
+                        "bit_or" => Intrinsic::BitOr,
+                        "bit_xor" => Intrinsic::BitXor,
+                        "shl" => Intrinsic::Shl,
+                        _ => Intrinsic::Shr,
+                    };
+                    if args.len() != 2 {
+                        self.diags.error(
+                            "E_ARITY_MISMATCH",
+                            format!("`{name}` expects 2 integer arguments, found {}", args.len()),
+                            span,
+                        );
+                        return TypedExpr {
+                            kind: TypedExprKind::UnitLit,
+                            ty: self.subst.fresh_var(),
+                            span,
+                        };
+                    }
+                    let a = self.check_expr(&args[0].expr, None);
+                    let b = self.check_expr(&args[1].expr, Some(&a.ty));
+                    let ty = if matches!(intr, Intrinsic::Shl | Intrinsic::Shr) {
+                        self.ensure_int(&a.ty, args[0].span);
+                        self.ensure_int(&b.ty, args[1].span);
+                        self.coerce_or_error(&b.ty, &a.ty, args[1].span);
+                        a.ty.clone()
+                    } else {
+                        let j = self.join_numeric(&a.ty, &b.ty, span);
+                        self.ensure_int(&j, span);
+                        j
+                    };
+                    return TypedExpr {
+                        kind: TypedExprKind::CallIntrinsic {
+                            intrinsic: intr,
+                            args: vec![a, b],
+                        },
+                        ty,
+                        span,
+                    };
+                }
+                "bit_not" => {
+                    self.reject_mut_args(args);
+                    if args.len() != 1 {
+                        self.diags.error(
+                            "E_ARITY_MISMATCH",
+                            format!("`bit_not` expects 1 integer argument, found {}", args.len()),
+                            span,
+                        );
+                        return TypedExpr {
+                            kind: TypedExprKind::UnitLit,
+                            ty: self.subst.fresh_var(),
+                            span,
+                        };
+                    }
+                    let a = self.check_expr(&args[0].expr, None);
                     self.ensure_int(&a.ty, args[0].span);
-                    self.ensure_int(&b.ty, args[1].span);
-                    self.coerce_or_error(&b.ty, &a.ty, args[1].span);
-                    a.ty.clone()
-                } else {
-                    let j = self.join_numeric(&a.ty, &b.ty, span);
-                    self.ensure_int(&j, span);
-                    j
-                };
-                return TypedExpr {
-                    kind: TypedExprKind::CallIntrinsic {
-                        intrinsic: intr,
-                        args: vec![a, b],
-                    },
-                    ty,
-                    span,
-                };
-            }
-            "bit_not" => {
-                self.reject_mut_args(args);
-                if args.len() != 1 {
-                    self.diags.error(
-                        "E_ARITY_MISMATCH",
-                        format!("`bit_not` expects 1 integer argument, found {}", args.len()),
-                        span,
-                    );
+                    let ty = a.ty.clone();
                     return TypedExpr {
-                        kind: TypedExprKind::UnitLit,
-                        ty: self.subst.fresh_var(),
+                        kind: TypedExprKind::CallIntrinsic {
+                            intrinsic: Intrinsic::BitNot,
+                            args: vec![a],
+                        },
+                        ty,
                         span,
                     };
                 }
-                let a = self.check_expr(&args[0].expr, None);
-                self.ensure_int(&a.ty, args[0].span);
-                let ty = a.ty.clone();
-                return TypedExpr {
-                    kind: TypedExprKind::CallIntrinsic {
-                        intrinsic: Intrinsic::BitNot,
-                        args: vec![a],
-                    },
-                    ty,
-                    span,
-                };
+                _ => {}
             }
-            _ => {}
-        }
 
-        // 4. User-defined function call (with polymorphic scheme instantiation & explicit `mut` check).
-        let Some(callee_id) = self.lookup_fn_for_call(name, callee.span) else {
+            // User-defined function call (including UFCS overload sets!).
+            let cands = self.lookup_fn_candidates(name);
+            if !cands.is_empty() {
+                return self.check_overloaded_call_candidates(&cands, name, type_args, args, span);
+            }
+
             self.diags.error(
                 "E_UNKNOWN_FN",
                 format!("undefined function `{name}`"),
@@ -5053,15 +8439,30 @@ impl<'a> TypeChecker<'a> {
                 ty: self.subst.fresh_var(),
                 span,
             };
-        };
+        }
 
-        self.check_user_fn_call(callee_id, name, type_args, args, span)
+        // 4. General expression callee (`get_adder(5)(10)`, `(r.cb)(1)`, `obj.fns[0](x)`) -> `CallIndirect`.
+        if !type_args.is_empty() {
+            if type_args.len() == 1
+                && let Some(idx_expr) = type_arg_as_index_expr(&type_args[0])
+            {
+                let indexed = self.check_index_expr(callee, &idx_expr, callee.span);
+                return self.check_indirect_call(indexed, args, span);
+            }
+            self.diags.error(
+                "E_UNSUPPORTED_TYPE_ARGS",
+                "cannot pass explicit type arguments to an indirect function value call",
+                callee.span,
+            );
+        }
+        let callee_t = self.check_expr(callee, None);
+        self.check_indirect_call(callee_t, args, span)
     }
 
     fn check_nominal_tuple_ctor(
         &mut self,
         path: &[String],
-        type_args: &[ast::TypeExpr],
+        type_args: &[ast::TypeArg],
         args: &[ast::CallArg],
         span: Span,
     ) -> TypedExpr {
@@ -5086,30 +8487,14 @@ impl<'a> TypeChecker<'a> {
             };
         }
 
-        let expected_tp_len = self.nominal_defs[def_id.0 as usize].type_params.len();
-        let nom_args: Vec<Ty> = if type_args.is_empty() {
-            (0..expected_tp_len).map(|_| self.subst.fresh_var()).collect()
-        } else {
-            if type_args.len() != expected_tp_len {
-                self.diags.error(
-                    "E_TYPE_ARITY",
-                    format!(
-                        "nominal type `{}` expects {} type argument(s), found {}",
-                        self.nominal_defs[def_id.0 as usize].name,
-                        expected_tp_len,
-                        type_args.len()
-                    ),
-                    span,
-                );
-            }
-            type_args.iter().map(|t| self.resolve_type_expr(t)).collect()
-        };
+        let (nom_args, nom_cargs) = self.split_nominal_type_args(def_id, type_args, span, true);
         let nom_ty = Ty::Nominal {
             def_id,
             args: nom_args.clone(),
+            const_args: nom_cargs.clone(),
         };
 
-        let inner_ty = match self.instantiate_nominal_body(def_id, &nom_args) {
+        let inner_ty = match self.instantiate_nominal_body(def_id, &nom_args, &nom_cargs) {
             NominalBodyKind::Newtype(inner) => inner,
             NominalBodyKind::Adt(arms) => Ty::Variant {
                 arms,
@@ -5162,28 +8547,85 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_user_fn_call(
+    pub(crate) fn check_user_fn_call(
         &mut self,
         callee_id: FnId,
         name: &str,
-        type_args: &[ast::TypeExpr],
+        type_args: &[ast::TypeArg],
         args: &[ast::CallArg],
         span: Span,
     ) -> TypedExpr {
-        let callee_is_effectful = self.fn_sigs[callee_id.0 as usize].is_effectful;
-        let caller_is_effectful = self.fn_sigs[self.cur_fn_idx].is_effectful;
+        self.check_user_fn_call_inner(callee_id, name, type_args, args, None, span)
+    }
 
-        if callee_is_effectful && !caller_is_effectful {
+    /// Collects `(concrete_effects, has_open_effect_row)` across all `Ty::Fn` arguments passed to an HOF.
+    pub(crate) fn collect_fn_arg_effects(
+        &self,
+        ty: &Ty,
+        concrete: &mut EffectSet,
+        has_open: &mut bool,
+    ) {
+        match self.subst.resolve(ty) {
+            Ty::Fn {
+                params,
+                ret,
+                effect,
+            } => {
+                let (tags, is_open) = self.subst.effect_row_info(effect);
+                for t in tags {
+                    concrete.insert(t);
+                }
+                if is_open {
+                    *has_open = true;
+                }
+                for p in params {
+                    self.collect_fn_arg_effects(&p, concrete, has_open);
+                }
+                self.collect_fn_arg_effects(&ret, concrete, has_open);
+            }
+            Ty::Vec(i) | Ty::Nullable(i) | Ty::Array(i, _) | Ty::RawVal(i) => {
+                self.collect_fn_arg_effects(&i, concrete, has_open);
+            }
+            Ty::Tuple(es) => {
+                for e in es {
+                    self.collect_fn_arg_effects(&e, concrete, has_open);
+                }
+            }
+            Ty::Record { fields, .. } => {
+                for rf in fields.values() {
+                    self.collect_fn_arg_effects(&rf.ty, concrete, has_open);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn check_user_fn_call_inner(
+        &mut self,
+        callee_id: FnId,
+        name: &str,
+        type_args: &[ast::TypeArg],
+        args: &[ast::CallArg],
+        prechecked_arg0: Option<(&ast::Expr, TypedExpr, bool)>,
+        span: Span,
+    ) -> TypedExpr {
+        let sig = self.fn_sigs[callee_id.0 as usize].clone();
+        let caller_is_effectful = self.cur_is_effectful();
+        let callee_own_effs = self.fn_own_concrete_effects(callee_id);
+        let is_pure_capable_hof =
+            sig.is_effectful && !sig.effect_param_vars.is_empty() && callee_own_effs.is_empty();
+
+        if sig.is_effectful && !caller_is_effectful && !is_pure_capable_hof {
             self.diags.error(
                 "E_EFFECT_IN_PURE_FN",
                 format!(
                     "cannot call `effect fn` `{name}` from pure function `{}`; mark the caller `effect fn`",
-                    self.fn_sigs[self.cur_fn_idx].name
+                    self.cur_callable_name()
                 ),
                 span,
             );
         }
-        self.call_graph[self.cur_fn_idx].push((callee_id, span));
+        self.record_call_edge(callee_id, span);
 
         let (callee_params, callee_ret, call_inst) =
             self.instantiate_fn_scheme(callee_id.0 as usize, type_args, span);
@@ -5201,6 +8643,10 @@ impl<'a> TypeChecker<'a> {
         }
 
         let mut typed_args = Vec::new();
+        let mut prechecked = prechecked_arg0;
+        let mut cb_concrete_effs = EffectSet::new();
+        let mut cb_has_open = false;
+
         for (idx, arg_ast) in args.iter().enumerate() {
             let param_spec = callee_params.get(idx).cloned();
             let (param_is_mut, expected_ty) = match param_spec {
@@ -5221,7 +8667,7 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
                 if let ast::ExprKind::Ident(var_name) = &arg_ast.expr.kind {
-                    if let Some(b) = self.lookup_local(var_name) {
+                    if let Some(b) = self.lookup_local_for_mutation(var_name, arg_ast.span) {
                         if !b.is_mut {
                             self.diags.error(
                                 "E_MUT_REQUIRED",
@@ -5251,17 +8697,26 @@ impl<'a> TypeChecker<'a> {
                 );
             }
 
-            // For `mut` arguments, pass raw underlying variable (suppressing smart-cast unwrap)
-            // and invalidate its smart-cast immediately!
-            let prev_suppress = self.suppress_smart_cast;
-            if param_is_mut {
-                self.suppress_smart_cast = true;
-            }
-            let ta = self.check_expr(&arg_ast.expr, expected_ty.as_ref());
-            self.suppress_smart_cast = prev_suppress;
+            let ta = if idx == 0 && prechecked.is_some() && !param_is_mut {
+                let (_, pre_t, _) = prechecked.take().unwrap();
+                pre_t
+            } else {
+                let _ = prechecked.take();
+                let prev_suppress = self.suppress_smart_cast;
+                if param_is_mut {
+                    self.suppress_smart_cast = true;
+                }
+                let t = self.check_expr(&arg_ast.expr, expected_ty.as_ref());
+                self.suppress_smart_cast = prev_suppress;
+                t
+            };
 
             if let Some(id) = mut_local {
                 self.smart_casts.invalidate_local(id);
+            }
+
+            if is_pure_capable_hof || !sig.effect_param_vars.is_empty() {
+                self.collect_fn_arg_effects(&ta.ty, &mut cb_concrete_effs, &mut cb_has_open);
             }
 
             if let Some(exp) = expected_ty {
@@ -5288,6 +8743,22 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
+        // Higher-order effect polymorphism check & concrete callback effect propagation!
+        if !sig.effect_param_vars.is_empty() {
+            if !caller_is_effectful && (!cb_concrete_effs.is_empty() || cb_has_open) {
+                self.diags.error(
+                    "E_EFFECT_IN_PURE_FN",
+                    format!(
+                        "calling `{name}` with an effectful callback requires an `effect fn` caller"
+                    ),
+                    span,
+                );
+            }
+            for tag in cb_concrete_effs {
+                self.record_direct_effect(tag);
+            }
+        }
+
         TypedExpr {
             kind: TypedExprKind::Call {
                 callee: callee_id,
@@ -5304,18 +8775,34 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         receiver: &ast::Expr,
         method: &bf_diagnostics::Spanned<String>,
-        type_args: &[ast::TypeExpr],
+        type_args: &[ast::TypeArg],
         args: &[ast::CallArg],
         span: Span,
     ) -> TypedExpr {
-        // 1. Associated type calls like `Vec.new[Int]()`, `Bytes.from(s)`, `Str.from_utf8(b)`, `RawVal.alloc(1)`.
-        if let ast::ExprKind::TypeRef { path, .. } = &receiver.kind {
-            return self.check_assoc_call(path, method, type_args, args, span);
+        // 1. Associated type calls: `Vec.new[Int]()`, `Bytes.from(s)`, `User.from_id(1)`, `Matrix[Int, 2, 2].zero()`.
+        //    Note: uppercase `const` items (`MAGIC_BYTES.len()`) and `const N` params (`N.to_str()`)
+        //    also parse as `TypeRef`, so let them fall through to normal value method dispatch!
+        if let ast::ExprKind::TypeRef {
+            path,
+            type_args: recv_targs,
+        } = &receiver.kind
+        {
+            let is_const_value = recv_targs.is_empty()
+                && ((path.len() == 1 && self.type_param_scope.const_vars.contains_key(&path[0]))
+                    || self.resolve_const_path(path, receiver.span).is_some());
+            if !is_const_value {
+                let combined_targs = if !type_args.is_empty() {
+                    type_args
+                } else {
+                    recv_targs.as_slice()
+                };
+                return self.check_assoc_call(path, combined_targs, method, args, span);
+            }
         }
 
-        // 2. Module-qualified call like `io.println(...)`, `testing.assert_eq(...)`, `other_mod.make_acc(...)`.
+        // 2. Module-qualified call: `io.println(...)`, `testing.assert_eq(...)`, `other_mod.make_acc(...)`.
         if let ast::ExprKind::Ident(mod_name) = &receiver.kind
-            && self.lookup_local_readonly(mod_name).is_none()
+            && self.lookup_any_lexical_readonly(mod_name).is_none()
         {
             if let Some(path) = self.imported_modules[self.cur_module_id.0 as usize]
                 .get(mod_name)
@@ -5328,14 +8815,37 @@ impl<'a> TypeChecker<'a> {
                     return self.check_testing_call(&method.node, args, span);
                 }
             }
-            if let Some(callee_id) = self.lookup_module_fn(mod_name, &method.node, span) {
-                return self.check_user_fn_call(callee_id, &method.node, type_args, args, span);
+            let cands = self.lookup_module_fns(mod_name, &method.node, span);
+            if !cands.is_empty() {
+                return self.check_overloaded_call_candidates(
+                    &cands,
+                    &method.node,
+                    type_args,
+                    args,
+                    span,
+                );
             }
         }
 
+        // Check `receiver` ONCE for all value-method dispatch tiers!
         let recv = self.check_expr(receiver, None);
 
-        // 3. Built-in explicit downcasts: `x.trunc_to_<prim>()` and `x.try_to_<int>()`.
+        // 3. Tier 1 (`LANGUAGE.md §3.6`): Callable record field (`obj.callback(x)`).
+        if type_args.is_empty()
+            && let Some(fn_ty) = self.probe_callable_record_field(&recv.ty, &method.node)
+        {
+            let field_expr = TypedExpr {
+                kind: TypedExprKind::FieldAccess {
+                    receiver: Box::new(recv),
+                    field: method.node.clone(),
+                },
+                ty: fn_ty,
+                span: method.span,
+            };
+            return self.check_indirect_call(field_expr, args, span);
+        }
+
+        // 4. Built-in explicit downcasts: `x.trunc_to_<prim>()` and `x.try_to_<int>()`.
         if let Some(suffix) = method.node.strip_prefix("trunc_to_") {
             self.reject_mut_args(args);
             if !args.is_empty() {
@@ -5403,7 +8913,7 @@ impl<'a> TypeChecker<'a> {
             };
         }
 
-        // 4. Built-in methods (`.to_str()`, `.hash()`, `.inner()`, `Str`/`Bytes`/`Vec`/`Map`/`RawVal`/`Array`).
+        // 5. Built-in methods (`.to_str()`, `.hash()`, `.inner()`, `Str`/`Bytes`/`Vec`/`Map`/`RawVal`/`Array`/`Range`/Iterators).
         let recv_ty_for_err = recv.ty.clone();
         if let Some(res) =
             self.check_builtin_method(receiver, recv.clone(), method, type_args, args, span)
@@ -5411,20 +8921,82 @@ impl<'a> TypeChecker<'a> {
             return res;
         }
 
-        // 5. Uniform Function Call Syntax (UFCS): `x.foo(a, b)` -> `foo(x, a, b)` (`LANGUAGE.md §3.6`).
-        if let Some(callee_id) = self.lookup_fn_for_call(&method.node, method.span) {
-            let first_is_mut = self.fn_sigs[callee_id.0 as usize]
-                .params
-                .first()
-                .is_some_and(|(_, _, m, _)| *m);
-            let mut full_args = Vec::with_capacity(1 + args.len());
-            full_args.push(ast::CallArg {
-                is_mut: first_is_mut,
-                expr: receiver.clone(),
-                span: receiver.span,
-            });
-            full_args.extend_from_slice(args);
-            return self.check_user_fn_call(callee_id, &method.node, type_args, &full_args, span);
+        // 6. Uniform Function Call Syntax (UFCS) with cross-module overload resolution (`LANGUAGE.md §3.6`).
+        let cands = self.lookup_fn_candidates(&method.node);
+        if !cands.is_empty() {
+            match self.resolve_fn_overload(&cands, &recv.ty) {
+                overload::OverloadResolution::Unique(callee_id) => {
+                    let first_is_mut = self.fn_sigs[callee_id.0 as usize]
+                        .params
+                        .first()
+                        .is_some_and(|(_, _, m, _)| *m);
+                    let mut full_args = Vec::with_capacity(1 + args.len());
+                    full_args.push(ast::CallArg {
+                        is_mut: first_is_mut,
+                        expr: receiver.clone(),
+                        span: receiver.span,
+                    });
+                    full_args.extend_from_slice(args);
+                    return self.check_user_fn_call_inner(
+                        callee_id,
+                        &method.node,
+                        type_args,
+                        &full_args,
+                        Some((receiver, recv, first_is_mut)),
+                        span,
+                    );
+                }
+                overload::OverloadResolution::Ambiguous(ambig) => {
+                    let list = ambig
+                        .iter()
+                        .map(|id| {
+                            let s = &self.fn_sigs[id.0 as usize];
+                            format!("{}::{}", self.module_names[s.module_id.0 as usize], s.name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.diags.error(
+                        "E_AMBIGUOUS_CALL",
+                        format!(
+                            "ambiguous UFCS call `.{}()` on `{}` (equally specific candidates: {list})",
+                            method.node,
+                            self.subst
+                                .format_ty_with_defs(&recv_ty_for_err, &self.nominal_defs)
+                        ),
+                        method.span,
+                    );
+                    return TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: self.subst.fresh_var(),
+                        span,
+                    };
+                }
+                overload::OverloadResolution::None => {
+                    // Single candidate: let `check_user_fn_call_inner` perform coercion (e.g. widening/nullable) or report type mismatch.
+                    if cands.len() == 1 {
+                        let callee_id = cands[0];
+                        let first_is_mut = self.fn_sigs[callee_id.0 as usize]
+                            .params
+                            .first()
+                            .is_some_and(|(_, _, m, _)| *m);
+                        let mut full_args = Vec::with_capacity(1 + args.len());
+                        full_args.push(ast::CallArg {
+                            is_mut: first_is_mut,
+                            expr: receiver.clone(),
+                            span: receiver.span,
+                        });
+                        full_args.extend_from_slice(args);
+                        return self.check_user_fn_call_inner(
+                            callee_id,
+                            &method.node,
+                            type_args,
+                            &full_args,
+                            Some((receiver, recv, first_is_mut)),
+                            span,
+                        );
+                    }
+                }
+            }
         }
 
         self.diags.error(
@@ -5446,17 +9018,17 @@ impl<'a> TypeChecker<'a> {
 
     fn check_io_call(&mut self, method: &str, args: &[ast::CallArg], span: Span) -> TypedExpr {
         self.reject_mut_args(args);
-        if !self.fn_sigs[self.cur_fn_idx].is_effectful {
+        if !self.cur_is_effectful() {
             self.diags.error(
                 "E_EFFECT_IN_PURE_FN",
                 format!(
                     "calling `io.{method}` requires effect `io`, which is not allowed in pure function `{}`; mark signature `effect fn`",
-                    self.fn_sigs[self.cur_fn_idx].name
+                    self.cur_callable_name()
                 ),
                 span,
             );
         }
-        self.direct_effects[self.cur_fn_idx].insert(EffectTag::Io);
+        self.record_direct_effect(EffectTag::Io);
 
         match method {
             "println" | "eprintln" => {
@@ -5608,9 +9180,12 @@ impl<'a> TypeChecker<'a> {
             return Ok(ra);
         }
         match (&ra, &rb) {
-            // Non-opaque nominal record unifying with open row-polymorphic `{ f: T, ..r }`!
             (
-                Ty::Nominal { def_id, args },
+                Ty::Nominal {
+                    def_id,
+                    args,
+                    const_args,
+                },
                 Ty::Record {
                     fields,
                     tail: Some(rid),
@@ -5621,8 +9196,12 @@ impl<'a> TypeChecker<'a> {
                     fields,
                     tail: Some(rid),
                 },
-                Ty::Nominal { def_id, args },
-            ) => self.unify_nominal_with_open_row(*def_id, args, fields, *rid, span),
+                Ty::Nominal {
+                    def_id,
+                    args,
+                    const_args,
+                },
+            ) => self.unify_nominal_with_open_row(*def_id, args, const_args, fields, *rid, span),
             (
                 Ty::Record {
                     fields: fa,
@@ -5657,6 +9236,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         def_id: NominalDefId,
         args: &[Ty],
+        const_args: &[ConstDim],
         row_fields: &BTreeMap<String, RecordFieldTy>,
         row_tail: u32,
         span: Span,
@@ -5664,14 +9244,14 @@ impl<'a> TypeChecker<'a> {
         if !self.check_nominal_row_accessible(def_id, span) {
             return Err(());
         }
-        let NominalBodyKind::Record(nom_fields) = self.instantiate_nominal_body(def_id, args) else {
+        let NominalBodyKind::Record(nom_fields) =
+            self.instantiate_nominal_body(def_id, args, const_args)
+        else {
             return Err(());
         };
         let root = self.subst.find_record_row(row_tail);
         let lacks = self.subst.record_row_lacks(root);
 
-        // Enforce lacks constraints (`r \ {f}`): none of the nominal record's extra fields
-        // (fields NOT explicitly listed in `row_fields`) may appear in `r.lacks`!
         for (n_name, _) in &nom_fields {
             if !row_fields.contains_key(n_name) && lacks.contains(n_name) {
                 self.diags.error(
@@ -5686,7 +9266,6 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        // Verify every field requested by `row_fields` against the nominal record!
         for (req_name, req_rf) in row_fields {
             if let Some((_, nom_rf)) = nom_fields.iter().find(|(n, _)| n == req_name) {
                 if self.subst.unify_record_field(req_rf, nom_rf).is_err() {
@@ -5695,24 +9274,22 @@ impl<'a> TypeChecker<'a> {
             } else if !req_rf.optional {
                 return Err(());
             }
-            // If `req_rf.optional == true` and absent from nominal record -> allowed (`null`)!
         }
 
-        // Bind `root` directly to `Nominal { def_id, args, fields }` so Stage 3 monomorphizer
-        // preserves nominal identity when no new fields are added, and flattens into a structural
-        // record when row-extended (`{ ..x, tag: "v1" }`).
         let nom_fields_map: BTreeMap<String, RecordFieldTy> = nom_fields.into_iter().collect();
         self.subst.record_rows.insert(
             root,
             RecordRowState::Nominal {
                 def_id,
                 args: args.to_vec(),
+                const_args: const_args.to_vec(),
                 fields: nom_fields_map,
             },
         );
         Ok(Ty::Nominal {
             def_id,
             args: args.to_vec(),
+            const_args: const_args.to_vec(),
         })
     }
 
@@ -5749,8 +9326,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Site-local coercion check: `Never -> T`, `T -> T?`, variant subtyping,
-    /// non-opaque nominal-to-row matching, lossless numeric widening, or exact unification.
+    /// Site-local coercion check: `Never -> T`, `T -> T?`, function effect subtyping,
+    /// variant subtyping, non-opaque nominal-to-row matching, lossless numeric widening, or exact unification.
     pub(crate) fn coerce_or_error(&mut self, from: &Ty, to: &Ty, span: Span) {
         let f = self.subst.resolve(from);
         let t = self.subst.resolve(to);
@@ -5769,6 +9346,60 @@ impl<'a> TypeChecker<'a> {
                 self.coerce_or_error(&f, &Ty::Concrete((**to_inner).clone()), span);
                 return;
             }
+        }
+        // Function effect subtyping: `fn(A) -> B <: effect<io> fn(A) -> B <: effect fn(A) -> B`.
+        if let (
+            Ty::Fn {
+                params: fp,
+                ret: fr,
+                effect: fe,
+            },
+            Ty::Fn {
+                params: tp,
+                ret: tr,
+                effect: te,
+            },
+        ) = (&f, &t)
+        {
+            if fp.len() != tp.len() {
+                self.diags.error(
+                    "E_TYPE_MISMATCH",
+                    format!(
+                        "function arity mismatch: expected `{}`, found `{}`",
+                        self.subst.format_ty_with_defs(&t, &self.nominal_defs),
+                        self.subst.format_ty_with_defs(&f, &self.nominal_defs)
+                    ),
+                    span,
+                );
+                return;
+            }
+            for (a, b) in fp.iter().zip(tp.iter()) {
+                if self.unify_types(a, b, span).is_err() {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "function parameter mismatch: expected `{}`, found `{}`",
+                            self.subst.format_ty_with_defs(&t, &self.nominal_defs),
+                            self.subst.format_ty_with_defs(&f, &self.nominal_defs)
+                        ),
+                        span,
+                    );
+                    return;
+                }
+            }
+            self.coerce_or_error(fr, tr, span);
+            if self.subst.unify_effect_sub(*fe, *te).is_err() {
+                self.diags.error(
+                    "E_EFFECT_IN_PURE_FN",
+                    format!(
+                        "function effect mismatch: expected `{}`, found `{}`",
+                        self.subst.format_ty_with_defs(&t, &self.nominal_defs),
+                        self.subst.format_ty_with_defs(&f, &self.nominal_defs)
+                    ),
+                    span,
+                );
+            }
+            return;
         }
         // Variant subtyping / row absorption (`from` arms subset of `to` arms, or open `to`).
         if let (
@@ -6115,46 +9746,53 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
-fn collect_called_ident_names_in_block(block: &ast::Block, out: &mut HashSet<String>) {
+#[derive(Default)]
+struct CalledRefs {
+    idents: HashSet<String>,
+    qualified: Vec<(String, String)>,
+    assoc: Vec<(Vec<String>, String)>,
+}
+
+fn collect_called_refs_in_block(block: &ast::Block, out: &mut CalledRefs) {
     for s in &block.stmts {
         match &s.kind {
             ast::StmtKind::Let { value, .. }
             | ast::StmtKind::Assign { value, .. }
-            | ast::StmtKind::Expr(value) => collect_called_ident_names_in_expr(value, out),
+            | ast::StmtKind::Expr(value) => collect_called_refs_in_expr(value, out),
             ast::StmtKind::While { cond, body } => {
-                collect_called_ident_names_in_expr(cond, out);
-                collect_called_ident_names_in_block(body, out);
+                collect_called_refs_in_expr(cond, out);
+                collect_called_refs_in_block(body, out);
             }
             ast::StmtKind::WhileLet {
                 scrutinee, body, ..
             } => {
-                collect_called_ident_names_in_expr(scrutinee, out);
-                collect_called_ident_names_in_block(body, out);
+                collect_called_refs_in_expr(scrutinee, out);
+                collect_called_refs_in_block(body, out);
             }
             ast::StmtKind::For { iter, body, .. } => {
-                collect_called_ident_names_in_expr(iter, out);
-                collect_called_ident_names_in_block(body, out);
+                collect_called_refs_in_expr(iter, out);
+                collect_called_refs_in_block(body, out);
             }
         }
     }
     if let Some(t) = &block.tail_expr {
-        collect_called_ident_names_in_expr(t, out);
+        collect_called_refs_in_expr(t, out);
     }
 }
 
-fn collect_called_ident_names_in_expr(expr: &ast::Expr, out: &mut HashSet<String>) {
+fn collect_called_refs_in_expr(expr: &ast::Expr, out: &mut CalledRefs) {
     match &expr.kind {
+        ast::ExprKind::Ident(n) => {
+            out.idents.insert(n.clone());
+        }
+        ast::ExprKind::Path(ps) if ps.len() >= 2 => {
+            out.qualified
+                .push((ps[..ps.len() - 1].join("::"), ps.last().unwrap().clone()));
+        }
         ast::ExprKind::Call { callee, args, .. } => {
-            if let ast::ExprKind::Ident(n) = &callee.kind {
-                out.insert(n.clone());
-            } else if let ast::ExprKind::Path(ps) = &callee.kind {
-                if let Some(last) = ps.last() {
-                    out.insert(last.clone());
-                }
-            }
-            collect_called_ident_names_in_expr(callee, out);
+            collect_called_refs_in_expr(callee, out);
             for a in args {
-                collect_called_ident_names_in_expr(&a.expr, out);
+                collect_called_refs_in_expr(&a.expr, out);
             }
         }
         ast::ExprKind::MethodCall {
@@ -6169,71 +9807,95 @@ fn collect_called_ident_names_in_expr(expr: &ast::Expr, out: &mut HashSet<String
             args,
             ..
         } => {
-            out.insert(method.node.clone());
-            collect_called_ident_names_in_expr(receiver, out);
-            for a in args {
-                collect_called_ident_names_in_expr(&a.expr, out);
+            match &receiver.kind {
+                ast::ExprKind::TypeRef { path, .. } => {
+                    out.assoc.push((path.clone(), method.node.clone()));
+                }
+                ast::ExprKind::Ident(m) => {
+                    out.qualified.push((m.clone(), method.node.clone()));
+                    out.idents.insert(method.node.clone());
+                }
+                _ => {
+                    out.idents.insert(method.node.clone());
+                }
             }
+            collect_called_refs_in_expr(receiver, out);
+            for a in args {
+                collect_called_refs_in_expr(&a.expr, out);
+            }
+        }
+        ast::ExprKind::FieldAccess { receiver, field } => {
+            match &receiver.kind {
+                ast::ExprKind::TypeRef { path, .. } => {
+                    out.assoc.push((path.clone(), field.node.clone()));
+                }
+                ast::ExprKind::Ident(m) => {
+                    out.qualified.push((m.clone(), field.node.clone()));
+                }
+                _ => {}
+            }
+            collect_called_refs_in_expr(receiver, out);
         }
         ast::ExprKind::Unary { expr: e, .. }
         | ast::ExprKind::Try(e)
-        | ast::ExprKind::FieldAccess { receiver: e, .. }
         | ast::ExprKind::TupleIndex { receiver: e, .. }
         | ast::ExprKind::OptFieldAccess { receiver: e, .. }
         | ast::ExprKind::OptTupleIndex { receiver: e, .. }
-        | ast::ExprKind::ArrayRepeat { elem: e, .. } => collect_called_ident_names_in_expr(e, out),
+        | ast::ExprKind::ArrayRepeat { elem: e, .. } => collect_called_refs_in_expr(e, out),
         ast::ExprKind::Binary { lhs, rhs, .. }
         | ast::ExprKind::Coalesce { lhs, rhs }
         | ast::ExprKind::Index {
             receiver: lhs,
             index: rhs,
         } => {
-            collect_called_ident_names_in_expr(lhs, out);
-            collect_called_ident_names_in_expr(rhs, out);
+            collect_called_refs_in_expr(lhs, out);
+            collect_called_refs_in_expr(rhs, out);
         }
         ast::ExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
-                collect_called_ident_names_in_expr(s, out);
+                collect_called_refs_in_expr(s, out);
             }
             if let Some(e) = end {
-                collect_called_ident_names_in_expr(e, out);
+                collect_called_refs_in_expr(e, out);
             }
         }
         ast::ExprKind::Tag { args, .. }
         | ast::ExprKind::TupleLit(args)
         | ast::ExprKind::ArrayLit(args) => {
             for a in args {
-                collect_called_ident_names_in_expr(a, out);
+                collect_called_refs_in_expr(a, out);
             }
         }
         ast::ExprKind::RecordLit { base, fields }
         | ast::ExprKind::NominalRecordLit { base, fields, .. } => {
             if let Some(b) = base {
-                collect_called_ident_names_in_expr(b, out);
+                collect_called_refs_in_expr(b, out);
             }
             for f in fields {
-                collect_called_ident_names_in_expr(&f.value, out);
+                collect_called_refs_in_expr(&f.value, out);
             }
         }
         ast::ExprKind::InterpStr(parts) => {
             for p in parts {
                 if let ast::InterpPart::Expr(e) = p {
-                    collect_called_ident_names_in_expr(e, out);
+                    collect_called_refs_in_expr(e, out);
                 }
             }
         }
-        ast::ExprKind::Block(b) | ast::ExprKind::Loop { body: b } | ast::ExprKind::Closure { body: b, .. } => {
-            collect_called_ident_names_in_block(b, out);
+        ast::ExprKind::Block(b)
+        | ast::ExprKind::Loop { body: b }
+        | ast::ExprKind::Closure { body: b, .. } => {
+            collect_called_refs_in_block(b, out);
         }
         ast::ExprKind::If {
             cond,
             then_block,
             else_branch,
         } => {
-            collect_called_ident_names_in_expr(cond, out);
-            collect_called_ident_names_in_block(then_block, out);
+            collect_called_refs_in_expr(cond, out);
+            collect_called_refs_in_block(then_block, out);
             if let Some(el) = else_branch {
-                collect_called_ident_names_in_expr(el, out);
+                collect_called_refs_in_expr(el, out);
             }
         }
         ast::ExprKind::IfLet {
@@ -6242,27 +9904,71 @@ fn collect_called_ident_names_in_expr(expr: &ast::Expr, out: &mut HashSet<String
             else_branch,
             ..
         } => {
-            collect_called_ident_names_in_expr(scrutinee, out);
-            collect_called_ident_names_in_block(then_block, out);
+            collect_called_refs_in_expr(scrutinee, out);
+            collect_called_refs_in_block(then_block, out);
             if let Some(el) = else_branch {
-                collect_called_ident_names_in_expr(el, out);
+                collect_called_refs_in_expr(el, out);
             }
         }
         ast::ExprKind::Match { scrutinee, arms } => {
-            collect_called_ident_names_in_expr(scrutinee, out);
+            collect_called_refs_in_expr(scrutinee, out);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    collect_called_ident_names_in_expr(g, out);
+                    collect_called_refs_in_expr(g, out);
                 }
-                collect_called_ident_names_in_expr(&arm.body, out);
+                collect_called_refs_in_expr(&arm.body, out);
             }
         }
         ast::ExprKind::Break { value } | ast::ExprKind::Return { value } => {
             if let Some(v) = value {
-                collect_called_ident_names_in_expr(v, out);
+                collect_called_refs_in_expr(v, out);
             }
         }
         _ => {}
+    }
+}
+
+fn const_expr_to_ast_expr(ce: &ast::ConstExpr) -> ast::Expr {
+    let kind = match &ce.kind {
+        ast::ConstExprKind::IntLit(v) => ast::ExprKind::IntLit(*v),
+        ast::ConstExprKind::Path(p) if p.len() == 1 => ast::ExprKind::Ident(p[0].clone()),
+        ast::ConstExprKind::Path(p) => ast::ExprKind::Path(p.clone()),
+        ast::ConstExprKind::Unary { op, expr } => ast::ExprKind::Unary {
+            op: *op,
+            expr: Box::new(const_expr_to_ast_expr(expr)),
+        },
+        ast::ConstExprKind::Binary { op, lhs, rhs } => ast::ExprKind::Binary {
+            op: *op,
+            lhs: Box::new(const_expr_to_ast_expr(lhs)),
+            rhs: Box::new(const_expr_to_ast_expr(rhs)),
+        },
+    };
+    ast::Expr {
+        kind,
+        span: ce.span,
+    }
+}
+
+fn type_arg_as_index_expr(ta: &ast::TypeArg) -> Option<ast::Expr> {
+    match ta {
+        ast::TypeArg::Const(ce) => Some(const_expr_to_ast_expr(ce)),
+        ast::TypeArg::Type(te) => {
+            if let ast::TypeExprKind::Named { path, args } = &te.kind
+                && args.is_empty()
+            {
+                let kind = if path.len() == 1 {
+                    ast::ExprKind::Ident(path[0].clone())
+                } else {
+                    ast::ExprKind::Path(path.clone())
+                };
+                return Some(ast::Expr {
+                    kind,
+                    span: te.span,
+                });
+            }
+            None
+        }
+        ast::TypeArg::EffectRow { .. } => None,
     }
 }
 

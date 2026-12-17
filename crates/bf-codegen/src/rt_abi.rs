@@ -142,6 +142,13 @@ pub struct RuntimeFuncs {
     pub boxed_variant_drop_reuse: FuncId,
     pub array_oob_trap: FuncId,
     pub boxed_array_cow_write: FuncId,
+
+    // Sprint 4 Arrays, Bytes.from([u8; N]) & Closures (declared after user fns)
+    pub bytes_from_raw: FuncId,
+    pub boxed_array_repeat: FuncId,
+    pub boxed_array_slice: FuncId,
+    pub closure_drop: FuncId,
+    pub fn_to_str: FuncId,
 }
 
 pub fn register_runtime_symbols(builder: &mut JITBuilder) {
@@ -276,6 +283,11 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_boxed_variant_drop_reuse);
     sym!(bf_rt_array_oob_trap);
     sym!(bf_rt_boxed_array_cow_write);
+    sym!(bf_rt_bytes_from_raw);
+    sym!(bf_rt_boxed_array_repeat);
+    sym!(bf_rt_boxed_array_slice);
+    sym!(bf_rt_closure_drop);
+    sym!(bf_rt_fn_to_str);
 }
 
 fn decl_ext(
@@ -528,6 +540,18 @@ where
             &[p, p, p, p],
             &[p],
         )?,
+
+        bytes_from_raw: decl_ext(module, "bf_rt_bytes_from_raw", c_conv, &[p, p, p], &[])?,
+        boxed_array_repeat: decl_ext(module, "bf_rt_boxed_array_repeat", c_conv, &[p, p], &[p])?,
+        boxed_array_slice: decl_ext(
+            module,
+            "bf_rt_boxed_array_slice",
+            c_conv,
+            &[p, p, p, p],
+            &[p],
+        )?,
+        closure_drop: decl_ext(module, "bf_rt_closure_drop", c_conv, &[p], &[])?,
+        fn_to_str: decl_ext(module, "bf_rt_fn_to_str", c_conv, &[p], &[p])?,
     };
     Ok((rt, user_val))
 }

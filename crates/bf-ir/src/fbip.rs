@@ -61,6 +61,7 @@ fn optimize_fbip_in_fn(f: &mut IrFunction) {
                 // Any call/snapshot/allocation boundary invalidates carrying an unconsumed token
                 // across it so `testing.rc_stats` and traps never observe leaked reuse tokens.
                 IrInst::Call { .. }
+                | IrInst::CallIndirect { .. }
                 | IrInst::CallIntrinsic { .. }
                 | IrInst::RcRawSnapshot { .. }
                 | IrInst::RcStatsDiff { .. }

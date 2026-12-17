@@ -1348,6 +1348,203 @@ pub unsafe extern "C" fn bf_rt_boxed_array_cow_write(
     }
 }
 
+/// Allocates a Perceus-boxed fixed-size array `[val; N]` (`> 32B`), evaluating `elem` once:
+/// moves `*elem_ptr` into slot 0 and copies + `dup`s slots `1..len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_boxed_array_repeat(
+    elem_ptr: *const u8,
+    ops: *const TypeOps,
+) -> *mut u8 {
+    let desc = unsafe { &*((*ops).extra as *const ArrayOpsDesc) };
+    let eops = unsafe { &*desc.elem_ops };
+    let new_ptr = unsafe { bf_alloc(desc.alloc_size, eops.align.max(8)) };
+    unsafe {
+        *(new_ptr as *mut i64) = 1;
+        let dst_base = new_ptr.add(desc.payload_offset);
+        if desc.len > 0 && eops.size > 0 {
+            ptr::copy_nonoverlapping(elem_ptr, dst_base, eops.size);
+            for i in 1..desc.len {
+                let slot = dst_base.add(i * desc.stride);
+                ptr::copy_nonoverlapping(elem_ptr, slot, eops.size);
+                eops.dup_elem(slot);
+            }
+        }
+    }
+    new_ptr
+}
+
+/// Slices `dst_desc.len` elements starting at `start` from `src_slot` (boxed or unboxed array)
+/// into a freshly allocated Perceus-boxed array `[T; dst_len]` (`> 32B`), `dup`ing each element.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_boxed_array_slice(
+    src_slot: *const u8,
+    start: usize,
+    src_ops: *const TypeOps,
+    dst_ops: *const TypeOps,
+) -> *mut u8 {
+    let sdesc = unsafe { &*((*src_ops).extra as *const ArrayOpsDesc) };
+    let ddesc = unsafe { &*((*dst_ops).extra as *const ArrayOpsDesc) };
+    let eops = unsafe { &*ddesc.elem_ops };
+    let src_base = unsafe { array_payload_ptr(src_slot, sdesc) };
+    let new_ptr = unsafe { bf_alloc(ddesc.alloc_size, eops.align.max(8)) };
+    unsafe {
+        *(new_ptr as *mut i64) = 1;
+        let dst_base = new_ptr.add(ddesc.payload_offset);
+        if ddesc.len > 0 && ddesc.stride > 0 {
+            ptr::copy_nonoverlapping(
+                src_base.add(start * sdesc.stride),
+                dst_base,
+                ddesc.len * ddesc.stride,
+            );
+            if eops.dup_fn.is_some() {
+                for i in 0..ddesc.len {
+                    eops.dup_elem(dst_base.add(i * ddesc.stride));
+                }
+            }
+        }
+    }
+    new_ptr
+}
+
+// -----------------------------------------------------------------------------
+// First-Class Functions & Closure Environments (`{ fn_ptr, env_ptr }`)
+// -----------------------------------------------------------------------------
+
+/// Header at offset 0..24 of every Perceus heap-allocated closure environment or immortal
+/// `.rodata` named-function metadata descriptor (`header == 0`).
+#[repr(C)]
+pub struct BfClosureEnvHeader {
+    pub header: i64,
+    /// `TypeOps` whose `drop_fn` drops captured fields and frees the env box (null when immortal).
+    pub env_ops: *const TypeOps,
+    /// Immortal `BfStr` pointer for named function values (`"<fn name>"`), or null for `"<closure>"`.
+    pub name_str: *mut BfBufHeader,
+}
+
+/// Layout descriptor for a capturing closure's environment fields (offsets are relative to env base).
+#[repr(C)]
+pub struct ClosureEnvOpsDesc {
+    pub alloc_size: usize,
+    pub fields_ptr: *const RecordFieldOps,
+    pub fields_len: usize,
+}
+
+unsafe extern "C" fn closure_env_drop_fields_and_free(env_ptr: *mut u8, ops: *const TypeOps) {
+    let desc = unsafe { &*((*ops).extra as *const ClosureEnvOpsDesc) };
+    let fields = unsafe { std::slice::from_raw_parts(desc.fields_ptr, desc.fields_len) };
+    for f in fields {
+        let fops = unsafe { &*f.ops };
+        unsafe { fops.drop_elem(env_ptr.add(f.offset)) };
+    }
+    unsafe { bf_free(env_ptr, desc.alloc_size) };
+}
+
+unsafe extern "C" fn closure_env_dummy_eq(_: *const u8, _: *const u8, _: *const TypeOps) -> u8 {
+    0
+}
+unsafe extern "C" fn closure_env_dummy_hash(_: *const u8, _: *const TypeOps) -> u64 {
+    0
+}
+unsafe extern "C" fn closure_env_dummy_to_str(_: *const u8, _: *const TypeOps) -> *mut BfBufHeader {
+    alloc_str_from_rust("<closure>")
+}
+
+pub fn make_closure_env_ops(desc: *const ClosureEnvOpsDesc) -> TypeOps {
+    TypeOps {
+        size: std::mem::size_of::<*mut u8>(),
+        align: std::mem::align_of::<*mut u8>(),
+        dup_fn: None,
+        drop_fn: Some(closure_env_drop_fields_and_free),
+        eq_fn: closure_env_dummy_eq,
+        hash_fn: closure_env_dummy_hash,
+        to_str_fn: closure_env_dummy_to_str,
+        inner_a: ptr::null(),
+        inner_b: ptr::null(),
+        extra: desc as usize,
+    }
+}
+
+/// Drops a closure / function-value `env_ptr` (null-safe for captureless closures and
+/// immortal-safe for `header == 0` named-function `.rodata` descriptors).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_closure_drop(env_ptr: *mut u8) {
+    if env_ptr.is_null() {
+        return;
+    }
+    let hdr = unsafe { &mut *(env_ptr as *mut i64) };
+    if *hdr > 0 {
+        *hdr -= 1;
+        if *hdr == 0 {
+            let env_hdr = unsafe { &*(env_ptr as *const BfClosureEnvHeader) };
+            if !env_hdr.env_ops.is_null() {
+                unsafe { (*env_hdr.env_ops).drop_elem(env_ptr) };
+            }
+        }
+    }
+}
+
+/// Formats a first-class function or closure value (`"<fn name>"` or `"<closure>"`, `LANGUAGE.md §3.1`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_fn_to_str(env_ptr: *const u8) -> *mut BfBufHeader {
+    if env_ptr.is_null() {
+        return alloc_str_from_rust("<closure>");
+    }
+    let env_hdr = unsafe { &*(env_ptr as *const BfClosureEnvHeader) };
+    if env_hdr.name_str.is_null() {
+        alloc_str_from_rust("<closure>")
+    } else {
+        let name = unsafe { str_as_rust(env_hdr.name_str) };
+        alloc_str_from_rust(&format!("<fn {name}>"))
+    }
+}
+
+unsafe extern "C" fn fn_val_dup(p: *const u8, _: *const TypeOps) {
+    let env = unsafe { *(p.add(8) as *const *mut BfHeader) };
+    unsafe { bf_rt_rc_dup(env) };
+}
+
+unsafe extern "C" fn fn_val_drop(p: *mut u8, _: *const TypeOps) {
+    let env = unsafe { *(p.add(8) as *const *mut u8) };
+    unsafe { bf_rt_closure_drop(env) };
+}
+
+unsafe extern "C" fn fn_val_eq(a: *const u8, b: *const u8, _: *const TypeOps) -> u8 {
+    let fa = unsafe { *(a as *const usize) };
+    let ea = unsafe { *(a.add(8) as *const usize) };
+    let fb = unsafe { *(b as *const usize) };
+    let eb = unsafe { *(b.add(8) as *const usize) };
+    if fa == fb && ea == eb { 1 } else { 0 }
+}
+
+unsafe extern "C" fn fn_val_hash(a: *const u8, _: *const TypeOps) -> u64 {
+    let fa = unsafe { *(a as *const u64) };
+    let ea = unsafe { *(a.add(8) as *const u64) };
+    let mut h = SipHash13::new();
+    h.write_u64(fa);
+    h.write_u64(ea);
+    h.finish()
+}
+
+unsafe extern "C" fn fn_val_to_str(a: *const u8, _: *const TypeOps) -> *mut BfBufHeader {
+    let env = unsafe { *(a.add(8) as *const *const u8) };
+    unsafe { bf_rt_fn_to_str(env) }
+}
+
+pub fn make_fn_ops() -> TypeOps {
+    TypeOps {
+        size: 16,
+        align: 8,
+        dup_fn: Some(fn_val_dup),
+        drop_fn: Some(fn_val_drop),
+        eq_fn: fn_val_eq,
+        hash_fn: fn_val_hash,
+        to_str_fn: fn_val_to_str,
+        inner_a: ptr::null(),
+        inner_b: ptr::null(),
+        extra: 0,
+    }
+}
+
 // Generic C-ABI dispatch entry points used by `bf-codegen` for `eq`, `hash`, `to_str`, `dup`, `drop`.
 
 #[unsafe(no_mangle)]

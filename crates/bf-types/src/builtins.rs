@@ -4,8 +4,28 @@
 
 use super::*;
 
+#[derive(Debug, Clone)]
+pub(super) enum BuiltinIterKind {
+    Vec,
+    Array(ConstDim),
+    Bytes,
+}
+
+#[derive(Debug, Clone)]
+enum ResolvedIterStep {
+    Builtin(BuiltinIterKind),
+    UserFn {
+        fn_id: FnId,
+        param_ty: Ty,
+        ret_ty: Ty,
+        call_inst: Option<CallInst>,
+    },
+}
+
 impl<'a> TypeChecker<'a> {
-    /// Checks `for pat in iter { body }`: integer ranges (`a..b`, `a..=b`) or CoW collections (`Vec[T]`, `Bytes`).
+    /// Checks `for pat in iter { body }`: integer ranges (`a..b`, `a..=b`), CoW collections
+    /// (`[T; N]`, `Vec[T]`, `Bytes`), built-in iterators, and user `Iterable`/`Iterator` types,
+    /// with full irrefutable pattern destructuring.
     pub(super) fn check_for_stmt(
         &mut self,
         pattern: &ast::Pattern,
@@ -13,7 +33,7 @@ impl<'a> TypeChecker<'a> {
         body: &ast::Block,
         span: Span,
     ) -> TypedStmt {
-        // Direct range literal `for i in a..b` or `for i in a..=b` lowers to zero-overhead counter loop.
+        // 1. Direct range literal `for pat in a..b` or `for pat in a..=b` -> zero-overhead counter loop.
         if let ast::ExprKind::Range {
             start: Some(s_ast),
             end: Some(e_ast),
@@ -25,15 +45,8 @@ impl<'a> TypeChecker<'a> {
             let var_ty = self.join_types(&s_t.ty, &e_t.ty, iter.span);
             self.ensure_int(&var_ty, iter.span);
 
-            self.push_scope();
-            let (var_id, var_name) = self.bind_for_pattern(pattern, var_ty.clone());
-            self.loops.push(LoopContext {
-                break_ty: Some(Ty::unit()),
-                saw_break: false,
-            });
-            let body_block = self.check_block(body, Some(&Ty::unit()));
-            self.loops.pop();
-            self.pop_scope();
+            let (var_id, var_name, body_block) =
+                self.check_for_body_with_pattern(pattern, var_ty.clone(), body);
 
             return TypedStmt::ForRange {
                 var_id,
@@ -47,28 +60,559 @@ impl<'a> TypeChecker<'a> {
             };
         }
 
-        // First-class range variable or CoW collection (`Vec[T]`, `Bytes`).
+        // 2. Built-in collections & bounded first-class ranges (`[T; N]`, `Vec[T]`, `Bytes`, `Range[T]`).
         let iter_t = self.check_expr(iter, None);
         let resolved = self.subst.resolve(&iter_t.ty);
-        let elem_ty = match resolved {
-            Ty::Vec(inner) | Ty::Array(inner, _) => *inner,
-            Ty::Concrete(HirType::Bytes) => Ty::int(IntKind::U8),
-            Ty::Range(RangeKind::HalfOpen | RangeKind::Inclusive, Some(elem)) => *elem,
-            other => {
-                self.diags.error(
-                    "E_NOT_ITERABLE",
-                    format!(
-                        "cannot iterate over `{}` in `for` loop (expected bounded range `a..b`/`a..=b`, `[T; N]`, `Vec[T]`, or `Bytes`)",
-                        self.subst.format_ty(&other)
-                    ),
-                    iter.span,
+        let builtin_elem = match &resolved {
+            Ty::Vec(inner) | Ty::Array(inner, _) => Some((**inner).clone()),
+            Ty::Concrete(HirType::Bytes) => Some(Ty::int(IntKind::U8)),
+            Ty::Range(RangeKind::HalfOpen | RangeKind::Inclusive, Some(elem)) => {
+                Some((**elem).clone())
+            }
+            _ => None,
+        };
+        if let Some(elem_ty) = builtin_elem {
+            let (var_id, var_name, body_block) =
+                self.check_for_body_with_pattern(pattern, elem_ty.clone(), body);
+            return TypedStmt::ForCollection {
+                var_id,
+                var_name,
+                var_ty: elem_ty,
+                iter: iter_t,
+                body: body_block,
+                span,
+            };
+        }
+
+        // 3. Built-in iterator (`VecIter`/`ArrayIter`/`BytesIter`) or user `Iterable`/`Iterator` protocol!
+        if let Some(desugared) = self.try_desugar_protocol_for_loop(pattern, iter_t, body, span) {
+            return desugared;
+        }
+
+        self.diags.error(
+            "E_NOT_ITERABLE",
+            format!(
+                "cannot iterate over `{}` in `for` loop (expected bounded range, `[T; N]`, `Vec[T]`, `Bytes`, or a type implementing `iter(self)` / `next(mut self) -> [#Next(T) | #Done]`)",
+                self.subst.format_ty_with_defs(&resolved, &self.nominal_defs)
+            ),
+            iter.span,
+        );
+        let fallback_ty = self.subst.fresh_var();
+        let (var_id, var_name, body_block) =
+            self.check_for_body_with_pattern(pattern, fallback_ty.clone(), body);
+        TypedStmt::ForCollection {
+            var_id,
+            var_name,
+            var_ty: fallback_ty,
+            iter: TypedExpr {
+                kind: TypedExprKind::UnitLit,
+                ty: Ty::unit(),
+                span: iter.span,
+            },
+            body: body_block,
+            span,
+        }
+    }
+
+    fn check_for_body_with_pattern(
+        &mut self,
+        pattern: &ast::Pattern,
+        elem_ty: Ty,
+        body: &ast::Block,
+    ) -> (LocalId, String, TypedBlock) {
+        self.push_scope();
+        let (var_id, var_name, preamble_stmt) = match &pattern.kind {
+            ast::PatternKind::Binding { is_mut, name } => {
+                let id = self.alloc_local_binding(name.clone(), *is_mut, elem_ty, pattern.span);
+                (id, name.clone(), None)
+            }
+            ast::PatternKind::Wildcard => {
+                let id = self.alloc_local_binding("_".to_string(), false, elem_ty, pattern.span);
+                (id, "_".to_string(), None)
+            }
+            _ => {
+                // Full irrefutable pattern destructuring in `for` header (`for (k, v) in ...`, `for { x, y } in ...`)!
+                let tmp_id = self.alloc_local();
+                let tmp_name = format!("__for_elem_{}", tmp_id.0);
+                let mut bindings = crate::patterns::PatBindings::new();
+                let typed_pat = self.check_pattern(
+                    pattern,
+                    &elem_ty,
+                    &mut bindings,
+                    None,
+                    false,
+                    &BTreeSet::new(),
                 );
-                self.subst.fresh_var()
+                if !self.is_pattern_irrefutable(&typed_pat) {
+                    self.diags.error(
+                        "E_REFUTABLE_LET_PATTERN",
+                        "refutable pattern in `for` loop header; use an irrefutable pattern or `match` inside the loop",
+                        pattern.span,
+                    );
+                }
+                for (name, (id, is_mut, b_ty, b_span)) in bindings {
+                    self.register_shadow_check(&name, b_span);
+                    self.scopes.last_mut().unwrap().insert(
+                        name.clone(),
+                        LocalBinding {
+                            id,
+                            name,
+                            is_mut,
+                            ty: b_ty,
+                        },
+                    );
+                }
+                let preamble = TypedStmt::LetPat {
+                    pattern: typed_pat,
+                    value: TypedExpr {
+                        kind: TypedExprKind::Local(tmp_id, tmp_name.clone()),
+                        ty: elem_ty,
+                        span: pattern.span,
+                    },
+                    span: pattern.span,
+                };
+                (tmp_id, tmp_name, Some(preamble))
             }
         };
 
+        self.loops.push(LoopContext {
+            break_ty: Some(Ty::unit()),
+            saw_break: false,
+        });
+        let mut body_block = self.check_block(body, Some(&Ty::unit()));
+        self.loops.pop();
+        self.pop_scope();
+
+        if let Some(pre) = preamble_stmt {
+            body_block.stmts.insert(0, pre);
+        }
+        (var_id, var_name, body_block)
+    }
+
+    /// Checks whether `ty` is one of the built-in nominal iterator types (`VecIter`, `ArrayIter`, `BytesIter`),
+    /// returning its element type if so.
+    pub(super) fn builtin_iter_elem_ty(&self, ty: &Ty) -> Option<(BuiltinIterKind, Ty)> {
+        let defs = self.builtin_iters?;
+        match self.subst.resolve(ty) {
+            Ty::Nominal {
+                def_id,
+                args,
+                const_args,
+            } => {
+                if def_id == defs.vec_iter && args.len() == 1 {
+                    Some((BuiltinIterKind::Vec, args[0].clone()))
+                } else if def_id == defs.array_iter && args.len() == 1 && const_args.len() == 1 {
+                    Some((
+                        BuiltinIterKind::Array(const_args[0].clone()),
+                        args[0].clone(),
+                    ))
+                } else if def_id == defs.bytes_iter {
+                    Some((BuiltinIterKind::Bytes, Ty::int(IntKind::U8)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Synthesizes a `.next()` expression advancing a `mut` built-in iterator local (`__it_id`)
+    /// and returning `[#Next(elem_ty) | #Done]`.
+    pub(super) fn build_builtin_iter_next_expr(
+        &mut self,
+        it_id: LocalId,
+        it_name: String,
+        it_ty: Ty,
+        kind: BuiltinIterKind,
+        elem_ty: Ty,
+        span: Span,
+    ) -> TypedExpr {
+        let usize_ty = Ty::int(IntKind::Usize);
+        let mut arms = BTreeMap::new();
+        arms.insert("Next".to_string(), vec![elem_ty.clone()]);
+        arms.insert("Done".to_string(), Vec::new());
+        let next_ret_ty = Ty::Variant {
+            arms,
+            open_var: None,
+        };
+
+        let it_local = TypedExpr {
+            kind: TypedExprKind::Local(it_id, it_name.clone()),
+            ty: it_ty.clone(),
+            span,
+        };
+        let idx_expr = TypedExpr {
+            kind: TypedExprKind::FieldAccess {
+                receiver: Box::new(it_local.clone()),
+                field: "idx".to_string(),
+            },
+            ty: usize_ty.clone(),
+            span,
+        };
+        let data_ty = match &kind {
+            BuiltinIterKind::Vec => Ty::Vec(Box::new(elem_ty.clone())),
+            BuiltinIterKind::Array(dim) => Ty::Array(Box::new(elem_ty.clone()), dim.clone()),
+            BuiltinIterKind::Bytes => Ty::bytes(),
+        };
+        let data_expr = TypedExpr {
+            kind: TypedExprKind::FieldAccess {
+                receiver: Box::new(it_local.clone()),
+                field: "data".to_string(),
+            },
+            ty: data_ty.clone(),
+            span,
+        };
+        let len_expr = match &kind {
+            BuiltinIterKind::Vec => TypedExpr {
+                kind: TypedExprKind::MethodCall {
+                    receiver: Box::new(data_expr.clone()),
+                    op: ReadMethodOp::VecLen,
+                    args: Vec::new(),
+                },
+                ty: usize_ty.clone(),
+                span,
+            },
+            BuiltinIterKind::Array(dim) => TypedExpr {
+                kind: TypedExprKind::ConstParam(dim.clone()),
+                ty: usize_ty.clone(),
+                span,
+            },
+            BuiltinIterKind::Bytes => TypedExpr {
+                kind: TypedExprKind::MethodCall {
+                    receiver: Box::new(data_expr.clone()),
+                    op: ReadMethodOp::BytesLen,
+                    args: Vec::new(),
+                },
+                ty: usize_ty.clone(),
+                span,
+            },
+        };
+
+        let idx_tmp_id = self.alloc_local();
+        let idx_tmp_name = format!("__iter_idx_{}", idx_tmp_id.0);
+        let let_idx = TypedStmt::Let {
+            id: idx_tmp_id,
+            name: idx_tmp_name.clone(),
+            is_mut: false,
+            ty: usize_ty.clone(),
+            value: idx_expr,
+            span,
+        };
+        let idx_ref = TypedExpr {
+            kind: TypedExprKind::Local(idx_tmp_id, idx_tmp_name),
+            ty: usize_ty.clone(),
+            span,
+        };
+        let cond = TypedExpr {
+            kind: TypedExprKind::Binary {
+                op: HirBinaryOp::Lt,
+                lhs: Box::new(idx_ref.clone()),
+                rhs: Box::new(len_expr),
+                operand_ty: usize_ty.clone(),
+            },
+            ty: Ty::bool(),
+            span,
+        };
+
+        // Then branch: `let v = it.data[idx]; it.idx = idx + 1; #Next(v)`
+        let elem_expr = TypedExpr {
+            kind: TypedExprKind::Index {
+                receiver: Box::new(data_expr),
+                index: Box::new(idx_ref.clone()),
+                index_expected: usize_ty.clone(),
+            },
+            ty: elem_ty.clone(),
+            span,
+        };
+        let val_tmp_id = self.alloc_local();
+        let val_tmp_name = format!("__iter_val_{}", val_tmp_id.0);
+        let let_val = TypedStmt::Let {
+            id: val_tmp_id,
+            name: val_tmp_name.clone(),
+            is_mut: false,
+            ty: elem_ty.clone(),
+            value: elem_expr,
+            span,
+        };
+        let inc_idx = TypedExpr {
+            kind: TypedExprKind::Binary {
+                op: HirBinaryOp::Add,
+                lhs: Box::new(idx_ref),
+                rhs: Box::new(TypedExpr {
+                    kind: TypedExprKind::IntLit { neg: false, raw: 1 },
+                    ty: usize_ty.clone(),
+                    span,
+                }),
+                operand_ty: usize_ty.clone(),
+            },
+            ty: usize_ty,
+            span,
+        };
+        let update_idx = TypedStmt::FieldAssign {
+            target_id: it_id,
+            target_name: it_name,
+            target_ty: it_ty,
+            path: vec![TypedFieldStep::Field {
+                name: "idx".to_string(),
+                span,
+            }],
+            value: inc_idx,
+            span,
+        };
+        let next_variant = TypedExpr {
+            kind: TypedExprKind::MakeVariant {
+                tag: "Next".to_string(),
+                payloads: vec![TypedExpr {
+                    kind: TypedExprKind::Local(val_tmp_id, val_tmp_name),
+                    ty: elem_ty,
+                    span,
+                }],
+            },
+            ty: next_ret_ty.clone(),
+            span,
+        };
+        let done_variant = TypedExpr {
+            kind: TypedExprKind::MakeVariant {
+                tag: "Done".to_string(),
+                payloads: Vec::new(),
+            },
+            ty: next_ret_ty.clone(),
+            span,
+        };
+
+        let if_expr = TypedExpr {
+            kind: TypedExprKind::If {
+                cond: Box::new(cond),
+                then_block: TypedBlock {
+                    stmts: vec![let_val, update_idx],
+                    tail: Some(Box::new(next_variant)),
+                    ty: next_ret_ty.clone(),
+                    span,
+                },
+                else_branch: Some(Box::new(done_variant)),
+            },
+            ty: next_ret_ty.clone(),
+            span,
+        };
+
+        TypedExpr {
+            kind: TypedExprKind::Block(TypedBlock {
+                stmts: vec![let_idx],
+                tail: Some(Box::new(if_expr)),
+                ty: next_ret_ty.clone(),
+                span,
+            }),
+            ty: next_ret_ty,
+            span,
+        }
+    }
+
+    /// Resolves an iterator expression via built-in `*Iter` or user UFCS `iter(self)` / `next(mut self)`,
+    /// returning `(iterator_init_expr, next_step_builder, elem_ty)`.
+    fn resolve_protocol_iterator(
+        &mut self,
+        src: TypedExpr,
+        span: Span,
+    ) -> Option<(TypedExpr, ResolvedIterStep, Ty)> {
+        // First, if `src` is NOT already an iterator, check for a user UFCS `iter(self)` method!
+        let it_expr = if self.builtin_iter_elem_ty(&src.ty).is_some()
+            || self.find_user_next_fn(&src.ty).is_some()
+        {
+            src
+        } else {
+            let iter_cands = self.lookup_fn_candidates("iter");
+            let chosen = match self.resolve_fn_overload(&iter_cands, &src.ty) {
+                crate::overload::OverloadResolution::Unique(id) => id,
+                _ => return None,
+            };
+            let (inst_params, inst_ret, call_inst) =
+                self.instantiate_fn_scheme(chosen.0 as usize, &[], span);
+            if inst_params.len() != 1 || inst_params[0].0 {
+                return None;
+            }
+            if self.fn_sigs[chosen.0 as usize].is_effectful && !self.cur_is_effectful() {
+                self.diags.error(
+                    "E_EFFECT_IN_PURE_FN",
+                    format!(
+                        "cannot call `effect fn` `iter` from pure function `{}`",
+                        self.cur_callable_name()
+                    ),
+                    span,
+                );
+            }
+            self.record_call_edge(chosen, span);
+            self.coerce_or_error(&src.ty, &inst_params[0].1, span);
+            TypedExpr {
+                kind: TypedExprKind::Call {
+                    callee: chosen,
+                    callee_name: "iter".to_string(),
+                    args: vec![TypedCallArg {
+                        expr: src,
+                        param_ty: inst_params[0].1.clone(),
+                        mut_local: None,
+                    }],
+                    call_inst,
+                },
+                ty: self.subst.resolve(&inst_ret),
+                span,
+            }
+        };
+
+        // Now resolve `.next()` on `it_expr`: either built-in `*Iter` or user UFCS `next(mut self)`!
+        if let Some((bkind, elem_ty)) = self.builtin_iter_elem_ty(&it_expr.ty) {
+            return Some((it_expr, ResolvedIterStep::Builtin(bkind), elem_ty));
+        }
+
+        let next_fn = self.find_user_next_fn(&it_expr.ty)?;
+        let (inst_params, inst_ret, call_inst) =
+            self.instantiate_fn_scheme(next_fn.0 as usize, &[], span);
+        if inst_params.len() != 1 || !inst_params[0].0 {
+            return None;
+        }
+        if self.fn_sigs[next_fn.0 as usize].is_effectful && !self.cur_is_effectful() {
+            self.diags.error(
+                "E_EFFECT_IN_PURE_FN",
+                format!(
+                    "cannot call `effect fn` `next` from pure function `{}`",
+                    self.cur_callable_name()
+                ),
+                span,
+            );
+        }
+        self.record_call_edge(next_fn, span);
+        if self.unify_types(&it_expr.ty, &inst_params[0].1, span).is_err() {
+            return None;
+        }
+        let ret_res = self.subst.resolve(&inst_ret);
+        let elem_ty = match &ret_res {
+            Ty::Variant { arms, .. } => {
+                let next_ps = arms.get("Next")?;
+                if next_ps.len() != 1 || !arms.contains_key("Done") {
+                    return None;
+                }
+                next_ps[0].clone()
+            }
+            _ => return None,
+        };
+        Some((
+            it_expr,
+            ResolvedIterStep::UserFn {
+                fn_id: next_fn,
+                param_ty: inst_params[0].1.clone(),
+                ret_ty: ret_res,
+                call_inst,
+            },
+            elem_ty,
+        ))
+    }
+
+    fn find_user_next_fn(&self, recv_ty: &Ty) -> Option<FnId> {
+        let cands = self.lookup_fn_candidates("next");
+        if cands.is_empty() {
+            return None;
+        }
+        match self.resolve_fn_overload(&cands, recv_ty) {
+            crate::overload::OverloadResolution::Unique(id) => {
+                let sig = &self.fn_sigs[id.0 as usize];
+                if sig.params.len() == 1 && sig.params[0].2 {
+                    Some(id)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn build_iter_step_call(
+        &mut self,
+        it_id: LocalId,
+        it_name: String,
+        it_ty: Ty,
+        step: &ResolvedIterStep,
+        elem_ty: Ty,
+        span: Span,
+    ) -> TypedExpr {
+        match step {
+            ResolvedIterStep::Builtin(kind) => self.build_builtin_iter_next_expr(
+                it_id,
+                it_name,
+                it_ty,
+                kind.clone(),
+                elem_ty,
+                span,
+            ),
+            ResolvedIterStep::UserFn {
+                fn_id,
+                param_ty,
+                ret_ty,
+                call_inst,
+            } => TypedExpr {
+                kind: TypedExprKind::Call {
+                    callee: *fn_id,
+                    callee_name: "next".to_string(),
+                    args: vec![TypedCallArg {
+                        expr: TypedExpr {
+                            kind: TypedExprKind::Local(it_id, it_name),
+                            ty: it_ty,
+                            span,
+                        },
+                        param_ty: param_ty.clone(),
+                        mut_local: Some(it_id),
+                    }],
+                    call_inst: call_inst.clone(),
+                },
+                ty: ret_ty.clone(),
+                span,
+            },
+        }
+    }
+
+    fn try_desugar_protocol_for_loop(
+        &mut self,
+        pattern: &ast::Pattern,
+        src: TypedExpr,
+        body: &ast::Block,
+        span: Span,
+    ) -> Option<TypedStmt> {
+        let (it_init, step, elem_ty) = self.resolve_protocol_iterator(src, span)?;
+        let it_ty = it_init.ty.clone();
+        let it_id = self.alloc_local();
+        let it_name = format!("__for_it_{}", it_id.0);
+
+        let next_expr =
+            self.build_iter_step_call(it_id, it_name.clone(), it_ty.clone(), &step, elem_ty.clone(), span);
+        let next_ty = next_expr.ty.clone();
+
         self.push_scope();
-        let (var_id, var_name) = self.bind_for_pattern(pattern, elem_ty.clone());
+        let mut bindings = crate::patterns::PatBindings::new();
+        let inner_pat = self.check_pattern(
+            pattern,
+            &elem_ty,
+            &mut bindings,
+            None,
+            false,
+            &BTreeSet::new(),
+        );
+        if !self.is_pattern_irrefutable(&inner_pat) {
+            self.diags.error(
+                "E_REFUTABLE_LET_PATTERN",
+                "refutable pattern in `for` loop header",
+                pattern.span,
+            );
+        }
+        for (name, (id, is_mut, b_ty, b_span)) in bindings {
+            self.register_shadow_check(&name, b_span);
+            self.scopes.last_mut().unwrap().insert(
+                name.clone(),
+                LocalBinding {
+                    id,
+                    name,
+                    is_mut,
+                    ty: b_ty,
+                },
+            );
+        }
         self.loops.push(LoopContext {
             break_ty: Some(Ty::unit()),
             saw_break: false,
@@ -77,48 +621,53 @@ impl<'a> TypeChecker<'a> {
         self.loops.pop();
         self.pop_scope();
 
-        TypedStmt::ForCollection {
-            var_id,
-            var_name,
-            var_ty: elem_ty,
-            iter: iter_t,
-            body: body_block,
-            span,
-        }
-    }
+        let next_pat = TypedPattern {
+            kind: TypedPatternKind::Tag {
+                tag: "Next".to_string(),
+                args: vec![inner_pat],
+            },
+            ty: next_ty,
+            span: pattern.span,
+        };
 
-    fn bind_for_pattern(&mut self, pattern: &ast::Pattern, var_ty: Ty) -> (LocalId, String) {
-        match &pattern.kind {
-            ast::PatternKind::Binding { is_mut, name } => {
-                let id = self.alloc_local_binding(name.clone(), *is_mut, var_ty, pattern.span);
-                (id, name.clone())
-            }
-            ast::PatternKind::Wildcard => {
-                let id = self.alloc_local_binding("_".to_string(), false, var_ty, pattern.span);
-                (id, "_".to_string())
-            }
-            _ => {
-                self.diags.error(
-                    "E_UNSUPPORTED_PATTERN",
-                    "`for` loop pattern must be a variable binding or `_`",
-                    pattern.span,
-                );
-                let id = self.alloc_local_binding("_".to_string(), false, var_ty, pattern.span);
-                (id, "_".to_string())
-            }
-        }
+        let block = TypedBlock {
+            stmts: vec![
+                TypedStmt::Let {
+                    id: it_id,
+                    name: it_name,
+                    is_mut: true,
+                    ty: it_ty,
+                    value: it_init,
+                    span,
+                },
+                TypedStmt::WhileLet {
+                    pattern: next_pat,
+                    scrutinee: next_expr,
+                    body: body_block,
+                    span,
+                },
+            ],
+            tail: None,
+            ty: Ty::unit(),
+            span,
+        };
+        Some(TypedStmt::Expr(TypedExpr {
+            kind: TypedExprKind::Block(block),
+            ty: Ty::unit(),
+            span,
+        }))
     }
 
     /// Checks projected place assignment:
     /// - `target[idx] = val` on `mut Vec[T]`, `mut Bytes`, `mut Map[K, V]`, or `mut [T; N]`
-    /// - `target.f = val` / `target.a.b = val` / `target.0 = val` on `mut` records, nominals, or tuples
+    /// - `target.f = val`, `a[i][j] = v`, `s.arr[i] = v`, `arr[i].f = v` (arbitrary nested places!)
     pub(super) fn check_index_assign(
         &mut self,
         target: &ast::Place,
         value: &ast::Expr,
         span: Span,
     ) -> TypedStmt {
-        let binding = self.lookup_local(&target.base.node);
+        let binding = self.lookup_local_for_mutation(&target.base.node, target.base.span);
         let (target_id, target_ty) = match binding {
             Some(b) => {
                 if !b.is_mut {
@@ -143,102 +692,106 @@ impl<'a> TypeChecker<'a> {
             }
         };
 
-        // Pure field / tuple-index chain (`r.f = v`, `a.b.c = v`, `t.0 = v`)
-        let all_field_or_tuple = target
-            .projections
-            .iter()
-            .all(|p| matches!(p, ast::PlaceProj::Field(_) | ast::PlaceProj::TupleIndex(_)));
-        if all_field_or_tuple {
-            let mut cur_ty = target_ty.clone();
-            let mut steps = Vec::with_capacity(target.projections.len());
-            for proj in &target.projections {
-                match proj {
-                    ast::PlaceProj::Field(f) => {
-                        let fty = self.resolve_field_ty(&cur_ty, &f.node, f.span, true);
-                        steps.push(TypedFieldStep::Field {
-                            name: f.node.clone(),
-                            span: f.span,
-                        });
-                        cur_ty = fty;
-                    }
-                    ast::PlaceProj::TupleIndex(idx) => {
-                        let ety = self.resolve_tuple_elem_ty(&cur_ty, idx.node, idx.span);
-                        steps.push(TypedFieldStep::TupleIndex {
-                            index: idx.node,
-                            span: idx.span,
-                        });
-                        cur_ty = ety;
-                    }
-                    ast::PlaceProj::Index(_) => unreachable!(),
-                }
-            }
-            let val_t = self.check_expr(value, Some(&cur_ty));
-            self.coerce_or_error(&val_t.ty, &cur_ty, value.span);
+        // Single-step `target[idx] = val` preserves the dedicated `IndexAssign` fast-path.
+        if target.projections.len() == 1
+            && let ast::PlaceProj::Index(idx_ast) = &target.projections[0]
+        {
+            let (idx_expected, val_expected) =
+                self.resolve_index_elem_ty(&target_ty, target.span, true);
+            let idx_t = self.check_expr(idx_ast, Some(&idx_expected));
+            self.coerce_or_error(&idx_t.ty, &idx_expected, idx_ast.span);
+            let val_t = self.check_expr(value, Some(&val_expected));
+            self.coerce_or_error(&val_t.ty, &val_expected, value.span);
+            self.smart_casts.invalidate_local(target_id);
 
-            // Invalidate any smart-cast overlapping the written place (`LANGUAGE.md §3.2`).
-            if let Some(sp) = crate::smart_cast::extract_place_prefix(target, &|name| {
-                self.lookup_local_readonly(name).map(|b| b.id)
-            }) {
-                self.smart_casts.invalidate_place(&sp);
-            }
-
-            return TypedStmt::FieldAssign {
+            return TypedStmt::IndexAssign {
                 target_id,
                 target_name: target.base.node.clone(),
                 target_ty,
-                path: steps,
+                index: idx_t,
+                index_expected: idx_expected,
                 value: val_t,
+                value_expected: val_expected,
                 span,
             };
         }
 
-        if target.projections.len() != 1 {
-            self.diags.error(
-                "E_UNSUPPORTED_PLACE",
-                "nested mixed index/field place assignments (`a.b[i] = v`) are implemented in Sprint 5",
-                target.span,
-            );
-            let v = self.check_expr(value, None);
-            return TypedStmt::Expr(v);
+        // General arbitrarily nested place chain (`r.f = v`, `a[i][j] = v`, `s.arr[i] = v`, `arr[i].f = v`).
+        let mut cur_ty = target_ty.clone();
+        let mut steps = Vec::with_capacity(target.projections.len());
+        let mut has_index_step = false;
+        for proj in &target.projections {
+            match proj {
+                ast::PlaceProj::Field(f) => {
+                    let fty = self.resolve_field_ty(&cur_ty, &f.node, f.span, true);
+                    steps.push(TypedFieldStep::Field {
+                        name: f.node.clone(),
+                        span: f.span,
+                    });
+                    cur_ty = fty;
+                }
+                ast::PlaceProj::TupleIndex(idx) => {
+                    let ety = self.resolve_tuple_elem_ty(&cur_ty, idx.node, idx.span);
+                    steps.push(TypedFieldStep::TupleIndex {
+                        index: idx.node,
+                        span: idx.span,
+                    });
+                    cur_ty = ety;
+                }
+                ast::PlaceProj::Index(idx_ast) => {
+                    has_index_step = true;
+                    let (idx_expected, elem_ty) =
+                        self.resolve_index_elem_ty(&cur_ty, idx_ast.span, true);
+                    let idx_t = self.check_expr(idx_ast, Some(&idx_expected));
+                    self.coerce_or_error(&idx_t.ty, &idx_expected, idx_ast.span);
+                    steps.push(TypedFieldStep::Index {
+                        index: Box::new(idx_t),
+                        index_expected: idx_expected,
+                        span: idx_ast.span,
+                    });
+                    cur_ty = elem_ty;
+                }
+            }
         }
 
-        let ast::PlaceProj::Index(idx_ast) = &target.projections[0] else {
-            unreachable!();
-        };
+        let val_t = self.check_expr(value, Some(&cur_ty));
+        self.coerce_or_error(&val_t.ty, &cur_ty, value.span);
 
-        let resolved = self.subst.resolve(&target_ty);
-        let (idx_expected, val_expected) = match resolved {
+        if has_index_step {
+            self.smart_casts.invalidate_local(target_id);
+        } else if let Some(sp) = crate::smart_cast::extract_place_prefix(target, &|name| {
+            self.lookup_local_readonly(name).map(|b| b.id)
+        }) {
+            self.smart_casts.invalidate_place(&sp);
+        }
+
+        TypedStmt::FieldAssign {
+            target_id,
+            target_name: target.base.node.clone(),
+            target_ty,
+            path: steps,
+            value: val_t,
+            span,
+        }
+    }
+
+    fn resolve_index_elem_ty(&mut self, container_ty: &Ty, span: Span, for_write: bool) -> (Ty, Ty) {
+        match self.subst.resolve(container_ty) {
             Ty::Vec(elem) | Ty::Array(elem, _) => (Ty::int(IntKind::Usize), *elem),
             Ty::Concrete(HirType::Bytes) => (Ty::int(IntKind::Usize), Ty::int(IntKind::U8)),
             Ty::Map(k, v) => (*k, *v),
             other => {
+                let verb = if for_write { "index-assign into" } else { "index into" };
                 self.diags.error(
                     "E_TYPE_MISMATCH",
                     format!(
-                        "cannot index-assign into `{}` (expected `[T; N]`, `Vec[T]`, `Bytes`, or `Map[K, V]`)",
-                        self.subst.format_ty(&other)
+                        "cannot {verb} `{}` (expected `[T; N]`, `Vec[T]`, `Bytes`, or `Map[K, V]`)",
+                        self.subst.format_ty_with_defs(&other, &self.nominal_defs)
                     ),
-                    target.span,
+                    span,
                 );
                 (self.subst.fresh_var(), self.subst.fresh_var())
             }
-        };
-
-        let idx_t = self.check_expr(idx_ast, Some(&idx_expected));
-        self.coerce_or_error(&idx_t.ty, &idx_expected, idx_ast.span);
-        let val_t = self.check_expr(value, Some(&val_expected));
-        self.coerce_or_error(&val_t.ty, &val_expected, value.span);
-        self.smart_casts.invalidate_local(target_id);
-
-        TypedStmt::IndexAssign {
-            target_id,
-            target_name: target.base.node.clone(),
-            target_ty,
-            index: idx_t,
-            index_expected: idx_expected,
-            value: val_t,
-            value_expected: val_expected,
-            span,
         }
     }
 
@@ -250,23 +803,7 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) -> TypedExpr {
         let recv_t = self.check_expr(receiver, None);
-        let resolved = self.subst.resolve(&recv_t.ty);
-        let (idx_expected, elem_ty) = match resolved {
-            Ty::Vec(elem) | Ty::Array(elem, _) => (Ty::int(IntKind::Usize), *elem),
-            Ty::Concrete(HirType::Bytes) => (Ty::int(IntKind::Usize), Ty::int(IntKind::U8)),
-            Ty::Map(k, v) => (*k, *v),
-            other => {
-                self.diags.error(
-                    "E_TYPE_MISMATCH",
-                    format!(
-                        "cannot index into `{}` (expected `[T; N]`, `Vec[T]`, `Bytes`, or `Map[K, V]`)",
-                        self.subst.format_ty(&other)
-                    ),
-                    receiver.span,
-                );
-                (self.subst.fresh_var(), self.subst.fresh_var())
-            }
-        };
+        let (idx_expected, elem_ty) = self.resolve_index_elem_ty(&recv_t.ty, receiver.span, false);
         let idx_t = self.check_expr(index, Some(&idx_expected));
         self.coerce_or_error(&idx_t.ty, &idx_expected, index.span);
         TypedExpr {
@@ -281,7 +818,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Checks field access on `RcStats`, nominal records, and structural/row-polymorphic records,
-    /// applying flow-sensitive smart-cast narrowing if this field path is proven non-null.
+    /// plus module-qualified const/fn values (`mod.CONST`, `mod.func`) and associated fn values (`Type.func`).
     pub(super) fn check_field_access(
         &mut self,
         full_ast: &ast::Expr,
@@ -289,6 +826,30 @@ impl<'a> TypeChecker<'a> {
         field: &bf_diagnostics::Spanned<String>,
         span: Span,
     ) -> TypedExpr {
+        // 1. Associated function value (`Type.func`)
+        if let ast::ExprKind::TypeRef { path, .. } = &receiver.kind {
+            if let Some(def_id) = self.lookup_nominal_path(path, receiver.span)
+                && let Some(fn_id) = self.lookup_assoc_fn(def_id, &field.node, field.span)
+            {
+                return self.build_fn_value_expr(fn_id, None, span);
+            }
+        }
+
+        // 2. Module-qualified const or function value (`mod.CONST`, `mod.func`)
+        if let ast::ExprKind::Ident(mod_name) = &receiver.kind
+            && self.lookup_any_lexical_readonly(mod_name).is_none()
+        {
+            if let Some((cty, cval, rodata_id)) =
+                self.resolve_const_path(&[mod_name.clone(), field.node.clone()], span)
+            {
+                return self.const_to_typed_expr(cty, cval, rodata_id, span);
+            }
+            let cands = self.lookup_module_fns(mod_name, &field.node, span);
+            if !cands.is_empty() {
+                return self.build_fn_value_expr(cands[0], None, span);
+            }
+        }
+
         let recv_t = self.check_expr(receiver, None);
         let field_ty = self.resolve_field_ty(&recv_t.ty, &field.node, field.span, false);
         let access = TypedExpr {
@@ -750,15 +1311,25 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks associated constructor calls (`Bytes.new()`, `Vec.new[Int]()`, `Str.from_utf8(b)`, etc.).
+    /// Checks associated constructor calls (`Bytes.new()`, `Vec.new[Int]()`, `Bytes.from([u8; N])`,
+    /// and user-defined flat associated functions `fn Type.func(...)`).
     pub(super) fn check_assoc_call(
         &mut self,
         type_path: &[String],
+        type_args: &[ast::TypeArg],
         method: &bf_diagnostics::Spanned<String>,
-        type_args: &[ast::TypeExpr],
         args: &[ast::CallArg],
         span: Span,
     ) -> TypedExpr {
+        // 1. User-defined flat associated function (`fn Type.func(...)`, `Type[Args].func(...)`).
+        if let Some(def_id) = self.lookup_nominal_path(type_path, span)
+            && let Some(fn_id) = self.lookup_assoc_fn(def_id, &method.node, method.span)
+        {
+            let disp = self.fn_sigs[fn_id.0 as usize].display_name.clone();
+            return self.check_user_fn_call(fn_id, &disp, type_args, args, span);
+        }
+
+        // 2. Built-in associated constructors (`Bytes.*`, `Str.*`, `Int.*`, `Vec.*`, `Map.*`, `RawVal.*`).
         self.reject_mut_args(args);
         let type_name = type_path.last().map(|s| s.as_str()).unwrap_or("");
         match (type_name, method.node.as_str()) {
@@ -806,7 +1377,10 @@ impl<'a> TypeChecker<'a> {
                             };
                         }
                         Ty::Vec(elem)
-                            if matches!(self.subst.resolve(&elem), Ty::Concrete(HirType::Int(IntKind::U8))) =>
+                            if matches!(
+                                self.subst.resolve(&elem),
+                                Ty::Concrete(HirType::Int(IntKind::U8))
+                            ) =>
                         {
                             let vty = Ty::Vec(Box::new(Ty::int(IntKind::U8)));
                             return TypedExpr {
@@ -818,11 +1392,24 @@ impl<'a> TypeChecker<'a> {
                                 span,
                             };
                         }
+                        Ty::Array(elem, dim) => {
+                            let u8_ty = Ty::int(IntKind::U8);
+                            self.coerce_or_error(&elem, &u8_ty, a.span);
+                            let aty = Ty::Array(Box::new(u8_ty), dim);
+                            return TypedExpr {
+                                kind: TypedExprKind::CtorCall {
+                                    op: CtorOp::BytesFromArrayU8,
+                                    args: vec![(src, aty)],
+                                },
+                                ty: Ty::bytes(),
+                                span,
+                            };
+                        }
                         other => {
                             self.diags.error(
                                 "E_TYPE_MISMATCH",
                                 format!(
-                                    "`Bytes.from` expects `Str` or `Vec[u8]`, found `{}`",
+                                    "`Bytes.from` expects `Str`, `Vec[u8]`, or `[u8; N]`, found `{}`",
                                     self.subst.format_ty(&other)
                                 ),
                                 a.span,
@@ -876,13 +1463,16 @@ impl<'a> TypeChecker<'a> {
             ("Vec", "new") => {
                 self.check_arity("Vec.new", args.len(), 0, span);
                 let elem_ty = if type_args.len() == 1 {
-                    self.resolve_type_expr(&type_args[0])
+                    self.resolve_type_arg_as_type(&type_args[0])
                 } else if type_args.is_empty() {
                     self.subst.fresh_var()
                 } else {
                     self.diags.error(
                         "E_TYPE_ARITY",
-                        format!("`Vec.new` takes at most 1 type argument, found {}", type_args.len()),
+                        format!(
+                            "`Vec.new` takes at most 1 type argument, found {}",
+                            type_args.len()
+                        ),
                         span,
                     );
                     self.subst.fresh_var()
@@ -899,7 +1489,7 @@ impl<'a> TypeChecker<'a> {
             ("Vec", "with_capacity") => {
                 self.check_arity("Vec.with_capacity", args.len(), 1, span);
                 let elem_ty = if type_args.len() == 1 {
-                    self.resolve_type_expr(&type_args[0])
+                    self.resolve_type_arg_as_type(&type_args[0])
                 } else if type_args.is_empty() {
                     self.subst.fresh_var()
                 } else {
@@ -932,15 +1522,18 @@ impl<'a> TypeChecker<'a> {
                 self.check_arity("Map.new", args.len(), 0, span);
                 let (k_ty, v_ty) = if type_args.len() == 2 {
                     (
-                        self.resolve_type_expr(&type_args[0]),
-                        self.resolve_type_expr(&type_args[1]),
+                        self.resolve_type_arg_as_type(&type_args[0]),
+                        self.resolve_type_arg_as_type(&type_args[1]),
                     )
                 } else if type_args.is_empty() {
                     (self.subst.fresh_var(), self.subst.fresh_var())
                 } else {
                     self.diags.error(
                         "E_TYPE_ARITY",
-                        format!("`Map.new` expects 0 or 2 type arguments, found {}", type_args.len()),
+                        format!(
+                            "`Map.new` expects 0 or 2 type arguments, found {}",
+                            type_args.len()
+                        ),
                         span,
                     );
                     (self.subst.fresh_var(), self.subst.fresh_var())
@@ -957,7 +1550,7 @@ impl<'a> TypeChecker<'a> {
             ("RawVal", "alloc") => {
                 self.check_arity("RawVal.alloc", args.len(), 1, span);
                 let exp_elem = if type_args.len() == 1 {
-                    Some(self.resolve_type_expr(&type_args[0]))
+                    Some(self.resolve_type_arg_as_type(&type_args[0]))
                 } else {
                     None
                 };
@@ -1004,14 +1597,545 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks built-in methods on `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `RawVal[T]`, plus
-    /// universal `.to_str()`, `.hash()`, and `s.to[Bytes]()`.
+    /// Validates higher-order callback effects for built-in `.map`/`.filter`/`.fold` calls.
+    fn enforce_callback_effects(&mut self, fn_expr: &TypedExpr, method_name: &str, span: Span) {
+        let mut concrete = EffectSet::new();
+        let mut has_open = false;
+        self.collect_fn_arg_effects(&fn_expr.ty, &mut concrete, &mut has_open);
+        if !self.cur_is_effectful() && (!concrete.is_empty() || has_open) {
+            self.diags.error(
+                "E_EFFECT_IN_PURE_FN",
+                format!(
+                    "calling `.{method_name}` with an effectful callback requires an `effect fn` caller"
+                ),
+                span,
+            );
+        }
+        for tag in concrete {
+            self.record_direct_effect(tag);
+        }
+    }
+
+    fn check_collection_hof(
+        &mut self,
+        recv: TypedExpr,
+        elem_ty: Ty,
+        array_len: Option<ConstDim>,
+        m: &str,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> Option<TypedExpr> {
+        match m {
+            "map" => {
+                self.reject_mut_args(args);
+                self.check_arity("map", args.len(), 1, span);
+                let out_elem = self.subst.fresh_var();
+                let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
+                let exp_cb = Ty::Fn {
+                    params: vec![elem_ty],
+                    ret: Box::new(out_elem.clone()),
+                    effect: cb_eff,
+                };
+                let func_t = if let Some(a) = args.first() {
+                    let ft = self.check_expr(&a.expr, Some(&exp_cb));
+                    self.coerce_or_error(&ft.ty, &exp_cb, a.span);
+                    self.enforce_callback_effects(&ft, "map", span);
+                    ft
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: exp_cb,
+                        span,
+                    }
+                };
+                let resolved_out = self.subst.resolve(&out_elem);
+                let ret_ty = match array_len {
+                    Some(dim) => Ty::Array(Box::new(resolved_out), dim),
+                    None => Ty::Vec(Box::new(resolved_out)),
+                };
+                Some(TypedExpr {
+                    kind: TypedExprKind::CollectionMap {
+                        receiver: Box::new(recv),
+                        func: Box::new(func_t),
+                    },
+                    ty: ret_ty,
+                    span,
+                })
+            }
+            "filter" => {
+                self.reject_mut_args(args);
+                self.check_arity("filter", args.len(), 1, span);
+                let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
+                let exp_cb = Ty::Fn {
+                    params: vec![elem_ty.clone()],
+                    ret: Box::new(Ty::bool()),
+                    effect: cb_eff,
+                };
+                let func_t = if let Some(a) = args.first() {
+                    let ft = self.check_expr(&a.expr, Some(&exp_cb));
+                    self.coerce_or_error(&ft.ty, &exp_cb, a.span);
+                    self.enforce_callback_effects(&ft, "filter", span);
+                    ft
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: exp_cb,
+                        span,
+                    }
+                };
+                Some(TypedExpr {
+                    kind: TypedExprKind::CollectionFilter {
+                        receiver: Box::new(recv),
+                        func: Box::new(func_t),
+                    },
+                    ty: Ty::Vec(Box::new(elem_ty)),
+                    span,
+                })
+            }
+            "fold" => {
+                self.reject_mut_args(args);
+                self.check_arity("fold", args.len(), 2, span);
+                let init_t = if let Some(a0) = args.first() {
+                    self.check_expr(&a0.expr, None)
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: self.subst.fresh_var(),
+                        span,
+                    }
+                };
+                let acc_ty = init_t.ty.clone();
+                let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
+                let exp_cb = Ty::Fn {
+                    params: vec![acc_ty.clone(), elem_ty],
+                    ret: Box::new(acc_ty.clone()),
+                    effect: cb_eff,
+                };
+                let func_t = if let Some(a1) = args.get(1) {
+                    let ft = self.check_expr(&a1.expr, Some(&exp_cb));
+                    self.coerce_or_error(&ft.ty, &exp_cb, a1.span);
+                    self.enforce_callback_effects(&ft, "fold", span);
+                    ft
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: exp_cb,
+                        span,
+                    }
+                };
+                let final_acc = self.subst.resolve(&acc_ty);
+                Some(TypedExpr {
+                    kind: TypedExprKind::CollectionFold {
+                        receiver: Box::new(recv),
+                        init: Box::new(init_t),
+                        func: Box::new(func_t),
+                    },
+                    ty: final_acc,
+                    span,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Desugars `.map(f)`, `.filter(f)`, `.fold(init, f)` on any built-in or user `Iterator`
+    /// into a `while let #Next(x) = it.next()` loop block!
+    fn check_iterator_hof(
+        &mut self,
+        recv: TypedExpr,
+        step: ResolvedIterStep,
+        elem_ty: Ty,
+        m: &str,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> Option<TypedExpr> {
+        let it_ty = recv.ty.clone();
+        let it_id = self.alloc_local();
+        let it_name = format!("__hof_it_{}", it_id.0);
+        let let_it = TypedStmt::Let {
+            id: it_id,
+            name: it_name.clone(),
+            is_mut: true,
+            ty: it_ty.clone(),
+            value: recv,
+            span,
+        };
+        let next_expr =
+            self.build_iter_step_call(it_id, it_name, it_ty, &step, elem_ty.clone(), span);
+        let next_ty = next_expr.ty.clone();
+
+        let elem_id = self.alloc_local();
+        let elem_name = format!("__hof_el_{}", elem_id.0);
+        let next_pat = TypedPattern {
+            kind: TypedPatternKind::Tag {
+                tag: "Next".to_string(),
+                args: vec![TypedPattern {
+                    kind: TypedPatternKind::Binding {
+                        id: elem_id,
+                        name: elem_name.clone(),
+                        is_mut: false,
+                        narrow_to: None,
+                    },
+                    ty: elem_ty.clone(),
+                    span,
+                }],
+            },
+            ty: next_ty,
+            span,
+        };
+        let elem_local = TypedExpr {
+            kind: TypedExprKind::Local(elem_id, elem_name),
+            ty: elem_ty.clone(),
+            span,
+        };
+
+        match m {
+            "map" => {
+                self.reject_mut_args(args);
+                self.check_arity("map", args.len(), 1, span);
+                let out_elem = self.subst.fresh_var();
+                let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
+                let exp_cb = Ty::Fn {
+                    params: vec![elem_ty.clone()],
+                    ret: Box::new(out_elem.clone()),
+                    effect: cb_eff,
+                };
+                let func_t = if let Some(a) = args.first() {
+                    let ft = self.check_expr(&a.expr, Some(&exp_cb));
+                    self.coerce_or_error(&ft.ty, &exp_cb, a.span);
+                    self.enforce_callback_effects(&ft, "map", span);
+                    ft
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: exp_cb,
+                        span,
+                    }
+                };
+                let fn_id = self.alloc_local();
+                let fn_name = format!("__hof_fn_{}", fn_id.0);
+                let fn_ty = func_t.ty.clone();
+                let out_elem_res = self.subst.resolve(&out_elem);
+                let vec_ty = Ty::Vec(Box::new(out_elem_res.clone()));
+                let out_id = self.alloc_local();
+                let out_name = format!("__hof_out_{}", out_id.0);
+
+                let call_f = TypedExpr {
+                    kind: TypedExprKind::CallIndirect {
+                        callee: Box::new(TypedExpr {
+                            kind: TypedExprKind::Local(fn_id, fn_name.clone()),
+                            ty: fn_ty.clone(),
+                            span,
+                        }),
+                        args: vec![(elem_local, elem_ty)],
+                    },
+                    ty: out_elem_res.clone(),
+                    span,
+                };
+                let push_stmt = TypedStmt::Expr(TypedExpr {
+                    kind: TypedExprKind::MutMethodCall {
+                        target_id: out_id,
+                        target_name: out_name.clone(),
+                        target_ty: vec_ty.clone(),
+                        op: MutMethodOp::VecPush,
+                        args: vec![(call_f, out_elem_res)],
+                    },
+                    ty: Ty::unit(),
+                    span,
+                });
+                let while_stmt = TypedStmt::WhileLet {
+                    pattern: next_pat,
+                    scrutinee: next_expr,
+                    body: TypedBlock {
+                        stmts: vec![push_stmt],
+                        tail: None,
+                        ty: Ty::unit(),
+                        span,
+                    },
+                    span,
+                };
+                Some(TypedExpr {
+                    kind: TypedExprKind::Block(TypedBlock {
+                        stmts: vec![
+                            let_it,
+                            TypedStmt::Let {
+                                id: fn_id,
+                                name: fn_name,
+                                is_mut: false,
+                                ty: fn_ty,
+                                value: func_t,
+                                span,
+                            },
+                            TypedStmt::Let {
+                                id: out_id,
+                                name: out_name.clone(),
+                                is_mut: true,
+                                ty: vec_ty.clone(),
+                                value: TypedExpr {
+                                    kind: TypedExprKind::CtorCall {
+                                        op: CtorOp::VecNew,
+                                        args: Vec::new(),
+                                    },
+                                    ty: vec_ty.clone(),
+                                    span,
+                                },
+                                span,
+                            },
+                            while_stmt,
+                        ],
+                        tail: Some(Box::new(TypedExpr {
+                            kind: TypedExprKind::Local(out_id, out_name),
+                            ty: vec_ty.clone(),
+                            span,
+                        })),
+                        ty: vec_ty.clone(),
+                        span,
+                    }),
+                    ty: vec_ty,
+                    span,
+                })
+            }
+            "filter" => {
+                self.reject_mut_args(args);
+                self.check_arity("filter", args.len(), 1, span);
+                let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
+                let exp_cb = Ty::Fn {
+                    params: vec![elem_ty.clone()],
+                    ret: Box::new(Ty::bool()),
+                    effect: cb_eff,
+                };
+                let func_t = if let Some(a) = args.first() {
+                    let ft = self.check_expr(&a.expr, Some(&exp_cb));
+                    self.coerce_or_error(&ft.ty, &exp_cb, a.span);
+                    self.enforce_callback_effects(&ft, "filter", span);
+                    ft
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: exp_cb,
+                        span,
+                    }
+                };
+                let fn_id = self.alloc_local();
+                let fn_name = format!("__hof_fn_{}", fn_id.0);
+                let fn_ty = func_t.ty.clone();
+                let vec_ty = Ty::Vec(Box::new(elem_ty.clone()));
+                let out_id = self.alloc_local();
+                let out_name = format!("__hof_out_{}", out_id.0);
+
+                let call_pred = TypedExpr {
+                    kind: TypedExprKind::CallIndirect {
+                        callee: Box::new(TypedExpr {
+                            kind: TypedExprKind::Local(fn_id, fn_name.clone()),
+                            ty: fn_ty.clone(),
+                            span,
+                        }),
+                        args: vec![(elem_local.clone(), elem_ty.clone())],
+                    },
+                    ty: Ty::bool(),
+                    span,
+                };
+                let push_stmt = TypedStmt::Expr(TypedExpr {
+                    kind: TypedExprKind::MutMethodCall {
+                        target_id: out_id,
+                        target_name: out_name.clone(),
+                        target_ty: vec_ty.clone(),
+                        op: MutMethodOp::VecPush,
+                        args: vec![(elem_local, elem_ty)],
+                    },
+                    ty: Ty::unit(),
+                    span,
+                });
+                let if_stmt = TypedStmt::Expr(TypedExpr {
+                    kind: TypedExprKind::If {
+                        cond: Box::new(call_pred),
+                        then_block: TypedBlock {
+                            stmts: vec![push_stmt],
+                            tail: None,
+                            ty: Ty::unit(),
+                            span,
+                        },
+                        else_branch: None,
+                    },
+                    ty: Ty::unit(),
+                    span,
+                });
+                let while_stmt = TypedStmt::WhileLet {
+                    pattern: next_pat,
+                    scrutinee: next_expr,
+                    body: TypedBlock {
+                        stmts: vec![if_stmt],
+                        tail: None,
+                        ty: Ty::unit(),
+                        span,
+                    },
+                    span,
+                };
+                Some(TypedExpr {
+                    kind: TypedExprKind::Block(TypedBlock {
+                        stmts: vec![
+                            let_it,
+                            TypedStmt::Let {
+                                id: fn_id,
+                                name: fn_name,
+                                is_mut: false,
+                                ty: fn_ty,
+                                value: func_t,
+                                span,
+                            },
+                            TypedStmt::Let {
+                                id: out_id,
+                                name: out_name.clone(),
+                                is_mut: true,
+                                ty: vec_ty.clone(),
+                                value: TypedExpr {
+                                    kind: TypedExprKind::CtorCall {
+                                        op: CtorOp::VecNew,
+                                        args: Vec::new(),
+                                    },
+                                    ty: vec_ty.clone(),
+                                    span,
+                                },
+                                span,
+                            },
+                            while_stmt,
+                        ],
+                        tail: Some(Box::new(TypedExpr {
+                            kind: TypedExprKind::Local(out_id, out_name),
+                            ty: vec_ty.clone(),
+                            span,
+                        })),
+                        ty: vec_ty.clone(),
+                        span,
+                    }),
+                    ty: vec_ty,
+                    span,
+                })
+            }
+            "fold" => {
+                self.reject_mut_args(args);
+                self.check_arity("fold", args.len(), 2, span);
+                let init_t = if let Some(a0) = args.first() {
+                    self.check_expr(&a0.expr, None)
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: self.subst.fresh_var(),
+                        span,
+                    }
+                };
+                let acc_ty = init_t.ty.clone();
+                let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
+                let exp_cb = Ty::Fn {
+                    params: vec![acc_ty.clone(), elem_ty.clone()],
+                    ret: Box::new(acc_ty.clone()),
+                    effect: cb_eff,
+                };
+                let func_t = if let Some(a1) = args.get(1) {
+                    let ft = self.check_expr(&a1.expr, Some(&exp_cb));
+                    self.coerce_or_error(&ft.ty, &exp_cb, a1.span);
+                    self.enforce_callback_effects(&ft, "fold", span);
+                    ft
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: exp_cb,
+                        span,
+                    }
+                };
+                let fn_id = self.alloc_local();
+                let fn_name = format!("__hof_fn_{}", fn_id.0);
+                let fn_ty = func_t.ty.clone();
+                let final_acc = self.subst.resolve(&acc_ty);
+                let acc_id = self.alloc_local();
+                let acc_name = format!("__hof_acc_{}", acc_id.0);
+
+                let call_f = TypedExpr {
+                    kind: TypedExprKind::CallIndirect {
+                        callee: Box::new(TypedExpr {
+                            kind: TypedExprKind::Local(fn_id, fn_name.clone()),
+                            ty: fn_ty.clone(),
+                            span,
+                        }),
+                        args: vec![
+                            (
+                                TypedExpr {
+                                    kind: TypedExprKind::Local(acc_id, acc_name.clone()),
+                                    ty: final_acc.clone(),
+                                    span,
+                                },
+                                final_acc.clone(),
+                            ),
+                            (elem_local, elem_ty),
+                        ],
+                    },
+                    ty: final_acc.clone(),
+                    span,
+                };
+                let assign_acc = TypedStmt::Assign {
+                    id: acc_id,
+                    name: acc_name.clone(),
+                    target_ty: final_acc.clone(),
+                    value: call_f,
+                    span,
+                };
+                let while_stmt = TypedStmt::WhileLet {
+                    pattern: next_pat,
+                    scrutinee: next_expr,
+                    body: TypedBlock {
+                        stmts: vec![assign_acc],
+                        tail: None,
+                        ty: Ty::unit(),
+                        span,
+                    },
+                    span,
+                };
+                Some(TypedExpr {
+                    kind: TypedExprKind::Block(TypedBlock {
+                        stmts: vec![
+                            let_it,
+                            TypedStmt::Let {
+                                id: fn_id,
+                                name: fn_name,
+                                is_mut: false,
+                                ty: fn_ty,
+                                value: func_t,
+                                span,
+                            },
+                            TypedStmt::Let {
+                                id: acc_id,
+                                name: acc_name.clone(),
+                                is_mut: true,
+                                ty: final_acc.clone(),
+                                value: init_t,
+                                span,
+                            },
+                            while_stmt,
+                        ],
+                        tail: Some(Box::new(TypedExpr {
+                            kind: TypedExprKind::Local(acc_id, acc_name),
+                            ty: final_acc.clone(),
+                            span,
+                        })),
+                        ty: final_acc.clone(),
+                        span,
+                    }),
+                    ty: final_acc,
+                    span,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Checks built-in methods on `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `RawVal[T]`, `[T; N]`,
+    /// bounded `Range[T]`, built-in/user iterators, plus universal `.to_str()`, `.hash()`, `.inner()`, and `s.to[Bytes]()`.
     pub(super) fn check_builtin_method(
         &mut self,
         receiver_ast: &ast::Expr,
         recv: TypedExpr,
         method: &bf_diagnostics::Spanned<String>,
-        type_args: &[ast::TypeExpr],
+        type_args: &[ast::TypeArg],
         args: &[ast::CallArg],
         span: Span,
     ) -> Option<TypedExpr> {
@@ -1031,6 +2155,7 @@ impl<'a> TypeChecker<'a> {
             self.reject_mut_args(args);
             self.check_arity("hash", args.len(), 0, span);
             self.check_not_foreign_opaque_for_op(&recv.ty, span, "E_OPAQUE_HASH", "hash");
+            self.check_not_fn_type_for_op(&recv.ty, span, "hash");
             return Some(TypedExpr {
                 kind: TypedExprKind::Hash(Box::new(recv)),
                 ty: Ty::int(IntKind::U64),
@@ -1042,7 +2167,12 @@ impl<'a> TypeChecker<'a> {
 
         // `.inner()` explicit unwrap on non-opaque nominal newtypes and nominal ADTs (`LANGUAGE.md §3.3`).
         if m == "inner" {
-            if let Ty::Nominal { def_id, args: nom_args } = &resolved_recv {
+            if let Ty::Nominal {
+                def_id,
+                args: nom_args,
+                const_args,
+            } = &resolved_recv
+            {
                 self.reject_mut_args(args);
                 self.check_arity("inner", args.len(), 0, span);
                 if !self.check_nominal_internals_accessible(*def_id, span, "unwrap via `.inner()`")
@@ -1053,7 +2183,7 @@ impl<'a> TypeChecker<'a> {
                         span,
                     });
                 }
-                let inner_ty = match self.instantiate_nominal_body(*def_id, nom_args) {
+                let inner_ty = match self.instantiate_nominal_body(*def_id, nom_args, const_args) {
                     NominalBodyKind::Newtype(inner) => inner,
                     NominalBodyKind::Adt(arms) => Ty::Variant {
                         arms,
@@ -1087,7 +2217,7 @@ impl<'a> TypeChecker<'a> {
         if m == "to" && type_args.len() == 1 {
             self.reject_mut_args(args);
             self.check_arity("to", args.len(), 0, span);
-            let target = self.resolve_type_expr(&type_args[0]);
+            let target = self.resolve_type_arg_as_type(&type_args[0]);
             if matches!(resolved_recv, Ty::Concrete(HirType::Str))
                 && matches!(self.subst.resolve(&target), Ty::Concrete(HirType::Bytes))
             {
@@ -1099,6 +2229,33 @@ impl<'a> TypeChecker<'a> {
                     ty: Ty::bytes(),
                     span,
                 });
+            }
+        }
+
+        // Built-in iterator `.next()` and `.map`/`.filter`/`.fold` combinators!
+        if let Some((bkind, elem_ty)) = self.builtin_iter_elem_ty(&resolved_recv) {
+            if m == "next" {
+                self.reject_mut_args(args);
+                self.check_arity("Iterator.next", args.len(), 0, span);
+                let (it_id, it_name) = self.require_mut_receiver(receiver_ast, "next", span);
+                return Some(self.build_builtin_iter_next_expr(
+                    it_id,
+                    it_name,
+                    recv.ty,
+                    bkind,
+                    elem_ty,
+                    span,
+                ));
+            }
+            if matches!(m, "map" | "filter" | "fold") {
+                return self.check_iterator_hof(
+                    recv,
+                    ResolvedIterStep::Builtin(bkind),
+                    elem_ty,
+                    m,
+                    args,
+                    span,
+                );
             }
         }
 
@@ -1132,27 +2289,191 @@ impl<'a> TypeChecker<'a> {
                 }
                 _ => None,
             },
-            Ty::Concrete(HirType::Bytes) => self.check_bytes_method(receiver_ast, recv, m, args, span),
-            Ty::Vec(elem_ty) => self.check_vec_method(receiver_ast, recv, *elem_ty, m, args, span),
+            Ty::Concrete(HirType::Bytes) => {
+                if m == "iter" {
+                    self.reject_mut_args(args);
+                    self.check_arity("Bytes.iter", args.len(), 0, span);
+                    let def_id = self.builtin_iters.unwrap().bytes_iter;
+                    return Some(TypedExpr {
+                        kind: TypedExprKind::MakeRecord {
+                            fields: vec![
+                                ("data".to_string(), recv),
+                                (
+                                    "idx".to_string(),
+                                    TypedExpr {
+                                        kind: TypedExprKind::IntLit { neg: false, raw: 0 },
+                                        ty: Ty::int(IntKind::Usize),
+                                        span,
+                                    },
+                                ),
+                            ],
+                        },
+                        ty: Ty::Nominal {
+                            def_id,
+                            args: Vec::new(),
+                            const_args: Vec::new(),
+                        },
+                        span,
+                    });
+                }
+                if let Some(res) = self.check_collection_hof(
+                    recv.clone(),
+                    Ty::int(IntKind::U8),
+                    None,
+                    m,
+                    args,
+                    span,
+                ) {
+                    return Some(res);
+                }
+                self.check_bytes_method(receiver_ast, recv, m, args, span)
+            }
+            Ty::Vec(elem_ty) => {
+                if m == "iter" {
+                    self.reject_mut_args(args);
+                    self.check_arity("Vec.iter", args.len(), 0, span);
+                    let def_id = self.builtin_iters.unwrap().vec_iter;
+                    return Some(TypedExpr {
+                        kind: TypedExprKind::MakeRecord {
+                            fields: vec![
+                                ("data".to_string(), recv),
+                                (
+                                    "idx".to_string(),
+                                    TypedExpr {
+                                        kind: TypedExprKind::IntLit { neg: false, raw: 0 },
+                                        ty: Ty::int(IntKind::Usize),
+                                        span,
+                                    },
+                                ),
+                            ],
+                        },
+                        ty: Ty::Nominal {
+                            def_id,
+                            args: vec![*elem_ty],
+                            const_args: Vec::new(),
+                        },
+                        span,
+                    });
+                }
+                if let Some(res) =
+                    self.check_collection_hof(recv.clone(), (*elem_ty).clone(), None, m, args, span)
+                {
+                    return Some(res);
+                }
+                self.check_vec_method(receiver_ast, recv, *elem_ty, m, args, span)
+            }
             Ty::Map(k_ty, v_ty) => {
                 self.check_map_method(receiver_ast, recv, *k_ty, *v_ty, m, args, span)
             }
             Ty::RawVal(elem_ty) => {
                 self.check_rawval_method(receiver_ast, recv, *elem_ty, m, args, span)
             }
-            Ty::Array(_, len) if m == "len" => {
-                self.reject_mut_args(args);
-                self.check_arity("Array.len", args.len(), 0, span);
-                Some(TypedExpr {
-                    kind: TypedExprKind::IntLit {
-                        neg: false,
-                        raw: len as u128,
-                    },
-                    ty: Ty::int(IntKind::Usize),
-                    span,
-                })
+            Ty::Array(elem_ty, dim) => match m {
+                "len" => {
+                    self.reject_mut_args(args);
+                    self.check_arity("Array.len", args.len(), 0, span);
+                    Some(TypedExpr {
+                        kind: TypedExprKind::ConstParam(dim),
+                        ty: Ty::int(IntKind::Usize),
+                        span,
+                    })
+                }
+                "is_empty" => {
+                    self.reject_mut_args(args);
+                    self.check_arity("Array.is_empty", args.len(), 0, span);
+                    Some(TypedExpr {
+                        kind: TypedExprKind::MethodCall {
+                            receiver: Box::new(recv),
+                            op: ReadMethodOp::ArrayIsEmpty,
+                            args: Vec::new(),
+                        },
+                        ty: Ty::bool(),
+                        span,
+                    })
+                }
+                "get" => {
+                    self.reject_mut_args(args);
+                    self.check_arity("Array.get", args.len(), 1, span);
+                    let mut targs = Vec::new();
+                    if let Some(a) = args.first() {
+                        let idx = self.check_expr(&a.expr, Some(&Ty::int(IntKind::Usize)));
+                        self.coerce_or_error(&idx.ty, &Ty::int(IntKind::Usize), a.span);
+                        targs.push((idx, Ty::int(IntKind::Usize)));
+                    }
+                    Some(TypedExpr {
+                        kind: TypedExprKind::MethodCall {
+                            receiver: Box::new(recv),
+                            op: ReadMethodOp::ArrayGet,
+                            args: targs,
+                        },
+                        ty: Ty::nullable(*elem_ty),
+                        span,
+                    })
+                }
+                "try_get" => {
+                    self.reject_mut_args(args);
+                    self.check_arity("Array.try_get", args.len(), 1, span);
+                    let mut targs = Vec::new();
+                    if let Some(a) = args.first() {
+                        let idx = self.check_expr(&a.expr, Some(&Ty::int(IntKind::Usize)));
+                        self.coerce_or_error(&idx.ty, &Ty::int(IntKind::Usize), a.span);
+                        targs.push((idx, Ty::int(IntKind::Usize)));
+                    }
+                    Some(TypedExpr {
+                        kind: TypedExprKind::MethodCall {
+                            receiver: Box::new(recv),
+                            op: ReadMethodOp::ArrayTryGet,
+                            args: targs,
+                        },
+                        ty: Ty::ok_err(*elem_ty, "OutOfBounds", None),
+                        span,
+                    })
+                }
+                "iter" => {
+                    self.reject_mut_args(args);
+                    self.check_arity("Array.iter", args.len(), 0, span);
+                    let def_id = self.builtin_iters.unwrap().array_iter;
+                    Some(TypedExpr {
+                        kind: TypedExprKind::MakeRecord {
+                            fields: vec![
+                                ("data".to_string(), recv),
+                                (
+                                    "idx".to_string(),
+                                    TypedExpr {
+                                        kind: TypedExprKind::IntLit { neg: false, raw: 0 },
+                                        ty: Ty::int(IntKind::Usize),
+                                        span,
+                                    },
+                                ),
+                            ],
+                        },
+                        ty: Ty::Nominal {
+                            def_id,
+                            args: vec![*elem_ty],
+                            const_args: vec![dim],
+                        },
+                        span,
+                    })
+                }
+                "map" | "filter" | "fold" => {
+                    self.check_collection_hof(recv, *elem_ty, Some(dim), m, args, span)
+                }
+                _ => None,
+            },
+            Ty::Range(RangeKind::HalfOpen | RangeKind::Inclusive, Some(elem_ty)) => {
+                self.check_collection_hof(recv, *elem_ty, None, m, args, span)
             }
-            _ => None,
+            _ => {
+                // User-defined `Iterable` / `Iterator` `.map`/`.filter`/`.fold` fallback (only if no user UFCS fn named `map`/`filter`/`fold` matches)!
+                if matches!(m, "map" | "filter" | "fold")
+                    && self.lookup_fn_candidates(m).is_empty()
+                    && let Some((it_init, step, elem_ty)) =
+                        self.resolve_protocol_iterator(recv, span)
+                {
+                    return self.check_iterator_hof(it_init, step, elem_ty, m, args, span);
+                }
+                None
+            }
         }
     }
 
@@ -1163,7 +2484,7 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) -> (LocalId, String) {
         if let ast::ExprKind::Ident(name) = &receiver_ast.kind {
-            if let Some(b) = self.lookup_local(name) {
+            if let Some(b) = self.lookup_local_for_mutation(name, span) {
                 if !b.is_mut {
                     self.diags.error(
                         "E_IMMUTABLE_MUT_METHOD",
@@ -1179,7 +2500,9 @@ impl<'a> TypeChecker<'a> {
         }
         self.diags.error(
             "E_IMMUTABLE_MUT_METHOD",
-            format!("cannot call `mut self` method `{method_name}` on a non-mutable temporary expression"),
+            format!(
+                "cannot call `mut self` method `{method_name}` on a non-mutable temporary expression"
+            ),
             span,
         );
         (LocalId(u32::MAX), "<temp>".to_string())
@@ -1679,6 +3002,7 @@ impl<'a> TypeChecker<'a> {
                     "E_OPAQUE_EQUALITY",
                     "compare for equality",
                 );
+                self.check_not_fn_type_for_op(&joined, span, "compare for equality");
                 TypedExpr {
                     kind: TypedExprKind::TestingAssertEq {
                         actual: Box::new(actual),
@@ -1751,12 +3075,12 @@ impl<'a> TypeChecker<'a> {
                         a.span,
                     );
                 }
-                if effect.is_some() && !self.fn_sigs[self.cur_fn_idx].is_effectful {
+                if effect.is_some() && !self.cur_is_effectful() {
                     self.diags.error(
                         "E_EFFECT_IN_PURE_FN",
                         format!(
                             "passing an `effect fn()` closure to `testing.{method}` requires enclosing function `{}` to be `effect fn`",
-                            self.fn_sigs[self.cur_fn_idx].name
+                            self.cur_callable_name()
                         ),
                         span,
                     );

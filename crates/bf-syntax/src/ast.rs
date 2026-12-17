@@ -108,12 +108,64 @@ pub struct FnDecl {
     pub docs: Vec<String>,
     pub is_pub: bool,
     pub effect: Option<EffectSpec>,
+    /// Optional associated type path for `fn Type.func[...](...)` (`LANGUAGE.md §3.6`).
+    pub assoc_type: Option<Vec<Spanned<String>>>,
     pub name: Spanned<String>,
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret_type: Option<TypeExpr>,
     pub body: Block,
     pub span: Span,
+}
+
+/// Compile-time constant expression used in `[T; ConstExpr]`, `[val; ConstExpr]`, and `TypeArgs`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConstExpr {
+    pub kind: ConstExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum ConstExprKind {
+    IntLit(u128),
+    Path(Vec<String>),
+    Unary {
+        op: UnaryOp,
+        expr: Box<ConstExpr>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<ConstExpr>,
+        rhs: Box<ConstExpr>,
+    },
+}
+
+/// Generic argument inside `[...]`: a type expression, a const expression, or an effect row.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum TypeArg {
+    Type(TypeExpr),
+    Const(ConstExpr),
+    EffectRow {
+        tags: Vec<Spanned<String>>,
+        span: Span,
+    },
+}
+
+impl TypeArg {
+    pub fn span(&self) -> Span {
+        match self {
+            TypeArg::Type(t) => t.span,
+            TypeArg::Const(c) => c.span,
+            TypeArg::EffectRow { span, .. } => *span,
+        }
+    }
+
+    pub fn as_type(&self) -> Option<&TypeExpr> {
+        match self {
+            TypeArg::Type(t) => Some(t),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -135,13 +187,13 @@ pub struct TypeExpr {
 pub enum TypeExprKind {
     Named {
         path: Vec<String>,
-        args: Vec<TypeExpr>,
+        args: Vec<TypeArg>,
     },
     Unit,
     Tuple(Vec<TypeExpr>),
     Array {
         elem: Box<TypeExpr>,
-        len: usize,
+        len: ConstExpr,
     },
     Record {
         fields: Vec<RecordTypeField>,
@@ -293,7 +345,7 @@ pub enum ExprKind {
     /// nominal tuple/ADT constructors (`UserId(42)`, `Shape(#Circle(3.0))`), or `const` paths.
     TypeRef {
         path: Vec<String>,
-        type_args: Vec<TypeExpr>,
+        type_args: Vec<TypeArg>,
     },
     Tag {
         name: String,
@@ -303,7 +355,7 @@ pub enum ExprKind {
     ArrayLit(Vec<Expr>),
     ArrayRepeat {
         elem: Box<Expr>,
-        count: usize,
+        count: ConstExpr,
     },
     RecordLit {
         base: Option<Box<Expr>>,
@@ -311,7 +363,7 @@ pub enum ExprKind {
     },
     NominalRecordLit {
         path: Vec<String>,
-        type_args: Vec<TypeExpr>,
+        type_args: Vec<TypeArg>,
         base: Option<Box<Expr>>,
         fields: Vec<RecordLitField>,
     },
@@ -343,13 +395,13 @@ pub enum ExprKind {
     Try(Box<Expr>),
     Call {
         callee: Box<Expr>,
-        type_args: Vec<TypeExpr>,
+        type_args: Vec<TypeArg>,
         args: Vec<CallArg>,
     },
     MethodCall {
         receiver: Box<Expr>,
         method: Spanned<String>,
-        type_args: Vec<TypeExpr>,
+        type_args: Vec<TypeArg>,
         args: Vec<CallArg>,
     },
     FieldAccess {
@@ -374,7 +426,7 @@ pub enum ExprKind {
     OptMethodCall {
         receiver: Box<Expr>,
         method: Spanned<String>,
-        type_args: Vec<TypeExpr>,
+        type_args: Vec<TypeArg>,
         args: Vec<CallArg>,
     },
     Closure {
@@ -557,7 +609,15 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
                 out.push('\n');
             }
             Item::Fn(f) => {
+                let full_name = match &f.assoc_type {
+                    Some(path) => {
+                        let p: Vec<&str> = path.iter().map(|s| s.node.as_str()).collect();
+                        format!("{}.{}", p.join("::"), f.name.node)
+                    }
+                    None => f.name.node.clone(),
+                };
                 if let Some(filter) = fn_filter
+                    && !filter(&full_name)
                     && !filter(&f.name.node)
                 {
                     continue;
@@ -576,7 +636,7 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
                         }
                     },
                 };
-                let _ = write!(out, "{vis}{eff}fn {}", f.name.node);
+                let _ = write!(out, "{vis}{eff}fn {full_name}");
                 fmt_type_params(&f.type_params, &mut out);
                 out.push('(');
                 for (idx, p) in f.params.iter().enumerate() {
@@ -650,6 +710,66 @@ fn fmt_type_params(params: &[TypeParam], out: &mut String) {
     out.push(']');
 }
 
+fn fmt_const_expr(c: &ConstExpr, out: &mut String) {
+    match &c.kind {
+        ConstExprKind::IntLit(v) => {
+            let _ = write!(out, "{v}");
+        }
+        ConstExprKind::Path(p) => out.push_str(&p.join("::")),
+        ConstExprKind::Unary { op, expr } => {
+            match op {
+                UnaryOp::Neg => out.push('-'),
+                UnaryOp::Not => out.push_str("not "),
+            }
+            out.push('(');
+            fmt_const_expr(expr, out);
+            out.push(')');
+        }
+        ConstExprKind::Binary { op, lhs, rhs } => {
+            out.push('(');
+            fmt_const_expr(lhs, out);
+            let sym = match op {
+                BinaryOp::Add => " + ",
+                BinaryOp::Sub => " - ",
+                BinaryOp::Mul => " * ",
+                BinaryOp::Div => " / ",
+                BinaryOp::Rem => " % ",
+                _ => " ? ",
+            };
+            out.push_str(sym);
+            fmt_const_expr(rhs, out);
+            out.push(')');
+        }
+    }
+}
+
+fn fmt_type_args(args: &[TypeArg], out: &mut String) {
+    if args.is_empty() {
+        return;
+    }
+    out.push('[');
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        match a {
+            TypeArg::Type(t) => fmt_type(t, out),
+            TypeArg::Const(c) => fmt_const_expr(c, out),
+            TypeArg::EffectRow { tags, .. } => {
+                out.push('<');
+                for (j, tag) in tags.iter().enumerate() {
+                    if j > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&tag.node);
+                }
+                out.push('>');
+            }
+        }
+    }
+    out.push(']');
+}
+
 fn fmt_type(ty: &TypeExpr, out: &mut String) {
     match &ty.kind {
         TypeExprKind::Unit => out.push_str("()"),
@@ -669,7 +789,9 @@ fn fmt_type(ty: &TypeExpr, out: &mut String) {
         TypeExprKind::Array { elem, len } => {
             out.push('[');
             fmt_type(elem, out);
-            let _ = write!(out, "; {len}]");
+            out.push_str("; ");
+            fmt_const_expr(len, out);
+            out.push(']');
         }
         TypeExprKind::Record { fields, tail } => {
             out.push_str("{ ");
@@ -721,16 +843,7 @@ fn fmt_type(ty: &TypeExpr, out: &mut String) {
         }
         TypeExprKind::Named { path, args } => {
             out.push_str(&path.join("::"));
-            if !args.is_empty() {
-                out.push('[');
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    fmt_type(a, out);
-                }
-                out.push(']');
-            }
+            fmt_type_args(args, out);
         }
         TypeExprKind::Variant { arms, tail } => {
             out.push('[');
@@ -897,16 +1010,7 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
         ExprKind::Path(parts) => out.push_str(&parts.join("::")),
         ExprKind::TypeRef { path, type_args } => {
             out.push_str(&path.join("::"));
-            if !type_args.is_empty() {
-                out.push('[');
-                for (i, t) in type_args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    fmt_type(t, out);
-                }
-                out.push(']');
-            }
+            fmt_type_args(type_args, out);
         }
         ExprKind::Tag { name, args } => {
             let _ = write!(out, "#{name}");
@@ -947,7 +1051,9 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
         ExprKind::ArrayRepeat { elem, count } => {
             out.push('[');
             fmt_expr(elem, indent, out);
-            let _ = write!(out, "; {count}]");
+            out.push_str("; ");
+            fmt_const_expr(count, out);
+            out.push(']');
         }
         ExprKind::RecordLit { base, fields } => {
             out.push_str("{ ");
@@ -974,16 +1080,7 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
             fields,
         } => {
             out.push_str(&path.join("::"));
-            if !type_args.is_empty() {
-                out.push('[');
-                for (i, t) in type_args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    fmt_type(t, out);
-                }
-                out.push(']');
-            }
+            fmt_type_args(type_args, out);
             out.push_str(" { ");
             if let Some(b) = base {
                 out.push_str("..");
@@ -1070,16 +1167,7 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
             args,
         } => {
             fmt_expr(callee, indent, out);
-            if !type_args.is_empty() {
-                out.push('[');
-                for (i, t) in type_args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    fmt_type(t, out);
-                }
-                out.push(']');
-            }
+            fmt_type_args(type_args, out);
             out.push('(');
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {
@@ -1100,16 +1188,7 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
         } => {
             fmt_expr(receiver, indent, out);
             let _ = write!(out, ".{}", method.node);
-            if !type_args.is_empty() {
-                out.push('[');
-                for (i, t) in type_args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    fmt_type(t, out);
-                }
-                out.push(']');
-            }
+            fmt_type_args(type_args, out);
             out.push('(');
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {
@@ -1183,16 +1262,7 @@ fn fmt_expr(expr: &Expr, indent: usize, out: &mut String) {
         } => {
             fmt_expr(receiver, indent, out);
             let _ = write!(out, "?.{}", method.node);
-            if !type_args.is_empty() {
-                out.push('[');
-                for (i, t) in type_args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    fmt_type(t, out);
-                }
-                out.push(']');
-            }
+            fmt_type_args(type_args, out);
             out.push('(');
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {

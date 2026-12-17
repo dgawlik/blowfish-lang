@@ -103,6 +103,23 @@ pub unsafe extern "C" fn bf_rt_bytes_from_buf_owned(buf: *mut BfBufHeader, out: 
     }
 }
 
+/// Copies `len` raw bytes from `ptr` into a fresh unique `Bytes` view (`Bytes.from([u8; N])`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_bytes_from_raw(
+    ptr: *const u8,
+    len: usize,
+    out: *mut BfBytes,
+) {
+    let b = unsafe { bf_alloc_bytes(ptr, len) };
+    unsafe {
+        *out = BfBytes {
+            buf: b,
+            offset: 0,
+            len,
+        };
+    }
+}
+
 /// Ensures `b` is a unique full-slice buffer with room for at least `extra` additional bytes.
 /// Performs in-place growth when unique full-slice, or CoW-clones `[offset..offset+len]` otherwise.
 unsafe fn ensure_unique_for_write(b: &mut BfBytes, extra: usize) {

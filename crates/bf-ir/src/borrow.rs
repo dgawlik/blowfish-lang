@@ -15,6 +15,19 @@ pub fn infer_borrows(module: &mut IrModule) {
     // `AllocBoxedRecord`, `AllocBoxedVariant`) as `Owned` so Perceus FBIP can reuse the caller's
     // unique heap cell in-place (Reinking et al. PLDI 2021 reuse-owned borrow heuristic).
     for f in &mut module.functions {
+        if f.is_closure {
+            // Indirect-callable closures and fn-value adapter thunks are pinned to the canonical
+            // `CallIndirect` ABI: hidden `%env: ClosureEnv` is non-RC `Borrowed`, and all RC
+            // parameters are `Owned`.
+            for p in &mut f.params {
+                p.mode = if p.ty.is_rc() {
+                    ParamMode::Owned
+                } else {
+                    ParamMode::Borrowed
+                };
+            }
+            continue;
+        }
         let mut alloc_boxed_tys: Vec<IrType> = Vec::new();
         for bb in &f.blocks {
             for inst in &bb.insts {

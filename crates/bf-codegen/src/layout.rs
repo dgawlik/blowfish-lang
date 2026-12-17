@@ -5,11 +5,12 @@ use bf_hir::layout::{HEAP_HEADER_BYTES, align_up};
 use bf_hir::{FloatKind, IntKind, RangeKind};
 use bf_ir::{IrType, IrTypeDef, IrTypeDefKind};
 use bf_rt::{
-    ArrayOpsDesc, NewtypeOpsDesc, OPS_BOOL, OPS_BYTES, OPS_CHAR, OPS_F32, OPS_F64, OPS_I8, OPS_I16,
-    OPS_I32, OPS_I64, OPS_I128, OPS_RC_STATS, OPS_STR, OPS_U8, OPS_U16, OPS_U32, OPS_U64, OPS_U128,
-    OPS_UNIT, RecordFieldOps, RecordOpsDesc, TypeOps, VariantArmOps, VariantOpsDesc,
-    VariantPayloadOps, make_array_ops, make_map_ops, make_newtype_ops, make_nullable_ops,
-    make_rawval_ops, make_record_ops, make_variant_ops, make_vec_ops,
+    ArrayOpsDesc, ClosureEnvOpsDesc, NewtypeOpsDesc, OPS_BOOL, OPS_BYTES, OPS_CHAR, OPS_F32,
+    OPS_F64, OPS_I8, OPS_I16, OPS_I32, OPS_I64, OPS_I128, OPS_RC_STATS, OPS_STR, OPS_U8, OPS_U16,
+    OPS_U32, OPS_U64, OPS_U128, OPS_UNIT, RecordFieldOps, RecordOpsDesc, TypeOps, VariantArmOps,
+    VariantOpsDesc, VariantPayloadOps, make_array_ops, make_closure_env_ops, make_fn_ops,
+    make_map_ops, make_newtype_ops, make_nullable_ops, make_rawval_ops, make_record_ops,
+    make_variant_ops, make_vec_ops,
 };
 use cranelift_codegen::ir::{
     InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type, Value, types,
@@ -109,7 +110,9 @@ pub fn clif_types(ty: &IrType, type_defs: &[IrTypeDef], ptr_ty: Type) -> Vec<Typ
         | IrType::Vec(_)
         | IrType::Map(_, _)
         | IrType::RawVal(_)
-        | IrType::ReuseToken(_) => vec![ptr_ty],
+        | IrType::ReuseToken(_)
+        | IrType::ClosureEnv => vec![ptr_ty],
+        IrType::Fn { .. } => vec![ptr_ty, ptr_ty],
         IrType::Bytes => vec![ptr_ty, ptr_ty, ptr_ty],
         IrType::RcStats => vec![ptr_ty; 6],
         IrType::RcRawSnapshot => vec![ptr_ty; 7],
@@ -227,8 +230,13 @@ pub fn store_val_to_mem(
         | IrType::Vec(_)
         | IrType::Map(_, _)
         | IrType::RawVal(_)
-        | IrType::ReuseToken(_) => {
+        | IrType::ReuseToken(_)
+        | IrType::ClosureEnv => {
             fb.ins().store(flags, vals[0], base_ptr, offset);
+        }
+        IrType::Fn { .. } => {
+            fb.ins().store(flags, vals[0], base_ptr, offset);
+            fb.ins().store(flags, vals[1], base_ptr, offset + 8);
         }
         IrType::Bytes => {
             fb.ins().store(flags, vals[0], base_ptr, offset);
@@ -428,7 +436,12 @@ pub fn load_val_from_mem(
         | IrType::Vec(_)
         | IrType::Map(_, _)
         | IrType::RawVal(_)
-        | IrType::ReuseToken(_) => vec![fb.ins().load(ptr_ty, flags, base_ptr, offset)],
+        | IrType::ReuseToken(_)
+        | IrType::ClosureEnv => vec![fb.ins().load(ptr_ty, flags, base_ptr, offset)],
+        IrType::Fn { .. } => vec![
+            fb.ins().load(ptr_ty, flags, base_ptr, offset),
+            fb.ins().load(ptr_ty, flags, base_ptr, offset + 8),
+        ],
         IrType::Bytes => vec![
             fb.ins().load(ptr_ty, flags, base_ptr, offset),
             fb.ins().load(ptr_ty, flags, base_ptr, offset + 8),
@@ -616,6 +629,7 @@ pub struct TypeOpsArena {
     owned_record_fields: Vec<Box<[RecordFieldOps]>>,
     owned_array_descs: Vec<Box<ArrayOpsDesc>>,
     owned_newtype_descs: Vec<Box<NewtypeOpsDesc>>,
+    owned_closure_env_descs: Vec<Box<ClosureEnvOpsDesc>>,
     owned_strings: Vec<Box<[u8]>>,
 }
 
@@ -720,6 +734,43 @@ impl TypeOpsArena {
         make_variant_ops(size, align, has_rc, desc_ptr)
     }
 
+    /// Builds a `TypeOps` descriptor whose `drop_elem` drops all captured fields of a closure
+    /// environment box and frees the env allocation (`BfClosureEnvHeader` + captures).
+    pub fn build_closure_env_ops(
+        &mut self,
+        captures: &[IrType],
+        type_defs: &[IrTypeDef],
+    ) -> *const TypeOps {
+        let (offsets, _, alloc_size) = bf_ir::compute_closure_env_layout(captures);
+        let mut rf_vec = Vec::with_capacity(captures.len());
+        for (cty, off) in captures.iter().zip(offsets.into_iter()) {
+            let ops = self.get_or_build(cty, type_defs);
+            rf_vec.push(RecordFieldOps {
+                name_ptr: ptr::null(),
+                name_len: 0,
+                offset: off,
+                ops,
+            });
+        }
+        let (fields_ptr, fields_len) = if rf_vec.is_empty() {
+            (ptr::null(), 0)
+        } else {
+            let slice = rf_vec.into_boxed_slice();
+            let p = slice.as_ptr();
+            let l = slice.len();
+            self.owned_record_fields.push(slice);
+            (p, l)
+        };
+        let desc = Box::new(ClosureEnvOpsDesc {
+            alloc_size,
+            fields_ptr,
+            fields_len,
+        });
+        let desc_ptr = &*desc as *const ClosureEnvOpsDesc;
+        self.owned_closure_env_descs.push(desc);
+        self.alloc_ops(make_closure_env_ops(desc_ptr))
+    }
+
     pub fn get_or_build(&mut self, ty: &IrType, type_defs: &[IrTypeDef]) -> *const TypeOps {
         if let Some(&ptr) = self.cache.get(ty) {
             return ptr;
@@ -733,7 +784,9 @@ impl TypeOpsArena {
             IrType::Int(IntKind::U8) => OPS_U8 as *const TypeOps,
             IrType::Int(IntKind::U16) => OPS_U16 as *const TypeOps,
             IrType::Int(IntKind::U32) => OPS_U32 as *const TypeOps,
-            IrType::Int(IntKind::U64 | IntKind::Usize) => OPS_U64 as *const TypeOps,
+            IrType::Int(IntKind::U64 | IntKind::Usize) | IrType::ClosureEnv => {
+                OPS_U64 as *const TypeOps
+            }
             IrType::Int(IntKind::U128) => OPS_U128 as *const TypeOps,
             IrType::Float(FloatKind::F32) => OPS_F32 as *const TypeOps,
             IrType::Float(FloatKind::F64) => OPS_F64 as *const TypeOps,
@@ -741,6 +794,7 @@ impl TypeOpsArena {
             IrType::Char => OPS_CHAR as *const TypeOps,
             IrType::Str => &OPS_STR as *const TypeOps,
             IrType::Bytes => &OPS_BYTES as *const TypeOps,
+            IrType::Fn { .. } => self.alloc_ops(make_fn_ops()),
             IrType::RcStats => &OPS_RC_STATS as *const TypeOps,
             IrType::Unit | IrType::Never | IrType::Range(RangeKind::Full, _) => {
                 &OPS_UNIT as *const TypeOps

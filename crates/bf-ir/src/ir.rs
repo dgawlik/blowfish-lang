@@ -160,6 +160,33 @@ pub enum IrType {
     Nominal(IrNominalRef),
     /// Linear FBIP reuse token produced by `drop_reuse` and consumed by `alloc_reuse*`.
     ReuseToken(Box<IrType>),
+    /// First-class function / closure value (`{ fn_ptr, env_ptr }`, `fn_ptr == 0` null niche).
+    Fn {
+        params: Vec<IrType>,
+        ret: Box<IrType>,
+    },
+    /// Non-RC raw environment pointer passed as hidden param 0 to lifted closures/thunks.
+    ClosureEnv,
+}
+
+/// Byte size of `BfClosureEnvHeader { header: i64, env_ops: *const TypeOps, name_str: *mut BfBufHeader }`.
+pub const CLOSURE_ENV_HEADER_BYTES: usize = 24;
+
+/// Computes `(capture_offsets, max_align, alloc_size)` for a closure environment box.
+pub fn compute_closure_env_layout(captures: &[IrType]) -> (Vec<usize>, usize, usize) {
+    let mut offsets = Vec::with_capacity(captures.len());
+    let mut cur = CLOSURE_ENV_HEADER_BYTES;
+    let mut max_align = 8usize;
+    for cty in captures {
+        let (sz, al) = cty.mem_layout();
+        let al = al.max(1);
+        cur = align_up(cur, al);
+        offsets.push(cur);
+        cur += sz;
+        max_align = max_align.max(al);
+    }
+    let alloc_size = align_up(cur, max_align.max(8));
+    (offsets, max_align, alloc_size)
 }
 
 impl IrType {
@@ -190,7 +217,9 @@ impl IrType {
             | IrType::Vec(_)
             | IrType::Map(_, _)
             | IrType::RawVal(_)
-            | IrType::ReuseToken(_) => (8, 8),
+            | IrType::ReuseToken(_)
+            | IrType::ClosureEnv => (8, 8),
+            IrType::Fn { .. } => (16, 8),
             IrType::Bytes => (24, 8),
             IrType::RcStats => (48, 8),
             IrType::RcRawSnapshot => (56, 8),
@@ -352,7 +381,8 @@ impl IrType {
             | IrType::Bytes
             | IrType::Vec(_)
             | IrType::Map(_, _)
-            | IrType::RawVal(_) => true,
+            | IrType::RawVal(_)
+            | IrType::Fn { .. } => true,
             IrType::Nominal(n) => n.has_rc,
             IrType::Nullable(inner) | IrType::CheckedOverflow(inner) => inner.is_rc(),
             IrType::Variant(arms) => {
@@ -370,7 +400,8 @@ impl IrType {
             | IrType::RcRawSnapshot
             | IrType::Unit
             | IrType::Never
-            | IrType::ReuseToken(_) => false,
+            | IrType::ReuseToken(_)
+            | IrType::ClosureEnv => false,
         }
     }
 
@@ -381,7 +412,8 @@ impl IrType {
             | IrType::Bytes
             | IrType::Vec(_)
             | IrType::Map(_, _)
-            | IrType::RawVal(_) => true,
+            | IrType::RawVal(_)
+            | IrType::Fn { .. } => true,
             IrType::Nominal(n) => n.uses_null_niche,
             IrType::Record(_)
             | IrType::Tuple(_)
@@ -490,6 +522,17 @@ impl fmt::Display for IrType {
             IrType::Array(elem, len) => write!(f, "[{elem}; {len}]"),
             IrType::Nominal(n) => write!(f, "nom#{}", n.id.0),
             IrType::ReuseToken(inner) => write!(f, "reuse_tok<{inner}>"),
+            IrType::Fn { params, ret } => {
+                f.write_str("fn(")?;
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, ") -> {ret}")
+            }
+            IrType::ClosureEnv => f.write_str("closure_env"),
         }
     }
 }
@@ -528,8 +571,17 @@ pub struct IrParam {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct IrConstEntry {
+    pub name: String,
+    pub ty: IrType,
+    pub val: bf_hir::HirConstVal,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct IrModule {
     pub type_defs: Vec<IrTypeDef>,
+    /// Immortal `.rodata` `const` entries (`header == 0`, zero runtime heap allocation).
+    pub const_table: Vec<IrConstEntry>,
     pub functions: Vec<IrFunction>,
     pub main_fn: Option<usize>,
     /// Indices into `functions` for lifted `testing.expect_exit` thunks.
@@ -540,7 +592,13 @@ pub struct IrModule {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IrFunction {
+    pub module: String,
     pub name: String,
+    pub is_test: bool,
+    /// When true, parameter modes are pinned to the canonical indirect-call ABI (`Owned` RC params,
+    /// `Borrowed` hidden `%env: ClosureEnv` param 0).
+    pub is_closure: bool,
+    pub capture_tys: Vec<IrType>,
     pub params: Vec<IrParam>,
     /// Indices into `params` for in-out `mut` parameters returned alongside `ret_ty`.
     pub mut_param_indices: Vec<usize>,
@@ -590,6 +648,12 @@ pub enum IrInst {
     ConstBytes {
         dst: ValueId,
         bytes_id: BytesId,
+    },
+    /// Loads an immortal `.rodata` constant entry (`header == 0`).
+    ConstData {
+        dst: ValueId,
+        const_id: usize,
+        ty: IrType,
     },
     ConstNull {
         dst: ValueId,
@@ -748,6 +812,53 @@ pub enum IrInst {
         ty: IrType,
         elem_ty: IrType,
         elems: Vec<ValueId>,
+    },
+    /// Constructs a fixed-size repeat array `[val; N]` (consumes `elem`, dups for slots `1..N`).
+    MakeArrayRepeat {
+        dst: ValueId,
+        ty: IrType,
+        elem_ty: IrType,
+        elem: ValueId,
+        count: usize,
+    },
+    /// Extracts a fixed-size suffix slice `[start .. start + dst_len]` from `[T; N]`.
+    ArraySlice {
+        dst: ValueId,
+        val: ValueId,
+        src_ty: IrType,
+        start: usize,
+        dst_ty: IrType,
+    },
+    /// Constructs a closure value `{ fn_ptr, env_ptr }` capturing values by owned Perceus snapshot.
+    MakeClosure {
+        dst: ValueId,
+        ty: IrType,
+        fn_idx: usize,
+        captures: Vec<(ValueId, IrType)>,
+    },
+    /// Constructs a first-class named function value `{ adapter_fn_ptr, rodata_name_meta_ptr }`.
+    FnValue {
+        dst: ValueId,
+        ty: IrType,
+        fn_idx: usize,
+        name_str_id: StringId,
+    },
+    /// Loads captured value `index` at byte `offset` from closure `%env` (dups if RC).
+    LoadCapture {
+        dst: ValueId,
+        env: ValueId,
+        index: usize,
+        offset: usize,
+        ty: IrType,
+    },
+    /// Indirect call through a first-class function/closure value (`callee` borrowed, `args` owned).
+    CallIndirect {
+        dst: ValueId,
+        callee: ValueId,
+        callee_ty: IrType,
+        args: Vec<ValueId>,
+        arg_tys: Vec<IrType>,
+        ret_ty: IrType,
     },
     /// Reads constant-index element `index` from `[T; N]` (boxed or unboxed), returning an owned value.
     ArrayElem {
@@ -989,6 +1100,7 @@ impl IrInst {
                 (*dst, IrType::Str)
             }
             IrInst::ConstBytes { dst, .. } => (*dst, IrType::Bytes),
+            IrInst::ConstData { dst, ty, .. } => (*dst, ty.clone()),
             IrInst::ConstNull { dst, inner_ty } | IrInst::MakeSome { dst, inner_ty, .. } => {
                 (*dst, IrType::Nullable(Box::new(inner_ty.clone())))
             }
@@ -1014,7 +1126,13 @@ impl IrInst {
             | IrInst::AllocBoxedRecord { dst, ty, .. }
             | IrInst::AllocReuseRecord { dst, ty, .. }
             | IrInst::MakeTuple { dst, ty, .. }
-            | IrInst::MakeArray { dst, ty, .. } => (*dst, ty.clone()),
+            | IrInst::MakeArray { dst, ty, .. }
+            | IrInst::MakeArrayRepeat { dst, ty, .. }
+            | IrInst::MakeClosure { dst, ty, .. }
+            | IrInst::FnValue { dst, ty, .. }
+            | IrInst::LoadCapture { dst, ty, .. } => (*dst, ty.clone()),
+            IrInst::ArraySlice { dst, dst_ty, .. } => (*dst, dst_ty.clone()),
+            IrInst::CallIndirect { dst, ret_ty, .. } => (*dst, ret_ty.clone()),
             IrInst::VariantTag { dst, .. } => (*dst, IrType::Int(IntKind::U8)),
             IrInst::VariantPayload {
                 dst, payload_ty, ..
@@ -1072,8 +1190,10 @@ impl IrInst {
             | IrInst::ConstChar { .. }
             | IrInst::ConstStr { .. }
             | IrInst::ConstBytes { .. }
+            | IrInst::ConstData { .. }
             | IrInst::ConstNull { .. }
             | IrInst::ConstUnit { .. }
+            | IrInst::FnValue { .. }
             | IrInst::RcRawSnapshot { .. } => Vec::new(),
 
             IrInst::Dup { val, .. } => vec![(*val, Borrowed)],
@@ -1129,6 +1249,20 @@ impl IrInst {
             }
             IrInst::MakeTuple { elems, .. } => elems.iter().map(|(e, _)| (*e, Owned)).collect(),
             IrInst::MakeArray { elems, .. } => elems.iter().map(|&e| (e, Owned)).collect(),
+            IrInst::MakeArrayRepeat { elem, .. } => vec![(*elem, Owned)],
+            IrInst::ArraySlice { val, .. } => vec![(*val, Borrowed)],
+            IrInst::MakeClosure { captures, .. } => {
+                captures.iter().map(|(c, _)| (*c, Owned)).collect()
+            }
+            IrInst::LoadCapture { env, .. } => vec![(*env, Borrowed)],
+            IrInst::CallIndirect { callee, args, .. } => {
+                let mut v = Vec::with_capacity(1 + args.len());
+                v.push((*callee, Borrowed));
+                for &a in args {
+                    v.push((a, Owned));
+                }
+                v
+            }
             IrInst::RecordField { val, .. }
             | IrInst::TupleField { val, .. }
             | IrInst::ArrayElem { val, .. }
@@ -1253,8 +1387,10 @@ impl IrInst {
             | IrInst::ConstChar { .. }
             | IrInst::ConstStr { .. }
             | IrInst::ConstBytes { .. }
+            | IrInst::ConstData { .. }
             | IrInst::ConstNull { .. }
             | IrInst::ConstUnit { .. }
+            | IrInst::FnValue { .. }
             | IrInst::RcRawSnapshot { .. } => Vec::new(),
 
             IrInst::Dup { val, .. }
@@ -1320,6 +1456,16 @@ impl IrInst {
             }
             IrInst::MakeTuple { elems, .. } => elems.iter().map(|(e, _)| *e).collect(),
             IrInst::MakeArray { elems, .. } => elems.clone(),
+            IrInst::MakeArrayRepeat { elem, .. } => vec![*elem],
+            IrInst::ArraySlice { val, .. } => vec![*val],
+            IrInst::MakeClosure { captures, .. } => captures.iter().map(|(c, _)| *c).collect(),
+            IrInst::LoadCapture { env, .. } => vec![*env],
+            IrInst::CallIndirect { callee, args, .. } => {
+                let mut v = Vec::with_capacity(1 + args.len());
+                v.push(*callee);
+                v.extend_from_slice(args);
+                v
+            }
             IrInst::StrConcat { lhs, rhs, .. }
             | IrInst::Binary { lhs, rhs, .. }
             | IrInst::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],

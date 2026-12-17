@@ -436,6 +436,7 @@ fn operand_uses_with_callee_modes(
     static EMPTY_MOD: std::sync::OnceLock<IrModule> = std::sync::OnceLock::new();
     let m = EMPTY_MOD.get_or_init(|| IrModule {
         type_defs: Vec::new(),
+        const_table: Vec::new(),
         functions: Vec::new(),
         main_fn: None,
         expect_exit_thunks: Vec::new(),

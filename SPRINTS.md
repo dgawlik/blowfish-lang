@@ -43,7 +43,7 @@ flowchart LR
 - [x] **Sprint 1:** Core Vertical Slice (Scalars, Control Flow, Cranelift JIT & `bf dump` IR Tooling)
 - [x] **Sprint 2:** Biased Perceus RC, Strings, Bytes, Collections, CoW `mut` & `std::testing` / Leak Checks
 - [x] **Sprint 3:** Nullability (`T?`), Nominal Types, Row Records & `#Tag` Open Variants
-- [ ] **Sprint 4:** Const Generics `[T; N]`, Heap-Backed Large Arrays, Modules & Closures
+- [x] **Sprint 4:** Const Generics `[T; N]`, Heap-Backed Large Arrays, Modules & Closures
 - [ ] **Sprint 5:** Interfaces, Ordered Coherence, Specificity Dispatch, `dyn` & `std::meta`
 - [ ] **Sprint 6:** Swift-Style Sidecar Weak Pointers (`Weak[T]`)
 - [ ] **Sprint 7:** CoW Message-Passing Concurrency (`spawn`, `Thread`, `Inbox`, `Reply`, `mark_shared`)

@@ -186,6 +186,598 @@ fn define_rodata_buf(
     Ok(data_id)
 }
 
+/// Defines a 24-byte immortal `.rodata` `BfClosureEnvHeader { header: 0, env_ops: 0, name_str }`
+/// for a first-class named function value (`to_str` -> `"<fn name>"`).
+fn define_fn_name_meta(
+    module: &mut JITModule,
+    data_desc: &mut DataDescription,
+    name_str_data: DataId,
+) -> Result<DataId, String> {
+    let data_id = module
+        .declare_anonymous_data(false, false)
+        .map_err(|e| format!("failed to declare fn meta: {e}"))?;
+    data_desc.clear();
+    data_desc.set_align(8);
+    data_desc.define(vec![0u8; 24].into_boxed_slice());
+    let gv = module.declare_data_in_data(name_str_data, data_desc);
+    data_desc.write_data_addr(16, gv, 0);
+    module
+        .define_data(data_id, data_desc)
+        .map_err(|e| format!("failed to define fn meta: {e}"))?;
+    Ok(data_id)
+}
+
+/// Emitted `.rodata` representation of a compile-time `const` entry.
+#[derive(Debug, Clone, Copy)]
+enum RodataConstRepr {
+    /// Boxed heap object (`[header=0 | payload]`) or `Str` (`BfBufHeader`); value is the symbol pointer itself.
+    DirectPtr(DataId),
+    /// `Bytes` literal (`BfBufHeader`, `offset = 0`, `len`).
+    Bytes { data_id: DataId, len: usize },
+    /// Unboxed value stored as raw aligned bytes in `.rodata` (loaded via `load_val_from_mem`).
+    UnboxedBytes(DataId),
+    /// Zero-sized value (`Unit`, `[T; 0]`, empty record/tuple).
+    ZeroSized,
+}
+
+fn define_rodata_blob(
+    module: &mut JITModule,
+    data_desc: &mut DataDescription,
+    bytes: Vec<u8>,
+    align: usize,
+    relocs: &[(usize, DataId)],
+) -> Result<DataId, String> {
+    let data_id = module
+        .declare_anonymous_data(false, false)
+        .map_err(|e| format!("failed to declare rodata const: {e}"))?;
+    data_desc.clear();
+    data_desc.set_align(align.max(8) as u64);
+    data_desc.define(bytes.into_boxed_slice());
+    for &(off, child_id) in relocs {
+        let gv = module.declare_data_in_data(child_id, data_desc);
+        data_desc.write_data_addr(off as u32, gv, 0);
+    }
+    module
+        .define_data(data_id, data_desc)
+        .map_err(|e| format!("failed to define rodata const: {e}"))?;
+    Ok(data_id)
+}
+
+fn define_rodata_const_entry(
+    module: &mut JITModule,
+    data_desc: &mut DataDescription,
+    ty: &IrType,
+    val: &bf_hir::HirConstVal,
+    type_defs: &[IrTypeDef],
+) -> Result<RodataConstRepr, String> {
+    if !ty.has_runtime_repr() {
+        return Ok(RodataConstRepr::ZeroSized);
+    }
+    if matches!(ty, IrType::Str) {
+        if let bf_hir::HirConstVal::Str(s) = val {
+            let id = define_rodata_buf(module, data_desc, s.as_bytes())?;
+            return Ok(RodataConstRepr::DirectPtr(id));
+        }
+    }
+    if matches!(ty, IrType::Bytes) {
+        if let bf_hir::HirConstVal::Bytes(b) = val {
+            let id = define_rodata_buf(module, data_desc, b)?;
+            return Ok(RodataConstRepr::Bytes {
+                data_id: id,
+                len: b.len(),
+            });
+        }
+    }
+    if ty.is_boxed() {
+        let id = define_boxed_rodata_const(module, data_desc, ty, val, type_defs)?;
+        return Ok(RodataConstRepr::DirectPtr(id));
+    }
+    let (sz, align) = mem_layout(ty);
+    if sz == 0 {
+        return Ok(RodataConstRepr::ZeroSized);
+    }
+    let mut buf = vec![0u8; sz];
+    let mut relocs = Vec::new();
+    encode_const_inline(module, data_desc, ty, val, &mut buf, 0, &mut relocs, type_defs)?;
+    let id = define_rodata_blob(module, data_desc, buf, align, &relocs)?;
+    Ok(RodataConstRepr::UnboxedBytes(id))
+}
+
+/// Emits a boxed immortal `.rodata` object (`[header: 0i64 | pad | payload]`) and returns its `DataId`.
+fn define_boxed_rodata_const(
+    module: &mut JITModule,
+    data_desc: &mut DataDescription,
+    ty: &IrType,
+    val: &bf_hir::HirConstVal,
+    type_defs: &[IrTypeDef],
+) -> Result<DataId, String> {
+    let (payload_off, alloc_sz) = ty.boxed_alloc_metrics(type_defs);
+    let mut buf = vec![0u8; alloc_sz];
+    // Bytes 0..8 are already 0i64 (immortal `.rodata` sentinel).
+    let mut relocs = Vec::new();
+    let mut obj_align = 8usize;
+
+    match ty {
+        IrType::Array(elem_ty, len) => {
+            let (esz, eal) = mem_layout(elem_ty);
+            let stride = align_up(esz, eal.max(1));
+            obj_align = eal.max(8);
+            match val {
+                bf_hir::HirConstVal::Array(elems) => {
+                    for (i, ev) in elems.iter().take(*len).enumerate() {
+                        encode_const_inline(
+                            module,
+                            data_desc,
+                            elem_ty,
+                            ev,
+                            &mut buf,
+                            payload_off + i * stride,
+                            &mut relocs,
+                            type_defs,
+                        )?;
+                    }
+                }
+                bf_hir::HirConstVal::ArrayRepeat { elem, count } => {
+                    let n = (*count).min(*len);
+                    if n > 0 && esz > 0 {
+                        let mut one = vec![0u8; esz];
+                        let mut one_relocs = Vec::new();
+                        encode_const_inline(
+                            module,
+                            data_desc,
+                            elem_ty,
+                            elem,
+                            &mut one,
+                            0,
+                            &mut one_relocs,
+                            type_defs,
+                        )?;
+                        for i in 0..n {
+                            let base = payload_off + i * stride;
+                            buf[base..base + esz].copy_from_slice(&one);
+                            for &(roff, cid) in &one_relocs {
+                                relocs.push((base + roff, cid));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        IrType::Record(fields) => {
+            let ftys: Vec<IrType> = fields.values().cloned().collect();
+            let (offs, _, pal) = composite_field_offsets(&ftys);
+            obj_align = pal.max(8);
+            if let bf_hir::HirConstVal::Record(vals) = val {
+                for (i, ((_, fty), &foff)) in fields.iter().zip(offs.iter()).enumerate() {
+                    if let Some((_, fv)) = vals.get(i) {
+                        encode_const_inline(
+                            module,
+                            data_desc,
+                            fty,
+                            fv,
+                            &mut buf,
+                            payload_off + foff,
+                            &mut relocs,
+                            type_defs,
+                        )?;
+                    }
+                }
+            }
+        }
+        IrType::Tuple(elems) => {
+            let (offs, _, pal) = composite_field_offsets(elems);
+            obj_align = pal.max(8);
+            if let bf_hir::HirConstVal::Tuple(vals) = val {
+                for ((ety, &eoff), ev) in elems.iter().zip(offs.iter()).zip(vals.iter()) {
+                    encode_const_inline(
+                        module,
+                        data_desc,
+                        ety,
+                        ev,
+                        &mut buf,
+                        payload_off + eoff,
+                        &mut relocs,
+                        type_defs,
+                    )?;
+                }
+            }
+        }
+        IrType::Variant(arms) => {
+            let (_, pal) = variant_payload_layout(arms);
+            obj_align = pal.max(8);
+            if let bf_hir::HirConstVal::Variant { tag, payloads } = val {
+                if let Some(tag_idx) = ty.variant_tag_index(tag) {
+                    buf[HEAP_HEADER_BYTES] = tag_idx;
+                    let arm_tys = &arms[tag];
+                    let (offs, _, _) = composite_field_offsets(arm_tys);
+                    for ((pty, &poff), pv) in arm_tys.iter().zip(offs.iter()).zip(payloads.iter()) {
+                        encode_const_inline(
+                            module,
+                            data_desc,
+                            pty,
+                            pv,
+                            &mut buf,
+                            payload_off + poff,
+                            &mut relocs,
+                            type_defs,
+                        )?;
+                    }
+                }
+            }
+        }
+        IrType::Nominal(n) => {
+            let def = &type_defs[n.id.0 as usize];
+            match &def.kind {
+                IrTypeDefKind::Record { fields } => {
+                    for f in fields {
+                        obj_align = obj_align.max(mem_layout(&f.ty).1);
+                    }
+                    if let bf_hir::HirConstVal::Record(vals) = val {
+                        for (f, (_, fv)) in fields.iter().zip(vals.iter()) {
+                            encode_const_inline(
+                                module,
+                                data_desc,
+                                &f.ty,
+                                fv,
+                                &mut buf,
+                                payload_off + f.offset as usize,
+                                &mut relocs,
+                                type_defs,
+                            )?;
+                        }
+                    }
+                }
+                IrTypeDefKind::Adt { arms } => {
+                    let (_, pal) = variant_payload_layout(arms);
+                    obj_align = pal.max(8);
+                    let inner_v = match val {
+                        bf_hir::HirConstVal::WrapNominal(inner) => inner.as_ref(),
+                        other => other,
+                    };
+                    if let bf_hir::HirConstVal::Variant { tag, payloads } = inner_v {
+                        if let Some(tag_idx) = ty.variant_or_adt_tag_index(tag, type_defs) {
+                            buf[HEAP_HEADER_BYTES] = tag_idx;
+                            let arm_tys = &arms[tag];
+                            let (offs, _, _) = composite_field_offsets(arm_tys);
+                            for ((pty, &poff), pv) in
+                                arm_tys.iter().zip(offs.iter()).zip(payloads.iter())
+                            {
+                                encode_const_inline(
+                                    module,
+                                    data_desc,
+                                    pty,
+                                    pv,
+                                    &mut buf,
+                                    payload_off + poff,
+                                    &mut relocs,
+                                    type_defs,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                IrTypeDefKind::Newtype { inner } => {
+                    obj_align = mem_layout(inner).1.max(8);
+                    let inner_v = match val {
+                        bf_hir::HirConstVal::WrapNominal(iv) => iv.as_ref(),
+                        other => other,
+                    };
+                    encode_const_inline(
+                        module,
+                        data_desc,
+                        inner,
+                        inner_v,
+                        &mut buf,
+                        payload_off,
+                        &mut relocs,
+                        type_defs,
+                    )?;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    define_rodata_blob(module, data_desc, buf, obj_align, &relocs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_const_inline(
+    module: &mut JITModule,
+    data_desc: &mut DataDescription,
+    ty: &IrType,
+    val: &bf_hir::HirConstVal,
+    buf: &mut [u8],
+    off: usize,
+    relocs: &mut Vec<(usize, DataId)>,
+    type_defs: &[IrTypeDef],
+) -> Result<(), String> {
+    if !ty.has_runtime_repr() {
+        return Ok(());
+    }
+    if ty.is_boxed() {
+        let child_id = define_boxed_rodata_const(module, data_desc, ty, val, type_defs)?;
+        relocs.push((off, child_id));
+        return Ok(());
+    }
+    match ty {
+        IrType::Int(k) => {
+            let raw: u128 = match val {
+                bf_hir::HirConstVal::Int(v) => *v as u128,
+                bf_hir::HirConstVal::Uint(v) => *v,
+                _ => 0,
+            };
+            let bytes = raw.to_le_bytes();
+            let sz = (k.bit_width() / 8) as usize;
+            buf[off..off + sz].copy_from_slice(&bytes[..sz]);
+        }
+        IrType::Float(FloatKind::F32) => {
+            let v = match val {
+                bf_hir::HirConstVal::Float(f) => *f as f32,
+                _ => 0.0,
+            };
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        IrType::Float(FloatKind::F64) => {
+            let v = match val {
+                bf_hir::HirConstVal::Float(f) => *f,
+                _ => 0.0,
+            };
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        IrType::Bool => {
+            let b = matches!(val, bf_hir::HirConstVal::Bool(true));
+            buf[off] = if b { 1 } else { 0 };
+        }
+        IrType::Char => {
+            let c = match val {
+                bf_hir::HirConstVal::Char(ch) => *ch as u32,
+                _ => 0,
+            };
+            buf[off..off + 4].copy_from_slice(&c.to_le_bytes());
+        }
+        IrType::Str => {
+            if let bf_hir::HirConstVal::Str(s) = val {
+                let child = define_rodata_buf(module, data_desc, s.as_bytes())?;
+                relocs.push((off, child));
+            }
+        }
+        IrType::Bytes => {
+            if let bf_hir::HirConstVal::Bytes(b) = val {
+                let child = define_rodata_buf(module, data_desc, b)?;
+                relocs.push((off, child));
+                buf[off + 8..off + 16].copy_from_slice(&0u64.to_le_bytes());
+                buf[off + 16..off + 24].copy_from_slice(&(b.len() as u64).to_le_bytes());
+            }
+        }
+        IrType::Nullable(inner) => match val {
+            bf_hir::HirConstVal::Null => {
+                // Zero-initialized bytes represent `null` for both niche and tagged nullables.
+            }
+            bf_hir::HirConstVal::Some(iv) => {
+                if inner.uses_null_niche() {
+                    encode_const_inline(module, data_desc, inner, iv, buf, off, relocs, type_defs)?;
+                } else {
+                    let (_, ial) = mem_layout(inner);
+                    let val_off = align_up(1, ial.max(1));
+                    buf[off] = 1;
+                    encode_const_inline(
+                        module,
+                        data_desc,
+                        inner,
+                        iv,
+                        buf,
+                        off + val_off,
+                        relocs,
+                        type_defs,
+                    )?;
+                }
+            }
+            other => {
+                // Unwrapped value widened directly to `T?`.
+                if inner.uses_null_niche() {
+                    encode_const_inline(
+                        module, data_desc, inner, other, buf, off, relocs, type_defs,
+                    )?;
+                } else {
+                    let (_, ial) = mem_layout(inner);
+                    let val_off = align_up(1, ial.max(1));
+                    buf[off] = 1;
+                    encode_const_inline(
+                        module,
+                        data_desc,
+                        inner,
+                        other,
+                        buf,
+                        off + val_off,
+                        relocs,
+                        type_defs,
+                    )?;
+                }
+            }
+        },
+        IrType::Array(elem_ty, len) => {
+            let (esz, eal) = mem_layout(elem_ty);
+            let stride = align_up(esz, eal.max(1));
+            match val {
+                bf_hir::HirConstVal::Array(elems) => {
+                    for (i, ev) in elems.iter().take(*len).enumerate() {
+                        encode_const_inline(
+                            module,
+                            data_desc,
+                            elem_ty,
+                            ev,
+                            buf,
+                            off + i * stride,
+                            relocs,
+                            type_defs,
+                        )?;
+                    }
+                }
+                bf_hir::HirConstVal::ArrayRepeat { elem, count } => {
+                    let n = (*count).min(*len);
+                    if n > 0 && esz > 0 {
+                        let mut one = vec![0u8; esz];
+                        let mut one_relocs = Vec::new();
+                        encode_const_inline(
+                            module,
+                            data_desc,
+                            elem_ty,
+                            elem,
+                            &mut one,
+                            0,
+                            &mut one_relocs,
+                            type_defs,
+                        )?;
+                        for i in 0..n {
+                            let base = off + i * stride;
+                            buf[base..base + esz].copy_from_slice(&one);
+                            for &(roff, cid) in &one_relocs {
+                                relocs.push((base + roff, cid));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        IrType::Record(fields) => {
+            let ftys: Vec<IrType> = fields.values().cloned().collect();
+            let (offs, _, _) = composite_field_offsets(&ftys);
+            if let bf_hir::HirConstVal::Record(vals) = val {
+                for (i, ((_, fty), &foff)) in fields.iter().zip(offs.iter()).enumerate() {
+                    if let Some((_, fv)) = vals.get(i) {
+                        encode_const_inline(
+                            module,
+                            data_desc,
+                            fty,
+                            fv,
+                            buf,
+                            off + foff,
+                            relocs,
+                            type_defs,
+                        )?;
+                    }
+                }
+            }
+        }
+        IrType::Tuple(elems) => {
+            let (offs, _, _) = composite_field_offsets(elems);
+            if let bf_hir::HirConstVal::Tuple(vals) = val {
+                for ((ety, &eoff), ev) in elems.iter().zip(offs.iter()).zip(vals.iter()) {
+                    encode_const_inline(
+                        module,
+                        data_desc,
+                        ety,
+                        ev,
+                        buf,
+                        off + eoff,
+                        relocs,
+                        type_defs,
+                    )?;
+                }
+            }
+        }
+        IrType::Variant(arms) => {
+            let (_, pal) = variant_payload_layout(arms);
+            let p_off = align_up(1, pal.max(8));
+            if let bf_hir::HirConstVal::Variant { tag, payloads } = val {
+                if let Some(tag_idx) = ty.variant_tag_index(tag) {
+                    buf[off] = tag_idx;
+                    let arm_tys = &arms[tag];
+                    let (offs, _, _) = composite_field_offsets(arm_tys);
+                    for ((pty, &poff), pv) in arm_tys.iter().zip(offs.iter()).zip(payloads.iter()) {
+                        encode_const_inline(
+                            module,
+                            data_desc,
+                            pty,
+                            pv,
+                            buf,
+                            off + p_off + poff,
+                            relocs,
+                            type_defs,
+                        )?;
+                    }
+                }
+            }
+        }
+        IrType::Nominal(n) => {
+            let def = &type_defs[n.id.0 as usize];
+            match &def.kind {
+                IrTypeDefKind::Record { fields } => {
+                    if let bf_hir::HirConstVal::Record(vals) = val {
+                        for (f, (_, fv)) in fields.iter().zip(vals.iter()) {
+                            encode_const_inline(
+                                module,
+                                data_desc,
+                                &f.ty,
+                                fv,
+                                buf,
+                                off + f.offset as usize,
+                                relocs,
+                                type_defs,
+                            )?;
+                        }
+                    }
+                }
+                IrTypeDefKind::Adt { arms } => {
+                    let (_, pal) = variant_payload_layout(arms);
+                    let p_off = align_up(1, pal.max(8));
+                    let inner_v = match val {
+                        bf_hir::HirConstVal::WrapNominal(iv) => iv.as_ref(),
+                        other => other,
+                    };
+                    if let bf_hir::HirConstVal::Variant { tag, payloads } = inner_v {
+                        if let Some(tag_idx) = ty.variant_or_adt_tag_index(tag, type_defs) {
+                            buf[off] = tag_idx;
+                            let arm_tys = &arms[tag];
+                            let (offs, _, _) = composite_field_offsets(arm_tys);
+                            for ((pty, &poff), pv) in
+                                arm_tys.iter().zip(offs.iter()).zip(payloads.iter())
+                            {
+                                encode_const_inline(
+                                    module,
+                                    data_desc,
+                                    pty,
+                                    pv,
+                                    buf,
+                                    off + p_off + poff,
+                                    relocs,
+                                    type_defs,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                IrTypeDefKind::Newtype { inner } => {
+                    let inner_v = match val {
+                        bf_hir::HirConstVal::WrapNominal(iv) => iv.as_ref(),
+                        other => other,
+                    };
+                    encode_const_inline(
+                        module, data_desc, inner, inner_v, buf, off, relocs, type_defs,
+                    )?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn sanitize_symbol(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// Compiles a verified Stage 4 [`IrModule`] via `cranelift-jit`.
 pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
     // Verify Stage 4 Perceus IR before touching Cranelift.
@@ -224,10 +816,11 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
 
     let (rt, fn_ids) = declare_runtime_funcs(&mut module, ptr_ty, c_conv, |m| {
         let mut ids: Vec<FuncId> = Vec::with_capacity(ir.functions.len());
-        for f in &ir.functions {
+        for (idx, f) in ir.functions.iter().enumerate() {
             let sig = build_fn_signature(f, &ir.type_defs, ptr_ty, CallConv::Fast);
+            let sym = format!("bf_fn_{idx}_{}", sanitize_symbol(&f.name));
             let id = m
-                .declare_function(&format!("bf_fn_{}", f.name), Linkage::Local, &sig)
+                .declare_function(&sym, Linkage::Local, &sig)
                 .map_err(|e| format!("failed to declare function `{}`: {e}", f.name))?;
             ids.push(id);
         }
@@ -250,6 +843,30 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
     let default_assert_fail_data =
         define_rodata_buf(&mut module, &mut data_desc, b"assertion failed")?;
 
+    // Emit immortal `.rodata` blobs (`header == 0`) for top-level `const` items.
+    let mut const_data_reprs: Vec<RodataConstRepr> = Vec::with_capacity(ir.const_table.len());
+    for c in &ir.const_table {
+        let repr =
+            define_rodata_const_entry(&mut module, &mut data_desc, &c.ty, &c.val, &ir.type_defs)?;
+        const_data_reprs.push(repr);
+    }
+
+    // Emit immortal 24-byte `BfClosureEnvHeader` descriptors for first-class named functions.
+    let mut fn_name_meta_ids: HashMap<StringId, DataId> = HashMap::new();
+    for f in &ir.functions {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::FnValue { name_str_id, .. } = inst
+                    && !fn_name_meta_ids.contains_key(name_str_id)
+                {
+                    let (str_data_id, _) = string_data_ids[name_str_id.0 as usize];
+                    let meta_id = define_fn_name_meta(&mut module, &mut data_desc, str_data_id)?;
+                    fn_name_meta_ids.insert(*name_str_id, meta_id);
+                }
+            }
+        }
+    }
+
     // Compile each user function, running `verify_function` and capturing pre-opt & post-opt CLIF.
     let mut clif_dumps = Vec::with_capacity(ir.functions.len());
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -267,6 +884,8 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
             &fn_ids,
             &string_data_ids,
             &bytes_data_ids,
+            &const_data_reprs,
+            &fn_name_meta_ids,
             default_assert_fail_data,
             rt,
             &mut type_ops,
@@ -332,16 +951,20 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
         None
     };
 
-    // Emit C-ABI trampolines for all zero-argument `test_*` functions.
+    // Emit C-ABI trampolines for all zero-argument root `test_*` functions.
     let mut test_order = Vec::new();
     let mut test_func_ids: Vec<(String, FuncId)> = Vec::new();
     for (idx, f) in ir.functions.iter().enumerate() {
-        if f.name.starts_with("test_") && f.params.is_empty() {
+        if f.is_test && f.params.is_empty() {
             let mut sig = Signature::new(c_conv);
             sig.params.push(AbiParam::new(ptr_ty)); // out_msg: *mut *mut BfBufHeader
             sig.returns.push(AbiParam::new(types::I8)); // 1 = pass, 0 = fail
             let id = module
-                .declare_function(&format!("bf_test_trampoline_{}", f.name), Linkage::Export, &sig)
+                .declare_function(
+                    &format!("bf_test_trampoline_{idx}_{}", sanitize_symbol(&f.name)),
+                    Linkage::Export,
+                    &sig,
+                )
                 .map_err(|e| format!("failed to declare test trampoline `{}`: {e}", f.name))?;
 
             ctx.clear();
@@ -907,6 +1530,8 @@ fn lower_ir_function(
     fn_ids: &[FuncId],
     string_data_ids: &[(DataId, usize)],
     bytes_data_ids: &[(DataId, usize)],
+    const_data_reprs: &[RodataConstRepr],
+    fn_name_meta_ids: &HashMap<StringId, DataId>,
     default_assert_fail_data: DataId,
     rt: RuntimeFuncs,
     type_ops: &mut TypeOpsArena,
@@ -917,6 +1542,8 @@ fn lower_ir_function(
     let mut rt_refs: HashMap<FuncId, FuncRef> = HashMap::new();
     let mut str_gvs: HashMap<StringId, cranelift_codegen::ir::GlobalValue> = HashMap::new();
     let mut bytes_gvs: HashMap<BytesId, cranelift_codegen::ir::GlobalValue> = HashMap::new();
+    let mut const_gvs: HashMap<usize, cranelift_codegen::ir::GlobalValue> = HashMap::new();
+    let mut fn_meta_gvs: HashMap<StringId, cranelift_codegen::ir::GlobalValue> = HashMap::new();
     let mut assert_fail_gv: Option<cranelift_codegen::ir::GlobalValue> = None;
 
     let mut fb = FunctionBuilder::new(clif_func, fb_ctx);
@@ -1009,6 +1636,34 @@ fn lower_ir_function(
                     let off = fb.ins().iconst(ptr_ty, 0);
                     let len_v = fb.ins().iconst(ptr_ty, len as i64);
                     vals.insert(*dst, vec![buf_ptr, off, len_v]);
+                }
+                IrInst::ConstData { dst, const_id, ty } => {
+                    let res = match const_data_reprs[*const_id] {
+                        RodataConstRepr::ZeroSized => Vec::new(),
+                        RodataConstRepr::DirectPtr(data_id) => {
+                            let gv = *const_gvs
+                                .entry(*const_id)
+                                .or_insert_with(|| module.declare_data_in_func(data_id, fb.func));
+                            vec![fb.ins().symbol_value(ptr_ty, gv)]
+                        }
+                        RodataConstRepr::Bytes { data_id, len } => {
+                            let gv = *const_gvs
+                                .entry(*const_id)
+                                .or_insert_with(|| module.declare_data_in_func(data_id, fb.func));
+                            let buf_ptr = fb.ins().symbol_value(ptr_ty, gv);
+                            let off = fb.ins().iconst(ptr_ty, 0);
+                            let len_v = fb.ins().iconst(ptr_ty, len as i64);
+                            vec![buf_ptr, off, len_v]
+                        }
+                        RodataConstRepr::UnboxedBytes(data_id) => {
+                            let gv = *const_gvs
+                                .entry(*const_id)
+                                .or_insert_with(|| module.declare_data_in_func(data_id, fb.func));
+                            let ptr = fb.ins().symbol_value(ptr_ty, gv);
+                            load_val_from_mem(&mut fb, ty, ptr, 0, type_defs, ptr_ty)
+                        }
+                    };
+                    vals.insert(*dst, res);
                 }
                 IrInst::ConstNull { dst, inner_ty } => {
                     let full_ty = IrType::Nullable(Box::new(inner_ty.clone()));
@@ -1611,6 +2266,266 @@ fn lower_ir_function(
                         vals.insert(*dst, out);
                     }
                 }
+                IrInst::MakeArrayRepeat {
+                    dst,
+                    ty,
+                    elem_ty,
+                    elem,
+                    count,
+                } => {
+                    if *count == 0 {
+                        if elem_ty.is_rc() {
+                            emit_drop_value(
+                                &mut fb,
+                                elem_ty,
+                                &vals[elem],
+                                type_defs,
+                                &mut |fb_inner, id| {
+                                    *rt_refs.entry(id).or_insert_with(|| {
+                                        module.declare_func_in_func(id, fb_inner.func)
+                                    })
+                                },
+                                rt,
+                                type_ops,
+                                ptr_ty,
+                            );
+                        }
+                        vals.insert(*dst, Vec::new());
+                    } else if ty.is_boxed() {
+                        let e_slot = alloc_slot_for_type(&mut fb, elem_ty);
+                        let e_ptr = fb.ins().stack_addr(ptr_ty, e_slot, 0);
+                        store_val_to_mem(
+                            &mut fb,
+                            elem_ty,
+                            &vals[elem],
+                            e_ptr,
+                            0,
+                            type_defs,
+                            ptr_ty,
+                        );
+                        let a_ops = ops_const!(ty);
+                        let fref = get_rt!(rt.boxed_array_repeat);
+                        let call = fb.ins().call(fref, &[e_ptr, a_ops]);
+                        vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                    } else {
+                        let one = vals[elem].clone();
+                        for _ in 1..*count {
+                            if elem_ty.is_rc() {
+                                emit_dup_value(
+                                    &mut fb,
+                                    elem_ty,
+                                    &one,
+                                    type_defs,
+                                    &mut |fb_inner, id| {
+                                        *rt_refs.entry(id).or_insert_with(|| {
+                                            module.declare_func_in_func(id, fb_inner.func)
+                                        })
+                                    },
+                                    rt,
+                                    type_ops,
+                                    ptr_ty,
+                                );
+                            }
+                        }
+                        let mut out = Vec::with_capacity(one.len() * (*count));
+                        for _ in 0..*count {
+                            out.extend_from_slice(&one);
+                        }
+                        vals.insert(*dst, out);
+                    }
+                }
+                IrInst::ArraySlice {
+                    dst,
+                    val,
+                    src_ty,
+                    start,
+                    dst_ty,
+                } => {
+                    let IrType::Array(elem_ty, dst_len) = dst_ty else {
+                        unreachable!("ArraySlice dst must be Array");
+                    };
+                    if *dst_len == 0 || !dst_ty.has_runtime_repr() {
+                        vals.insert(*dst, Vec::new());
+                    } else if dst_ty.is_boxed() {
+                        let s_slot = alloc_slot_for_type(&mut fb, src_ty);
+                        let s_ptr = fb.ins().stack_addr(ptr_ty, s_slot, 0);
+                        store_val_to_mem(&mut fb, src_ty, &vals[val], s_ptr, 0, type_defs, ptr_ty);
+                        let start_v = fb.ins().iconst(ptr_ty, *start as i64);
+                        let s_ops = ops_const!(src_ty);
+                        let d_ops = ops_const!(dst_ty);
+                        let fref = get_rt!(rt.boxed_array_slice);
+                        let call = fb.ins().call(fref, &[s_ptr, start_v, s_ops, d_ops]);
+                        vals.insert(*dst, vec![fb.inst_results(call)[0]]);
+                    } else {
+                        let mut out = Vec::new();
+                        let (esz, eal) = mem_layout(elem_ty);
+                        let stride = align_up(esz, eal.max(1));
+                        let payload_off = if src_ty.is_boxed() {
+                            src_ty.boxed_alloc_metrics(type_defs).0
+                        } else {
+                            0
+                        };
+                        let cnt = clif_types(elem_ty, type_defs, ptr_ty).len();
+                        for i in 0..*dst_len {
+                            let idx = *start + i;
+                            let ev = if src_ty.is_boxed() {
+                                load_val_from_mem(
+                                    &mut fb,
+                                    elem_ty,
+                                    vals[val][0],
+                                    (payload_off + idx * stride) as i32,
+                                    type_defs,
+                                    ptr_ty,
+                                )
+                            } else {
+                                vals[val][idx * cnt..(idx + 1) * cnt].to_vec()
+                            };
+                            if elem_ty.is_rc() {
+                                emit_dup_value(
+                                    &mut fb,
+                                    elem_ty,
+                                    &ev,
+                                    type_defs,
+                                    &mut |fb_inner, id| {
+                                        *rt_refs.entry(id).or_insert_with(|| {
+                                            module.declare_func_in_func(id, fb_inner.func)
+                                        })
+                                    },
+                                    rt,
+                                    type_ops,
+                                    ptr_ty,
+                                );
+                            }
+                            out.extend(ev);
+                        }
+                        vals.insert(*dst, out);
+                    }
+                }
+                IrInst::MakeClosure {
+                    dst,
+                    fn_idx,
+                    captures,
+                    ..
+                } => {
+                    let fref = *fn_refs.entry(*fn_idx).or_insert_with(|| {
+                        module.declare_func_in_func(fn_ids[*fn_idx], fb.func)
+                    });
+                    let fn_ptr = fb.ins().func_addr(ptr_ty, fref);
+                    if captures.is_empty() {
+                        let env_ptr = fb.ins().iconst(ptr_ty, 0);
+                        vals.insert(*dst, vec![fn_ptr, env_ptr]);
+                    } else {
+                        let cap_tys: Vec<IrType> =
+                            captures.iter().map(|(_, t)| t.clone()).collect();
+                        let (offsets, max_align, alloc_size) =
+                            bf_ir::compute_closure_env_layout(&cap_tys);
+                        let alloc_ref = get_rt!(rt.alloc_box);
+                        let sz_v = fb.ins().iconst(ptr_ty, alloc_size as i64);
+                        let al_v = fb.ins().iconst(ptr_ty, max_align.max(8) as i64);
+                        let call = fb.ins().call(alloc_ref, &[sz_v, al_v]);
+                        let env_ptr = fb.inst_results(call)[0];
+                        let env_ops_ptr =
+                            type_ops.build_closure_env_ops(&cap_tys, type_defs) as usize as i64;
+                        let ops_v = fb.ins().iconst(ptr_ty, env_ops_ptr);
+                        let null_v = fb.ins().iconst(ptr_ty, 0);
+                        fb.ins().store(MemFlagsData::new(), ops_v, env_ptr, 8);
+                        fb.ins().store(MemFlagsData::new(), null_v, env_ptr, 16);
+                        for ((cv, cty), off) in captures.iter().zip(offsets.into_iter()) {
+                            store_val_to_mem(
+                                &mut fb,
+                                cty,
+                                &vals[cv],
+                                env_ptr,
+                                off as i32,
+                                type_defs,
+                                ptr_ty,
+                            );
+                        }
+                        vals.insert(*dst, vec![fn_ptr, env_ptr]);
+                    }
+                }
+                IrInst::FnValue {
+                    dst,
+                    fn_idx,
+                    name_str_id,
+                    ..
+                } => {
+                    let fref = *fn_refs.entry(*fn_idx).or_insert_with(|| {
+                        module.declare_func_in_func(fn_ids[*fn_idx], fb.func)
+                    });
+                    let fn_ptr = fb.ins().func_addr(ptr_ty, fref);
+                    let meta_data_id = fn_name_meta_ids[name_str_id];
+                    let meta_gv = *fn_meta_gvs
+                        .entry(*name_str_id)
+                        .or_insert_with(|| module.declare_data_in_func(meta_data_id, fb.func));
+                    let env_ptr = fb.ins().symbol_value(ptr_ty, meta_gv);
+                    vals.insert(*dst, vec![fn_ptr, env_ptr]);
+                }
+                IrInst::LoadCapture {
+                    dst,
+                    env,
+                    offset,
+                    ty,
+                    ..
+                } => {
+                    if !ty.has_runtime_repr() {
+                        vals.insert(*dst, Vec::new());
+                    } else {
+                        let loaded = load_val_from_mem(
+                            &mut fb,
+                            ty,
+                            vals[env][0],
+                            *offset as i32,
+                            type_defs,
+                            ptr_ty,
+                        );
+                        if ty.is_rc() {
+                            emit_dup_value(
+                                &mut fb,
+                                ty,
+                                &loaded,
+                                type_defs,
+                                &mut |fb_inner, id| {
+                                    *rt_refs.entry(id).or_insert_with(|| {
+                                        module.declare_func_in_func(id, fb_inner.func)
+                                    })
+                                },
+                                rt,
+                                type_ops,
+                                ptr_ty,
+                            );
+                        }
+                        vals.insert(*dst, loaded);
+                    }
+                }
+                IrInst::CallIndirect {
+                    dst,
+                    callee,
+                    args,
+                    arg_tys,
+                    ret_ty,
+                    ..
+                } => {
+                    let mut sig = Signature::new(CallConv::Fast);
+                    sig.params.push(AbiParam::new(ptr_ty)); // hidden env_ptr
+                    for aty in arg_tys {
+                        for ct in clif_types(aty, type_defs, ptr_ty) {
+                            sig.params.push(AbiParam::new(ct));
+                        }
+                    }
+                    for ct in clif_types(ret_ty, type_defs, ptr_ty) {
+                        sig.returns.push(AbiParam::new(ct));
+                    }
+                    let sig_ref = fb.import_signature(sig);
+                    let fn_ptr = vals[callee][0];
+                    let env_ptr = vals[callee][1];
+                    let mut call_args = vec![env_ptr];
+                    for a in args {
+                        call_args.extend_from_slice(&vals[a]);
+                    }
+                    let call = fb.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+                    vals.insert(*dst, fb.inst_results(call).to_vec());
+                }
                 IrInst::ArrayElem {
                     dst,
                     val,
@@ -1827,8 +2742,8 @@ fn lower_ir_function(
                     dst,
                     op,
                     args,
+                    arg_tys,
                     ret_ty,
-                    ..
                 } => {
                     let res = match op {
                         CtorOp::BytesNew => {
@@ -1851,6 +2766,36 @@ fn lower_ir_function(
                             let fref = get_rt!(rt.bytes_from_buf_owned);
                             fb.ins().call(fref, &[vals[&args[0]][0], addr]);
                             load_val_from_mem(&mut fb, &IrType::Bytes, addr, 0, type_defs, ptr_ty)
+                        }
+                        CtorOp::BytesFromArrayU8 => {
+                            let IrType::Array(_, len) = &arg_tys[0] else {
+                                unreachable!("Bytes.from([u8; N]) expects array arg");
+                            };
+                            let data_ptr = if arg_tys[0].is_boxed() {
+                                let (po, _) = arg_tys[0].boxed_alloc_metrics(type_defs);
+                                fb.ins().iadd_imm_u(vals[&args[0]][0], po as i64)
+                            } else if *len == 0 {
+                                fb.ins().iconst(ptr_ty, 0)
+                            } else {
+                                let a_slot = alloc_slot_for_type(&mut fb, &arg_tys[0]);
+                                let a_ptr = fb.ins().stack_addr(ptr_ty, a_slot, 0);
+                                store_val_to_mem(
+                                    &mut fb,
+                                    &arg_tys[0],
+                                    &vals[&args[0]],
+                                    a_ptr,
+                                    0,
+                                    type_defs,
+                                    ptr_ty,
+                                );
+                                a_ptr
+                            };
+                            let len_v = fb.ins().iconst(ptr_ty, *len as i64);
+                            let out_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
+                            let out_ptr = fb.ins().stack_addr(ptr_ty, out_slot, 0);
+                            let fref = get_rt!(rt.bytes_from_raw);
+                            fb.ins().call(fref, &[data_ptr, len_v, out_ptr]);
+                            load_val_from_mem(&mut fb, &IrType::Bytes, out_ptr, 0, type_defs, ptr_ty)
                         }
                         CtorOp::StrFromUtf8 => {
                             let b = &vals[&args[0]];
@@ -2203,6 +3148,92 @@ fn lower_ir_function(
                             let e_ops = ops_const!(elem_ty);
                             let call = fb.ins().call(fref, &[recv[0], e_ops]);
                             vec![fb.inst_results(call)[0]]
+                        }
+                        ReadMethodOp::ArrayIsEmpty => {
+                            let IrType::Array(_, n) = recv_ty else {
+                                unreachable!()
+                            };
+                            vec![fb.ins().iconst(types::I8, if *n == 0 { 1 } else { 0 })]
+                        }
+                        ReadMethodOp::ArrayGet | ReadMethodOp::ArrayTryGet => {
+                            let IrType::Array(elem_ty, n) = recv_ty else {
+                                unreachable!()
+                            };
+                            let idx_v = vals[&args[0]][0];
+                            let len_v = fb.ins().iconst(ptr_ty, *n as i64);
+                            let in_bounds =
+                                fb.ins().icmp(IntCC::UnsignedLessThan, idx_v, len_v);
+                            let (esz, eal) = mem_layout(elem_ty);
+                            let stride = align_up(esz, eal.max(1));
+                            let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, esz, eal, ptr_ty);
+
+                            let hit_bb = fb.create_block();
+                            let miss_bb = fb.create_block();
+                            let done_bb = fb.create_block();
+                            fb.ins().brif(in_bounds, hit_bb, &[], miss_bb, &[]);
+
+                            fb.switch_to_block(hit_bb);
+                            if elem_ty.has_runtime_repr() && *n > 0 {
+                                let base_ptr = if recv_ty.is_boxed() {
+                                    let (po, _) = recv_ty.boxed_alloc_metrics(type_defs);
+                                    fb.ins().iadd_imm_u(recv[0], po as i64)
+                                } else {
+                                    let a_slot = alloc_slot_for_type(&mut fb, recv_ty);
+                                    let a_ptr = fb.ins().stack_addr(ptr_ty, a_slot, 0);
+                                    store_val_to_mem(
+                                        &mut fb, recv_ty, recv, a_ptr, 0, type_defs, ptr_ty,
+                                    );
+                                    a_ptr
+                                };
+                                let stride_v = fb.ins().iconst(ptr_ty, stride as i64);
+                                let byte_off = fb.ins().imul(idx_v, stride_v);
+                                let elem_addr = fb.ins().iadd(base_ptr, byte_off);
+                                let loaded = load_val_from_mem(
+                                    &mut fb, elem_ty, elem_addr, 0, type_defs, ptr_ty,
+                                );
+                                if elem_ty.is_rc() {
+                                    emit_dup_value(
+                                        &mut fb,
+                                        elem_ty,
+                                        &loaded,
+                                        type_defs,
+                                        &mut |fb_inner, id| {
+                                            *rt_refs.entry(id).or_insert_with(|| {
+                                                module.declare_func_in_func(id, fb_inner.func)
+                                            })
+                                        },
+                                        rt,
+                                        type_ops,
+                                        ptr_ty,
+                                    );
+                                }
+                                store_val_to_mem(
+                                    &mut fb, elem_ty, &loaded, out_ptr, 0, type_defs, ptr_ty,
+                                );
+                            }
+                            fb.ins().jump(done_bb, &[]);
+
+                            fb.switch_to_block(miss_bb);
+                            fb.ins().jump(done_bb, &[]);
+
+                            fb.switch_to_block(done_bb);
+                            if *op == ReadMethodOp::ArrayGet {
+                                pack_nullable_get_result(
+                                    &mut fb, in_bounds, elem_ty, ret_ty, out_ptr, type_defs, ptr_ty,
+                                )
+                            } else {
+                                let ab = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
+                                pack_ok_unit_err_variant(
+                                    &mut fb,
+                                    in_bounds,
+                                    ret_ty,
+                                    "OutOfBounds",
+                                    out_ptr,
+                                    type_defs,
+                                    ptr_ty,
+                                    ab,
+                                )
+                            }
                         }
                     };
                     vals.insert(*dst, res);
@@ -3391,8 +4422,11 @@ fn emit_dup_value<F>(
         | IrType::RawVal(_) => {
             emit_rc_dup_ptr(fb, v[0]);
         }
+        IrType::Fn { .. } => {
+            emit_rc_dup_ptr(fb, v[1]);
+        }
         IrType::Nullable(inner) if inner.uses_null_niche() => {
-            emit_rc_dup_ptr(fb, v[0]);
+            emit_dup_value(fb, inner, v, type_defs, get_rt_fn, rt, type_ops, ptr_ty);
         }
         _ => {
             let slot = alloc_slot_for_type(fb, ty);
@@ -3465,6 +4499,10 @@ fn emit_drop_value<F>(
                 type_ops.get_or_build(elem, type_defs) as usize as i64,
             );
             fb.ins().call(fref, &[v[0], e_ops]);
+        }
+        IrType::Fn { .. } => {
+            let fref = get_rt_fn(fb, rt.closure_drop);
+            fb.ins().call(fref, &[v[1]]);
         }
         IrType::Nullable(inner) if inner.uses_null_niche() => {
             // Every `bf_rt_*_drop` and `bf_rt_box_drop` treats `0x0` null pointers as a safe no-op.

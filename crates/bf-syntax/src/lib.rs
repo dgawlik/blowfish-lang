@@ -397,4 +397,49 @@ fn demo(x: ServerConfig?, pair: ((Int, Str), Bool), res: [#Ok(Int) | #Empty | ..
         assert!(dump.contains("#Empty | #Timeout => 0"));
         assert!(dump.contains("[first, ..rest] => first"));
     }
+
+    #[test]
+    fn sprint4_const_generics_assoc_fns_use_and_closures() {
+        let prog = parse_ok(
+            r#"
+pub use net::http::{
+    Client,
+    get as http_get
+}
+use math::vector as vec
+
+const BASE: usize = 4
+const LUT: [u8; BASE * 2] = [0; BASE * 2]
+
+pub type Matrix[T, const R: usize, const C: usize] = {
+    rows: [[T; C]; R],
+}
+
+pub fn Matrix.zeros[const R: usize, const C: usize]() -> Matrix[Int, R, C] {
+    Matrix { rows: [[0; C]; R] }
+}
+
+fn prepend[T, const N: usize](head: T, tail: [T; N]) -> [T; N + 1] {
+    let mut out = [head; N + 1]
+    out
+}
+
+effect fn apply[T, R](x: T, f: effect<io> fn(T) -> R) -> R {
+    let m = Matrix[Int, 2, 2 + 1].zeros()
+    let cb = effect fn(v: T) -> R { f(v) }
+    if check(fn(k) { Matrix { rows: [[k; 1]; 1] } }) {
+        cb(x)
+    } else {
+        f(x)
+    }
+}
+"#,
+        );
+        assert_eq!(prog.items.len(), 8);
+        let dump = ast::format_program(&prog, None);
+        assert!(dump.contains("pub fn Matrix.zeros[const R: usize, const C: usize]"));
+        assert!(dump.contains("[T; (N + 1)]"));
+        assert!(dump.contains("[head; (N + 1)]"));
+        assert!(dump.contains("Matrix[Int, 2, (2 + 1)].zeros()"));
+    }
 }

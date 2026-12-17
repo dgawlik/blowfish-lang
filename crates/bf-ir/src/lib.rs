@@ -49,7 +49,11 @@ mod tests {
     #[test]
     fn verifier_catches_dominance_and_arity_bugs() {
         let bad_dom = IrFunction {
+            module: "main".into(),
             name: "bad_dom".into(),
+            is_test: false,
+            is_closure: false,
+            capture_tys: vec![],
             params: vec![IrParam {
                 value: ValueId(0),
                 mode: ParamMode::Borrowed,
@@ -99,6 +103,7 @@ mod tests {
         };
         let module = IrModule {
             type_defs: vec![],
+            const_table: vec![],
             functions: vec![bad_dom],
             main_fn: None,
             expect_exit_thunks: vec![],
@@ -109,7 +114,11 @@ mod tests {
         assert!(errs.iter().any(|e| e.message.contains("dominance")));
 
         let bad_arity = IrFunction {
+            module: "main".into(),
             name: "bad_arity".into(),
+            is_test: false,
+            is_closure: false,
+            capture_tys: vec![],
             params: vec![],
             mut_param_indices: vec![],
             ret_ty: IrType::Unit,
@@ -138,6 +147,7 @@ mod tests {
         };
         let module2 = IrModule {
             type_defs: vec![],
+            const_table: vec![],
             functions: vec![bad_arity],
             main_fn: None,
             expect_exit_thunks: vec![],
@@ -152,7 +162,11 @@ mod tests {
     fn verifier_catches_rc_leak_use_after_drop_and_fbip_token_bugs() {
         // 1. RC leak: owned `Str` param never dropped before return.
         let leak_fn = IrFunction {
+            module: "main".into(),
             name: "leak".into(),
+            is_test: false,
+            is_closure: false,
+            capture_tys: vec![],
             params: vec![IrParam {
                 value: ValueId(0),
                 mode: ParamMode::Owned,
@@ -175,6 +189,7 @@ mod tests {
         };
         let m_leak = IrModule {
             type_defs: vec![],
+            const_table: vec![],
             functions: vec![leak_fn],
             main_fn: None,
             expect_exit_thunks: vec![],
@@ -186,7 +201,11 @@ mod tests {
 
         // 2. Use-after-drop / double-drop.
         let uad_fn = IrFunction {
+            module: "main".into(),
             name: "uad".into(),
+            is_test: false,
+            is_closure: false,
+            capture_tys: vec![],
             params: vec![IrParam {
                 value: ValueId(0),
                 mode: ParamMode::Owned,
@@ -218,6 +237,7 @@ mod tests {
         };
         let m_uad = IrModule {
             type_defs: vec![],
+            const_table: vec![],
             functions: vec![uad_fn],
             main_fn: None,
             expect_exit_thunks: vec![],
@@ -229,7 +249,11 @@ mod tests {
 
         // 3. Leaked FBIP reuse token (`drop_reuse` without matching `alloc_reuse`).
         let tok_leak_fn = IrFunction {
+            module: "main".into(),
             name: "tok_leak".into(),
+            is_test: false,
+            is_closure: false,
+            capture_tys: vec![],
             params: vec![IrParam {
                 value: ValueId(0),
                 mode: ParamMode::Owned,
@@ -259,6 +283,7 @@ mod tests {
         };
         let m_tok = IrModule {
             type_defs: vec![],
+            const_table: vec![],
             functions: vec![tok_leak_fn],
             main_fn: None,
             expect_exit_thunks: vec![],
@@ -284,7 +309,11 @@ mod tests {
         assert!(rec_ty.uses_null_niche());
 
         let f = IrFunction {
+            module: "main".into(),
             name: "bump_a".into(),
+            is_test: false,
+            is_closure: false,
+            capture_tys: vec![],
             params: vec![IrParam {
                 value: ValueId(0),
                 mode: ParamMode::Owned,
@@ -353,6 +382,7 @@ mod tests {
 
         let mut module = IrModule {
             type_defs: vec![],
+            const_table: vec![],
             functions: vec![f],
             main_fn: None,
             expect_exit_thunks: vec![],

@@ -315,6 +315,119 @@ pub fn verify_function_at_pass(
                         ));
                     }
                 }
+                IrInst::CallIndirect {
+                    callee,
+                    callee_ty,
+                    args,
+                    arg_tys,
+                    ret_ty,
+                    ..
+                } => {
+                    if let Some((_, _, cty)) = defs.get(callee) {
+                        if cty != callee_ty {
+                            err(format!(
+                                "call_indirect callee in {} has type {cty}, expected {callee_ty}",
+                                bb.id
+                            ));
+                        }
+                        if let IrType::Fn { params, ret } = cty {
+                            if args.len() != params.len() || arg_tys.len() != params.len() {
+                                err(format!(
+                                    "call_indirect in {} passes {} args, expects {}",
+                                    bb.id,
+                                    args.len(),
+                                    params.len()
+                                ));
+                            } else {
+                                for (a, pty) in args.iter().zip(params.iter()) {
+                                    if let Some((_, _, aty)) = defs.get(a)
+                                        && aty != pty
+                                    {
+                                        err(format!(
+                                            "call_indirect in {} passes {aty}, expects {pty}",
+                                            bb.id
+                                        ));
+                                    }
+                                }
+                            }
+                            if ret.as_ref() != ret_ty {
+                                err(format!(
+                                    "call_indirect in {} has return type {ret_ty}, callee returns {ret}",
+                                    bb.id
+                                ));
+                            }
+                        } else {
+                            err(format!(
+                                "call_indirect callee in {} is not a function type: {cty}",
+                                bb.id
+                            ));
+                        }
+                    }
+                }
+                IrInst::MakeArrayRepeat {
+                    elem_ty, elem, ..
+                } => {
+                    if let Some((_, _, ety)) = defs.get(elem)
+                        && ety != elem_ty
+                    {
+                        err(format!(
+                            "make_array_repeat elem in {} has type {ety}, expected {elem_ty}",
+                            bb.id
+                        ));
+                    }
+                }
+                IrInst::MakeClosure {
+                    fn_idx, captures, ..
+                } => {
+                    if let Some(target) = module.functions.get(*fn_idx) {
+                        if !target.is_closure {
+                            err(format!(
+                                "make_closure in {} targets non-closure fn `{}`",
+                                bb.id, target.name
+                            ));
+                        }
+                        for (cval, cty) in captures {
+                            if let Some((_, _, actual)) = defs.get(cval)
+                                && actual != cty
+                            {
+                                err(format!(
+                                    "make_closure capture in {} has type {actual}, expected {cty}",
+                                    bb.id
+                                ));
+                            }
+                        }
+                    } else {
+                        err(format!(
+                            "make_closure in {} references invalid fn index {fn_idx}",
+                            bb.id
+                        ));
+                    }
+                }
+                IrInst::FnValue { fn_idx, .. } => {
+                    if let Some(target) = module.functions.get(*fn_idx) {
+                        if !target.is_closure {
+                            err(format!(
+                                "fn_value in {} targets non-closure adapter `{}`",
+                                bb.id, target.name
+                            ));
+                        }
+                    } else {
+                        err(format!(
+                            "fn_value in {} references invalid fn index {fn_idx}",
+                            bb.id
+                        ));
+                    }
+                }
+                IrInst::LoadCapture { env, .. } => {
+                    if let Some((_, _, ety)) = defs.get(env)
+                        && *ety != IrType::ClosureEnv
+                    {
+                        err(format!(
+                            "load_capture env in {} has type {ety}, expected closure_env",
+                            bb.id
+                        ));
+                    }
+                }
                 _ => {}
             }
         }

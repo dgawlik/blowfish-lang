@@ -131,6 +131,9 @@ fn format_inst(
                 .unwrap_or(0);
             let _ = write!(out, "{dst} = const.bytes len={len}");
         }
+        IrInst::ConstData { dst, const_id, ty } => {
+            let _ = write!(out, "{dst} = const.rodata @const#{const_id} : {ty}");
+        }
         IrInst::ConstNull { dst, inner_ty } => {
             let _ = write!(out, "{dst} = const.null {inner_ty}?");
         }
@@ -334,6 +337,74 @@ fn format_inst(
             let _ = write!(out, "{dst} = make_array {ty}[");
             fmt_val_list(elems, out);
             out.push(']');
+        }
+        IrInst::MakeArrayRepeat {
+            dst,
+            ty,
+            elem,
+            count,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = make_array_repeat {ty}[{elem}; {count}]");
+        }
+        IrInst::ArraySlice {
+            dst,
+            val,
+            start,
+            dst_ty,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = array_slice {val}[{start}..] -> {dst_ty}");
+        }
+        IrInst::MakeClosure {
+            dst,
+            ty,
+            fn_idx,
+            captures,
+        } => {
+            let _ = write!(out, "{dst} = make_closure {ty} @fn#{fn_idx}(");
+            for (i, (c, _)) in captures.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{c}");
+            }
+            out.push(')');
+        }
+        IrInst::FnValue {
+            dst,
+            ty,
+            fn_idx,
+            name_str_id,
+        } => {
+            let _ = write!(
+                out,
+                "{dst} = fn_value {ty} @fn#{fn_idx}, @str#{}",
+                name_str_id.0
+            );
+        }
+        IrInst::LoadCapture {
+            dst,
+            env,
+            index,
+            offset,
+            ty,
+        } => {
+            let _ = write!(
+                out,
+                "{dst} = load_capture {env}[#{index} @{offset}] -> {ty}"
+            );
+        }
+        IrInst::CallIndirect {
+            dst,
+            callee,
+            args,
+            ret_ty,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = call_indirect {callee}(");
+            fmt_val_list(args, out);
+            let _ = write!(out, ") -> {ret_ty}");
         }
         IrInst::ArrayElem {
             dst,

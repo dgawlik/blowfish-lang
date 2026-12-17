@@ -12,12 +12,13 @@
 //! - Calls `bf_hir::finalize_program_layouts` to detect recursive nominal cycles and enforce
 //!   hybrid `<= 32B` unboxed vs `> 32B` (or recursive) Perceus-boxed layouts.
 
+use crate::const_eval::ConstDim;
 use crate::{
-    CallInst, NominalBodyKind, NominalDefId, RecordRowState, Ty, TypeChecker, TypedBlock,
-    TypedCallArg, TypedExpr, TypedExprKind, TypedFieldStep, TypedMatchArm, TypedPattern,
-    TypedPatternKind, TypedStmt, VariantRowState,
+    CallInst, GenericParamSpec, NominalBodyKind, NominalDefId, RecordRowState, Ty, TypeChecker,
+    TypedBlock, TypedCallArg, TypedExpr, TypedExprKind, TypedFieldStep, TypedMatchArm,
+    TypedPattern, TypedPatternKind, TypedStmt, VariantRowState,
 };
-use bf_diagnostics::Span;
+use bf_diagnostics::{SourceId, Span};
 use bf_hir::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -36,6 +37,7 @@ pub(crate) enum MonoRecordRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MonoSubst {
     pub type_vars: BTreeMap<u32, HirType>,
+    pub const_vars: BTreeMap<u32, usize>,
     pub record_rows: BTreeMap<u32, MonoRecordRow>,
     pub variant_rows: BTreeMap<u32, BTreeMap<String, Vec<HirType>>>,
 }
@@ -44,6 +46,7 @@ pub(crate) struct MonoSubst {
 struct MonoFnKey {
     orig_idx: usize,
     type_vars: Vec<(u32, HirType)>,
+    const_vars: Vec<(u32, usize)>,
     record_rows: Vec<(u32, MonoRecordRow)>,
     variant_rows: Vec<(u32, BTreeMap<String, Vec<HirType>>)>,
 }
@@ -57,6 +60,7 @@ impl MonoFnKey {
                 .iter()
                 .map(|(k, v)| (*k, v.clone()))
                 .collect(),
+            const_vars: subst.const_vars.iter().map(|(k, v)| (*k, *v)).collect(),
             record_rows: subst
                 .record_rows
                 .iter()
@@ -85,7 +89,7 @@ pub(crate) struct Monomorphizer<'a, 'b> {
     inferred_effects: Vec<EffectSet>,
     /// Concrete monomorphized nominal definitions (`HirProgram.type_defs`).
     type_defs: Vec<HirTypeDef>,
-    nominal_cache: HashMap<(NominalDefId, Vec<HirType>), HirNominalId>,
+    nominal_cache: HashMap<(NominalDefId, Vec<HirType>, Vec<usize>), HirNominalId>,
     /// Maps `(orig_fn_idx, mono_key)` -> allocated `FnId`.
     fn_cache: HashMap<MonoFnKey, (FnId, String)>,
     /// Per original function index, how many specializations have been generated.
@@ -94,6 +98,9 @@ pub(crate) struct Monomorphizer<'a, 'b> {
     out_fns: Vec<Option<HirFunction>>,
     /// Maps each original function index to its generated `FnId`s in order.
     orig_to_out_ids: Vec<Vec<FnId>>,
+    /// Synthesized closure-ABI adapter thunks for first-class named functions (`target_fn -> adapter_fn`).
+    fn_value_adapters: HashMap<FnId, FnId>,
+    adapter_out_ids: Vec<FnId>,
     worklist: Vec<PendingMono>,
     next_synth_local: u32,
 }
@@ -116,40 +123,58 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             spec_counts: vec![0; fn_count],
             out_fns: Vec::new(),
             orig_to_out_ids: vec![Vec::new(); fn_count],
+            fn_value_adapters: HashMap::new(),
+            adapter_out_ids: Vec::new(),
             worklist: Vec::new(),
             next_synth_local: 100_000,
         };
 
-        // 1. Seed all monomorphic functions in declaration order so Sprint 1/2 functions
-        //    keep their exact original `FnId`s and names.
+        // 0. Finalize immortal `.rodata` const entries into `HirConstEntry`s.
+        let raw_consts = std::mem::take(&mut mono.tc.rodata_consts);
+        let empty_subst = MonoSubst::default();
+        let mut rodata_consts = Vec::with_capacity(raw_consts.len());
+        for (name, ty, value) in raw_consts {
+            let hty = mono.finalize_ty(&ty, &empty_subst, Span::dummy(SourceId(0)));
+            rodata_consts.push(HirConstEntry {
+                name,
+                ty: hty,
+                val: value,
+            });
+        }
+
+        // 1. Seed all monomorphic non-closure functions in declaration order so Sprint 1/2
+        //    functions keep their exact original `FnId`s and names.
+        let root_mod = mono.tc.root_module_id;
         let mut main_fn = None;
         for idx in 0..fn_count {
-            if !mono.tc.fn_sigs[idx].is_polymorphic {
+            let sig = &mono.tc.fn_sigs[idx];
+            if !sig.is_polymorphic && !sig.is_closure {
+                let is_root_main =
+                    sig.module_id == root_mod && sig.assoc_type.is_none() && sig.name == "main";
                 let fn_id = mono.enqueue_specialization(idx, MonoSubst::default(), 0);
-                if mono.tc.fn_sigs[idx].name == "main" {
+                if is_root_main {
                     main_fn = Some(fn_id);
                 }
             }
         }
 
         // 2. Drain specialization worklist until all reachable generic/row-polymorphic
-        //    callees are monomorphized.
+        //    callees and closures are monomorphized.
         while let Some(task) = mono.worklist.pop() {
             let hir_fn = mono.specialize_function(&task);
             mono.out_fns[task.fn_id.0 as usize] = Some(hir_fn);
         }
 
-        // 3. Re-order functions cleanly in original declaration order when helpful (specifically
-        //    if a polymorphic fn had specializations, keep `FnId` indices valid by NOT shuffling IDs —
-        //    Wait: check `hm_unannotated_fn_inference`! In `hm_unannotated_fn_inference`, `clamp` is
-        //    idx 0 and `main` is idx 1. If we reorder `out_fns` by `(orig_idx, spec_idx)` and
-        //    remap `FnId`s, EVERY function (including single-specialization polymorphic functions)
-        //    lands in exact source declaration order AND keeps `FnId == vec index`!).
+        // 3. Re-order functions cleanly in original declaration order (+ adapters at end),
+        //    remapping every `FnId` across calls, closures, and `FnValue`s.
         let mut ordered_old_ids: Vec<usize> = Vec::with_capacity(mono.out_fns.len());
         for ids in &mono.orig_to_out_ids {
             for id in ids {
                 ordered_old_ids.push(id.0 as usize);
             }
+        }
+        for id in &mono.adapter_out_ids {
+            ordered_old_ids.push(id.0 as usize);
         }
         let mut old_to_new: HashMap<FnId, FnId> = HashMap::new();
         for (new_idx, &old_idx) in ordered_old_ids.iter().enumerate() {
@@ -169,12 +194,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             main_fn = old_to_new.get(&mf).copied();
         }
 
-        // 4. Materialize `testing.expect_exit` thunks (they can call polymorphic helpers too!).
+        // 4. Materialize `testing.expect_exit` thunks (they can call polymorphic helpers and closures too!).
         let mut hir_thunks = Vec::with_capacity(raw_thunks.len());
-        let empty_subst = MonoSubst::default();
         for (idx, (tbody, tspan)) in raw_thunks.into_iter().enumerate() {
+            let prev_adapters = mono.adapter_out_ids.len();
             let mut hbody = mono.specialize_block(&tbody, None, &empty_subst, 0);
-            // Drain any newly discovered polymorphic callees triggered inside the thunk!
             while let Some(task) = mono.worklist.pop() {
                 let mut f = mono.specialize_function(&task);
                 let new_id = FnId(hir_fns.len() as u32);
@@ -183,12 +207,26 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 remap_fn_ids_in_block(&mut f.body, &old_to_new);
                 hir_fns.push(f);
             }
+            for &aid in &mono.adapter_out_ids[prev_adapters..] {
+                if let Some(mut f) = mono.out_fns[aid.0 as usize].take() {
+                    let new_id = FnId(hir_fns.len() as u32);
+                    old_to_new.insert(aid, new_id);
+                    f.id = new_id;
+                    remap_fn_ids_in_block(&mut f.body, &old_to_new);
+                    hir_fns.push(f);
+                }
+            }
             remap_fn_ids_in_block(&mut hbody, &old_to_new);
             let ret_ty = hbody.ty.clone();
             hir_thunks.push(HirFunction {
                 id: FnId((hir_fns.len() + idx) as u32),
+                module: mono.tc.module_names[root_mod.0 as usize].clone(),
                 name: format!("__bf_expect_exit_thunk_{idx}"),
+                display_name: format!("__bf_expect_exit_thunk_{idx}"),
                 is_pub: false,
+                is_test: false,
+                is_closure: false,
+                capture_tys: Vec::new(),
                 is_effectful: true,
                 effects: EffectSet::new(),
                 params: Vec::new(),
@@ -234,6 +272,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         // 6. Finalize hybrid <=32B unboxed vs >32B (or recursive) Perceus-boxed layouts!
         let mut program = HirProgram {
             type_defs: mono.type_defs,
+            rodata_consts,
             functions: hir_fns,
             main_fn,
             expect_exit_thunks: hir_thunks,
@@ -248,6 +287,19 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         id
     }
 
+    fn eval_const_dim(&mut self, dim: &ConstDim, subst: &MonoSubst, span: Span) -> usize {
+        let resolved = self.tc.subst.resolve_const_dim_lossy(dim);
+        match resolved.eval_concrete(&subst.const_vars) {
+            Ok(v) => v,
+            Err(msg) => {
+                if !self.tc.diags.has_errors() {
+                    self.tc.diags.error("E_CONST_EVAL", msg, span);
+                }
+                0
+            }
+        }
+    }
+
     fn enqueue_specialization(
         &mut self,
         orig_idx: usize,
@@ -258,7 +310,13 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         if let Some((existing_id, _)) = self.fn_cache.get(&key) {
             return *existing_id;
         }
-        if depth > MAX_MONO_DEPTH {
+        let max_nodes = subst
+            .type_vars
+            .values()
+            .map(hir_type_node_count)
+            .max()
+            .unwrap_or(0);
+        if depth > MAX_MONO_DEPTH || max_nodes > 256 {
             let name = self.tc.fn_sigs[orig_idx].name.clone();
             let span = self.tc.fn_sigs[orig_idx].span;
             self.tc.diags.error(
@@ -268,7 +326,6 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 ),
                 span,
             );
-            // Return an existing specialization or dummy slot to avoid cascading panics.
             if let Some(&first_id) = self.orig_to_out_ids[orig_idx].first() {
                 return first_id;
             }
@@ -295,8 +352,100 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         fn_id
     }
 
+    /// Synthesizes (or reuses) a closure-ABI adapter thunk for a first-class named function `target_fn_id`
+    /// so `CallIndirect` always passes `(%env, params...)` cleanly regardless of `target_fn_id`'s borrow ABI.
+    fn get_or_create_fn_value_adapter(
+        &mut self,
+        target_fn_id: FnId,
+        target_name: &str,
+        display_name: &str,
+        fn_ty: &HirType,
+        span: Span,
+    ) -> FnId {
+        if let Some(&existing) = self.fn_value_adapters.get(&target_fn_id) {
+            return existing;
+        }
+        let (param_tys, ret_ty) = match fn_ty {
+            HirType::Fn { params, ret } => (params.clone(), (**ret).clone()),
+            _ => (Vec::new(), HirType::Unit),
+        };
+        let adapter_id = FnId(self.out_fns.len() as u32);
+        let mut params = Vec::with_capacity(param_tys.len());
+        let mut call_args = Vec::with_capacity(param_tys.len());
+        for (i, pty) in param_tys.into_iter().enumerate() {
+            let lid = LocalId(i as u32);
+            let pname = format!("__p{i}");
+            params.push(HirParam {
+                id: lid,
+                name: pname.clone(),
+                is_mut: false,
+                ty: pty.clone(),
+            });
+            call_args.push(HirCallArg {
+                expr: HirExpr {
+                    kind: HirExprKind::Local(lid, pname),
+                    ty: pty,
+                    span,
+                },
+                mut_local: None,
+            });
+        }
+        let call_expr = HirExpr {
+            kind: HirExprKind::Call {
+                callee: target_fn_id,
+                callee_name: target_name.to_string(),
+                args: call_args,
+            },
+            ty: ret_ty.clone(),
+            span,
+        };
+        let adapter_fn = HirFunction {
+            id: adapter_id,
+            module: self.tc.module_names[self.tc.root_module_id.0 as usize].clone(),
+            name: format!("__fn_adapter_{}", adapter_id.0),
+            display_name: display_name.to_string(),
+            is_pub: false,
+            is_test: false,
+            is_closure: true,
+            capture_tys: Vec::new(),
+            is_effectful: true,
+            effects: EffectSet::new(),
+            params,
+            ret_ty: ret_ty.clone(),
+            body: HirBlock {
+                stmts: Vec::new(),
+                tail: Some(Box::new(call_expr)),
+                ty: ret_ty,
+                span,
+            },
+            span,
+        };
+        self.out_fns.push(Some(adapter_fn));
+        self.adapter_out_ids.push(adapter_id);
+        self.fn_value_adapters.insert(target_fn_id, adapter_id);
+        adapter_id
+    }
+
     fn specialize_function(&mut self, task: &PendingMono) -> HirFunction {
         let sig = self.tc.fn_sigs[task.orig_idx].clone();
+        // Verify any deferred const equations under this specialization's `const_vars`.
+        let deferred = self.tc.subst.deferred_const_eqs.clone();
+        for (lhs, rhs, eq_span) in &deferred {
+            let l_res = self.tc.subst.resolve_const_dim_lossy(lhs);
+            let r_res = self.tc.subst.resolve_const_dim_lossy(rhs);
+            if let (Ok(lv), Ok(rv)) = (
+                l_res.eval_concrete(&task.subst.const_vars),
+                r_res.eval_concrete(&task.subst.const_vars),
+            ) && lv != rv
+            {
+                self.tc.diags.error(
+                    "E_TYPE_MISMATCH",
+                    format!("const generic dimension mismatch: `{lv}` != `{rv}`"),
+                    *eq_span,
+                );
+            }
+        }
+
         let mut hir_params = Vec::with_capacity(sig.params.len());
         for (id, name, is_mut, ty) in &sig.params {
             let concrete = self.finalize_ty(ty, &task.subst, sig.span);
@@ -307,14 +456,30 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 ty: concrete,
             });
         }
+        let capture_tys: Vec<HirType> = sig
+            .capture_tys
+            .iter()
+            .map(|ct| self.finalize_ty(ct, &task.subst, sig.span))
+            .collect();
         let ret_ty = self.finalize_ty(&sig.ret_ty, &task.subst, sig.span);
         let body_clone = self.typed_bodies[task.orig_idx].clone();
         let hir_body = self.specialize_block(&body_clone, Some(&ret_ty), &task.subst, task.depth);
 
+        let is_test = sig.module_id == self.tc.root_module_id
+            && !sig.is_closure
+            && sig.assoc_type.is_none()
+            && sig.name.starts_with("test_")
+            && hir_params.is_empty();
+
         HirFunction {
             id: task.fn_id,
+            module: self.tc.module_names[sig.module_id.0 as usize].clone(),
             name: task.name.clone(),
+            display_name: sig.display_name.clone(),
             is_pub: sig.is_pub,
+            is_test,
+            is_closure: sig.is_closure,
+            capture_tys,
             is_effectful: sig.is_effectful,
             effects: self.inferred_effects[task.orig_idx].clone(),
             params: hir_params,
@@ -324,16 +489,17 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
-    /// Interns a concrete nominal type instantiation `(def_id, concrete_args)` into `self.type_defs`.
+    /// Interns a concrete nominal type instantiation `(def_id, concrete_args, concrete_const_args)` into `self.type_defs`.
     /// Inserts the placeholder `HirNominalId` BEFORE recursing into fields/arms so recursive
     /// nominal types (`List[T]`, `TreeNode[T]`) terminate cleanly in O(1).
     fn intern_nominal(
         &mut self,
         def_id: NominalDefId,
         concrete_args: Vec<HirType>,
+        concrete_const_args: Vec<usize>,
         span: Span,
     ) -> HirNominalRef {
-        let key = (def_id, concrete_args.clone());
+        let key = (def_id, concrete_args.clone(), concrete_const_args.clone());
         if let Some(&existing_id) = self.nominal_cache.get(&key) {
             return self.type_defs[existing_id.0 as usize].as_ref();
         }
@@ -342,11 +508,38 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         self.nominal_cache.insert(key, new_id);
 
         let def = self.tc.nominal_defs[def_id.0 as usize].clone();
-        let full_name = if concrete_args.is_empty() {
+        let full_name = if concrete_args.is_empty() && concrete_const_args.is_empty() {
             def.name.clone()
         } else {
-            let args_s: Vec<String> = concrete_args.iter().map(|a| a.to_string()).collect();
-            format!("{}[{}]", def.name, args_s.join(", "))
+            let mut parts = Vec::new();
+            let mut ti = 0usize;
+            let mut ci = 0usize;
+            for gp in &def.explicit_params {
+                match gp {
+                    GenericParamSpec::Type { .. } => {
+                        if let Some(a) = concrete_args.get(ti) {
+                            parts.push(a.to_string());
+                        }
+                        ti += 1;
+                    }
+                    GenericParamSpec::Const { .. } => {
+                        if let Some(c) = concrete_const_args.get(ci) {
+                            parts.push(c.to_string());
+                        }
+                        ci += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if parts.is_empty() {
+                for a in &concrete_args {
+                    parts.push(a.to_string());
+                }
+                for c in &concrete_const_args {
+                    parts.push(c.to_string());
+                }
+            }
+            format!("{}[{}]", def.name, parts.join(", "))
         };
         let module_name = self.tc.module_names[def.module_id.0 as usize].clone();
 
@@ -369,10 +562,12 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             },
         });
 
-        // Build substitution for the nominal type's generic type params.
         let mut nom_subst = MonoSubst::default();
         for (p_var, c_arg) in def.type_param_vars.iter().zip(concrete_args.iter()) {
             nom_subst.type_vars.insert(*p_var, c_arg.clone());
+        }
+        for (c_var, c_val) in def.const_param_vars.iter().zip(concrete_const_args.iter()) {
+            nom_subst.const_vars.insert(*c_var, *c_val);
         }
 
         let kind = match &def.body {
@@ -424,12 +619,21 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             return bound.clone();
         }
         match self.tc.subst.record_rows.get(&root).cloned() {
-            Some(RecordRowState::Nominal { def_id, args, .. }) => {
+            Some(RecordRowState::Nominal {
+                def_id,
+                args,
+                const_args,
+                ..
+            }) => {
                 let c_args: Vec<HirType> = args
                     .iter()
                     .map(|a| self.finalize_ty(a, subst, span))
                     .collect();
-                MonoRecordRow::Nominal(self.intern_nominal(def_id, c_args, span))
+                let c_cargs: Vec<usize> = const_args
+                    .iter()
+                    .map(|c| self.eval_const_dim(c, subst, span))
+                    .collect();
+                MonoRecordRow::Nominal(self.intern_nominal(def_id, c_args, c_cargs, span))
             }
             Some(RecordRowState::Bound { fields, tail }) => {
                 let mut merged = BTreeMap::new();
@@ -479,13 +683,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         if let Some(bound) = subst.variant_rows.get(&root) {
             return bound.clone();
         }
-        // Check if this variant row is a narrowed view of a parent variant row!
         if let Some((parent_id, excluded)) = self.tc.subst.variant_narrow_links.get(&root).cloned() {
             let mut parent_arms = self.resolve_mono_variant_row(parent_id, subst, span);
             for ex in &excluded {
                 parent_arms.remove(ex);
             }
-            // Also include any arms directly merged into `root` (e.g. from joining `#Ok(8080)` with `other`)
             if let Some(VariantRowState::Open { arms, .. } | VariantRowState::Closed(arms)) =
                 self.tc.subst.variant_rows.get(&root).cloned()
             {
@@ -554,16 +756,32 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     .map(|e| self.finalize_ty(e, subst, span))
                     .collect(),
             ),
-            Ty::Array(elem, len) => {
-                HirType::Array(Box::new(self.finalize_ty(&elem, subst, span)), len)
+            Ty::Array(elem, dim) => {
+                let n = self.eval_const_dim(&dim, subst, span);
+                HirType::Array(Box::new(self.finalize_ty(&elem, subst, span)), n)
             }
-            Ty::Nominal { def_id, args } => {
+            Ty::Nominal {
+                def_id,
+                args,
+                const_args,
+            } => {
                 let c_args: Vec<HirType> = args
                     .iter()
                     .map(|a| self.finalize_ty(a, subst, span))
                     .collect();
-                HirType::Nominal(self.intern_nominal(def_id, c_args, span))
+                let c_cargs: Vec<usize> = const_args
+                    .iter()
+                    .map(|c| self.eval_const_dim(c, subst, span))
+                    .collect();
+                HirType::Nominal(self.intern_nominal(def_id, c_args, c_cargs, span))
             }
+            Ty::Fn { params, ret, .. } => HirType::Fn {
+                params: params
+                    .iter()
+                    .map(|p| self.finalize_ty(p, subst, span))
+                    .collect(),
+                ret: Box::new(self.finalize_ty(&ret, subst, span)),
+            },
             Ty::Record { fields, tail } => {
                 if let Some(rid) = tail {
                     match self.resolve_mono_record_row(rid, subst, span) {
@@ -594,15 +812,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         }
                         MonoRecordRow::Fields(concrete_tail) => {
                             let mut out = BTreeMap::new();
-                            // First emit explicitly named non-optional fields (and optional fields
-                            // that ARE present in the concrete tail, preserving the caller's exact
-                            // concrete field type such as `port: Int` vs `port: Int?`).
                             for (k, rf) in &fields {
                                 if rf.optional {
                                     if let Some(tail_ty) = concrete_tail.get(k) {
                                         out.insert(k.clone(), tail_ty.clone());
                                     }
-                                    // If absent from `concrete_tail`, omit it so reads lower to `null`!
                                 } else {
                                     let ft = self.finalize_ty(&rf.ty, subst, span);
                                     out.insert(k.clone(), ft);
@@ -972,6 +1186,26 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                             };
                             hpath.push(HirFieldStep::TupleIndex {
                                 index: *index,
+                                container_ty: cur_ty.clone(),
+                                elem_ty: elem_ty.clone(),
+                            });
+                            cur_ty = elem_ty;
+                        }
+                        TypedFieldStep::Index {
+                            index,
+                            index_expected,
+                            ..
+                        } => {
+                            let c_idx = self.finalize_ty(index_expected, subst, index.span);
+                            let h_idx = self.specialize_expr(index, Some(&c_idx), subst, depth);
+                            let elem_ty = match &cur_ty {
+                                HirType::Array(e, _) | HirType::Vec(e) => (**e).clone(),
+                                HirType::Bytes => HirType::Int(IntKind::U8),
+                                HirType::Map(_, v) => (**v).clone(),
+                                _ => HirType::Unit,
+                            };
+                            hpath.push(HirFieldStep::Index {
+                                index: Box::new(h_idx),
                                 container_ty: cur_ty.clone(),
                                 elem_ty: elem_ty.clone(),
                             });
@@ -1398,6 +1632,155 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     span,
                 }
             }
+            TypedExprKind::MakeArrayRepeat {
+                elem,
+                elem_ty,
+                count,
+            } => {
+                let c_ety = self.finalize_ty(elem_ty, subst, span);
+                let h_elem = self.specialize_expr(elem, Some(&c_ety), subst, depth);
+                let n = self.eval_const_dim(count, subst, span);
+                HirExpr {
+                    kind: HirExprKind::MakeArrayRepeat {
+                        elem: Box::new(h_elem),
+                        count: n,
+                    },
+                    ty: HirType::Array(Box::new(c_ety), n),
+                    span,
+                }
+            }
+            TypedExprKind::ConstParam(dim) => {
+                let n = self.eval_const_dim(dim, subst, span);
+                HirExpr {
+                    kind: HirExprKind::UintLit(n as u128),
+                    ty: HirType::Int(IntKind::Usize),
+                    span,
+                }
+            }
+            TypedExprKind::ConstRef { const_id } => HirExpr {
+                kind: HirExprKind::ConstRef(*const_id),
+                ty: own_ty.clone(),
+                span,
+            },
+            TypedExprKind::MakeClosure { fn_id, captures } => {
+                let h_caps: Vec<HirExpr> = captures
+                    .iter()
+                    .map(|c| self.specialize_expr(c, None, subst, depth))
+                    .collect();
+                let spec_id = self.enqueue_specialization(fn_id.0 as usize, subst.clone(), depth + 1);
+                HirExpr {
+                    kind: HirExprKind::MakeClosure {
+                        fn_id: spec_id,
+                        captures: h_caps,
+                    },
+                    ty: own_ty.clone(),
+                    span,
+                }
+            }
+            TypedExprKind::FnValue {
+                target_fn,
+                call_inst,
+                display_name,
+            } => {
+                let orig_idx = target_fn.0 as usize;
+                let (spec_target_id, spec_target_name) = if let Some(inst) = call_inst {
+                    let callee_subst = self.build_callee_subst(inst, subst, span);
+                    let spec_id =
+                        self.enqueue_specialization(orig_idx, callee_subst.clone(), depth + 1);
+                    let key = MonoFnKey::new(orig_idx, &callee_subst);
+                    let name = self
+                        .fn_cache
+                        .get(&key)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_else(|| self.tc.fn_sigs[orig_idx].name.clone());
+                    (spec_id, name)
+                } else {
+                    let key = MonoFnKey::new(orig_idx, &MonoSubst::default());
+                    if let Some((id, name)) = self.fn_cache.get(&key) {
+                        (*id, name.clone())
+                    } else {
+                        (*target_fn, self.tc.fn_sigs[orig_idx].name.clone())
+                    }
+                };
+                let adapter_id = self.get_or_create_fn_value_adapter(
+                    spec_target_id,
+                    &spec_target_name,
+                    display_name,
+                    &own_ty,
+                    span,
+                );
+                HirExpr {
+                    kind: HirExprKind::FnValue {
+                        fn_id: adapter_id,
+                        display_name: display_name.clone(),
+                    },
+                    ty: own_ty.clone(),
+                    span,
+                }
+            }
+            TypedExprKind::LoadCapture { index } => HirExpr {
+                kind: HirExprKind::LoadCapture { index: *index },
+                ty: own_ty.clone(),
+                span,
+            },
+            TypedExprKind::CallIndirect { callee, args } => {
+                let h_callee = self.specialize_expr(callee, None, subst, depth);
+                let mut h_args = Vec::with_capacity(args.len());
+                for (a, exp) in args {
+                    let ce = self.finalize_ty(exp, subst, a.span);
+                    h_args.push(self.specialize_expr(a, Some(&ce), subst, depth));
+                }
+                HirExpr {
+                    kind: HirExprKind::CallIndirect {
+                        callee: Box::new(h_callee),
+                        args: h_args,
+                    },
+                    ty: own_ty.clone(),
+                    span,
+                }
+            }
+            TypedExprKind::CollectionMap { receiver, func } => {
+                let h_recv = self.specialize_expr(receiver, None, subst, depth);
+                let h_func = self.specialize_expr(func, None, subst, depth);
+                HirExpr {
+                    kind: HirExprKind::CollectionMap {
+                        receiver: Box::new(h_recv),
+                        func: Box::new(h_func),
+                    },
+                    ty: own_ty.clone(),
+                    span,
+                }
+            }
+            TypedExprKind::CollectionFilter { receiver, func } => {
+                let h_recv = self.specialize_expr(receiver, None, subst, depth);
+                let h_func = self.specialize_expr(func, None, subst, depth);
+                HirExpr {
+                    kind: HirExprKind::CollectionFilter {
+                        receiver: Box::new(h_recv),
+                        func: Box::new(h_func),
+                    },
+                    ty: own_ty.clone(),
+                    span,
+                }
+            }
+            TypedExprKind::CollectionFold {
+                receiver,
+                init,
+                func,
+            } => {
+                let h_recv = self.specialize_expr(receiver, None, subst, depth);
+                let h_init = self.specialize_expr(init, Some(&own_ty), subst, depth);
+                let h_func = self.specialize_expr(func, None, subst, depth);
+                HirExpr {
+                    kind: HirExprKind::CollectionFold {
+                        receiver: Box::new(h_recv),
+                        init: Box::new(h_init),
+                        func: Box::new(h_func),
+                    },
+                    ty: own_ty.clone(),
+                    span,
+                }
+            }
             TypedExprKind::WrapNominal { inner, inner_expected } => {
                 let c_exp = self.finalize_ty(inner_expected, subst, inner.span);
                 let h_inner = self.specialize_expr(inner, Some(&c_exp), subst, depth);
@@ -1775,6 +2158,10 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         let concrete = self.finalize_ty(&Ty::Var(*v), subst, span);
                         callee_subst.type_vars.insert(*v, concrete);
                     }
+                    for c in &scheme.const_vars {
+                        let concrete = self.eval_const_dim(&ConstDim::Var(*c), subst, span);
+                        callee_subst.const_vars.insert(*c, concrete);
+                    }
                     for (r, _) in &scheme.record_rows {
                         let concrete = self.resolve_mono_record_row(*r, subst, span);
                         callee_subst.record_rows.insert(*r, concrete);
@@ -1971,6 +2358,10 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             let concrete = self.finalize_ty(inst_ty, caller_subst, span);
             out.type_vars.insert(*scheme_var, concrete);
         }
+        for (scheme_cvar, inst_dim) in &inst.const_vars {
+            let concrete = self.eval_const_dim(inst_dim, caller_subst, span);
+            out.const_vars.insert(*scheme_cvar, concrete);
+        }
         for (scheme_rr, inst_rr) in &inst.record_rows {
             let concrete = self.resolve_mono_record_row(*inst_rr, caller_subst, span);
             out.record_rows.insert(*scheme_rr, concrete);
@@ -1996,8 +2387,15 @@ fn remap_fn_ids_in_stmt(stmt: &mut HirStmt, map: &HashMap<FnId, FnId>) {
     match stmt {
         HirStmt::Let { value, .. }
         | HirStmt::LetPat { value, .. }
-        | HirStmt::Assign { value, .. }
-        | HirStmt::FieldAssign { value, .. } => remap_fn_ids_in_expr(value, map),
+        | HirStmt::Assign { value, .. } => remap_fn_ids_in_expr(value, map),
+        HirStmt::FieldAssign { path, value, .. } => {
+            for step in path {
+                if let HirFieldStep::Index { index, .. } = step {
+                    remap_fn_ids_in_expr(index, map);
+                }
+            }
+            remap_fn_ids_in_expr(value, map);
+        }
         HirStmt::IndexAssign { index, value, .. } => {
             remap_fn_ids_in_expr(index, map);
             remap_fn_ids_in_expr(value, map);
@@ -2036,6 +2434,40 @@ fn remap_fn_ids_in_expr(expr: &mut HirExpr, map: &HashMap<FnId, FnId>) {
             for a in args {
                 remap_fn_ids_in_expr(&mut a.expr, map);
             }
+        }
+        HirExprKind::MakeClosure { fn_id, captures } => {
+            if let Some(&new_id) = map.get(fn_id) {
+                *fn_id = new_id;
+            }
+            for c in captures {
+                remap_fn_ids_in_expr(c, map);
+            }
+        }
+        HirExprKind::FnValue { fn_id, .. } => {
+            if let Some(&new_id) = map.get(fn_id) {
+                *fn_id = new_id;
+            }
+        }
+        HirExprKind::MakeArrayRepeat { elem, .. } => remap_fn_ids_in_expr(elem, map),
+        HirExprKind::CallIndirect { callee, args } => {
+            remap_fn_ids_in_expr(callee, map);
+            for a in args {
+                remap_fn_ids_in_expr(a, map);
+            }
+        }
+        HirExprKind::CollectionMap { receiver, func }
+        | HirExprKind::CollectionFilter { receiver, func } => {
+            remap_fn_ids_in_expr(receiver, map);
+            remap_fn_ids_in_expr(func, map);
+        }
+        HirExprKind::CollectionFold {
+            receiver,
+            init,
+            func,
+        } => {
+            remap_fn_ids_in_expr(receiver, map);
+            remap_fn_ids_in_expr(init, map);
+            remap_fn_ids_in_expr(func, map);
         }
         HirExprKind::MakeSome(x)
         | HirExprKind::UnwrapNullable(x)
@@ -2196,5 +2628,29 @@ fn remap_fn_ids_in_expr(expr: &mut HirExpr, map: &HashMap<FnId, FnId>) {
             }
         }
         _ => {}
+    }
+}
+
+fn hir_type_node_count(ty: &HirType) -> usize {
+    match ty {
+        HirType::Tuple(es) => 1 + es.iter().map(hir_type_node_count).sum::<usize>(),
+        HirType::Array(e, _)
+        | HirType::Vec(e)
+        | HirType::RawVal(e)
+        | HirType::Nullable(e)
+        | HirType::CheckedOverflow(e) => 1 + hir_type_node_count(e),
+        HirType::Map(k, v) => 1 + hir_type_node_count(k) + hir_type_node_count(v),
+        HirType::Record(fs) => 1 + fs.values().map(hir_type_node_count).sum::<usize>(),
+        HirType::Variant(arms) => {
+            1 + arms
+                .values()
+                .flat_map(|ps| ps.iter())
+                .map(hir_type_node_count)
+                .sum::<usize>()
+        }
+        HirType::Fn { params, ret } => {
+            1 + params.iter().map(hir_type_node_count).sum::<usize>() + hir_type_node_count(ret)
+        }
+        _ => 1,
     }
 }

@@ -58,6 +58,55 @@ pub struct VariantLayout {
     pub alloc_size: usize,
 }
 
+/// Computed layout for a fixed-size array `[T; N]`.
+#[derive(Debug, Clone)]
+pub struct ArrayLayout {
+    pub elem_size: usize,
+    pub elem_align: usize,
+    pub stride: usize,
+    pub len: usize,
+    pub payload_size: usize,
+    pub is_boxed: bool,
+    /// When boxed (`> 32`B), byte offset of `data[0]` inside `[ header: i64 | pad | data: T[N] ]`.
+    pub payload_offset: usize,
+    /// When boxed, total `mimalloc` allocation size in bytes.
+    pub alloc_size: usize,
+}
+
+/// Computes layout for `[T; N]` (`<= 32`B stack-inline vs `> 32`B Perceus RC heap).
+pub fn compute_array_layout(elem: &HirType, len: usize) -> ArrayLayout {
+    let (elem_size, elem_align) = mem_layout(elem);
+    let elem_align = elem_align.max(1);
+    let stride = align_up(elem_size, elem_align);
+    let payload_size = stride * len;
+    let is_boxed = payload_size > UNBOXED_MAX_BYTES;
+    if is_boxed {
+        let payload_offset = align_up(HEAP_HEADER_BYTES, elem_align);
+        let alloc_size = align_up(payload_offset + payload_size, 8);
+        ArrayLayout {
+            elem_size,
+            elem_align,
+            stride,
+            len,
+            payload_size,
+            is_boxed: true,
+            payload_offset,
+            alloc_size,
+        }
+    } else {
+        ArrayLayout {
+            elem_size,
+            elem_align,
+            stride,
+            len,
+            payload_size,
+            is_boxed: false,
+            payload_offset: 0,
+            alloc_size: 0,
+        }
+    }
+}
+
 /// Returns `(size, align)` of any concrete `HirType` in memory.
 /// Because `HirType::Nominal` caches its computed `(size, align)`, this never recurses infinitely.
 pub fn mem_layout(ty: &HirType) -> (usize, usize) {
@@ -71,6 +120,7 @@ pub fn mem_layout(ty: &HirType) -> (usize, usize) {
         HirType::Bool => (1, 1),
         HirType::Char => (4, 4),
         HirType::Str | HirType::Vec(_) | HirType::Map(_, _) | HirType::RawVal(_) => (8, 8),
+        HirType::Fn { .. } => (16, 8),
         HirType::Bytes => (24, 8),
         HirType::RcStats => (48, 8),
         HirType::Unit | HirType::Never => (0, 1),
@@ -261,9 +311,12 @@ pub fn is_boxed_type(ty: &HirType) -> bool {
 /// Returns true if a concrete `HirType` owns or transitively contains Perceus RC allocations.
 pub fn type_has_rc(ty: &HirType) -> bool {
     match ty {
-        HirType::Str | HirType::Bytes | HirType::Vec(_) | HirType::Map(_, _) | HirType::RawVal(_) => {
-            true
-        }
+        HirType::Str
+        | HirType::Bytes
+        | HirType::Vec(_)
+        | HirType::Map(_, _)
+        | HirType::RawVal(_)
+        | HirType::Fn { .. } => true,
         HirType::Nominal(n) => n.has_rc,
         HirType::Nullable(inner) | HirType::CheckedOverflow(inner) => type_has_rc(inner),
         HirType::Range(_, Some(inner)) => type_has_rc(inner),
@@ -271,7 +324,7 @@ pub fn type_has_rc(ty: &HirType) -> bool {
             is_boxed_type(ty) || fields.values().any(type_has_rc)
         }
         HirType::Tuple(elems) => is_boxed_type(ty) || elems.iter().any(type_has_rc),
-        HirType::Array(elem, _) => is_boxed_type(ty) || type_has_rc(elem),
+        HirType::Array(elem, len) => is_boxed_type(ty) || (*len > 0 && type_has_rc(elem)),
         HirType::Variant(arms) => {
             is_boxed_type(ty) || arms.values().any(|ps| ps.iter().any(type_has_rc))
         }
@@ -494,6 +547,12 @@ pub fn patch_type_refs(ty: &mut HirType, refs_map: &HashMap<HirNominalId, crate:
                     patch_type_refs(p, refs_map);
                 }
             }
+        }
+        HirType::Fn { params, ret } => {
+            for p in params {
+                patch_type_refs(p, refs_map);
+            }
+            patch_type_refs(ret, refs_map);
         }
         _ => {}
     }

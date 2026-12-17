@@ -235,6 +235,11 @@ pub enum HirType {
     Array(Box<HirType>, usize),
     /// Concrete monomorphized nominal `type` or `opaque type`.
     Nominal(HirNominalRef),
+    /// First-class function / closure value (`{ fn_ptr, env_ptr }`, `fn_ptr == 0` null niche).
+    Fn {
+        params: Vec<HirType>,
+        ret: Box<HirType>,
+    },
 }
 
 impl HirType {
@@ -265,7 +270,8 @@ impl HirType {
             | HirType::Bytes
             | HirType::Vec(_)
             | HirType::Map(_, _)
-            | HirType::RawVal(_) => true,
+            | HirType::RawVal(_)
+            | HirType::Fn { .. } => true,
             HirType::Nominal(n) => n.uses_null_niche,
             HirType::Record(_)
             | HirType::Tuple(_)
@@ -353,6 +359,16 @@ impl fmt::Display for HirType {
             }
             HirType::Array(elem, len) => write!(f, "[{elem}; {len}]"),
             HirType::Nominal(n) => write!(f, "Nominal#{}", n.id.0),
+            HirType::Fn { params, ret } => {
+                f.write_str("fn(")?;
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, ") -> {ret}")
+            }
         }
     }
 }
@@ -468,9 +484,45 @@ pub enum HirBinaryOp {
     Or,
 }
 
+/// Compile-time evaluated constant value stored in immortal `.rodata` (`header == 0`).
+#[derive(Debug, Clone, Serialize)]
+pub struct HirConstEntry {
+    pub name: String,
+    pub ty: HirType,
+    pub val: HirConstVal,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub enum HirConstVal {
+    Int(i128),
+    Uint(u128),
+    Float(f64),
+    Bool(bool),
+    Char(char),
+    Str(String),
+    Bytes(Vec<u8>),
+    Null,
+    Unit,
+    Some(Box<HirConstVal>),
+    Array(Vec<HirConstVal>),
+    ArrayRepeat {
+        elem: Box<HirConstVal>,
+        count: usize,
+    },
+    Tuple(Vec<HirConstVal>),
+    Record(Vec<(String, HirConstVal)>),
+    Variant {
+        tag: String,
+        payloads: Vec<HirConstVal>,
+    },
+    WrapNominal(Box<HirConstVal>),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HirProgram {
     pub type_defs: Vec<HirTypeDef>,
+    /// Immortal `.rodata` constants (`header == 0`, zero runtime heap allocation).
+    pub rodata_consts: Vec<HirConstEntry>,
     pub functions: Vec<HirFunction>,
     pub main_fn: Option<FnId>,
     /// Isolated thunks lifted from `testing.expect_exit(code, effect fn() { ... })`.
@@ -488,8 +540,17 @@ pub struct HirParam {
 #[derive(Debug, Clone, Serialize)]
 pub struct HirFunction {
     pub id: FnId,
+    pub module: String,
     pub name: String,
+    /// Human-readable source name (used by `to_str` for `<fn name>` vs `<closure>`).
+    pub display_name: String,
     pub is_pub: bool,
+    /// True only for root-module `test_*()` functions eligible for `bf test`.
+    pub is_test: bool,
+    /// True for lifted closure bodies and fn-value adapter thunks (pinned indirect-call ABI).
+    pub is_closure: bool,
+    /// Ordered types of captured values in the closure environment box (empty for captureless/normal fns).
+    pub capture_tys: Vec<HirType>,
     pub is_effectful: bool,
     pub effects: EffectSet,
     pub params: Vec<HirParam>,
@@ -516,6 +577,11 @@ pub enum HirFieldStep {
     },
     TupleIndex {
         index: usize,
+        container_ty: HirType,
+        elem_ty: HirType,
+    },
+    Index {
+        index: Box<HirExpr>,
         container_ty: HirType,
         elem_ty: HirType,
     },
@@ -666,6 +732,7 @@ pub enum CtorOp {
     BytesWithCapacity,
     BytesFromStr,
     BytesFromVecU8,
+    BytesFromArrayU8,
     StrFromUtf8,
     IntParse,
     VecNew,
@@ -707,6 +774,9 @@ pub enum ReadMethodOp {
     RawValRead,
     RawValIntoInner,
     RawValClone,
+    ArrayIsEmpty,
+    ArrayGet,
+    ArrayTryGet,
 }
 
 /// In-out `mut self` methods on Sprint 2 built-in types (`Bytes`, `Vec`, `Map`, `RawVal`).
@@ -810,6 +880,48 @@ pub enum HirExprKind {
     },
     /// Fixed-size array literal `[a, b, c]`.
     MakeArray(Vec<HirExpr>),
+    /// Fixed-size array repeat literal `[val; N]` (evaluates `elem` once).
+    MakeArrayRepeat {
+        elem: Box<HirExpr>,
+        count: usize,
+    },
+    /// Reference to an immortal `.rodata` `const` entry (`header == 0`).
+    ConstRef(usize),
+    /// Constructs a closure value `{ fn_ptr, env_ptr }` capturing values by immutable CoW snapshot.
+    MakeClosure {
+        fn_id: FnId,
+        captures: Vec<HirExpr>,
+    },
+    /// First-class named function value `{ adapter_fn_ptr, rodata_name_meta_ptr }`.
+    FnValue {
+        fn_id: FnId,
+        display_name: String,
+    },
+    /// Loads captured value at `index` from the current closure's environment pointer.
+    LoadCapture {
+        index: usize,
+    },
+    /// Indirect call through a first-class function / closure value.
+    CallIndirect {
+        callee: Box<HirExpr>,
+        args: Vec<HirExpr>,
+    },
+    /// Higher-order `.map(f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]`.
+    CollectionMap {
+        receiver: Box<HirExpr>,
+        func: Box<HirExpr>,
+    },
+    /// Higher-order `.filter(f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]` -> `Vec[T]`.
+    CollectionFilter {
+        receiver: Box<HirExpr>,
+        func: Box<HirExpr>,
+    },
+    /// Higher-order `.fold(init, f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]` -> `Acc`.
+    CollectionFold {
+        receiver: Box<HirExpr>,
+        init: Box<HirExpr>,
+        func: Box<HirExpr>,
+    },
     /// Wraps an inner value into a nominal newtype or nominal ADT (`UserId(42)`, `Shape(#Circle(3.0))`).
     WrapNominal(Box<HirExpr>),
     /// Unwraps a nominal newtype or nominal ADT into its underlying representation (`.inner()`).
@@ -983,6 +1095,9 @@ pub fn finalize_program_layouts(program: &mut HirProgram) {
         .iter()
         .map(|d| (d.id, d.as_ref()))
         .collect();
+    for c in &mut program.rodata_consts {
+        layout::patch_type_refs(&mut c.ty, &refs_map);
+    }
     for f in &mut program.functions {
         patch_fn_refs(f, &refs_map);
     }
@@ -994,6 +1109,9 @@ pub fn finalize_program_layouts(program: &mut HirProgram) {
 fn patch_fn_refs(f: &mut HirFunction, refs_map: &HashMap<HirNominalId, HirNominalRef>) {
     for p in &mut f.params {
         layout::patch_type_refs(&mut p.ty, refs_map);
+    }
+    for cty in &mut f.capture_tys {
+        layout::patch_type_refs(cty, refs_map);
     }
     layout::patch_type_refs(&mut f.ret_ty, refs_map);
     patch_block_refs(&mut f.body, refs_map);
@@ -1075,6 +1193,15 @@ fn patch_stmt_refs(s: &mut HirStmt, refs_map: &HashMap<HirNominalId, HirNominalR
                         elem_ty,
                         ..
                     } => {
+                        layout::patch_type_refs(container_ty, refs_map);
+                        layout::patch_type_refs(elem_ty, refs_map);
+                    }
+                    HirFieldStep::Index {
+                        index,
+                        container_ty,
+                        elem_ty,
+                    } => {
+                        patch_expr_refs(index, refs_map);
                         layout::patch_type_refs(container_ty, refs_map);
                         layout::patch_type_refs(elem_ty, refs_map);
                     }
@@ -1178,11 +1305,33 @@ fn patch_expr_refs(e: &mut HirExpr, refs_map: &HashMap<HirNominalId, HirNominalR
         HirExprKind::MakeVariant { payloads, .. }
         | HirExprKind::MakeTuple(payloads)
         | HirExprKind::MakeArray(payloads)
+        | HirExprKind::MakeClosure { captures: payloads, .. }
         | HirExprKind::CtorCall { args: payloads, .. }
         | HirExprKind::CallIntrinsic { args: payloads, .. } => {
             for p in payloads {
                 patch_expr_refs(p, refs_map);
             }
+        }
+        HirExprKind::MakeArrayRepeat { elem, .. } => patch_expr_refs(elem, refs_map),
+        HirExprKind::CallIndirect { callee, args } => {
+            patch_expr_refs(callee, refs_map);
+            for a in args {
+                patch_expr_refs(a, refs_map);
+            }
+        }
+        HirExprKind::CollectionMap { receiver, func }
+        | HirExprKind::CollectionFilter { receiver, func } => {
+            patch_expr_refs(receiver, refs_map);
+            patch_expr_refs(func, refs_map);
+        }
+        HirExprKind::CollectionFold {
+            receiver,
+            init,
+            func,
+        } => {
+            patch_expr_refs(receiver, refs_map);
+            patch_expr_refs(init, refs_map);
+            patch_expr_refs(func, refs_map);
         }
         HirExprKind::MakeRecord { fields } => {
             for (_, v) in fields {
@@ -1335,6 +1484,9 @@ fn patch_expr_refs(e: &mut HirExpr, refs_map: &HashMap<HirNominalId, HirNominalR
         | HirExprKind::NullLit
         | HirExprKind::UnitLit
         | HirExprKind::Local(_, _)
+        | HirExprKind::ConstRef(_)
+        | HirExprKind::FnValue { .. }
+        | HirExprKind::LoadCapture { .. }
         | HirExprKind::Continue => {}
     }
 }
@@ -1463,6 +1615,11 @@ fn fmt_block(block: &HirBlock, indent: usize, out: &mut String) {
                         }
                         HirFieldStep::TupleIndex { index, .. } => {
                             let _ = write!(out, ".{index}");
+                        }
+                        HirFieldStep::Index { index, .. } => {
+                            out.push('[');
+                            fmt_expr(index, indent + 1, out);
+                            out.push(']');
                         }
                     }
                 }
@@ -1676,6 +1833,69 @@ fn fmt_expr(expr: &HirExpr, indent: usize, out: &mut String) {
                 fmt_expr(e, indent, out);
             }
             out.push(']');
+        }
+        HirExprKind::MakeArrayRepeat { elem, count } => {
+            out.push('[');
+            fmt_expr(elem, indent, out);
+            let _ = write!(out, "; {count}]");
+        }
+        HirExprKind::ConstRef(id) => {
+            let _ = write!(out, "@const#{id}");
+        }
+        HirExprKind::MakeClosure { fn_id, captures } => {
+            let _ = write!(out, "closure#fn{}(", fn_id.0);
+            for (i, c) in captures.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_expr(c, indent, out);
+            }
+            out.push(')');
+        }
+        HirExprKind::FnValue {
+            fn_id,
+            display_name,
+        } => {
+            let _ = write!(out, "fn_val#{}({display_name})", fn_id.0);
+        }
+        HirExprKind::LoadCapture { index } => {
+            let _ = write!(out, "capture[{index}]");
+        }
+        HirExprKind::CallIndirect { callee, args } => {
+            out.push('(');
+            fmt_expr(callee, indent, out);
+            out.push_str(")(");
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_expr(a, indent, out);
+            }
+            out.push(')');
+        }
+        HirExprKind::CollectionMap { receiver, func } => {
+            fmt_expr(receiver, indent, out);
+            out.push_str(".@map(");
+            fmt_expr(func, indent, out);
+            out.push(')');
+        }
+        HirExprKind::CollectionFilter { receiver, func } => {
+            fmt_expr(receiver, indent, out);
+            out.push_str(".@filter(");
+            fmt_expr(func, indent, out);
+            out.push(')');
+        }
+        HirExprKind::CollectionFold {
+            receiver,
+            init,
+            func,
+        } => {
+            fmt_expr(receiver, indent, out);
+            out.push_str(".@fold(");
+            fmt_expr(init, indent, out);
+            out.push_str(", ");
+            fmt_expr(func, indent, out);
+            out.push(')');
         }
         HirExprKind::WrapNominal(inner) => {
             let _ = write!(out, "wrap[{}](", expr.ty);

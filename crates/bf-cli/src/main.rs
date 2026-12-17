@@ -70,8 +70,100 @@ fn set_runtime_env(file_path: &Path) {
     }
 }
 
+/// Determines the File = Module root directory (`src/` ancestor if present, else the file's
+/// parent directory) and the canonical `::`-separated module name of `entry_path`.
+fn determine_module_root_and_name(entry_path: &Path) -> (PathBuf, String) {
+    let parent = entry_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        if dir.file_name().and_then(|s| s.to_str()) == Some("src") {
+            let rel = entry_path.strip_prefix(dir).unwrap_or(entry_path);
+            let mut segs: Vec<String> = Vec::new();
+            for comp in rel.components() {
+                if let std::path::Component::Normal(os) = comp {
+                    segs.push(os.to_string_lossy().to_string());
+                }
+            }
+            if let Some(last) = segs.last_mut()
+                && let Some(stem) = last.strip_suffix(".bf")
+            {
+                *last = stem.to_string();
+            }
+            let mod_name = if segs.is_empty() {
+                "main".to_string()
+            } else {
+                segs.join("::")
+            };
+            return (dir.to_path_buf(), mod_name);
+        }
+        cur = dir.parent();
+    }
+    let root_mod_name = entry_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main")
+        .to_string();
+    (parent.to_path_buf(), root_mod_name)
+}
+
+/// Resolves candidate `(canonical_module_name, file_path)` pairs referenced by a `use` / `pub use`
+/// declaration under `mod_root` following File = Module (`a::b` -> `<root>/a/b.bf`).
+fn resolve_use_module_files(
+    mod_root: &Path,
+    u: &bf_syntax::ast::UseDecl,
+) -> Vec<(String, PathBuf)> {
+    let parts: Vec<String> = u.path.iter().map(|s| s.node.clone()).collect();
+    if parts.is_empty() || parts[0] == "std" {
+        return Vec::new();
+    }
+    let path_for = |segs: &[String]| -> PathBuf {
+        let mut p = mod_root.to_path_buf();
+        for (i, s) in segs.iter().enumerate() {
+            if i + 1 == segs.len() {
+                p.push(format!("{s}.bf"));
+            } else {
+                p.push(s);
+            }
+        }
+        p
+    };
+
+    let mut out = Vec::new();
+    if !u.group.is_empty() {
+        // `use a::b::{C, d}` -> load `a/b.bf`, AND for each group item check `a/b/<item>.bf` (submodules).
+        let base_file = path_for(&parts);
+        if base_file.exists() {
+            out.push((parts.join("::"), base_file));
+        }
+        for it in &u.group {
+            let mut sub = parts.clone();
+            sub.push(it.name.node.clone());
+            let sub_file = path_for(&sub);
+            if sub_file.exists() {
+                out.push((sub.join("::"), sub_file));
+            }
+        }
+    } else {
+        // Try full path `a/b/c.bf` first, then progressively shorter prefixes (`a/b.bf` for `use a::b::Item`).
+        let full_file = path_for(&parts);
+        if full_file.exists() {
+            out.push((parts.join("::"), full_file));
+        } else {
+            for len in (1..parts.len()).rev() {
+                let prefix = &parts[..len];
+                let pfile = path_for(prefix);
+                if pfile.exists() {
+                    out.push((prefix.join("::"), pfile));
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn load_local_modules_recursive(
-    base_dir: &Path,
+    mod_root: &Path,
     program: &Program,
     db: &mut SourceDb,
     diags: &mut DiagnosticBag,
@@ -80,19 +172,15 @@ fn load_local_modules_recursive(
 ) -> Result<(), String> {
     let mut deps = Vec::new();
     for item in &program.items {
-        if let bf_syntax::ast::Item::Use(u) = item
-            && let Some(first) = u.path.first()
-            && first.node != "std"
-            && visited.insert(first.node.clone())
-        {
-            deps.push(first.node.clone());
+        if let bf_syntax::ast::Item::Use(u) = item {
+            for (mod_name, mod_path) in resolve_use_module_files(mod_root, u) {
+                if visited.insert(mod_name.clone()) {
+                    deps.push((mod_name, mod_path));
+                }
+            }
         }
     }
-    for mod_name in deps {
-        let mod_path = base_dir.join(format!("{mod_name}.bf"));
-        if !mod_path.exists() {
-            continue;
-        }
+    for (mod_name, mod_path) in deps {
         let bytes = fs::read(&mod_path)
             .map_err(|e| format!("failed to read module `{}`: {e}", mod_path.display()))?;
         let file_id = match db.add_bytes(mod_path.to_string_lossy(), &bytes) {
@@ -106,7 +194,7 @@ fn load_local_modules_recursive(
         if diags.has_errors() {
             return Err(diags.render_all(db));
         }
-        load_local_modules_recursive(base_dir, &dep_ast, db, diags, visited, loaded)?;
+        load_local_modules_recursive(mod_root, &dep_ast, db, diags, visited, loaded)?;
         loaded.push((mod_name, dep_ast));
     }
     Ok(())
@@ -134,17 +222,12 @@ fn compile_file_at_pass(
         return Err(diags.render_all(&db));
     }
 
-    let root_mod_name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("main")
-        .to_string();
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let (mod_root, root_mod_name) = determine_module_root_and_name(path);
     let mut visited = std::collections::HashSet::new();
     visited.insert(root_mod_name.clone());
     let mut dep_modules: Vec<(String, Program)> = Vec::new();
     load_local_modules_recursive(
-        base_dir,
+        &mod_root,
         &ast,
         &mut db,
         &mut diags,
@@ -654,6 +737,10 @@ fn cmd_test(args: &[String]) -> ExitCode {
             Ok((_, _, c)) => c,
             Err(err_msg) => {
                 failed_count += 1;
+                if !as_json {
+                    println!("test {file_label}::<compile> ... FAILED");
+                    eprintln!("{err_msg}");
+                }
                 reports.push(TestCaseReport {
                     file: file_label,
                     name: "<compile>".to_string(),
@@ -670,7 +757,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             .hir
             .functions
             .iter()
-            .filter(|f| f.name.starts_with("test_") && f.params.is_empty())
+            .filter(|f| f.is_test && f.params.is_empty())
             .map(|f| f.name.clone())
             .filter(|name| {
                 filter

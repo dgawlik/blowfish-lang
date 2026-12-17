@@ -57,18 +57,25 @@ fn check_stmt(stmt: &HirStmt, diags: &mut DiagnosticBag) {
         HirStmt::FieldAssign {
             target_id,
             target_name,
+            path,
             value,
             span,
             ..
         } => {
-            check_expr(value, diags);
             let mut mutated = HashMap::new();
+            for step in path {
+                if let HirFieldStep::Index { index, .. } = step {
+                    check_expr(index, diags);
+                    collect_mutated_in_expr(index, &mut mutated);
+                }
+            }
+            check_expr(value, diags);
             collect_mutated_in_expr(value, &mut mutated);
             if mutated.contains_key(target_id) {
                 diags.error(
                     "E_MUT_ALIAS",
                     format!(
-                        "cannot mutate `{target_name}` inside the RHS of a field assignment to `{target_name}` (sibling mutation)"
+                        "cannot mutate `{target_name}` inside the index or RHS of a field/element assignment to `{target_name}` (sibling mutation)"
                     ),
                     *span,
                 );
@@ -134,9 +141,13 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
         | HirExprKind::NullLit
         | HirExprKind::UnitLit
         | HirExprKind::Local(_, _)
+        | HirExprKind::ConstRef(_)
+        | HirExprKind::FnValue { .. }
+        | HirExprKind::LoadCapture { .. }
         | HirExprKind::Continue => {}
 
-        HirExprKind::Unary { expr: e, .. }
+        HirExprKind::MakeArrayRepeat { elem: e, .. }
+        | HirExprKind::Unary { expr: e, .. }
         | HirExprKind::Widen { expr: e, .. }
         | HirExprKind::TruncCast { expr: e, .. }
         | HirExprKind::TryCast { expr: e, .. }
@@ -186,10 +197,33 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
         }
         HirExprKind::MakeVariant { payloads, .. }
         | HirExprKind::MakeTuple(payloads)
-        | HirExprKind::MakeArray(payloads) => {
+        | HirExprKind::MakeArray(payloads)
+        | HirExprKind::MakeClosure {
+            captures: payloads, ..
+        } => {
             for p in payloads {
                 check_expr(p, diags);
             }
+        }
+        HirExprKind::CallIndirect { callee, args } => {
+            check_expr(callee, diags);
+            for a in args {
+                check_expr(a, diags);
+            }
+        }
+        HirExprKind::CollectionMap { receiver, func }
+        | HirExprKind::CollectionFilter { receiver, func } => {
+            check_expr(receiver, diags);
+            check_expr(func, diags);
+        }
+        HirExprKind::CollectionFold {
+            receiver,
+            init,
+            func,
+        } => {
+            check_expr(receiver, diags);
+            check_expr(init, diags);
+            check_expr(func, diags);
         }
         HirExprKind::MakeRecord { fields } => {
             for (_, v) in fields {
@@ -434,9 +468,13 @@ fn collect_mutated_in_expr(expr: &HirExpr, out: &mut HashMap<LocalId, Span>) {
         | HirExprKind::NullLit
         | HirExprKind::UnitLit
         | HirExprKind::Local(_, _)
+        | HirExprKind::ConstRef(_)
+        | HirExprKind::FnValue { .. }
+        | HirExprKind::LoadCapture { .. }
         | HirExprKind::Continue => {}
 
-        HirExprKind::Unary { expr: e, .. }
+        HirExprKind::MakeArrayRepeat { elem: e, .. }
+        | HirExprKind::Unary { expr: e, .. }
         | HirExprKind::Widen { expr: e, .. }
         | HirExprKind::TruncCast { expr: e, .. }
         | HirExprKind::TryCast { expr: e, .. }
@@ -486,10 +524,33 @@ fn collect_mutated_in_expr(expr: &HirExpr, out: &mut HashMap<LocalId, Span>) {
         }
         HirExprKind::MakeVariant { payloads, .. }
         | HirExprKind::MakeTuple(payloads)
-        | HirExprKind::MakeArray(payloads) => {
+        | HirExprKind::MakeArray(payloads)
+        | HirExprKind::MakeClosure {
+            captures: payloads, ..
+        } => {
             for p in payloads {
                 collect_mutated_in_expr(p, out);
             }
+        }
+        HirExprKind::CallIndirect { callee, args } => {
+            collect_mutated_in_expr(callee, out);
+            for a in args {
+                collect_mutated_in_expr(a, out);
+            }
+        }
+        HirExprKind::CollectionMap { receiver, func }
+        | HirExprKind::CollectionFilter { receiver, func } => {
+            collect_mutated_in_expr(receiver, out);
+            collect_mutated_in_expr(func, out);
+        }
+        HirExprKind::CollectionFold {
+            receiver,
+            init,
+            func,
+        } => {
+            collect_mutated_in_expr(receiver, out);
+            collect_mutated_in_expr(init, out);
+            collect_mutated_in_expr(func, out);
         }
         HirExprKind::MakeRecord { fields } => {
             for (_, v) in fields {
