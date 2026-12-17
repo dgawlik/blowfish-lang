@@ -67,6 +67,7 @@ pub enum TypeParam {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TypeDecl {
+    pub repr_c: bool,
     pub docs: Vec<String>,
     pub is_pub: bool,
     pub is_opaque: bool,
@@ -128,7 +129,15 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Foreign {
+    pub abi: String,
+    pub source: Option<String>,
+    pub export: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FnDecl {
+    pub foreign: Option<Foreign>,
+    pub refs: Vec<usize>,
     pub signature_only: bool,
     pub docs: Vec<String>,
     pub is_pub: bool,
@@ -606,6 +615,9 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
                     let _ = writeln!(out, "/// {doc}");
                 }
                 let vis = if t.is_pub { "pub " } else { "" };
+                if t.repr_c {
+                    out.push_str("repr(C) ");
+                }
                 let opq = if t.is_opaque { "opaque " } else { "" };
                 let _ = write!(out, "{vis}{opq}type {}", t.name.node);
                 fmt_type_params(&t.type_params, &mut out);
@@ -705,12 +717,26 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
                         }
                     },
                 };
-                let _ = write!(out, "{vis}{eff}fn {full_name}");
+                if let Some(ext) = &f.foreign {
+                    let _ = write!(out, "{vis}extern {:?}", ext.abi);
+                    if let Some(src) = &ext.source {
+                        let _ = write!(out, " from {src:?}");
+                    }
+                    if !ext.export {
+                        out.push_str(" {");
+                    }
+                    let _ = write!(out, " {eff}fn {full_name}");
+                } else {
+                    let _ = write!(out, "{vis}{eff}fn {full_name}");
+                }
                 fmt_type_params(&f.type_params, &mut out);
                 out.push('(');
                 for (idx, p) in f.params.iter().enumerate() {
                     if idx > 0 {
                         out.push_str(", ");
+                    }
+                    if f.refs.contains(&idx) {
+                        out.push_str("ref ");
                     }
                     if p.is_mut {
                         out.push_str("mut ");
@@ -729,6 +755,8 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
                 out.push(' ');
                 if !f.signature_only {
                     fmt_block(&f.body, 0, &mut out);
+                } else if f.foreign.is_some() {
+                    out.push('}');
                 }
                 out.push('\n');
             }

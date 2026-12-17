@@ -217,7 +217,9 @@ impl Graph {
             Package::local(dir, json!({}))?
         };
         let lock_path = dir.join("bundle.lock");
-        let old: Value = if lock_path.exists() {
+        let old: Value = if let Some(bytes) = root.files.get("bundle.lock") {
+            serde_json::from_slice(bytes).map_err(err)?
+        } else if lock_path.exists() {
             serde_json::from_slice(&fs::read(&lock_path).map_err(err)?).map_err(err)?
         } else {
             Value::Null

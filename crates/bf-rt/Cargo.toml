@@ -8,3 +8,6 @@ libmimalloc-sys.workspace = true
 
 getrandom = "0.4"
 bf-hir.workspace = true
+bf-ir.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -63,6 +63,7 @@ dependencies = [
  "bf-rt",
  "bf-syntax",
  "bf-types",
+ "libloading",
  "serde",
  "serde_json",
  "tempfile",
@@ -81,7 +82,9 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "cranelift-object",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -113,8 +116,11 @@ name = "bf-rt"
 version = "0.1.0"
 dependencies = [
  "bf-hir",
+ "bf-ir",
  "getrandom",
  "libmimalloc-sys",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -381,6 +387,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cranelift-object"
+version = "0.138.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c6861f6dd1743c9ea4f2521b23b8b0e143c5301f7b1d1847808f8b91971c9d8"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+ "cranelift-module",
+ "gimli",
+ "log",
+ "object",
+ "target-lexicon",
+]
+
+[[package]]
 name = "cranelift-srcgen"
 version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -603,6 +625,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -674,6 +706,18 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "tempfile",
+]
+
+[[package]]
+name = "object"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+dependencies = [
+ "crc32fast",
+ "hashbrown 0.17.2",
+ "indexmap",
+ "memchr",
 ]
 
 [[package]]

@@ -81,6 +81,7 @@ pub struct RecordFieldOps {
 
 /// Descriptor table for a structural record, nominal record, or positional tuple.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct RecordOpsDesc {
     pub fields_ptr: *const RecordFieldOps,
     pub fields_len: usize,

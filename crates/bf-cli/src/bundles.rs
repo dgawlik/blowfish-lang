@@ -63,6 +63,17 @@ pub fn dispatch(cmd: &str, args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 pub fn prepare(path: &Path, tests: bool, locked: bool) -> Result<Option<Stage>, String> {
+    prepare_inner(path, tests, locked, false)
+}
+pub fn prepare_build(path: &Path, locked: bool, library: bool) -> Result<Option<Stage>, String> {
+    prepare_inner(path, false, locked, library)
+}
+fn prepare_inner(
+    path: &Path,
+    tests: bool,
+    locked: bool,
+    library: bool,
+) -> Result<Option<Stage>, String> {
     let path = if path.ends_with("bundle.json") {
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -82,7 +93,7 @@ pub fn prepare(path: &Path, tests: bool, locked: bool) -> Result<Option<Stage>, 
         return Ok(None);
     }
     let graph = Graph::resolve(path, tests, locked)?;
-    if !tests && graph.packages[&graph.root].manifest.kind != "app" {
+    if !tests && !library && graph.packages[&graph.root].manifest.kind != "app" {
         return Err("cannot run library".into());
     }
     if !locked && path.is_dir() {

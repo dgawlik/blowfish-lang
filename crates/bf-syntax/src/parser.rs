@@ -166,6 +166,19 @@ impl<'a> Parser<'a> {
             if self.at_eof() {
                 break;
             }
+            if matches!(self.kind(), TokenKind::KwExtern)
+                || (self.kind() == &TokenKind::KwPub
+                    && self
+                        .tokens
+                        .get(self.pos + 1)
+                        .is_some_and(|t| t.kind == TokenKind::KwExtern))
+            {
+                if self.parse_extern(docs, &mut items).is_none() {
+                    self.recover_item();
+                }
+                self.skip_seps();
+                continue;
+            }
             match self.parse_item(docs) {
                 Some(item) => items.push(item),
                 None => {
@@ -177,6 +190,73 @@ impl<'a> Parser<'a> {
         }
 
         Program { module_docs, items }
+    }
+
+    fn parse_extern(&mut self, docs: Vec<String>, items: &mut Vec<Item>) -> Option<()> {
+        let start = self.span();
+        let export = self.eat(&TokenKind::KwPub).is_some();
+        self.expect(&TokenKind::KwExtern)?;
+        let TokenKind::StrLit(abi) = self.kind().clone() else {
+            self.diags
+                .error("E_FFI_ABI", "expected foreign ABI string", self.span());
+            return None;
+        };
+        self.bump();
+        let source = if matches!(self.kind(),TokenKind::Ident(s) if s=="from") {
+            self.bump();
+            let TokenKind::StrLit(s) = self.kind().clone() else {
+                self.diags
+                    .error("E_FFI_ABI", "expected source string", self.span());
+                return None;
+            };
+            self.bump();
+            Some(s)
+        } else {
+            None
+        };
+        if !matches!(
+            (abi.as_str(), export, source.is_some()),
+            ("C", _, false) | ("rust", false, true)
+        ) {
+            self.diags.error(
+                "E_FFI_ABI",
+                "expected extern C or extern rust from a crate or bridge",
+                start,
+            );
+        }
+        let foreign = Foreign {
+            abi,
+            source,
+            export,
+        };
+        if export {
+            let mut f = self.parse_fn(docs, true, start, false)?;
+            f.foreign = Some(foreign);
+            items.push(Item::Fn(f));
+            return Some(());
+        }
+        self.expect(&TokenKind::LBrace)?;
+        loop {
+            self.skip_seps();
+            let docs = self.member_docs();
+            if self.eat(&TokenKind::RBrace).is_some() {
+                break;
+            }
+            let mut f = self.parse_fn(docs, false, self.span(), true)?;
+            if !f.signature_only {
+                self.diags
+                    .error("E_FFI_BODY", "foreign imports cannot have a body", f.span)
+            }
+            f.foreign = Some(foreign.clone());
+            if f.effect.is_none() {
+                f.effect = Some(EffectSpec {
+                    explicit_tags: None,
+                    span: f.span,
+                });
+            }
+            items.push(Item::Fn(f));
+        }
+        Some(())
     }
 
     fn recover_item(&mut self) {
@@ -200,8 +280,21 @@ impl<'a> Parser<'a> {
 
     fn parse_item(&mut self, docs: Vec<String>) -> Option<Item> {
         let start = self.span();
-        let is_pub = self.eat(&TokenKind::KwPub).is_some();
-
+        let mut is_pub = self.eat(&TokenKind::KwPub).is_some();
+        if matches!(self.kind(),TokenKind::Ident(s) if s=="repr") {
+            self.bump();
+            self.expect(&TokenKind::LParen)?;
+            if self.expect_pascal_ident()?.node != "C" {
+                self.diags
+                    .error("E_REPR_C", "only repr(C) is supported", start)
+            }
+            self.expect(&TokenKind::RParen)?;
+            self.skip_newlines();
+            is_pub |= self.eat(&TokenKind::KwPub).is_some();
+            let mut ty = self.parse_type_decl(docs, is_pub, start)?;
+            ty.repr_c = true;
+            return Some(Item::Type(ty));
+        }
         match self.kind() {
             TokenKind::KwInterface => {
                 self.bump();
@@ -377,6 +470,7 @@ impl<'a> Parser<'a> {
         let body = self.parse_type_expr()?;
         let span = start.merge(body.span);
         Some(TypeDecl {
+            repr_c: false,
             docs,
             is_pub,
             is_opaque,
@@ -584,9 +678,13 @@ impl<'a> Parser<'a> {
         let type_params = self.parse_type_params()?;
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
+        let mut refs = Vec::new();
         if !matches!(self.kind(), TokenKind::RParen) {
             loop {
                 let p_start = self.span();
+                if self.eat(&TokenKind::KwRef).is_some() {
+                    refs.push(params.len());
+                }
                 let is_mut = self.eat(&TokenKind::KwMut).is_some();
                 let p_name = self.expect_ident()?;
                 let ty = if self.eat(&TokenKind::Colon).is_some() {
@@ -629,6 +727,8 @@ impl<'a> Parser<'a> {
         };
         let span = start.merge(body.span);
         Some(FnDecl {
+            refs,
+            foreign: None,
             signature_only,
             docs,
             is_pub,

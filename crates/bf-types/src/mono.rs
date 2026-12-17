@@ -296,6 +296,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             remap_fn_ids_in_block(&mut hbody, &old_to_new);
             let ret_ty = hbody.ty.clone();
             hir_thunks.push(HirFunction {
+                foreign: None,
                 id: FnId((hir_fns.len() + idx) as u32),
                 module: mono.tc.module_names[root_mod.0 as usize].clone(),
                 name: format!("__bf_expect_exit_thunk_{idx}"),
@@ -482,6 +483,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             span,
         };
         let adapter_fn = HirFunction {
+            foreign: None,
             id: adapter_id,
             module: self.tc.module_names[self.tc.root_module_id.0 as usize].clone(),
             name: format!("__fn_adapter_{}", adapter_id.0),
@@ -573,6 +575,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             span,
         };
         self.out_fns.push(Some(HirFunction {
+            foreign: None,
             id,
             module: self.tc.module_names[sig.module_id.0 as usize].clone(),
             name: format!("__dyn_{}", id.0),
@@ -670,6 +673,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             span,
         };
         self.out_fns.push(Some(HirFunction {
+            foreign: None,
             id,
             module: "std".into(),
             name: format!("__dyn_{}", id.0),
@@ -835,6 +839,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             && hir_params.is_empty();
 
         HirFunction {
+            foreign: self.tc.foreign(task.orig_idx),
             id: task.fn_id,
             module: self.tc.module_names[sig.module_id.0 as usize].clone(),
             name: task.name.clone(),
@@ -908,6 +913,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
 
         // Push placeholder slot first (tie-the-knot for recursive nominal definitions).
         self.type_defs.push(HirTypeDef {
+            repr_c: self.tc.repr_c(def_id),
             id: new_id,
             module: module_name,
             name: full_name,

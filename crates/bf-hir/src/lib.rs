@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 
 /// Concrete signed/unsigned integer primitive kinds matching Rust 1:1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
+)]
 pub enum IntKind {
     I8,
     I16,
@@ -103,7 +105,9 @@ impl fmt::Display for IntKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
+)]
 pub enum FloatKind {
     F32,
     F64,
@@ -119,7 +123,9 @@ impl fmt::Display for FloatKind {
 }
 
 /// First-class range kinds (`LANGUAGE.md §3.1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
+)]
 pub enum RangeKind {
     HalfOpen,    // a..b
     Inclusive,   // a..=b
@@ -143,13 +149,17 @@ impl fmt::Display for RangeKind {
 }
 
 /// Identifier for a concrete monomorphized nominal type definition in `HirProgram.type_defs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
+)]
 pub struct HirNominalId(pub u32);
 
 /// Self-contained handle to a concrete nominal type carrying precomputed layout flags.
 /// Carrying these flags inline lets `mem_layout`, `uses_null_niche`, `is_boxed`, and `has_rc`
 /// execute in O(1) without recursing into `HirProgram.type_defs` (safe on recursive types).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
+)]
 pub struct HirNominalRef {
     pub id: HirNominalId,
     pub size: u32,
@@ -178,6 +188,7 @@ pub enum HirTypeDefKind {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HirTypeDef {
+    pub repr_c: bool,
     pub id: HirNominalId,
     pub module: String,
     pub name: String,
@@ -209,6 +220,7 @@ impl HirTypeDef {
 /// Concrete resolved Blowfish types supported in Stage 3 HIR.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum HirType {
+    RawPtr(String),
     Dyn(String),
     Int(IntKind),
     Float(FloatKind),
@@ -269,6 +281,7 @@ impl HirType {
     /// Returns true if `T?` uses the zero-overhead `0x0` null-pointer niche (`LANGUAGE.md §8.2`).
     pub fn uses_null_niche(&self) -> bool {
         match self {
+            HirType::RawPtr(_) => true,
             HirType::Str
             | HirType::Bytes
             | HirType::Vec(_)
@@ -307,6 +320,7 @@ impl fmt::Display for HirType {
             HirType::Int(k) => write!(f, "{k}"),
             HirType::Float(k) => write!(f, "{k}"),
             HirType::Bool => f.write_str("Bool"),
+            HirType::RawPtr(name) => write!(f, "RawPtr[{name}]"),
             HirType::Char => f.write_str("Char"),
             HirType::Str => f.write_str("Str"),
             HirType::Bytes => f.write_str("Bytes"),
@@ -549,7 +563,16 @@ pub struct HirParam {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ForeignSig {
+    pub symbol: String,
+    pub export: bool,
+    /// None selects C. Rust imports name their crate or the local bridge.
+    pub source: Option<String>,
+    pub refs: Vec<usize>,
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct HirFunction {
+    pub foreign: Option<ForeignSig>,
     pub id: FnId,
     pub module: String,
     pub name: String,
@@ -737,7 +760,9 @@ pub struct HirCallArg {
 }
 
 /// Built-in associated constructors (`Vec.new`, `Bytes.from`, `Str.from_utf8`, etc.).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
+)]
 pub enum HandleKind {
     File,
     TcpStream,

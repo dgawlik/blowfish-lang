@@ -49,6 +49,7 @@ mod tests {
     #[test]
     fn verifier_catches_dominance_and_arity_bugs() {
         let bad_dom = IrFunction {
+            foreign: None,
             module: "main".into(),
             name: "bad_dom".into(),
             is_test: false,
@@ -114,6 +115,7 @@ mod tests {
         assert!(errs.iter().any(|e| e.message.contains("dominance")));
 
         let bad_arity = IrFunction {
+            foreign: None,
             module: "main".into(),
             name: "bad_arity".into(),
             is_test: false,
@@ -162,6 +164,7 @@ mod tests {
     fn verifier_catches_rc_leak_use_after_drop_and_fbip_token_bugs() {
         // 1. RC leak: owned `Str` param never dropped before return.
         let leak_fn = IrFunction {
+            foreign: None,
             module: "main".into(),
             name: "leak".into(),
             is_test: false,
@@ -201,6 +204,7 @@ mod tests {
 
         // 2. Use-after-drop / double-drop.
         let uad_fn = IrFunction {
+            foreign: None,
             module: "main".into(),
             name: "uad".into(),
             is_test: false,
@@ -249,6 +253,7 @@ mod tests {
 
         // 3. Leaked FBIP reuse token (`drop_reuse` without matching `alloc_reuse`).
         let tok_leak_fn = IrFunction {
+            foreign: None,
             module: "main".into(),
             name: "tok_leak".into(),
             is_test: false,
@@ -310,6 +315,7 @@ mod tests {
         assert!(rec_ty.uses_null_niche());
 
         let f = IrFunction {
+            foreign: None,
             module: "main".into(),
             name: "bump_a".into(),
             is_test: false,

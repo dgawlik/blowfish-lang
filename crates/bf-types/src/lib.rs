@@ -6,6 +6,7 @@ pub mod aliasing;
 mod builtins;
 mod concurrency;
 mod const_eval;
+mod ffi;
 mod interfaces;
 mod meta;
 mod mono;
@@ -2622,7 +2623,7 @@ impl<'a> TypeChecker<'a> {
             let _ = self.expand_alias(mod_id, &aname, &dummy_targs, &dummy_cargs, entry.decl.span);
         }
 
-        for (def_id, mod_id, td) in type_asts {
+        for &(def_id, mod_id, td) in &type_asts {
             self.cur_module_id = mod_id;
             let mut tp_scope = TypeParamScope::default();
             {
@@ -2650,6 +2651,9 @@ impl<'a> TypeChecker<'a> {
             self.nominal_defs[def_id.0 as usize].body = body;
         }
 
+        for (id, _, td) in &type_asts {
+            self.validate_repr(td, *id);
+        }
         // Dependency-ordered checked `const` evaluation (`E_CONST_EVAL` on cycles/overflow/underflow).
         for (mod_id, cname) in const_order {
             self.cur_module_id = mod_id;
@@ -2763,6 +2767,7 @@ impl<'a> TypeChecker<'a> {
             }
             let ret_ty = match &f.ret_type {
                 Some(te) => self.resolve_type_expr(te),
+                None if f.foreign.is_some() => Ty::unit(),
                 None => self.subst.fresh_var(),
             };
             self.type_param_scope = TypeParamScope::default();
@@ -2778,6 +2783,7 @@ impl<'a> TypeChecker<'a> {
             sig.explicit_params = explicit_params;
             sig.params = params;
             sig.ret_ty = ret_ty;
+            self.validate_foreign(f, idx);
         }
 
         // Validate overload sets: reject duplicate identical receiver signatures within a module
@@ -2874,7 +2880,33 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
 
-                let body = self.check_block(&f_ast.body, Some(&self.cur_ret_ty.clone()));
+                let body = if f_ast.foreign.as_ref().is_some_and(|a| !a.export) {
+                    self.record_direct_effect(EffectTag::Ffi);
+                    // No Blowfish body exists. Use a diverging stub for the
+                    // ordinary ownership pass. Codegen emits an ABI adapter.
+                    let span = f_ast.span;
+                    let message = TypedExpr {
+                        kind: TypedExprKind::StrLit("unlinked foreign function".into()),
+                        ty: Ty::str(),
+                        span,
+                    };
+                    let trap = TypedExpr {
+                        kind: TypedExprKind::CallIntrinsic {
+                            intrinsic: Intrinsic::Panic,
+                            args: vec![message],
+                        },
+                        ty: Ty::never(),
+                        span,
+                    };
+                    TypedBlock {
+                        stmts: vec![],
+                        tail: Some(Box::new(trap)),
+                        ty: Ty::never(),
+                        span,
+                    }
+                } else {
+                    self.check_block(&f_ast.body, Some(&self.cur_ret_ty.clone()))
+                };
                 let body_ty = body.ty.clone();
                 let expected_ret = self.cur_ret_ty.clone();
                 if self.is_never(&body_ty)
@@ -5807,6 +5839,51 @@ impl<'a> TypeChecker<'a> {
                         let k = self.resolve_type_arg_as_type(&args[0]);
                         let v = self.resolve_type_arg_as_type(&args[1]);
                         return Ty::Map(Box::new(k), Box::new(v));
+                    }
+                    "RawPtr" => {
+                        if let [ast::TypeArg::Type(arg)] = args.as_slice()
+                            && let ast::TypeExprKind::Named { path, args: inner } = &arg.kind
+                            && inner.is_empty()
+                        {
+                            if let Some(id) = self.lookup_nominal_path(path, arg.span) {
+                                let d = &self.nominal_defs[id.0 as usize];
+                                return Ty::Concrete(HirType::RawPtr(format!(
+                                    "{}::{}",
+                                    self.module_names[d.module_id.0 as usize], d.name
+                                )));
+                            }
+                            if matches!(
+                                path.last().map(String::as_str),
+                                Some(
+                                    "Unit"
+                                        | "u8"
+                                        | "i8"
+                                        | "i16"
+                                        | "u16"
+                                        | "Bool"
+                                        | "Char"
+                                        | "u128"
+                                        | "i128"
+                                        | "isize"
+                                        | "u32"
+                                        | "i32"
+                                        | "Int"
+                                        | "usize"
+                                        | "u64"
+                                        | "i64"
+                                        | "f32"
+                                        | "f64"
+                                )
+                            ) {
+                                return Ty::Concrete(HirType::RawPtr(path.join("::")));
+                            }
+                        }
+                        self.diags.error(
+                            "E_RAW_PTR",
+                            "RawPtr requires a named concrete target",
+                            te.span,
+                        );
+                        return self.subst.fresh_var();
                     }
                     "File" | "TcpStream" | "TcpListener" | "UdpSocket" | "ChildProcess" => {
                         if !args.is_empty() {

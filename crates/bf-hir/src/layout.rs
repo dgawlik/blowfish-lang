@@ -118,6 +118,7 @@ pub fn mem_layout(ty: &HirType) -> (usize, usize) {
         HirType::Float(FloatKind::F32) => (4, 4),
         HirType::Float(FloatKind::F64) => (8, 8),
         HirType::Bool => (1, 1),
+        HirType::RawPtr(_) => (8, 8),
         HirType::Char => (4, 4),
         HirType::Handle(..) => (8, 8),
         HirType::Weak(target) => mem_layout(target),
@@ -190,11 +191,39 @@ pub fn mem_layout(ty: &HirType) -> (usize, usize) {
 
 /// Computes field offsets and boxed-vs-unboxed classification for a record or tuple.
 pub fn compute_composite_layout(fields: &[HirType], force_boxed: bool) -> CompositeLayout {
+    composite(fields.iter().map(mem_layout), force_boxed)
+}
+
+// A C field never contains the RC header or indirection of a standalone value.
+fn inline_layout(ty: &HirType, defs: &[HirTypeDef]) -> (usize, usize) {
+    match ty {
+        HirType::Array(v, n) => {
+            let (size, align) = inline_layout(v, defs);
+            (size * *n, align)
+        }
+        HirType::Nominal(n) => {
+            let def = &defs[n.id.0 as usize];
+            if def.repr_c
+                && !def.is_recursive
+                && let HirTypeDefKind::Record { fields } = &def.kind
+            {
+                let cl = composite(fields.iter().map(|f| inline_layout(&f.ty, defs)), false);
+                return (cl.payload_size, cl.payload_align);
+            }
+            mem_layout(ty)
+        }
+        _ => mem_layout(ty),
+    }
+}
+
+fn composite(
+    fields: impl ExactSizeIterator<Item = (usize, usize)>,
+    force_boxed: bool,
+) -> CompositeLayout {
     let mut offsets = Vec::with_capacity(fields.len());
     let mut cur = 0usize;
     let mut max_align = 1usize;
-    for f in fields {
-        let (sz, al) = mem_layout(f);
+    for (sz, al) in fields {
         let al = al.max(1);
         cur = align_up(cur, al);
         offsets.push(cur);
@@ -401,6 +430,11 @@ pub fn finalize_nominal_layouts(type_defs: &mut [HirTypeDef]) {
         refs_map.insert(def.id, def.as_ref());
     }
 
+    let c_defs = if type_defs.iter().any(|d| d.repr_c) {
+        type_defs.to_vec()
+    } else {
+        vec![]
+    };
     for _iter in 0..(n + 4) {
         let mut changed = false;
         for def in type_defs.iter_mut() {
@@ -410,7 +444,11 @@ pub fn finalize_nominal_layouts(type_defs: &mut [HirTypeDef]) {
             match &mut def.kind {
                 HirTypeDefKind::Record { fields } => {
                     let tys: Vec<HirType> = fields.iter().map(|f| f.ty.clone()).collect();
-                    let cl = compute_composite_layout(&tys, force_boxed);
+                    let cl = if def.repr_c {
+                        composite(tys.iter().map(|t| inline_layout(t, &c_defs)), force_boxed)
+                    } else {
+                        compute_composite_layout(&tys, force_boxed)
+                    };
                     for (f, off) in fields.iter_mut().zip(cl.offsets.iter()) {
                         f.offset = *off as u32;
                     }

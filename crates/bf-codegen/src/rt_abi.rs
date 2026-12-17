@@ -2,7 +2,7 @@
 
 use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
 use cranelift_codegen::isa::CallConv;
-use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId, Linkage, Module};
 
 #[derive(Clone, Copy)]
@@ -149,6 +149,7 @@ pub struct RuntimeFuncs {
     pub testing_expect_exit: FuncId,
 
     // Sprint 3 Boxed Composite / Variant / Array Runtime Hooks (declared after user fns)
+    pub c_field: FuncId,
     pub alloc_box: FuncId,
     pub box_alloc_reuse: FuncId,
     pub box_drop: FuncId,
@@ -304,6 +305,7 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_testing_check_no_leaks);
     sym!(bf_rt_testing_expect_exit);
 
+    sym!(bf_rt_c_field);
     sym!(bf_rt_alloc_box);
     sym!(bf_rt_box_alloc_reuse);
     sym!(bf_rt_box_drop);
@@ -319,7 +321,7 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
 }
 
 fn decl_ext(
-    module: &mut JITModule,
+    module: &mut impl Module,
     name: &str,
     c_conv: CallConv,
     params: &[Type],
@@ -340,14 +342,14 @@ fn decl_ext(
 /// Declares the 21 core Sprint 1 runtime symbols (`u0:0..u0:20`) first, then invokes
 /// `declare_user_fns` (so user functions keep deterministic `FuncId`s starting at `u0:21`),
 /// then declares the Sprint 2 Perceus RC / collection / testing runtime hooks.
-pub fn declare_runtime_funcs<F, T>(
-    module: &mut JITModule,
+pub fn declare_runtime_funcs<M: Module, F, T>(
+    module: &mut M,
     ptr_ty: Type,
     c_conv: CallConv,
     declare_user_fns: F,
 ) -> Result<(RuntimeFuncs, T), String>
 where
-    F: FnOnce(&mut JITModule) -> Result<T, String>,
+    F: FnOnce(&mut M) -> Result<T, String>,
 {
     use types::*;
     let p = ptr_ty;
@@ -575,6 +577,7 @@ where
             &[I8],
         )?,
 
+        c_field: decl_ext(module, "bf_rt_c_field", c_conv, &[p; 6], &[])?,
         alloc_box: decl_ext(module, "bf_rt_alloc_box", c_conv, &[p, p], &[p])?,
         box_alloc_reuse: decl_ext(module, "bf_rt_box_alloc_reuse", c_conv, &[p, p, p], &[p])?,
         box_drop: decl_ext(module, "bf_rt_box_drop", c_conv, &[p, p], &[])?,

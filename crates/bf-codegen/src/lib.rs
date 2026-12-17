@@ -6,7 +6,9 @@
 //! - Runs `cranelift_codegen::verify_function` on every compiled function.
 //! - Captures both `pre-opt` and `post-opt` CLIF text and instruction counts for `bf dump clif`.
 
+mod foreign;
 mod layout;
+use bf_rt::arena::{Recipe, TypeOpsArena};
 mod rt_abi;
 
 use bf_hir::layout::{HEAP_HEADER_BYTES, align_up};
@@ -15,7 +17,7 @@ use bf_ir::{
     BlockId, BytesId, IrBinOp, IrCmpOp, IrFunction, IrInst, IrModule, IrTerminator, IrType,
     IrTypeDef, IrTypeDefKind, IrUnaryOp, StringId, ValueId,
 };
-use bf_rt::{BfBufHeader, RcRawSnapshot, RcStats, TypeOps};
+use bf_rt::{BfBufHeader, RcRawSnapshot, RcStats};
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
@@ -29,8 +31,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use layout::{
-    TypeOpsArena, alloc_slot_for_type, clif_types, composite_field_offsets, int_clif_type,
-    load_val_from_mem, mem_layout, store_val_to_mem, variant_arm_payload_offsets, variant_arms_of,
+    alloc_slot_for_type, clif_types, composite_field_offsets, int_clif_type, load_val_from_mem,
+    mem_layout, store_val_to_mem, variant_arm_payload_offsets, variant_arms_of,
     variant_payload_layout, variant_payload_qwords,
 };
 use rt_abi::{RuntimeFuncs, declare_runtime_funcs, register_runtime_symbols};
@@ -170,7 +172,7 @@ fn build_rodata_buf(bytes: &[u8]) -> Box<[u8]> {
 }
 
 fn define_rodata_buf(
-    module: &mut JITModule,
+    module: &mut impl Module,
     data_desc: &mut DataDescription,
     bytes: &[u8],
 ) -> Result<DataId, String> {
@@ -189,7 +191,7 @@ fn define_rodata_buf(
 /// Defines a 24-byte immortal `.rodata` `BfClosureEnvHeader { header: 0, env_ops: 0, name_str }`
 /// for a first-class named function value (`to_str` -> `"<fn name>"`).
 fn define_fn_name_meta(
-    module: &mut JITModule,
+    module: &mut impl Module,
     data_desc: &mut DataDescription,
     name_str_data: DataId,
 ) -> Result<DataId, String> {
@@ -221,7 +223,7 @@ enum RodataConstRepr {
 }
 
 fn define_rodata_blob(
-    module: &mut JITModule,
+    module: &mut impl Module,
     data_desc: &mut DataDescription,
     bytes: Vec<u8>,
     align: usize,
@@ -244,7 +246,7 @@ fn define_rodata_blob(
 }
 
 fn define_rodata_const_entry(
-    module: &mut JITModule,
+    module: &mut impl Module,
     data_desc: &mut DataDescription,
     ty: &IrType,
     val: &bf_hir::HirConstVal,
@@ -285,7 +287,7 @@ fn define_rodata_const_entry(
 
 /// Emits a boxed immortal `.rodata` object (`[header: 0i64 | pad | payload]`) and returns its `DataId`.
 fn define_boxed_rodata_const(
-    module: &mut JITModule,
+    module: &mut impl Module,
     data_desc: &mut DataDescription,
     ty: &IrType,
     val: &bf_hir::HirConstVal,
@@ -410,11 +412,27 @@ fn define_boxed_rodata_const(
             let def = &type_defs[n.id.0 as usize];
             match &def.kind {
                 IrTypeDefKind::Record { fields } => {
+                    if def.repr_c {
+                        obj_align = 16;
+                    }
                     for f in fields {
                         obj_align = obj_align.max(mem_layout(&f.ty).1);
                     }
                     if let bf_hir::HirConstVal::Record(vals) = val {
                         for (f, (_, fv)) in fields.iter().zip(vals.iter()) {
+                            if def.repr_c {
+                                encode_c_field(
+                                    module,
+                                    data_desc,
+                                    &f.ty,
+                                    fv,
+                                    &mut buf,
+                                    payload_off + f.offset as usize,
+                                    &mut relocs,
+                                    type_defs,
+                                )?;
+                                continue;
+                            }
                             encode_const_inline(
                                 module,
                                 data_desc,
@@ -482,9 +500,106 @@ fn define_boxed_rodata_const(
     define_rodata_blob(module, data_desc, buf, obj_align, &relocs)
 }
 
+fn is_c_record(t: &IrType, defs: &[IrTypeDef]) -> bool {
+    matches!(t,IrType::Nominal(n) if defs[n.id.0 as usize].repr_c)
+}
+
+fn record_offsets(t: &IrType, fields: &[IrType], defs: &[IrTypeDef]) -> (Vec<usize>, usize, usize) {
+    if let IrType::Nominal(n) = t
+        && let def = &defs[n.id.0 as usize]
+        && def.repr_c
+        && let IrTypeDefKind::Record { fields } = &def.kind
+    {
+        return (
+            fields.iter().map(|f| f.offset as usize).collect(),
+            def.alloc_size as usize,
+            16,
+        );
+    }
+    composite_field_offsets(fields)
+}
+
+// C constants must not contain relocations to standalone array boxes.
+#[allow(clippy::too_many_arguments)]
+fn encode_c_field(
+    module: &mut impl Module,
+    data_desc: &mut DataDescription,
+    ty: &IrType,
+    val: &bf_hir::HirConstVal,
+    buf: &mut [u8],
+    off: usize,
+    relocs: &mut Vec<(usize, DataId)>,
+    defs: &[IrTypeDef],
+) -> Result<(), String> {
+    use bf_hir::HirConstVal as V;
+    fn layout(t: &IrType, defs: &[IrTypeDef]) -> (usize, usize) {
+        match t {
+            IrType::Array(v, len) => {
+                let (size, align) = layout(v, defs);
+                (size * len, align)
+            }
+            IrType::Nominal(n) => {
+                let IrTypeDefKind::Record { fields } = &defs[n.id.0 as usize].kind else {
+                    unreachable!()
+                };
+                let mut align = 1;
+                let mut size = 0;
+                for f in fields {
+                    let (s, a) = layout(&f.ty, defs);
+                    align = align.max(a);
+                    size = f.offset as usize + s
+                }
+                (align_up(size, align), align)
+            }
+            _ => mem_layout(t),
+        }
+    }
+    match (ty, val) {
+        (IrType::Array(t, len), v) => {
+            let stride = layout(t, defs).0;
+            for i in 0..*len {
+                let elem = match v {
+                    V::Array(e) => &e[i],
+                    V::ArrayRepeat { elem, .. } => elem.as_ref(),
+                    _ => return Err("invalid C array constant".into()),
+                };
+                encode_c_field(
+                    module,
+                    data_desc,
+                    t,
+                    elem,
+                    buf,
+                    off + i * stride,
+                    relocs,
+                    defs,
+                )?
+            }
+        }
+        (IrType::Nominal(n), V::Record(vals)) => {
+            let IrTypeDefKind::Record { fields } = &defs[n.id.0 as usize].kind else {
+                unreachable!()
+            };
+            for (f, (_, v)) in fields.iter().zip(vals) {
+                encode_c_field(
+                    module,
+                    data_desc,
+                    &f.ty,
+                    v,
+                    buf,
+                    off + f.offset as usize,
+                    relocs,
+                    defs,
+                )?
+            }
+        }
+        _ => encode_const_inline(module, data_desc, ty, val, buf, off, relocs, defs)?,
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_const_inline(
-    module: &mut JITModule,
+    module: &mut impl Module,
     data_desc: &mut DataDescription,
     ty: &IrType,
     val: &bf_hir::HirConstVal,
@@ -779,7 +894,7 @@ fn sanitize_symbol(name: &str) -> String {
 }
 
 /// Compiles a verified Stage 4 [`IrModule`] via `cranelift-jit`.
-pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
+fn host_isa(ir: &IrModule, aot: bool, release: bool) -> Result<Arc<dyn TargetIsa>, String> {
     // Verify Stage 4 Perceus IR before touching Cranelift.
     if let Err(errs) = bf_ir::verify_module(ir) {
         let msg = errs
@@ -792,13 +907,20 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
 
     let mut flag_builder = settings::builder();
     flag_builder
-        .set("opt_level", "speed")
+        .set("opt_level", if release { "speed" } else { "none" })
         .map_err(|e| format!("failed to set Cranelift opt_level: {e}"))?;
     flag_builder
         .set("use_colocated_libcalls", "false")
         .map_err(|e| format!("failed to configure Cranelift flags: {e}"))?;
     flag_builder
-        .set("is_pic", "false")
+        .set(
+            "is_pic",
+            if aot && !cfg!(windows) {
+                "true"
+            } else {
+                "false"
+            },
+        )
         .map_err(|e| format!("failed to configure Cranelift is_pic: {e}"))?;
 
     let isa_builder =
@@ -807,10 +929,176 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| format!("failed to build host ISA: {e}"))?;
 
-    let mut jit_builder = JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
+    Ok(isa)
+}
+#[derive(Default)]
+struct Descriptors {
+    arena: TypeOpsArena,
+    lookup: Option<FuncId>,
+    current: Option<FuncRef>,
+    indices: HashMap<Recipe, usize>,
+    recipes: Vec<Recipe>,
+}
+impl Descriptors {
+    fn begin(&mut self, module: &mut impl Module, func: &mut cranelift_codegen::ir::Function) {
+        self.current = self.lookup.map(|id| module.declare_func_in_func(id, func));
+    }
+    fn value(&mut self, fb: &mut FunctionBuilder, t: &IrType, defs: &[IrTypeDef]) -> Value {
+        self.emit(fb, Recipe::Value(t.clone()), defs, std::ptr::null())
+    }
+    fn emit(
+        &mut self,
+        fb: &mut FunctionBuilder,
+        r: Recipe,
+        defs: &[IrTypeDef],
+        lease: *const bf_rt::WorkerLease,
+    ) -> Value {
+        if let Some(f) = self.current {
+            let i = *self.indices.entry(r.clone()).or_insert_with(|| {
+                self.recipes.push(r);
+                self.recipes.len() - 1
+            });
+            let idx = fb.ins().iconst(types::I64, i as i64);
+            let c = fb.ins().call(f, &[idx]);
+            fb.inst_results(c)[0]
+        } else {
+            let ptr = match r {
+                Recipe::Value(t) => self.arena.get_or_build(&t, defs) as usize,
+                Recipe::Environment(ts) => self.arena.build_closure_env_ops(&ts, defs) as usize,
+                Recipe::Lease => lease as usize,
+            };
+            fb.ins().iconst(types::I64, ptr as i64)
+        }
+    }
+}
+pub struct NativeObject {
+    pub object: Vec<u8>,
+    pub metadata: Vec<u8>,
+    pub clif: ClifDump,
+}
+pub fn compile_object(ir: &IrModule, release: bool) -> Result<NativeObject, String> {
+    let isa = host_isa(ir, true, release)?;
+    let builder = cranelift_object::ObjectBuilder::new(
+        isa.clone(),
+        "blowfish",
+        cranelift_module::default_libcall_names(),
+    )
+    .map_err(|e| e.to_string())?;
+    let compiled = compile_module(
+        ir,
+        isa,
+        cranelift_object::ObjectModule::new(builder),
+        true,
+        Box::new(()),
+    )?;
+    let object = compiled.module.finish().emit().map_err(|e| e.to_string())?;
+    Ok(NativeObject {
+        object,
+        metadata: serde_json::to_vec(&(&ir.type_defs, compiled.recipes))
+            .map_err(|e| e.to_string())?,
+        clif: ClifDump {
+            functions: compiled.clif_dumps,
+        },
+    })
+}
+pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
+    unsafe { compile_with_symbols(ir, &[], Box::new(())) }
+}
+/// # Safety
+/// Symbols must implement the slot ABI of the corresponding imports and
+/// remain live through destruction of detached worker threads.
+pub unsafe fn compile_with_symbols(
+    ir: &IrModule,
+    symbols: &[(String, *const u8)],
+    guard: Box<dyn Send + Sync>,
+) -> Result<CompiledJit, String> {
+    for (i, f) in ir.functions.iter().enumerate() {
+        if f.foreign.as_ref().is_some_and(|ext| !ext.export)
+            && !symbols
+                .iter()
+                .any(|(key, _)| key == &format!("__bf_import_{i}"))
+        {
+            return Err(format!("unresolved foreign import {}", f.name));
+        }
+    }
+    let isa = host_isa(ir, false, true)?;
+    let mut jit_builder =
+        JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
     register_runtime_symbols(&mut jit_builder);
+    for (n, p) in symbols {
+        jit_builder.symbol(n, *p);
+    }
 
-    let mut module = JITModule::new(jit_builder);
+    let module = JITModule::new(jit_builder);
+    let Built {
+        mut module,
+        trampoline_id,
+        test_order,
+        test_func_ids,
+        thunk_func_ids,
+        lease,
+        clif_dumps,
+        ..
+    } = compile_module(ir, isa, module, false, guard)?;
+    module
+        .finalize_definitions()
+        .map_err(|e| format!("JIT finalize_definitions failed: {e}"))?;
+
+    let main_ptr = trampoline_id.map(|id| module.get_finalized_function(id));
+    let mut test_ptrs = HashMap::with_capacity(test_func_ids.len());
+    for (name, id) in test_func_ids {
+        test_ptrs.insert(name, module.get_finalized_function(id));
+    }
+    let thunk_ptrs = thunk_func_ids
+        .into_iter()
+        .map(|id| module.get_finalized_function(id))
+        .collect();
+
+    Ok(CompiledJit {
+        _module: module,
+        _lease: lease,
+        main_ptr,
+        test_order,
+        test_ptrs,
+        thunk_ptrs,
+        clif: ClifDump {
+            functions: clif_dumps,
+        },
+    })
+}
+
+struct Built<M> {
+    module: M,
+    trampoline_id: Option<FuncId>,
+    test_order: Vec<String>,
+    test_func_ids: Vec<(String, FuncId)>,
+    thunk_func_ids: Vec<FuncId>,
+    lease: Arc<bf_rt::WorkerLease>,
+    clif_dumps: Vec<ClifFnDump>,
+    recipes: Vec<Recipe>,
+}
+// Cranelift 0.138 cannot encode near page relocations in ARM64 COFF.
+// Request far references so that the Windows loader rebases full addresses.
+fn object_refs(f: &mut cranelift_codegen::ir::Function, native: bool) {
+    if native && cfg!(all(windows, target_arch = "aarch64")) {
+        for g in f.global_values.values_mut() {
+            if let cranelift_codegen::ir::GlobalValueData::Symbol { colocated, .. } = g {
+                *colocated = false;
+            }
+        }
+        for f in f.dfg.ext_funcs.values_mut() {
+            f.colocated = false;
+        }
+    }
+}
+
+fn compile_module<M: Module>(
+    ir: &IrModule,
+    isa: Arc<dyn TargetIsa>,
+    mut module: M,
+    native: bool,
+    guard: Box<dyn Send + Sync>,
+) -> Result<Built<M>, String> {
     let ptr_ty = module.target_config().pointer_type();
     let c_conv = isa.default_call_conv();
 
@@ -826,7 +1114,17 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
         }
         Ok(ids)
     })?;
-    let mut type_ops = TypeOpsArena::default();
+    let mut type_ops = Descriptors::default();
+    if native {
+        let mut sig = Signature::new(c_conv);
+        sig.params.push(AbiParam::new(ptr_ty));
+        sig.returns.push(AbiParam::new(ptr_ty));
+        type_ops.lookup = Some(
+            module
+                .declare_function("bf_native_descriptor", Linkage::Import, &sig)
+                .map_err(|e| e.to_string())?,
+        );
+    }
     let lease = std::sync::Arc::new(bf_rt::WorkerLease::new());
 
     // Emit 8-byte-aligned immortal `.rodata` `BfBufHeader` blobs for `Str` & `Bytes` literals.
@@ -974,27 +1272,34 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
     for (idx, f) in ir.functions.iter().enumerate() {
         ctx.clear();
         ctx.func.signature = build_fn_signature(f, &ir.type_defs, ptr_ty, CallConv::Fast);
-        lower_ir_function(
-            f,
-            &ir.type_defs,
-            &mut ctx.func,
-            &mut fb_ctx,
-            &mut module,
-            &fn_ids,
-            &adapters,
-            std::sync::Arc::as_ptr(&lease),
-            &string_data_ids,
-            &bytes_data_ids,
-            &const_data_reprs,
-            &vtables,
-            &fn_name_meta_ids,
-            default_assert_fail_data,
-            rt,
-            &mut type_ops,
-            ptr_ty,
-            isa.frontend_config(),
-        )?;
-
+        if f.foreign.as_ref().is_some_and(|ext| !ext.export) {
+            foreign::import(&mut module, &mut ctx, f, ir, idx, rt, &mut type_ops)?;
+        } else {
+            lower_ir_function(
+                f,
+                &ir.type_defs,
+                &mut ctx.func,
+                &mut fb_ctx,
+                &mut module,
+                &fn_ids,
+                &adapters,
+                std::sync::Arc::as_ptr(&lease),
+                &string_data_ids,
+                &bytes_data_ids,
+                &const_data_reprs,
+                &vtables,
+                &fn_name_meta_ids,
+                default_assert_fail_data,
+                rt,
+                &mut type_ops,
+                ptr_ty,
+                isa.frontend_config(),
+            )?;
+        }
+        if native && f.foreign.as_ref().is_some_and(|ext| ext.export) {
+            foreign::export(&mut module, f, ir, idx, fn_ids[idx], rt, &mut type_ops)?;
+        }
+        object_refs(&mut ctx.func, native);
         verify_function(&ctx.func, &*isa)
             .map_err(|e| format!("Cranelift verify_function failed for `{}`:\n{e}", f.name))?;
 
@@ -1044,6 +1349,7 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
             ptr_ty,
             isa.frontend_config(),
         );
+        object_refs(&mut ctx.func, native);
         verify_function(&ctx.func, &*isa)
             .map_err(|e| format!("Cranelift verify_function failed for main trampoline:\n{e}"))?;
         module
@@ -1084,6 +1390,7 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
                 ptr_ty,
                 isa.frontend_config(),
             );
+            object_refs(&mut ctx.func, native);
             verify_function(&ctx.func, &*isa).map_err(|e| {
                 format!(
                     "Cranelift verify_function failed for test trampoline `{}`:\n{e}",
@@ -1123,6 +1430,7 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
             ptr_ty,
             isa.frontend_config(),
         );
+        object_refs(&mut ctx.func, native);
         verify_function(&ctx.func, &*isa)
             .map_err(|e| format!("Cranelift verify_function failed for thunk {tid}:\n{e}"))?;
         module
@@ -1131,34 +1439,18 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
         thunk_func_ids.push(id);
     }
 
-    module
-        .finalize_definitions()
-        .map_err(|e| format!("JIT finalize_definitions failed: {e}"))?;
-
-    let main_ptr = trampoline_id.map(|id| module.get_finalized_function(id));
-    let mut test_ptrs = HashMap::with_capacity(test_func_ids.len());
-    for (name, id) in test_func_ids {
-        test_ptrs.insert(name, module.get_finalized_function(id));
-    }
-    let thunk_ptrs = thunk_func_ids
-        .into_iter()
-        .map(|id| module.get_finalized_function(id))
-        .collect();
-
-    assert!(lease.set(Box::new(type_ops)).is_ok());
-    Ok(CompiledJit {
-        _module: module,
-        _lease: lease,
-        main_ptr,
+    assert!(lease.set(Box::new((type_ops.arena, guard))).is_ok());
+    Ok(Built {
+        module,
+        trampoline_id,
         test_order,
-        test_ptrs,
-        thunk_ptrs,
-        clif: ClifDump {
-            functions: clif_dumps,
-        },
+        test_func_ids,
+        thunk_func_ids,
+        lease,
+        clif_dumps,
+        recipes: type_ops.recipes,
     })
 }
-
 fn build_fn_signature(
     f: &IrFunction,
     type_defs: &[IrTypeDef],
@@ -1194,16 +1486,17 @@ fn count_clif_insts(func: &cranelift_codegen::ir::Function) -> usize {
 fn build_main_trampoline(
     func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
-    module: &mut JITModule,
+    module: &mut impl Module,
     main_id: FuncId,
     args_mode: Option<bf_ir::ParamMode>,
     main_ret_ty: &IrType,
     type_defs: &[IrTypeDef],
     rt: RuntimeFuncs,
-    type_ops: &mut TypeOpsArena,
+    type_ops: &mut Descriptors,
     ptr_ty: Type,
     frontend_config: TargetFrontendConfig,
 ) {
+    type_ops.begin(module, func);
     let main_ref = module.declare_func_in_func(main_id, func);
     let invalid_exit_ref = module.declare_func_in_func(rt.trap_invalid_exit, func);
     let ops_to_str_ref = module.declare_func_in_func(rt.ops_to_str, func);
@@ -1227,9 +1520,7 @@ fn build_main_trampoline(
     let res = fb.inst_results(call).to_vec();
     if matches!(args_mode, Some(bf_ir::ParamMode::Borrowed)) {
         let f = module.declare_func_in_func(rt.vec_drop, fb.func);
-        let ops = fb
-            .ins()
-            .iconst(ptr_ty, &bf_rt::OPS_STR as *const _ as usize as i64);
+        let ops = type_ops.value(&mut fb, &IrType::Str, type_defs);
         fb.ins().call(f, &[args[0], ops]);
     }
     match main_ret_ty {
@@ -1253,10 +1544,7 @@ fn build_main_trampoline(
             let slot = alloc_slot_for_type(&mut fb, main_ret_ty);
             let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
             store_val_to_mem(&mut fb, main_ret_ty, &res, slot_ptr, 0, type_defs, ptr_ty);
-            let ops_ptr = fb.ins().iconst(
-                ptr_ty,
-                type_ops.get_or_build(main_ret_ty, type_defs) as usize as i64,
-            );
+            let ops_ptr = type_ops.value(&mut fb, main_ret_ty, type_defs);
             let tag_v = if main_ret_ty.is_boxed() {
                 fb.ins()
                     .load(types::I8, MemFlagsData::new(), res[0], HEAP_HEADER_BYTES as i32)
@@ -1299,10 +1587,7 @@ fn build_main_trampoline(
                 let slot = alloc_slot_for_type(&mut fb, main_ret_ty);
                 let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
                 store_val_to_mem(&mut fb, main_ret_ty, &res, slot_ptr, 0, type_defs, ptr_ty);
-                let ops_ptr = fb.ins().iconst(
-                    ptr_ty,
-                    type_ops.get_or_build(main_ret_ty, type_defs) as usize as i64,
-                );
+                let ops_ptr = type_ops.value(&mut fb, main_ret_ty, type_defs);
                 fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
             }
             let zero = fb.ins().iconst(types::I32, 0);
@@ -1318,15 +1603,16 @@ fn build_main_trampoline(
 fn build_test_trampoline(
     func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
-    module: &mut JITModule,
+    module: &mut impl Module,
     test_id: FuncId,
     ret_ty: &IrType,
     type_defs: &[IrTypeDef],
     rt: RuntimeFuncs,
-    type_ops: &mut TypeOpsArena,
+    type_ops: &mut Descriptors,
     ptr_ty: Type,
     frontend_config: TargetFrontendConfig,
 ) {
+    type_ops.begin(module, func);
     let test_ref = module.declare_func_in_func(test_id, func);
     let dup_ref = module.declare_func_in_func(rt.rc_dup, func);
     let ops_to_str_ref = module.declare_func_in_func(rt.ops_to_str, func);
@@ -1350,10 +1636,7 @@ fn build_test_trampoline(
             let slot = alloc_slot_for_type(&mut fb, ret_ty);
             let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
             store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0, type_defs, ptr_ty);
-            let ops_ptr = fb.ins().iconst(
-                ptr_ty,
-                type_ops.get_or_build(ret_ty, type_defs) as usize as i64,
-            );
+            let ops_ptr = type_ops.value(&mut fb, ret_ty, type_defs);
             let tag_v = if ret_ty.is_boxed() {
                 fb.ins()
                     .load(types::I8, MemFlagsData::new(), res[0], HEAP_HEADER_BYTES as i32)
@@ -1433,10 +1716,7 @@ fn build_test_trampoline(
                 let slot = alloc_slot_for_type(&mut fb, ret_ty);
                 let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
                 store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0, type_defs, ptr_ty);
-                let ops_ptr = fb.ins().iconst(
-                    ptr_ty,
-                    type_ops.get_or_build(ret_ty, type_defs) as usize as i64,
-                );
+                let ops_ptr = type_ops.value(&mut fb, ret_ty, type_defs);
                 fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
             }
             let pass_v = fb.ins().iconst(types::I8, 1);
@@ -1452,15 +1732,16 @@ fn build_test_trampoline(
 fn build_thunk_trampoline(
     func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
-    module: &mut JITModule,
+    module: &mut impl Module,
     thunk_id: FuncId,
     ret_ty: &IrType,
     type_defs: &[IrTypeDef],
     rt: RuntimeFuncs,
-    type_ops: &mut TypeOpsArena,
+    type_ops: &mut Descriptors,
     ptr_ty: Type,
     frontend_config: TargetFrontendConfig,
 ) {
+    type_ops.begin(module, func);
     let thunk_ref = module.declare_func_in_func(thunk_id, func);
     let ops_drop_ref = module.declare_func_in_func(rt.ops_drop, func);
 
@@ -1475,10 +1756,7 @@ fn build_thunk_trampoline(
         let slot = alloc_slot_for_type(&mut fb, ret_ty);
         let slot_ptr = fb.ins().stack_addr(ptr_ty, slot, 0);
         store_val_to_mem(&mut fb, ret_ty, &res, slot_ptr, 0, type_defs, ptr_ty);
-        let ops_ptr = fb.ins().iconst(
-            ptr_ty,
-            type_ops.get_or_build(ret_ty, type_defs) as usize as i64,
-        );
+        let ops_ptr = type_ops.value(&mut fb, ret_ty, type_defs);
         fb.ins().call(ops_drop_ref, &[slot_ptr, ops_ptr]);
     }
     let zero = fb.ins().iconst(types::I32, 0);
@@ -1655,7 +1933,7 @@ fn lower_ir_function(
     type_defs: &[IrTypeDef],
     clif_func: &mut cranelift_codegen::ir::Function,
     fb_ctx: &mut FunctionBuilderContext,
-    module: &mut JITModule,
+    module: &mut impl Module,
     fn_ids: &[FuncId],
     adapters: &HashMap<IrType, FuncId>,
     lease: *const bf_rt::WorkerLease,
@@ -1666,10 +1944,11 @@ fn lower_ir_function(
     fn_name_meta_ids: &HashMap<StringId, DataId>,
     default_assert_fail_data: DataId,
     rt: RuntimeFuncs,
-    type_ops: &mut TypeOpsArena,
+    type_ops: &mut Descriptors,
     ptr_ty: Type,
     frontend_config: TargetFrontendConfig,
 ) -> Result<(), String> {
+    type_ops.begin(module, clif_func);
     let mut fn_refs: HashMap<usize, FuncRef> = HashMap::new();
     let mut rt_refs: HashMap<FuncId, FuncRef> = HashMap::new();
     let mut str_gvs: HashMap<StringId, cranelift_codegen::ir::GlobalValue> = HashMap::new();
@@ -1690,10 +1969,7 @@ fn lower_ir_function(
     }
 
     macro_rules! ops_const {
-        ($ty:expr) => {{
-            let ptr = type_ops.get_or_build($ty, type_defs) as *const TypeOps as usize as i64;
-            fb.ins().iconst(ptr_ty, ptr)
-        }};
+        ($ty:expr) => {{ type_ops.value(&mut fb, $ty, type_defs) }};
     }
 
     // Create all Cranelift blocks upfront with matching typed block parameters.
@@ -2239,43 +2515,34 @@ fn lower_ir_function(
                     }
                     vals.insert(*dst, out);
                 }
-                IrInst::AllocBoxedRecord { dst, ty, fields } => {
+                IrInst::AllocBoxedRecord { dst, ty, fields }
+                | IrInst::AllocReuseRecord { dst, ty, fields, .. } => {
                     let (payload_off, alloc_sz) = ty.boxed_alloc_metrics(type_defs);
                     let ftys: Vec<IrType> = fields.iter().map(|(_, ft)| ft.clone()).collect();
-                    let (foffs, _, falign) = composite_field_offsets(&ftys);
-                    let fref = get_rt!(rt.alloc_box);
+                    let (foffs, _, falign) = record_offsets(ty, &ftys, type_defs);
                     let sz_v = fb.ins().iconst(ptr_ty, alloc_sz as i64);
                     let al_v = fb.ins().iconst(ptr_ty, falign.max(8) as i64);
-                    let call = fb.ins().call(fref, &[sz_v, al_v]);
+                    let call = if let IrInst::AllocReuseRecord { token, .. } = inst {
+                        let fref = get_rt!(rt.box_alloc_reuse);
+                        fb.ins().call(fref, &[vals[token][0], sz_v, al_v])
+                    } else {
+                        let fref = get_rt!(rt.alloc_box);
+                        fb.ins().call(fref, &[sz_v, al_v])
+                    };
                     let obj_ptr = fb.inst_results(call)[0];
-                    for ((fv, fty), foff) in fields.iter().zip(foffs) {
-                        store_val_to_mem(
-                            &mut fb,
-                            fty,
-                            &vals[fv],
-                            obj_ptr,
-                            (payload_off + foff) as i32,
-                            type_defs,
-                            ptr_ty,
-                        );
-                    }
-                    vals.insert(*dst, vec![obj_ptr]);
-                }
-                IrInst::AllocReuseRecord {
-                    dst,
-                    token,
-                    ty,
-                    fields,
-                } => {
-                    let (payload_off, alloc_sz) = ty.boxed_alloc_metrics(type_defs);
-                    let ftys: Vec<IrType> = fields.iter().map(|(_, ft)| ft.clone()).collect();
-                    let (foffs, _, falign) = composite_field_offsets(&ftys);
-                    let fref = get_rt!(rt.box_alloc_reuse);
-                    let sz_v = fb.ins().iconst(ptr_ty, alloc_sz as i64);
-                    let al_v = fb.ins().iconst(ptr_ty, falign.max(8) as i64);
-                    let call = fb.ins().call(fref, &[vals[token][0], sz_v, al_v]);
-                    let obj_ptr = fb.inst_results(call)[0];
-                    for ((fv, fty), foff) in fields.iter().zip(foffs) {
+                    for (index, ((fv, fty), foff)) in fields.iter().zip(foffs).enumerate() {
+                        if fty.is_rc() && is_c_record(ty, type_defs) {
+                            let (size, align) = fty.mem_layout();
+                            let (_, addr) = alloc_zeroed_slot(&mut fb, size, align, ptr_ty);
+                            store_val_to_mem(&mut fb, fty, &vals[fv], addr, 0, type_defs, ptr_ty);
+                            let op = ops_const!(ty);
+                            let child = ops_const!(fty);
+                            let idx = fb.ins().iconst(ptr_ty, index as i64);
+                            let write = fb.ins().iconst(ptr_ty, 1);
+                            let func = get_rt!(rt.c_field);
+                            fb.ins().call(func, &[obj_ptr, op, idx, addr, child, write]);
+                            continue;
+                        }
                         store_val_to_mem(
                             &mut fb,
                             fty,
@@ -2297,6 +2564,18 @@ fn lower_ir_function(
                 } => {
                     if !field_ty.has_runtime_repr() {
                         vals.insert(*dst, Vec::new());
+                    } else if field_ty.is_rc() && is_c_record(container_ty, type_defs) {
+                        let (size, align) = field_ty.mem_layout();
+                        let (_, addr) = alloc_zeroed_slot(&mut fb, size, align, ptr_ty);
+                        let op = ops_const!(container_ty);
+                        let child = ops_const!(field_ty);
+                        let idx = fb.ins().iconst(ptr_ty, *field_idx as i64);
+                        let write = fb.ins().iconst(ptr_ty, 0);
+                        let func = get_rt!(rt.c_field);
+                        fb.ins()
+                            .call(func, &[vals[val][0], op, idx, addr, child, write]);
+                        let data = load_val_from_mem(&mut fb, field_ty, addr, 0, type_defs, ptr_ty);
+                        vals.insert(*dst, data);
                     } else {
                         let ftys: Vec<IrType> = match container_ty {
                             IrType::Record(fs) => fs.values().cloned().collect(),
@@ -2310,7 +2589,7 @@ fn lower_ir_function(
                         };
                         let loaded = if container_ty.is_boxed() {
                             let (payload_off, _) = container_ty.boxed_alloc_metrics(type_defs);
-                            let (foffs, _, _) = composite_field_offsets(&ftys);
+                            let (foffs, _, _) = record_offsets(container_ty, &ftys, type_defs);
                             let foff = foffs[*field_idx];
                             load_val_from_mem(
                                 &mut fb,
@@ -2622,9 +2901,8 @@ fn lower_ir_function(
                         let al_v = fb.ins().iconst(ptr_ty, max_align.max(8) as i64);
                         let call = fb.ins().call(alloc_ref, &[sz_v, al_v]);
                         let env_ptr = fb.inst_results(call)[0];
-                        let env_ops_ptr =
-                            type_ops.build_closure_env_ops(&cap_tys, type_defs) as usize as i64;
-                        let ops_v = fb.ins().iconst(ptr_ty, env_ops_ptr);
+                        let ops_v =
+                            type_ops.emit(&mut fb, Recipe::Environment(cap_tys), type_defs, lease);
                         let null_v = fb.ins().iconst(ptr_ty, 0);
                         fb.ins().store(MemFlagsData::new(), ops_v, env_ptr, 8);
                         fb.ins().store(MemFlagsData::new(), null_v, env_ptr, 16);
@@ -3019,7 +3297,7 @@ fn lower_ir_function(
                                 let ret_ops = ops_const!(ret);
                                 let failure = if *fallible { out_ops } else { zero };
                                 let f = get_rt!(rt.conc_spawn);
-                                let arena = fb.ins().iconst(ptr_ty, lease as i64);
+                                let arena = type_ops.emit(&mut fb, Recipe::Lease, type_defs, lease);
                                 let has_mailbox = fb.ins().iconst(types::I64, i64::from(*mailbox));
                                 fb.ins().call(
                                     f,
@@ -4802,7 +5080,7 @@ fn emit_dup_value<F>(
     type_defs: &[IrTypeDef],
     get_rt_fn: &mut F,
     rt: RuntimeFuncs,
-    type_ops: &mut TypeOpsArena,
+    type_ops: &mut Descriptors,
     ptr_ty: Type,
 ) where
     F: FnMut(&mut FunctionBuilder, FuncId) -> FuncRef,
@@ -4832,10 +5110,7 @@ fn emit_dup_value<F>(
             let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
             store_val_to_mem(fb, ty, v, addr, 0, type_defs, ptr_ty);
             let fref = get_rt_fn(fb, rt.ops_dup);
-            let ops_ptr = fb.ins().iconst(
-                ptr_ty,
-                type_ops.get_or_build(ty, type_defs) as usize as i64,
-            );
+            let ops_ptr = type_ops.value(fb, ty, type_defs);
             fb.ins().call(fref, &[addr, ops_ptr]);
         }
     }
@@ -4849,7 +5124,7 @@ fn emit_drop_value<F>(
     type_defs: &[IrTypeDef],
     get_rt_fn: &mut F,
     rt: RuntimeFuncs,
-    type_ops: &mut TypeOpsArena,
+    type_ops: &mut Descriptors,
     ptr_ty: Type,
 ) where
     F: FnMut(&mut FunctionBuilder, FuncId) -> FuncRef,
@@ -4859,10 +5134,7 @@ fn emit_drop_value<F>(
     }
     if ty.is_boxed() {
         let fref = get_rt_fn(fb, rt.box_drop);
-        let ops_ptr = fb.ins().iconst(
-            ptr_ty,
-            type_ops.get_or_build(ty, type_defs) as usize as i64,
-        );
+        let ops_ptr = type_ops.value(fb, ty, type_defs);
         fb.ins().call(fref, &[v[0], ops_ptr]);
         return;
     }
@@ -4873,30 +5145,18 @@ fn emit_drop_value<F>(
         }
         IrType::Vec(elem) => {
             let fref = get_rt_fn(fb, rt.vec_drop);
-            let e_ops = fb.ins().iconst(
-                ptr_ty,
-                type_ops.get_or_build(elem, type_defs) as usize as i64,
-            );
+            let e_ops = type_ops.value(fb, elem, type_defs);
             fb.ins().call(fref, &[v[0], e_ops]);
         }
         IrType::Map(k, val_ty) => {
             let fref = get_rt_fn(fb, rt.map_drop);
-            let k_ops = fb.ins().iconst(
-                ptr_ty,
-                type_ops.get_or_build(k, type_defs) as usize as i64,
-            );
-            let v_ops = fb.ins().iconst(
-                ptr_ty,
-                type_ops.get_or_build(val_ty, type_defs) as usize as i64,
-            );
+            let k_ops = type_ops.value(fb, k, type_defs);
+            let v_ops = type_ops.value(fb, val_ty, type_defs);
             fb.ins().call(fref, &[v[0], k_ops, v_ops]);
         }
         IrType::RawVal(elem) => {
             let fref = get_rt_fn(fb, rt.rawval_drop);
-            let e_ops = fb.ins().iconst(
-                ptr_ty,
-                type_ops.get_or_build(elem, type_defs) as usize as i64,
-            );
+            let e_ops = type_ops.value(fb, elem, type_defs);
             fb.ins().call(fref, &[v[0], e_ops]);
         }
         IrType::Fn { .. } => {
@@ -4912,10 +5172,7 @@ fn emit_drop_value<F>(
             let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
             store_val_to_mem(fb, ty, v, addr, 0, type_defs, ptr_ty);
             let fref = get_rt_fn(fb, rt.ops_drop);
-            let ops_ptr = fb.ins().iconst(
-                ptr_ty,
-                type_ops.get_or_build(ty, type_defs) as usize as i64,
-            );
+            let ops_ptr = type_ops.value(fb, ty, type_defs);
             fb.ins().call(fref, &[addr, ops_ptr]);
         }
     }

@@ -19,22 +19,23 @@ use std::fmt;
 pub type IrNominalId = HirNominalId;
 pub type IrNominalRef = HirNominalRef;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct IrRecordField {
     pub name: String,
     pub ty: IrType,
     pub offset: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub enum IrTypeDefKind {
     Record { fields: Vec<IrRecordField> },
     Adt { arms: BTreeMap<String, Vec<IrType>> },
     Newtype { inner: IrType },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct IrTypeDef {
+    pub repr_c: bool,
     pub id: IrNominalId,
     pub module: String,
     pub name: String,
@@ -121,8 +122,9 @@ impl fmt::Display for ParamMode {
 }
 
 /// Concrete SSA value types in Perceus IR.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
 pub enum IrType {
+    RawPtr(String),
     Dyn(String),
     Int(IntKind),
     Float(FloatKind),
@@ -223,6 +225,7 @@ impl IrType {
             | IrType::Map(_, _)
             | IrType::RawVal(_)
             | IrType::ReuseToken(_)
+            | IrType::RawPtr(_)
             | IrType::ClosureEnv => (8, 8),
             IrType::Dyn(_) | IrType::Fn { .. } => (16, 8),
             IrType::Handle(..) => (8, 8),
@@ -411,6 +414,7 @@ impl IrType {
             | IrType::Unit
             | IrType::Never
             | IrType::ReuseToken(_)
+            | IrType::RawPtr(_)
             | IrType::ClosureEnv => false,
         }
     }
@@ -418,6 +422,7 @@ impl IrType {
     /// Returns true if `T?` uses the zero-overhead `0x0` null-pointer niche (`LANGUAGE.md §8.2`).
     pub fn uses_null_niche(&self) -> bool {
         match self {
+            IrType::RawPtr(_) => true,
             IrType::Str
             | IrType::Bytes
             | IrType::Vec(_)
@@ -550,6 +555,7 @@ impl fmt::Display for IrType {
                 }
                 write!(f, ") -> {ret}")
             }
+            IrType::RawPtr(n) => write!(f, "RawPtr[{n}]"),
             IrType::ClosureEnv => f.write_str("closure_env"),
         }
     }
@@ -610,6 +616,7 @@ pub struct IrModule {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IrFunction {
+    pub foreign: Option<bf_hir::ForeignSig>,
     pub module: String,
     pub name: String,
     pub is_test: bool,

@@ -5,21 +5,7 @@ use super::*;
 fn generate(crates: &Map<String, Value>) -> Result<String> {
     let tmp = tempfile::tempdir().map_err(err)?;
     let dir = tmp.path();
-    let mut manifest = String::from(
-        "[package]\nname=\"blowfish-ffi\"\nversion=\"0.0.0\"\nedition=\"2024\"\n[workspace]\n",
-    );
-    for (name, dep) in crates {
-        let version = dep
-            .as_str()
-            .unwrap_or_else(|| dep["version"].as_str().unwrap());
-        manifest.push_str(&format!("[dependencies.{name}]\nversion=\"{version}\"\n"));
-        if let Some(v) = dep.get("features") {
-            manifest.push_str(&format!("features={v}\n"))
-        }
-        if let Some(v) = dep.get("default_features") {
-            manifest.push_str(&format!("default-features={v}\n"))
-        }
-    }
+    let manifest = manifest_for(crates);
     fs::create_dir(dir.join("src")).map_err(err)?;
     fs::write(dir.join("src/lib.rs"), "").map_err(err)?;
     fs::write(dir.join("Cargo.toml"), manifest).map_err(err)?;
@@ -74,4 +60,23 @@ impl Graph {
         }
         Ok(())
     }
+}
+
+pub fn manifest_for(crates: &Map<String, Value>) -> String {
+    let mut manifest = String::from(
+        "[package]\nname=\"blowfish-ffi\"\nversion=\"0.0.0\"\nedition=\"2024\"\n[workspace]\n",
+    );
+    for (name, dep) in crates {
+        let version = dep
+            .as_str()
+            .unwrap_or_else(|| dep["version"].as_str().unwrap());
+        manifest.push_str(&format!("[dependencies.{name}]\nversion=\"{version}\"\n"));
+        if let Some(v) = dep.get("features") {
+            manifest.push_str(&format!("features={v}\n"))
+        }
+        if let Some(v) = dep.get("default_features") {
+            manifest.push_str(&format!("default-features={v}\n"))
+        }
+    }
+    manifest
 }

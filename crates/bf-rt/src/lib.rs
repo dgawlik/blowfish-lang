@@ -14,7 +14,22 @@ pub mod type_ops;
 pub mod vec_rt;
 pub mod weak;
 
+pub mod arena;
 mod os;
+pub use arena::bf_rt_c_field;
+pub mod ffi_api;
+pub static FFI_API: ffi_api::BfRtVtable = ffi_api::BfRtVtable {
+    alloc_str: ffi_str,
+    alloc_bytes: ffi_bytes,
+    alloc_box: bf_rt_alloc_box,
+    panic: bf_rt_panic,
+};
+unsafe extern "C" fn ffi_str(p: *const u8, n: usize) -> *mut u8 {
+    unsafe { bf_alloc_str(p, n).cast() }
+}
+unsafe extern "C" fn ffi_bytes(p: *const u8, n: usize) -> *mut u8 {
+    unsafe { bf_alloc_bytes(p, n).cast() }
+}
 pub use bytes_rt::*;
 pub use concurrency::*;
 pub use hash::*;

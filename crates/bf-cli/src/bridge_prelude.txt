@@ -1,0 +1,34 @@
+static API:std::sync::OnceLock<BfRtVtable>=std::sync::OnceLock::new();
+fn rt()->&'static BfRtVtable{API.get().expect("uninitialized FFI bridge")}
+unsafe fn read<T:Copy>(p:*mut u8)->T{p.cast::<T>().read_unaligned()}
+unsafe fn put<T>(p:*mut u8,x:T){p.cast::<T>().write_unaligned(x)}
+unsafe fn object(dst:*mut u8,size:usize)->*mut u8{
+    let b=(rt().alloc_box)(size,16);
+    b.add(8).write_bytes(0,size-8);
+    put(dst,b);
+    b
+}
+unsafe fn text<'a>(p:*mut u8)->&'a str{
+    let b=read::<*mut u8>(p);
+    let s=BfStr{ptr:b.add(24),len:read(b.add(16))};
+    std::str::from_utf8(std::slice::from_raw_parts(s.ptr,s.len)).expect("invalid string")
+}
+unsafe fn bytes<'a>(p:*mut u8)->&'a [u8]{
+    let b=read::<*mut u8>(p);
+    let v=BfBytes{ptr:b.add(24+read::<usize>(p.add(8))),len:read(p.add(16))};
+    std::slice::from_raw_parts(v.ptr,v.len)
+}
+unsafe fn write_text(p:*mut u8,v:&str){put(p,(rt().alloc_str)(v.as_ptr(),v.len()))}
+unsafe fn write_bytes(p:*mut u8,v:&[u8]){
+    put(p,(rt().alloc_bytes)(v.as_ptr(),v.len()));put(p.add(8),0usize);put(p.add(16),v.len())
+}
+fn guard<T>(f:impl FnOnce()->T)->T{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)){
+        Ok(v)=>v,
+        Err(payload)=>{
+            let s=payload.downcast_ref::<String>().map(String::as_str)
+                .or_else(||payload.downcast_ref::<&str>().copied()).unwrap_or("Rust FFI panic");
+            unsafe{(rt().panic)(s.as_ptr(),s.len())}
+        }
+    }
+}

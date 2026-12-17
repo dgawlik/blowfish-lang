@@ -3,6 +3,7 @@
 //! Commands:
 //! - `bf lock [path]`, `bf pack [path] [-o archive.bfz]`
 //! - `bf audit [path] [--check baseline.json] [--locked] [-o report.json]`
+//! - `bf build [file.bf|path|archive.bfz] [--release] [--staticlib] [-o output]`
 //! - `bf run [file.bf|path|archive.bfz] [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]`
 //! - `bf dump <ast|hir|perceus|clif> <file.bf> [--fn <glob>] [--pass <P>] [--json] [-o <out>]`
 //! - `bf test [path] [--filter <pat>] [--check-leaks] [--json] [--nocapture]`
@@ -28,7 +29,10 @@ struct CompiledPipeline {
     ir: IrModule,
 }
 
+mod abi;
+mod bridge;
 mod bundles;
+mod native;
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
@@ -53,6 +57,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             })
         }
+        "build" => native::build(&args[1..]).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }),
         "run" => cmd_run(&args[1..]),
         "dump" => cmd_dump(&args[1..]),
         "test" => cmd_test(&args[1..]),
@@ -68,10 +76,10 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Blowfish Compiler & Runtime (bf) — Sprint 8 (all commands accept --strip-docs)\n\
+        "Blowfish Compiler & Runtime (bf) — Sprint 9 (all commands accept --strip-docs)\n\
          \n\
          USAGE:\n\
-         \x20 bf audit [path] [--check baseline.json] [--locked] [-o report.json]\n  bf lock [path]\n  bf pack [path] [-o archive.bfz]\n  bf run [file.bf|path|archive.bfz] [--locked] [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]\n\
+         \x20 bf audit [path] [--check baseline.json] [--locked] [-o report.json]\n  bf lock [path]\n  bf pack [path] [-o archive.bfz]\n  bf build [file.bf|path|archive.bfz] [--locked] [--release] [--staticlib] [--checked-overflow | --no-checked-overflow] [--emit=ast,hir,perceus,clif,obj] [-o output]\n  bf run [file.bf|path|archive.bfz] [--locked] [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]\n\
          \x20 bf dump <ast|hir|perceus|clif> <file.bf> [--fn <glob>] [--pass <pre-opt|post-opt|pre-rc|post-borrow|post-rc|post-fbip>] [--json] [-o <out>]\n\
          \x20 bf test [path] [--filter <pat>] [--check-leaks] [--json] [--nocapture] [--locked]\n"
     );
@@ -373,7 +381,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         eprint!("{}", diags.render_all(&db));
     }
 
-    let jit = match bf_codegen::compile_jit(&compiled.ir) {
+    let jit = match bridge::jit(&file_path, &compiled.ir) {
         Ok(j) => j,
         Err(msg) => {
             eprintln!("codegen error: {msg}");
@@ -587,7 +595,7 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                 eprintln!("error: unknown clif pass `{pass_name}` (expected pre-opt or post-opt)");
                 return ExitCode::from(2);
             }
-            let jit = match bf_codegen::compile_jit(&compiled.ir) {
+            let jit = match bridge::jit(&file_path, &compiled.ir) {
                 Ok(j) => j,
                 Err(msg) => {
                     eprintln!("codegen error: {msg}");
@@ -1018,7 +1026,7 @@ fn cmd_internal_run_test(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let jit = match bf_codegen::compile_jit(&compiled.ir) {
+    let jit = match bridge::jit(&file_path, &compiled.ir) {
         Ok(j) => j,
         Err(msg) => {
             eprintln!("codegen error: {msg}");
@@ -1065,7 +1073,7 @@ fn cmd_internal_run_thunk(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let jit = match bf_codegen::compile_jit(&compiled.ir) {
+    let jit = match bridge::jit(&file_path, &compiled.ir) {
         Ok(j) => j,
         Err(msg) => {
             eprintln!("codegen error: {msg}");

@@ -11,6 +11,7 @@ use std::{
 };
 pub mod audit;
 mod cargo_lock;
+pub use cargo_lock::manifest_for;
 mod resolve;
 mod stage;
 pub use resolve::*;
@@ -208,6 +209,7 @@ pub struct Package {
 impl Package {
     fn allowed(m: &Manifest, s: &str) -> bool {
         s == "bundle.json"
+            || (m.kind == "app" && s == "bundle.lock")
             || s == m.entry()
             || s.starts_with("src/")
                 && s.ends_with(".bf")

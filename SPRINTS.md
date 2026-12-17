@@ -164,7 +164,7 @@ flowchart LR
 **Implementation notes**
 - `bf-bundle` resolves source packages and prepares a distinct module namespace per resolved identity. The CLI accepts bundle directories and archives, generates reproducible archives, and supports `lock`, `audit`, `audit --check` and locked verification. Configure a registry base under `registries` for online resolution.
 - OS calls share a descriptor-based ABI. Files, TCP/UDP resources and processes participate in exclusive transfer checks. See `RUNTIME.md` §7.3 for call signatures.
-- Run `cargo test -p bf-bundle --test resolver`, `cargo test -p bf-cli --test sprint8_harness` and `bf test tests/sprint8 --check-leaks`. The fixtures use local sparse indexes, temporary directories and loopback sockets. Native linking, foreign calls and AOT builds remain in Sprint 9.
+- Run `cargo test -p bf-bundle --test resolver`, `cargo test -p bf-cli --test sprint8_harness` and `bf test tests/sprint8 --check-leaks`. The fixtures use local sparse indexes, temporary directories and loopback sockets. Sprint 9 adds native linking and foreign calls.
 
 ---
 
@@ -175,6 +175,10 @@ flowchart LR
   2. `bf-bundle` (`blowfish-ffi`): Synthesize Cargo shim crate from `ffi.rust_crates` + namespaced `rust_bridge` (`extern "rust" from "bridge"`), `catch_unwind` → `bf_rt_panic`, `BfStr`/`BfBytes`/`BfResult` marshaling, `ffi_lock` pinning, Windows/cross-platform JIT `cdylib` `BfRtVtable` (`__bf_ffi_init`) and AOT `staticlib`.
   3. `bf-codegen`: `cranelift-object` AOT object emission + native linker driver (`bf build`, `--release`, `--staticlib`, `--checked-overflow`, `--strip-docs`).
 - **Verification:** C-ABI struct pass/mutate/return tests, Rust crate + `rust_bridge` JIT & AOT interop tests, Rust panic-across-FFI `catch_unwind` exit `101` test, Rust host linking a `--staticlib` Blowfish library.
+
+**Implementation notes**
+- The JIT and object emitter share Cranelift lowering. AOT programs recreate type descriptors from embedded metadata at startup on first use. Both paths use the host Rust compiler for C ABI classification.
+- See [the bridge example](tests/sprint9/bridge) and [the Rust host](tests/sprint9/host.rs). Run `cargo test -p bf-cli --test sprint9_harness` and repeat with `--release`. Tests exercise both directions of the ABI, isolated dependencies, lock drift, inline layout, leak checks, panic exits and checked arithmetic.
 
 ---
 

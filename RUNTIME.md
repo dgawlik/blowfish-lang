@@ -300,10 +300,24 @@ Bundles importing foreign Rust code declare their Cargo build inputs in `bundle.
   "c_libs": []
 }
 ```
-1. **Synthesized Cargo Shim Crate:** During `bf build` / `bf run`, `bf` synthesizes an isolated Cargo shim crate in `~/.blowfish/cache/ffi/<ffi_hash>/` from all `extern "rust"` blocks, optional `rust_bridge` files (each namespaced into `mod bf_bridge_<bundle_hash>` and imported via `extern "rust" from "bridge"` to prevent symbol collisions), and `rust_crates` entries. Every exported shim wraps its Rust call in `std::panic::catch_unwind`, routing Rust panics cleanly to `bf_rt_panic` (exit `101`).
-2. **Deterministic Pinning (`ffi_lock`):** `bf lock` hashes every `rust_bridge` file and pins the resolved Cargo `Cargo.lock` digest under `"ffi_lock"` in `bundle.lock`, so `bf build --locked` runs `cargo build --release --locked` reproducibly.
+1. **Synthesized Cargo Shim Crate:** During `bf build` / `bf run`, `bf` synthesizes an isolated Cargo shim crate in a temporary directory per resolved package from all `extern "rust"` blocks, optional `rust_bridge` files (each namespaced into `mod bf_bridge_<bundle_hash>` and imported via `extern "rust" from "bridge"` to prevent symbol collisions), and `rust_crates` entries. Every exported shim wraps its Rust call in `std::panic::catch_unwind`, routing Rust panics cleanly to `bf_rt_panic` (exit `101`).
+2. **Deterministic Pinning (`ffi_lock`):** `bf lock` hashes every `rust_bridge` file and pins the resolved Cargo `Cargo.lock` digest under `"ffi_lock"` in `bundle.lock`, so `bf build --locked` can verify the pin and pass `--locked` to Cargo. The `--release` flag selects the optimized profile. Packed applications include their lockfile when present.
 3. **AOT (`bf build`):** Compiles the shim crate as a `staticlib` (`.a` / `.lib`) and links it with Cranelift's `.o`/`.obj` and `libbf_rt` into a single native binary.
-4. **JIT (`bf run` / `bf test`):** Compiles the shim crate as a `cdylib` (`.dll` / `.so` / `.dylib`), loads its symbols into `cranelift-jit`, and calls `__bf_ffi_init(&BF_RT_VTABLE)` to inject `bf_alloc_str`, `bf_alloc_bytes`, and `bf_rt_panic` function pointers (ensuring clean DLL linking on Windows as well as Linux/macOS) before invoking `bf_main`.
+4. **JIT (`bf run` / `bf test`):** Compiles the shim crate as a `cdylib` (`.dll` / `.so` / `.dylib`), loads its symbols into `cranelift-jit`, and calls `__bf_ffi_init(&BF_RT_VTABLE)` to inject `bf_alloc_str`, `bf_alloc_bytes`, and `bf_rt_panic` function pointers (ensuring clean DLL linking on Windows as well as Linux/macOS) before invoking the program.
+
+#### Native build requirements
+
+Build the CLI in a Rust workspace with Cargo, a host linker and the platform C toolchain available. The link driver uses the workspace's `bf-rt` sources and cached Cargo dependencies at build time. Generated crates share a Cargo target directory under the system temporary directory (`blowfish-native`). Set `BF_CACHE_DIR` to override it. The resulting executable runs independently of Cargo and the compiler. External dynamic libraries must remain available to the system loader.
+
+For `ffi.c_libs`, list system library names or bundle-relative static archives (`.lib` on MSVC, `.a` on Unix). A Rust import names a public free function at the crate root. Use `ffi.rust_bridge` for builders, custom error conversions or other APIs. String and byte inputs can borrow `&str` and `&[u8]` for the duration of a call. Mutable inputs use `&mut String` and `&mut Vec<u8>`. The adapter copies results into memory allocated by the calling runtime.
+
+```powershell
+bf build tests/sprint9/bridge --release --locked --emit=obj,clif -o demo.exe
+bf build tests/sprint9/exports.bf --staticlib -o geometry.lib
+rustc --edition 2024 tests/sprint9/host.rs -L native=. -o host.exe
+```
+
+A static-library host links the platform libraries required by the runtime (including `advapi32` on Windows) and calls `bf_rt_init()` before effectful exports. The initializer is idempotent.
 
 ---
 

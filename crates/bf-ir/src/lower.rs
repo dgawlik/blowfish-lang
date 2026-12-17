@@ -123,6 +123,7 @@ pub fn lower_type_def(def: &HirTypeDef) -> IrTypeDef {
         },
     };
     IrTypeDef {
+        repr_c: def.repr_c,
         id: def.id,
         module: def.module.clone(),
         name: def.name.clone(),
@@ -144,6 +145,7 @@ pub fn lower_type(ty: &HirType) -> IrType {
         HirType::Int(k) => IrType::Int(*k),
         HirType::Float(k) => IrType::Float(*k),
         HirType::Bool => IrType::Bool,
+        HirType::RawPtr(n) => IrType::RawPtr(n.clone()),
         HirType::Char => IrType::Char,
         HirType::Str => IrType::Str,
         HirType::Bytes => IrType::Bytes,
@@ -319,6 +321,7 @@ fn lower_function(
     let blocks = prune_and_renumber_blocks(builder.blocks);
 
     IrFunction {
+        foreign: f.foreign.clone(),
         module: f.module.clone(),
         name: f.name.clone(),
         is_test: f.is_test,
