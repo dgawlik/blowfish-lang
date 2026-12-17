@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 pub mod audit;
+pub mod cache;
 mod cargo_lock;
 pub use cargo_lock::manifest_for;
 mod resolve;
@@ -338,7 +339,20 @@ pub fn pack(dir: &Path, out: &Path) -> Result<String> {
     let p = Package::local(dir, Value::Null)?;
     audit::scan(&p)?;
     let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (s, b) in p.files {
+    for (s, mut b) in p.files {
+        // Test dependencies are local development inputs, including their
+        // source paths and any Rust dependency pins.
+        if s == "bundle.json" || s == "bundle.lock" {
+            let mut data: Value = serde_json::from_slice(&b).map_err(err)?;
+            let obj = data.as_object_mut().ok_or("expected JSON object")?;
+            if s == "bundle.json" {
+                obj.remove("test");
+            } else {
+                obj.remove("dev_imports");
+                obj.insert("dev_bundles".into(), json!({}));
+            }
+            b = serde_json::to_vec_pretty(&data).map_err(err)?;
+        }
         z.start_file(
             s,
             zip::write::SimpleFileOptions::default().last_modified_time(zip::DateTime::default()),

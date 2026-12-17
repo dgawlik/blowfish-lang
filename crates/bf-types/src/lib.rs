@@ -2044,6 +2044,8 @@ pub(crate) struct TypeChecker<'a> {
     /// Variant row vars explicitly written in annotations (`[ #A | ..r ]`), which must stay open.
     pub explicit_open_variant_rows: HashSet<u32>,
     mailbox_defaults: Vec<(Ty, Ty)>,
+    collection_hints: HashMap<Span, Option<usize>>,
+    pending_collections: Vec<(Span, Ty)>,
     /// Tag typo safety tracking (`LANGUAGE.md §3.3`).
     pub constructed_tags: Vec<(String, Span)>,
     pub matched_tags: HashSet<String>,
@@ -2107,6 +2109,34 @@ fn check_inputs(
     diags: &mut DiagnosticBag,
     audit_receivers: Option<&mut BTreeMap<usize, &'static str>>,
 ) -> HirProgram {
+    // A worker can use a collection before a later send constrains its
+    // mailbox. Retry failed dispatch once, carrying only the collection
+    // shape across passes. Fresh element variables must still unify with
+    // the sender and callback, and no speculative diagnostics escape.
+    let mut trial = diags.clone();
+    let mut receivers = audit_receivers;
+    let (program, hints) = check_pass(
+        modules,
+        &mut trial,
+        receivers.as_deref_mut(),
+        HashMap::new(),
+    );
+    if !trial.has_errors() || hints.is_empty() {
+        *diags = trial;
+        return program;
+    }
+    if let Some(map) = receivers.as_deref_mut() {
+        map.clear()
+    }
+    check_pass(modules, diags, receivers, hints).0
+}
+
+fn check_pass(
+    modules: &[ModuleInput<'_>],
+    diags: &mut DiagnosticBag,
+    audit_receivers: Option<&mut BTreeMap<usize, &'static str>>,
+    collection_hints: HashMap<Span, Option<usize>>,
+) -> (HirProgram, HashMap<Span, Option<usize>>) {
     let mod_count = modules.len();
     let mut imported_modules = vec![HashMap::new(); mod_count];
     for map in &mut imported_modules {
@@ -2133,6 +2163,8 @@ fn check_inputs(
         })
         .collect();
     let mut checker = TypeChecker {
+        collection_hints,
+        pending_collections: Vec::new(),
         audit_receivers,
         interfaces,
         sources: modules.iter().map(|m| m.program).collect(),
@@ -2179,7 +2211,20 @@ fn check_inputs(
         shadow_candidates: Vec::new(),
         outer_mut_used_after_shadow: HashSet::new(),
     };
-    checker.run_modules(&inputs)
+    let program = checker.run_modules(&inputs);
+    let mut hints = HashMap::new();
+    for (site, ty) in &checker.pending_collections {
+        match checker.subst.resolve(ty) {
+            Ty::Array(_, ConstDim::Concrete(n)) => {
+                hints.insert(*site, Some(n));
+            }
+            Ty::Vec(_) => {
+                hints.insert(*site, None);
+            }
+            _ => {}
+        }
+    }
+    (program, hints)
 }
 
 impl<'a> TypeChecker<'a> {
@@ -9408,6 +9453,21 @@ impl<'a> TypeChecker<'a> {
 
         // Check `receiver` ONCE for all value-method dispatch tiers!
         let recv = self.check_expr_inner(receiver, None);
+        if matches!(method.node.as_str(), "map" | "filter" | "fold")
+            && matches!(self.subst.resolve(&recv.ty), Ty::Var(_))
+        {
+            if let Some(dim) = self.collection_hints.get(&method.span) {
+                let elem = Box::new(self.subst.fresh_var());
+                let shape = match dim {
+                    Some(n) => Ty::Array(elem, ConstDim::Concrete(*n)),
+                    None => Ty::Vec(elem),
+                };
+                self.coerce_or_error(&recv.ty, &shape, receiver.span);
+            } else {
+                self.pending_collections
+                    .push((method.span, recv.ty.clone()));
+            }
+        }
         if let Some(sites) = &mut self.audit_receivers {
             let tag = match self.subst.resolve(&recv.ty) {
                 Ty::Handle(HandleKind::File, ..) => "fs",

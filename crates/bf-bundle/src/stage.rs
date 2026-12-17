@@ -6,6 +6,7 @@ use bf_syntax::token::TokenKind::*;
 pub struct Stage {
     _dir: tempfile::TempDir,
     pub entry: PathBuf,
+    pub test_dir: PathBuf,
 }
 impl Graph {
     pub fn stage(&self, tests: bool) -> Result<Stage> {
@@ -119,6 +120,18 @@ impl Graph {
                     if name == "std" {
                         continue;
                     }
+                    if !test
+                        && p.manifest
+                            .test
+                            .dev_dependencies
+                            .iter()
+                            .any(|(n, d)| alias(n, d) == *name)
+                        && p.deps.contains_key(name)
+                    {
+                        return Err(format!(
+                            "development dependency {name} is only available to tests"
+                        ));
+                    }
                     let replacement = if let Some(dep) = p.deps.get(name) {
                         names[dep].clone()
                     } else if (test
@@ -157,6 +170,10 @@ impl Graph {
                 fs::write(dest, text).map_err(err)?;
             }
         }
-        Ok(Stage { _dir: temp, entry })
+        Ok(Stage {
+            _dir: temp,
+            entry,
+            test_dir: PathBuf::from(self.packages[&self.root].manifest.test_dir()),
+        })
     }
 }

@@ -1,0 +1,14 @@
+{
+  "bundles": {},
+  "dev_bundles": {},
+  "ffi_lock": {},
+  "lock_version": 1,
+  "root": {
+    "dependencies": {},
+    "id": "demo/players@1.0.0",
+    "inferred_effects": [
+      "conc",
+      "io"
+    ]
+  }
+}

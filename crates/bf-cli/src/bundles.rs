@@ -17,8 +17,20 @@ pub fn dispatch(cmd: &str, args: &[String]) -> Result<ExitCode, String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--locked" => locked = true,
-            "-o" => out = Some(PathBuf::from(it.next().ok_or("missing output")?)),
-            "--check" if cmd == "audit" => check = Some(it.next().ok_or("missing baseline")?),
+            "-o" if cmd != "lock" => {
+                out = Some(PathBuf::from(
+                    it.next()
+                        .filter(|v| !v.starts_with('-'))
+                        .ok_or("missing output")?,
+                ))
+            }
+            "--check" if cmd == "audit" => {
+                check = Some(
+                    it.next()
+                        .filter(|v| !v.starts_with('-'))
+                        .ok_or("missing baseline")?,
+                )
+            }
             _ if !a.starts_with('-') && path.is_none() => path = Some(PathBuf::from(a)),
             _ => return Err(format!("invalid {cmd} argument {a}")),
         }
@@ -31,6 +43,9 @@ pub fn dispatch(cmd: &str, args: &[String]) -> Result<ExitCode, String> {
         }
     }
     if cmd == "pack" {
+        if locked {
+            Graph::resolve(&dir, false, true)?;
+        }
         let digest = bf_bundle::pack(&dir, &out.unwrap_or_else(|| dir.join("bundle.bfz")))?;
         println!("{digest}");
         return Ok(ExitCode::SUCCESS);

@@ -190,3 +190,8 @@ flowchart LR
   3. Content-addressed build cache (`~/.blowfish/cache/`).
   4. Compile, inspect (`bf dump perceus` / `clif`), audit (`bf audit --check`), test (`bf test --check-leaks --json`), pack, and run the complete [LANGUAGE.md §10](./LANGUAGE.md) and [RUNTIME.md §9](./RUNTIME.md) reference examples + final stress-test sweep.
 - **Verification:** Full `cargo test --workspace`, `bf test --check-leaks --locked`, `bf dump perceus --json` regression assertions, `bf audit --check`, `bf pack` + `.bfz` run, and standalone AOT binary execution tests on Windows.
+
+**Implementation notes**
+- `bf dump` supports individual sources, bundle directories and archives. Native assembly comes from Cranelift's machine code buffer. Inspection stops before linking foreign code.
+- Package tests use their own module namespace and import public APIs. Production archives omit test configuration, fixtures and development pins. The build cache is documented in [RUNTIME.md §6.4](RUNTIME.md#64-content-addressed-build-cache).
+- The [Sprint 10 fixtures](tests/sprint10) exercise both reference programs. Run `cargo test --workspace --locked` and `cargo test --release --locked -p bf-cli --test sprint10_harness`. The harness includes a local registry, loopback HTTP, concurrent cache writers, truncated entries and lock drift.

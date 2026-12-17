@@ -6,6 +6,32 @@ use std::process::Command;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+pub fn object(
+    db: &SourceDb,
+    ir: &IrModule,
+    release: bool,
+    checked: bool,
+) -> Result<bf_codegen::NativeObject, String> {
+    let mut key = bf_bundle::cache::Key::new();
+    key.add(bf_codegen::object_target(ir, release)?);
+    key.add([
+        release as u8,
+        checked as u8,
+        std::env::var_os("BF_STRIP_DOCS").is_some() as u8,
+    ]);
+    for source in db.sources() {
+        key.add(source)
+    }
+    // Includes concrete instantiations and every reachable dependency.
+    key.add(serde_json::to_vec(ir).map_err(err)?);
+    let cached = key.entry("objects");
+    if let Some(obj) = cached.read().and_then(|b| serde_json::from_slice(&b).ok()) {
+        return Ok(obj);
+    }
+    let obj = bf_codegen::compile_object(ir, release)?;
+    cached.publish(&serde_json::to_vec(&obj).map_err(err)?);
+    Ok(obj)
+}
 pub fn build(args: &[String]) -> Result<ExitCode, String> {
     let mut input = None;
     let mut output = None;
@@ -22,12 +48,24 @@ pub fn build(args: &[String]) -> Result<ExitCode, String> {
             "--release" => release = true,
             "--checked-overflow" => checked = Some(true),
             "--no-checked-overflow" => checked = Some(false),
-            "-o" => output = Some(PathBuf::from(it.next().ok_or("missing output path")?)),
+            "-o" => {
+                output = Some(PathBuf::from(
+                    it.next()
+                        .filter(|v| !v.starts_with('-'))
+                        .ok_or("missing output path")?,
+                ))
+            }
             "--emit" => emit.extend(it.next().ok_or("missing emit stage")?.split(',')),
             s if s.starts_with("--emit=") => emit.extend(s[7..].split(',')),
             s if !s.starts_with('-') && input.is_none() => input = Some(PathBuf::from(s)),
             _ => return Err(format!("invalid build argument {a}")),
         }
+    }
+    if let Some(st) = emit
+        .iter()
+        .find(|&&s| !matches!(s, "obj" | "o" | "ast" | "hir" | "perceus" | "clif" | "asm"))
+    {
+        return Err(format!("invalid emit stage {st}"));
     }
     let path = input.unwrap_or_else(|| PathBuf::from("."));
     let stage = bundles::prepare_build(&path, locked, library)?;
@@ -39,7 +77,7 @@ pub fn build(args: &[String]) -> Result<ExitCode, String> {
     if !library && p.ir.main_fn.is_none() {
         return Err("executable requires main".into());
     }
-    let native = bf_codegen::compile_object(&p.ir, release)?;
+    let native = object(&db, &p.ir, release, checked.unwrap_or(!release))?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
     let out = output.unwrap_or_else(|| {
         PathBuf::from(if library {
@@ -58,6 +96,7 @@ pub fn build(args: &[String]) -> Result<ExitCode, String> {
             "ast" => bf_syntax::ast::format_program(&p.ast, None).into_bytes(),
             "hir" => bf_hir::format_program(&p.hir, None).into_bytes(),
             "perceus" => bf_ir::format_module(&p.ir, None).into_bytes(),
+            "asm" => format_clif(&native.clif, "asm", None).into_bytes(),
             "clif" => format_clif(&native.clif, "post-opt", None).into_bytes(),
             _ => return Err(format!("invalid emit stage {st}")),
         };

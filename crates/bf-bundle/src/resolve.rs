@@ -236,7 +236,12 @@ impl Graph {
             }
         }
         for (k, v) in &root.manifest.registries {
-            registries.insert(k.clone(), base(dir, v));
+            let base_dir = if archive {
+                dir.parent().unwrap_or(Path::new("."))
+            } else {
+                dir
+            };
+            registries.insert(k.clone(), base(base_dir, v));
         }
         let normal: Set<_> = root
             .manifest
@@ -336,6 +341,20 @@ impl Graph {
                 pin["ffi_lock"] = v.clone()
             }
             lock[section][id] = pin;
+        }
+        // An alias change can redirect a test even when the same set of
+        // versions is installed. Preserve that mapping outside production.
+        if dev {
+            let aliases: Map<_, _> = packages[&root]
+                .deps
+                .iter()
+                .filter(|(k, _)| !normal.contains(*k))
+                .collect();
+            if !aliases.is_empty() {
+                lock["dev_imports"] = json!(aliases)
+            }
+        } else if resolver.old["dev_imports"].is_object() {
+            lock["dev_imports"] = resolver.old["dev_imports"].clone();
         }
         if !dev && resolver.old["dev_bundles"].is_object() {
             lock["dev_bundles"] = resolver.old["dev_bundles"].clone()

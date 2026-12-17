@@ -162,6 +162,10 @@ impl SourceDb {
         id
     }
 
+    pub fn sources(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|f| f.content.as_str())
+    }
+
     pub fn get(&self, id: SourceId) -> &SourceFile {
         &self.files[id.0 as usize]
     }

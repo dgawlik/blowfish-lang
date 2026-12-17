@@ -1,11 +1,11 @@
 //! `bf` CLI for source bundles, capability auditing, JIT compilation and testing.
 //!
 //! Commands:
-//! - `bf lock [path]`, `bf pack [path] [-o archive.bfz]`
+//! - `bf lock [path]`, `bf pack [path] [--locked] [-o archive.bfz]`
 //! - `bf audit [path] [--check baseline.json] [--locked] [-o report.json]`
 //! - `bf build [file.bf|path|archive.bfz] [--release] [--staticlib] [-o output]`
-//! - `bf run [file.bf|path|archive.bfz] [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]`
-//! - `bf dump <ast|hir|perceus|clif> <file.bf> [--fn <glob>] [--pass <P>] [--json] [-o <out>]`
+//! - `bf run [file.bf|path|archive.bfz] [--emit=ast,hir,perceus,clif,asm] [--checked-overflow | --no-checked-overflow]`
+//! - `bf dump <ast|hir|perceus|clif|asm> [path] [--locked] [--fn <glob>] [--pass <P>] [--json] [-o <out>]`
 //! - `bf test [path] [--filter <pat>] [--check-leaks] [--json] [--nocapture]`
 //!
 //! Internal isolated worker subcommands (used by `bf test` and `testing.expect_exit`):
@@ -76,11 +76,11 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Blowfish Compiler & Runtime (bf) — Sprint 9 (all commands accept --strip-docs)\n\
+        "Blowfish Compiler & Runtime (bf) — Sprint 10 (all commands accept --strip-docs)\n\
          \n\
          USAGE:\n\
-         \x20 bf audit [path] [--check baseline.json] [--locked] [-o report.json]\n  bf lock [path]\n  bf pack [path] [-o archive.bfz]\n  bf build [file.bf|path|archive.bfz] [--locked] [--release] [--staticlib] [--checked-overflow | --no-checked-overflow] [--emit=ast,hir,perceus,clif,obj] [-o output]\n  bf run [file.bf|path|archive.bfz] [--locked] [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]\n\
-         \x20 bf dump <ast|hir|perceus|clif> <file.bf> [--fn <glob>] [--pass <pre-opt|post-opt|pre-rc|post-borrow|post-rc|post-fbip>] [--json] [-o <out>]\n\
+         \x20 bf audit [path] [--check baseline.json] [--locked] [-o report.json]\n  bf lock [path]\n  bf pack [path] [--locked] [-o archive.bfz]\n  bf build [file.bf|path|archive.bfz] [--locked] [--release] [--staticlib] [--checked-overflow | --no-checked-overflow] [--emit=ast,hir,perceus,clif,asm,obj] [-o output]\n  bf run [file.bf|path|archive.bfz] [--locked] [--emit=ast,hir,perceus,clif,asm] [--checked-overflow | --no-checked-overflow]\n\
+         \x20 bf dump <ast|hir|perceus|clif|asm> [path] [--locked] [--fn <glob>] [--pass <pre-opt|post-opt|pre-rc|post-borrow|post-rc|post-fbip>] [--json] [-o <out>]\n\
          \x20 bf test [path] [--filter <pat>] [--check-leaks] [--json] [--nocapture] [--locked]\n"
     );
 }
@@ -322,21 +322,19 @@ fn cmd_run(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--checked-overflow" => checked_overflow = true,
             "--no-checked-overflow" => checked_overflow = false,
-            s if s.starts_with("--emit=") => {
-                for st in s["--emit=".len()..].split(',') {
-                    if !st.is_empty() {
-                        emit_stages.push(st.to_string());
+            arg if arg == "--emit" || arg.starts_with("--emit=") => {
+                let stages = if let Some(v) = arg.strip_prefix("--emit=") {
+                    v
+                } else {
+                    i += 1;
+                    args.get(i).map_or("", String::as_str)
+                };
+                for stage in stages.split(',') {
+                    if !matches!(stage, "ast" | "hir" | "perceus" | "clif" | "asm") {
+                        eprintln!("invalid emit stage `{stage}`");
+                        return ExitCode::from(2);
                     }
-                }
-            }
-            "--emit" => {
-                i += 1;
-                if i < args.len() {
-                    for st in args[i].split(',') {
-                        if !st.is_empty() {
-                            emit_stages.push(st.to_string());
-                        }
-                    }
+                    emit_stages.push(stage.to_owned());
                 }
             }
             "--locked" => locked = true,
@@ -346,8 +344,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
             path => {
-                if file.is_none() {
-                    file = Some(PathBuf::from(path));
+                if file.replace(PathBuf::from(path)).is_some() {
+                    eprintln!("unexpected argument {path}. Pass program arguments after --");
+                    return ExitCode::from(2);
                 }
             }
         }
@@ -355,6 +354,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     let mut file_path = file.unwrap_or_else(|| PathBuf::from("."));
+    let original_path = file_path.clone();
     let stage = match bundles::prepare(&file_path, false, locked) {
         Ok(s) => s,
         Err(e) => {
@@ -381,7 +381,11 @@ fn cmd_run(args: &[String]) -> ExitCode {
         eprint!("{}", diags.render_all(&db));
     }
 
-    let jit = match bridge::jit(&file_path, &compiled.ir) {
+    let jit = match bridge::jit(
+        &file_path,
+        &compiled.ir,
+        emit_stages.iter().any(|s| s == "asm"),
+    ) {
         Ok(j) => j,
         Err(msg) => {
             eprintln!("codegen error: {msg}");
@@ -390,7 +394,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
 
     if !emit_stages.is_empty() {
-        let stem = file_path
+        let stem = original_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("out");
@@ -400,12 +404,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 "hir" => bf_hir::format_program(&compiled.hir, None),
                 "perceus" => bf_ir::format_module(&compiled.ir, None),
                 "clif" => format_clif(&jit.clif, "post-opt", None),
-                other => {
-                    eprintln!(
-                        "error: unknown `--emit` stage `{other}` (expected ast, hir, perceus, clif)"
-                    );
-                    return ExitCode::from(2);
-                }
+                "asm" => format_clif(&jit.clif, "asm", None),
+                _ => unreachable!("emit stages validated before compilation"),
             };
             let out_name = format!("{stem}.{st}");
             if let Err(e) = fs::write(&out_name, content) {
@@ -426,17 +426,18 @@ fn cmd_run(args: &[String]) -> ExitCode {
 
 fn cmd_dump(args: &[String]) -> ExitCode {
     if args.is_empty() {
-        eprintln!("error: `bf dump` requires a stage (`ast`, `hir`, `perceus`, `clif`)");
+        eprintln!("error: `bf dump` requires a stage (`ast`, `hir`, `perceus`, `clif`, `asm`)");
         return ExitCode::from(2);
     }
     let stage = args[0].as_str();
-    if !matches!(stage, "ast" | "hir" | "perceus" | "clif") {
+    if !matches!(stage, "ast" | "hir" | "perceus" | "clif" | "asm") {
         eprintln!(
-            "error: unsupported dump stage `{stage}` (expected `ast`, `hir`, `perceus`, or `clif`)"
+            "error: unsupported dump stage `{stage}` (expected `ast`, `hir`, `perceus`, `clif`, or `asm`)"
         );
         return ExitCode::from(2);
     }
 
+    let mut locked = false;
     let mut file: Option<PathBuf> = None;
     let mut fn_glob: Option<String> = None;
     let mut pass: Option<String> = None;
@@ -446,6 +447,12 @@ fn cmd_dump(args: &[String]) -> ExitCode {
 
     let mut i = 1;
     while i < args.len() {
+        if matches!(args[i].as_str(), "--fn" | "--pass" | "-o")
+            && args.get(i + 1).is_none_or(|a| a.starts_with('-'))
+        {
+            eprintln!("missing value for {}", args[i]);
+            return ExitCode::from(2);
+        }
         match args[i].as_str() {
             "--fn" => {
                 i += 1;
@@ -461,6 +468,7 @@ fn cmd_dump(args: &[String]) -> ExitCode {
             s if s.starts_with("--pass=") => {
                 pass = Some(s["--pass=".len()..].to_string());
             }
+            "--locked" => locked = true,
             "--json" => as_json = true,
             "-o" => {
                 i += 1;
@@ -473,7 +481,10 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
             path => {
-                if file.is_none() {
+                if file.is_some() {
+                    eprintln!("unexpected argument {path}");
+                    return ExitCode::from(2);
+                } else {
                     file = Some(PathBuf::from(path));
                 }
             }
@@ -481,11 +492,19 @@ fn cmd_dump(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let Some(file_path) = file else {
-        eprintln!("error: `bf dump {stage}` requires a `.bf` file path");
+    if pass.is_some() && !matches!(stage, "perceus" | "clif") {
+        eprintln!("--pass requires perceus or clif");
         return ExitCode::from(2);
+    }
+    let input = file.unwrap_or_else(|| PathBuf::from("."));
+    let staged = match bundles::prepare_build(&input, locked, true) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
     };
-
+    let file_path = staged.as_ref().map_or(input, |s| s.entry.clone());
     let selected_perceus_pass = if stage == "perceus" {
         let pass_name = pass.as_deref().unwrap_or("post-fbip");
         match PerceusPass::from_name(pass_name) {
@@ -513,16 +532,21 @@ fn cmd_dump(args: &[String]) -> ExitCode {
         eprint!("{}", diags.render_all(&db));
     }
 
-    let filter_box: Option<Box<dyn Fn(&str) -> bool>> = fn_glob.as_ref().map(|pat| {
-        let p = pat.clone();
-        Box::new(move |name: &str| glob_match(&p, name)) as Box<dyn Fn(&str) -> bool>
-    });
-    let filter_ref = filter_box.as_deref();
+    let filter = fn_glob
+        .as_deref()
+        .map(|pat| move |name: &str| glob_match(pat, name));
+    let filter_ref = filter.as_ref().map(|f| f as &dyn Fn(&str) -> bool);
 
     let output = match stage {
         "ast" => {
             if as_json {
-                serde_json::to_string_pretty(&compiled.ast).unwrap()
+                let mut ast = compiled.ast.clone();
+                if let Some(matches) = filter_ref {
+                    ast.items.retain(
+                        |i| matches!(i,bf_syntax::ast::Item::Fn(f) if matches(&f.name.node)),
+                    );
+                }
+                serde_json::to_string_pretty(&ast).unwrap()
             } else {
                 bf_syntax::ast::format_program(&compiled.ast, filter_ref)
             }
@@ -589,20 +613,51 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                 bf_ir::format_module(&compiled.ir, filter_ref)
             }
         }
-        "clif" => {
+        "asm" | "clif" => {
             let pass_name = pass.as_deref().unwrap_or("post-opt");
             if !matches!(pass_name, "pre-opt" | "post-opt") {
                 eprintln!("error: unknown clif pass `{pass_name}` (expected pre-opt or post-opt)");
                 return ExitCode::from(2);
             }
-            let jit = match bridge::jit(&file_path, &compiled.ir) {
+            let listing = if stage == "asm" {
+                native::object(&db, &compiled.ir, true, checked_overflow).map(|obj| obj.clif)
+            } else {
+                bf_codegen::inspect_clif(&compiled.ir)
+            };
+            let listing = match listing {
                 Ok(j) => j,
                 Err(msg) => {
                     eprintln!("codegen error: {msg}");
                     return ExitCode::from(1);
                 }
             };
-            if as_json {
+            if stage == "asm" && as_json {
+                let functions: Vec<_> = listing
+                    .functions
+                    .iter()
+                    .filter(|f| {
+                        filter_ref.map_or(!f.name.starts_with("__bf_expect_exit_thunk_"), |flt| {
+                            flt(&f.name)
+                        })
+                    })
+                    .map(|f| {
+                        serde_json::json!({
+                            "name":f.name,
+                            "asm":f.asm,
+                            "code_size":f.code_size,
+                            "clif_inst_count":f.post_opt_inst_count
+                        })
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "stage":"asm",
+                    "architecture":std::env::consts::ARCH,
+                    "functions":functions
+                }))
+                .unwrap()
+            } else if stage == "asm" {
+                format_clif(&listing, "asm", filter_ref)
+            } else if as_json {
                 #[derive(Serialize)]
                 struct ClifFnJson {
                     name: String,
@@ -616,8 +671,7 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                     pass: String,
                     functions: Vec<ClifFnJson>,
                 }
-                let functions = jit
-                    .clif
+                let functions = listing
                     .functions
                     .iter()
                     .filter(|f| {
@@ -647,7 +701,7 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                 })
                 .unwrap()
             } else {
-                format_clif(&jit.clif, pass_name, filter_ref)
+                format_clif(&listing, pass_name, filter_ref)
             }
         }
         _ => unreachable!(),
@@ -740,6 +794,10 @@ fn cmd_test(args: &[String]) -> ExitCode {
             "--filter" => {
                 i += 1;
                 filter = args.get(i).cloned();
+                if filter.as_ref().is_none_or(|v| v.starts_with('-')) {
+                    eprintln!("--filter requires a pattern");
+                    return ExitCode::from(2);
+                }
             }
             s if s.starts_with("--filter=") => {
                 filter = Some(s["--filter=".len()..].to_string());
@@ -753,7 +811,10 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
             path => {
-                if target_path.is_none() {
+                if target_path.is_some() {
+                    eprintln!("unexpected argument {path}");
+                    return ExitCode::from(2);
+                } else {
                     target_path = Some(PathBuf::from(path));
                 }
             }
@@ -794,7 +855,15 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut worker_seq = 0usize;
 
     for file in &files {
-        let file_label = file.to_string_lossy().to_string();
+        let file_label = if let Some(stage) = &stage {
+            stage
+                .test_dir
+                .join(file.strip_prefix(&root).unwrap_or(file))
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        } else {
+            file.to_string_lossy().to_string()
+        };
         let compiled = match compile_file(file, true) {
             Ok((_, _, c)) => c,
             Err(err_msg) => {
@@ -843,7 +912,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             let mut cmd = Command::new(&exe);
             cmd.args([
                 "__run-test",
-                &file_label,
+                &file.to_string_lossy(),
                 &fn_name,
                 "--result-file",
                 &result_file.to_string_lossy(),
@@ -1026,7 +1095,7 @@ fn cmd_internal_run_test(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let jit = match bridge::jit(&file_path, &compiled.ir) {
+    let jit = match bridge::jit(&file_path, &compiled.ir, false) {
         Ok(j) => j,
         Err(msg) => {
             eprintln!("codegen error: {msg}");
@@ -1073,7 +1142,7 @@ fn cmd_internal_run_thunk(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let jit = match bridge::jit(&file_path, &compiled.ir) {
+    let jit = match bridge::jit(&file_path, &compiled.ir, false) {
         Ok(j) => j,
         Err(msg) => {
             eprintln!("codegen error: {msg}");
@@ -1108,7 +1177,9 @@ fn format_clif(
             out.push('\n');
         }
         out.push_str(&format!("; fn {} ({pass_name})\n", f.name));
-        let text = if pass_name == "pre-opt" {
+        let text = if pass_name == "asm" {
+            &f.asm
+        } else if pass_name == "pre-opt" {
             &f.pre_opt
         } else {
             &f.post_opt

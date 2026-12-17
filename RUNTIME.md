@@ -183,7 +183,7 @@ Every `app` bundle maintains a `bundle.lock` (checked into version control) that
 }
 ```
 - `bf build --locked` / `bf audit --locked` fails if `bundle.lock` is stale or any archive SHA-256 or inferred `DirectEffects` set (`inferred_effects`) differs.
-- Test-only `dev_dependencies` are pinned separately under `"dev_bundles"` (verified by `bf test --locked`, ignored by `bf build --locked` / `bf audit --locked`).
+- Test-only `dev_dependencies` are pinned separately under `"dev_bundles"` with their aliases in `"dev_imports"` (verified by `bf test --locked`, ignored by `bf build --locked` / `bf audit --locked`).
 - Local `path` dependencies omit `"sha256"` in `bundle.lock` (recording `"path"` and `"inferred_effects"` only) so active monorepo edits do not invalidate `--locked` unless their inferred effect set changes.
 
 ---
@@ -364,16 +364,16 @@ effect fn test_fbip_and_weak_cleanup() {
 ### 6.2 Compiler IR Inspection (`bf dump` & `--emit`)
 To debug Perceus RC placement, FBIP reuse, `Weak` sidecar lowering, `mark_shared`, and Cranelift codegen—and to support automated compiler golden/snapshot tests—`bf` provides first-class IR inspection:
 
-- **`bf dump <stage> [path] [--fn <glob>] [--pass <pass>] [--json] [-o <out>]`:**
+- **`bf dump <stage> [path] [--locked] [--fn <glob>] [--pass <pass>] [--json] [-o <out>]`:**
   - `ast` — Parsed AST with source spans and attached `///` doc comments.
   - `hir` — Stage 3 monomorphized Typed HIR (showing inferred types, inferred effect rows, and resolved `interface`/UFCS dispatch targets).
   - `perceus` — Stage 4 Custom Perceus SSA Block-Parameter IR showing `owned`/`borrowed` parameter modes and explicit `dup`, `drop`, `is_unique`, `drop_reuse`, `alloc_reuse`, `weak_*`, and `mark_shared` instructions.
     - `--pass=pre-rc | post-borrow | post-rc | post-fbip` (default `post-fbip`) lets developers diff Perceus IR before and after each optimization pass!
   - `clif` — Stage 5 Cranelift IR (`--pass=pre-opt | post-opt`, default `post-opt`).
-  - `asm` — Disassembled native machine code emitted by Cranelift (useful for inspecting single-thread `header > 0` hot paths).
+  - `asm` — Capstone disassembly of Cranelift's optimized native object code before linking. JSON includes the architecture, per-function assembly, machine code size in bytes and CLIF instruction count. `bf dump clif` uses the JIT layout to preserve snapshots. Neither inspection path loads a foreign library.
   - `--fn <glob>` filters output to matching function names (e.g., `bf dump perceus src/main.bf --fn set_active`).
   - `--json` emits machine-readable IR plus per-function RC/lowering stats (`dup_count`, `drop_count`, `fbip_reuse_count`, `weak_op_count`, `mark_shared_count`, `clif_inst_count`) for automated regression tests.
-- **`--emit=<stages>` on `bf build` / `bf run`:** Writes comma-separated intermediate artifacts (e.g., `--emit=perceus,clif`) alongside compilation.
+- **`--emit=<stages>` on `bf build` / `bf run`:** Writes the requested artifacts (e.g., `--emit=perceus,clif,asm`). Build outputs use the requested output stem. Run outputs use the input stem in the current directory, defaulting to `out` for `.`. Run assembly reflects JIT lowering.
 - **Built-In IR Verifiers:** Both the custom **Perceus IR Verifier** (checking SSA dominance, block-parameter arity/types, RC balance / no use-after-drop, and valid `drop_reuse`/`alloc_reuse` pairing) and Cranelift's `verify_function` run automatically in `bf test`, `bf dump`, and debug builds.
 
 ### 6.3 CLI Commands
@@ -383,14 +383,19 @@ To debug Perceus RC placement, FBIP reuse, `Weak` sidecar lowering, `mark_shared
 | `bf run [path\|.bfz] [--emit=...] [-- args...]` | Resolves graph → type/effect checks → compiles (reusing cache) → links (loading FFI `cdylib` if needed) → executes via **Cranelift JIT** |
 | `bf build [path] [--staticlib] [--release] [--checked-overflow] [--strip-docs] [--emit=...] [--locked] [-o out]` | Resolves graph → compiles via `cranelift-object` + links `libbf_rt`, `mimalloc`, and FFI `staticlib` into a standalone native executable (or Rust/C-linkable `.a`/`.lib` exporting `bf_rt_init` with `--staticlib`) |
 | `bf test [path] [--filter pat] [--check-leaks] [--json] [--nocapture] [--locked]` | Compiles & runs `test.dir` with `dev_dependencies`, RC/leak instrumentation, IR verification, and subprocess panic/exit isolation |
-| `bf dump <ast\|hir\|perceus\|clif\|asm> [path] [--fn glob] [--pass P] [--json] [-o out]` | Inspects verified intermediate compiler representations and per-function Perceus RC / Cranelift IR stats |
+| `bf dump <ast\|hir\|perceus\|clif\|asm> [path] [--locked] [--fn glob] [--pass P] [--json] [-o out]` | Inspects verified intermediate compiler representations and per-function Perceus RC / Cranelift IR stats |
 | `bf audit [path] [-o audit.json] [--check baseline.json] [--locked]` | Resolves graph without executing code, infers whole-bundle direct & transitive capabilities, emits deterministic JSON report (and optionally diffs against a committed baseline) |
 | `bf lock [path]` | Resolves Blowfish + Cargo FFI dependencies and writes/updates deterministic `bundle.lock` |
-| `bf pack [path] [-o out.bfz]` | Validates manifest & source tree (stripping `tests/`), produces a reproducible `.bfz` archive and prints its SHA-256 hash |
+| `bf pack [path] [--locked] [-o out.bfz]` | Validates manifest & source tree (stripping `tests/`), produces a reproducible `.bfz` archive and prints its SHA-256 hash |
 
 ### 6.4 Content-Addressed Build Cache
-Compiled Cranelift object artifacts, synthesized FFI bridges, and inferred effect summaries are cached locally (`~/.blowfish/cache/`) keyed by:
-`SHA256(compiler_version || target_triple || bundle_source_hash || monomorphized_dep_hashes)`.
+The cache defaults to `~/.blowfish/cache/`. Set `BF_CACHE_DIR` to choose another trusted local directory. Length-prefixed SHA-256 inputs include the compiler sources and manifests, dependency lock, target, profile and compiler flags.
+
+- `objects/` stores native objects, descriptor metadata and listings. Keys also cover the host CPU features, source contents, monomorphized IR, optimization profile, overflow checks and doc stripping.
+- `ffi/` stores a separate artifact per bridge, toolchain, generated ABI, Cargo pin, source tree, native archive and link mode. The driver skips reuse for unpinned Cargo dependencies.
+- `effects/` stores direct summaries for each package and its resolved import mapping. Resolution checks lockfiles and recomputes transitive effects on every invocation. Only packages with empty transitive effects appear in `pure_bundles`.
+
+The compiler publishes entries with an atomic rename and verifies a checksum before use. Missing or damaged entries are rebuilt. Live JIT pointers and worker handles remain process-local. The final executable is linked for each build.
 
 ---
 
@@ -520,6 +525,8 @@ effect fn main() {
     }
 }
 ```
+
+The [Sprint 10 harness](crates/bf-cli/tests/sprint10_harness.rs) sets up a temporary sparse registry and loopback HTTP server for this example. Run `cargo test -p bf-cli --test sprint10_harness weather` to exercise the full graph offline after fetching compiler dependencies.
 
 Running `bf audit -o audit.json` inspects `acme/weather-cli`, `acme/weather-api`, `acme/http-client`, and `acme/json` directly from source and emits the JSON capability report shown in Section 4.3. Running `bf audit --check audit.json` in CI verifies that dependency upgrades have not introduced unexpected capabilities.
 

@@ -8,7 +8,7 @@ bf-diagnostics.workspace = true
 bf-hir.workspace = true
 bf-ir.workspace = true
 bf-rt.workspace = true
-cranelift-codegen.workspace = true
+cranelift-codegen = { workspace = true, features = ["disas"] }
 cranelift-frontend.workspace = true
 cranelift-jit.workspace = true
 cranelift-module.workspace = true

@@ -391,7 +391,17 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
     {
         let c = &mut caps["ffi"];
         if let Some(b) = &f.rust_bridge {
-            c["rust_bridge"] = json!({"path":b,"sha256":sha(&p.files[b])})
+            c["rust_bridge"] = json!({"path":b,"sha256":sha(&p.files[b])});
+            // A bridge can load extra modules using mod or include!.
+            let helpers: Map<_, _> = p
+                .files
+                .iter()
+                .filter(|(s, _)| s.ends_with(".rs") && *s != b)
+                .map(|(s, data)| (s, sha(data)))
+                .collect();
+            if !helpers.is_empty() {
+                c["rust_bridge"]["modules"] = json!(helpers)
+            }
         }
         if f.rust_bridge.is_some() || !f.rust_crates.is_empty() {
             add(c, "ops", json!("extern_rust"))
@@ -426,10 +436,25 @@ pub(super) fn report(packages: &Map<String, Package>, root: &str) -> Result<Valu
     let mut bundles = json!({});
     let mut summary = json!({"pure_bundles":[],"proc_bundles":[],"ffi_bundles":[]});
     for (id, p) in packages {
-        let entry = scan(p)?;
-        if entry["direct_effects"] == json!([]) {
-            add(&mut summary, "pure_bundles", json!(id))
+        // Direct effects depend only on this package and its resolved
+        // import names. Always recompute the transitive closure below.
+        let mut key = cache::Key::new();
+        key.add(serde_json::to_vec(&p.deps).map_err(err)?);
+        for (name, data) in &p.files {
+            if name != "bundle.lock" {
+                key.add(name);
+                key.add(data);
+            }
         }
+        let cached = key.entry("effects");
+        let entry: Value =
+            if let Some(value) = cached.read().and_then(|b| serde_json::from_slice(&b).ok()) {
+                value
+            } else {
+                let value = scan(p)?;
+                cached.publish(&serde_json::to_vec(&value).map_err(err)?);
+                value
+            };
         for e in ["ffi", "proc"] {
             if !entry["capabilities"][e].is_null() {
                 add(&mut summary, &format!("{e}_bundles"), json!(id))
@@ -457,6 +482,11 @@ pub(super) fn report(packages: &Map<String, Package>, root: &str) -> Result<Valu
             }
             bundles[id]["transitive_effects"] = json!(tags);
             pending.remove(id);
+        }
+    }
+    for id in packages.keys() {
+        if bundles[id]["transitive_effects"] == json!([]) {
+            add(&mut summary, "pure_bundles", json!(id))
         }
     }
     summary["effects"] = bundles[root]["transitive_effects"].clone();

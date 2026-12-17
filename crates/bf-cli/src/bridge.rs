@@ -63,6 +63,26 @@ fn compile(
         bf_bundle::sha(format!("{}:{}:{}", meta["name"], meta["version"], indices[0]).as_bytes())
             [..16]
             .to_string();
+    let mut key = bf_bundle::cache::Key::new();
+    key.add([release as u8, aot as u8]);
+    key.add(&manifest);
+    key.add(fs::read(dir.join("Cargo.lock")).unwrap_or_default());
+    key.add(
+        Command::new("rustc")
+            .arg("-vV")
+            .output()
+            .map_err(err)?
+            .stdout,
+    );
+    for var in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTC",
+    ] {
+        key.add(std::env::var_os(var).unwrap_or_default().as_encoded_bytes());
+    }
     let mut system_libs = Vec::new();
     let mut emitter = Emitter::new(ir);
     let ffi = &meta["ffi"];
@@ -78,6 +98,7 @@ fn compile(
                 } else {
                     format!("lib{local}.a")
                 };
+                key.add(fs::read(&path).map_err(err)?);
                 fs::copy(path, dir.join(file)).map_err(err)?;
                 writeln!(build,"println!(\"cargo:rustc-link-search=native={{}}\",env!(\"CARGO_MANIFEST_DIR\"));").unwrap();
                 format!("static={local}")
@@ -94,9 +115,40 @@ fn compile(
         }
     }
     build.push('}');
+    key.add(&build);
     fs::write(dir.join("build.rs"), build).map_err(err)?;
     if let Some(file) = ffi["rust_bridge"].as_str() {
-        let bridge = package.join("source").join(file);
+        // Preserve relative mod/include paths without hashing a random
+        // staging directory. Hash helpers as well as the bridge entry.
+        fn copy_tree(
+            src: &Path,
+            dst: &Path,
+            key: &mut bf_bundle::cache::Key,
+        ) -> Result<(), String> {
+            fs::create_dir_all(dst).map_err(err)?;
+            let mut entries = fs::read_dir(src)
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)?;
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                let target = dst.join(e.file_name());
+                key.add(e.file_name().as_encoded_bytes());
+                if e.file_type().map_err(err)?.is_dir() {
+                    key.add("dir");
+                    copy_tree(&e.path(), &target, key)?;
+                    key.add("end");
+                } else {
+                    let bytes = fs::read(e.path()).map_err(err)?;
+                    key.add("file");
+                    key.add(&bytes);
+                    fs::write(target, bytes).map_err(err)?;
+                }
+            }
+            Ok(())
+        }
+        copy_tree(&package.join("source"), &dir.join("source"), &mut key)?;
+        let bridge = Path::new("source").join(file);
         writeln!(emitter.code, "#[path={bridge:?}] pub mod bf_bridge_{hash};").unwrap();
     }
     let init = if aot {
@@ -126,6 +178,8 @@ fn compile(
     manifest.push_str(&format!(
         "[lib]\nname='{library}'\npath='lib.rs'\ncrate-type=['{kind}']\n[profile.dev]\ndebug=0\n"
     ));
+    key.add(&manifest);
+    key.add(&emitter.code);
     fs::write(dir.join("Cargo.toml"), manifest).map_err(err)?;
     fs::write(dir.join("lib.rs"),format!("#![allow(dead_code,unused_variables,unused_mut,unused_parens,unsafe_op_in_unsafe_fn)]\nconst _: &str=env!(\"BF_GENERATED_ROOT\");\n{}",emitter.code)).map_err(err)?;
     let file = if aot {
@@ -141,12 +195,20 @@ fn compile(
             std::env::consts::DLL_SUFFIX
         )
     };
-    let path = native::cargo(
-        dir,
-        release,
-        &file,
-        ffi["rust_crates"].as_object().is_none_or(|o| o.is_empty()),
-    )?;
+    let offline = ffi["rust_crates"].as_object().is_none_or(|o| o.is_empty());
+    let pinned = offline || dir.join("Cargo.lock").exists();
+    let cache = key.entry("ffi");
+    let path = if let Some(bytes) = pinned.then(|| cache.read()).flatten() {
+        let path = dir.join(&file);
+        fs::write(&path, bytes).map_err(err)?;
+        path
+    } else {
+        let path = native::cargo(dir, release, &file, offline)?;
+        if pinned {
+            cache.publish(&fs::read(&path).map_err(err)?)
+        }
+        path
+    };
     Ok(Product {
         system_libs,
         _dir: temp,
@@ -154,7 +216,7 @@ fn compile(
         init,
     })
 }
-pub fn jit(path: &Path, ir: &IrModule) -> Result<bf_codegen::CompiledJit, String> {
+pub fn jit(path: &Path, ir: &IrModule, assembly: bool) -> Result<bf_codegen::CompiledJit, String> {
     let mut libs = Vec::new();
     let mut symbols = Vec::new();
     for (dir, indices) in groups(path, ir) {
@@ -177,7 +239,7 @@ pub fn jit(path: &Path, ir: &IrModule) -> Result<bf_codegen::CompiledJit, String
             libs.push((lib, product));
         }
     }
-    unsafe { bf_codegen::compile_with_symbols(ir, &symbols, Box::new(libs)) }
+    unsafe { bf_codegen::compile_with_assembly(ir, &symbols, Box::new(libs), assembly) }
 }
 pub fn native_source(
     path: &Path,

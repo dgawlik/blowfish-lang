@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "name": "acme/weather-api",
+  "kind": "lib",
+  "version": "1.0.0",
+  "dependencies": {
+    "acme/json": {
+      "source": {
+        "registry": "default",
+        "version": "^0.4"
+      }
+    },
+    "acme/http-client": {
+      "source": {
+        "registry": "default",
+        "version": "^1.2"
+      }
+    }
+  }
+}

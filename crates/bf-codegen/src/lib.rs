@@ -41,8 +41,10 @@ use std::collections::HashMap;
 use std::ptr;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClifFnDump {
+    pub asm: String,
+    pub code_size: usize,
     pub name: String,
     pub pre_opt: String,
     pub post_opt: String,
@@ -50,7 +52,7 @@ pub struct ClifFnDump {
     pub post_opt_inst_count: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClifDump {
     pub functions: Vec<ClifFnDump>,
 }
@@ -893,7 +895,6 @@ fn sanitize_symbol(name: &str) -> String {
         .collect()
 }
 
-/// Compiles a verified Stage 4 [`IrModule`] via `cranelift-jit`.
 fn host_isa(ir: &IrModule, aot: bool, release: bool) -> Result<Arc<dyn TargetIsa>, String> {
     // Verify Stage 4 Perceus IR before touching Cranelift.
     if let Err(errs) = bf_ir::verify_module(ir) {
@@ -971,10 +972,25 @@ impl Descriptors {
         }
     }
 }
+#[derive(Serialize, Deserialize)]
 pub struct NativeObject {
     pub object: Vec<u8>,
     pub metadata: Vec<u8>,
     pub clif: ClifDump,
+}
+/// Include host CPU features as well as the target triple. Verification
+/// runs even on a hit so cache reuse cannot suppress IR diagnostics.
+pub fn object_target(ir: &IrModule, release: bool) -> Result<String, String> {
+    let isa = host_isa(ir, true, release)?;
+    Ok(format!(
+        "{} {:?} {}",
+        isa.triple(),
+        isa.isa_flags()
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>(),
+        isa.flags()
+    ))
 }
 pub fn compile_object(ir: &IrModule, release: bool) -> Result<NativeObject, String> {
     let isa = host_isa(ir, true, release)?;
@@ -989,6 +1005,7 @@ pub fn compile_object(ir: &IrModule, release: bool) -> Result<NativeObject, Stri
         isa,
         cranelift_object::ObjectModule::new(builder),
         true,
+        true,
         Box::new(()),
     )?;
     let object = compiled.module.finish().emit().map_err(|e| e.to_string())?;
@@ -1001,6 +1018,18 @@ pub fn compile_object(ir: &IrModule, release: bool) -> Result<NativeObject, Stri
         },
     })
 }
+/// Preserve the JIT's IR (including local call linkage) for snapshots.
+/// Stop before relocation so inspection never needs to build or load FFI.
+pub fn inspect_clif(ir: &IrModule) -> Result<ClifDump, String> {
+    let isa = host_isa(ir, false, true)?;
+    let builder = JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
+    let module = JITModule::new(builder);
+    let built = compile_module(ir, isa, module, false, false, Box::new(()))?;
+    Ok(ClifDump {
+        functions: built.clif_dumps,
+    })
+}
+
 pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
     unsafe { compile_with_symbols(ir, &[], Box::new(())) }
 }
@@ -1011,6 +1040,19 @@ pub unsafe fn compile_with_symbols(
     ir: &IrModule,
     symbols: &[(String, *const u8)],
     guard: Box<dyn Send + Sync>,
+) -> Result<CompiledJit, String> {
+    unsafe { compile_with_assembly(ir, symbols, guard, false) }
+}
+
+/// Compile the JIT module, optionally retaining a native listing for --emit.
+///
+/// # Safety
+/// The symbol and lifetime requirements are identical to [`compile_with_symbols`].
+pub unsafe fn compile_with_assembly(
+    ir: &IrModule,
+    symbols: &[(String, *const u8)],
+    guard: Box<dyn Send + Sync>,
+    assembly: bool,
 ) -> Result<CompiledJit, String> {
     for (i, f) in ir.functions.iter().enumerate() {
         if f.foreign.as_ref().is_some_and(|ext| !ext.export)
@@ -1039,7 +1081,7 @@ pub unsafe fn compile_with_symbols(
         lease,
         clif_dumps,
         ..
-    } = compile_module(ir, isa, module, false, guard)?;
+    } = compile_module(ir, isa, module, false, assembly, guard)?;
     module
         .finalize_definitions()
         .map_err(|e| format!("JIT finalize_definitions failed: {e}"))?;
@@ -1097,8 +1139,14 @@ fn compile_module<M: Module>(
     isa: Arc<dyn TargetIsa>,
     mut module: M,
     native: bool,
+    assembly: bool,
     guard: Box<dyn Send + Sync>,
 ) -> Result<Built<M>, String> {
+    let disassembler = if assembly {
+        Some(isa.to_capstone().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let ptr_ty = module.target_config().pointer_type();
     let c_conv = isa.default_call_conv();
 
@@ -1312,11 +1360,28 @@ fn compile_module<M: Module>(
         let post_opt = ctx.func.display().to_string();
         let post_opt_inst_count = count_clif_insts(&ctx.func);
 
+        ctx.set_disasm(assembly);
         module
             .define_function(fn_ids[idx], &mut ctx)
             .map_err(|e| format!("Cranelift define_function failed for `{}`: {e}", f.name))?;
 
+        // Decode the final instruction buffer, retaining its relocation and
+        // trap annotations. No linking or foreign library loading is needed.
+        let (asm, code_size) = if let Some(cs) = &disassembler {
+            let code = ctx
+                .compiled_code()
+                .ok_or("missing Cranelift machine code")?;
+            (
+                code.disassemble(Some(&ctx.func.params), cs)
+                    .map_err(|e| e.to_string())?,
+                code.code_buffer().len(),
+            )
+        } else {
+            (String::new(), 0)
+        };
         clif_dumps.push(ClifFnDump {
+            asm,
+            code_size,
             name: f.name.clone(),
             pre_opt,
             post_opt,
