@@ -17,3 +17,8 @@ bf-rt.workspace = true
 bf-codegen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+bf-bundle = { path = "../bf-bundle" }
+
+[dev-dependencies]
+tempfile = "3"

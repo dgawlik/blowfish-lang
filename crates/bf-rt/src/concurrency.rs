@@ -230,14 +230,14 @@ impl Drop for Worker {
     }
 }
 
-fn allocate<T>(value: T) -> *mut T {
+pub(crate) fn allocate<T>(value: T) -> *mut T {
     unsafe {
         let p = bf_alloc(size_of::<T>(), align_of::<T>()).cast::<T>();
         p.write(value);
         p
     }
 }
-unsafe fn release_handle<T>(p: *mut u8) {
+pub(crate) unsafe fn release_handle<T>(p: *mut u8) {
     if !p.is_null() {
         unsafe {
             weak::release(p.cast(), || {
@@ -256,6 +256,7 @@ pub fn handle_ops(kind: Trace) -> TypeOps {
         unsafe {
             let obj = *p.cast::<*mut u8>();
             match (*ops).trace {
+                Trace::Exclusive => release_handle::<crate::os::Resource>(obj),
                 Trace::Thread => release_handle::<Worker>(obj),
                 Trace::Reply => release_handle::<Reply>(obj),
                 _ => unreachable!(),
@@ -264,6 +265,7 @@ pub fn handle_ops(kind: Trace) -> TypeOps {
     }
     unsafe extern "C" fn display(_: *const u8, ops: *const TypeOps) -> *mut BfBufHeader {
         alloc_str_from_rust(match unsafe { (*ops).trace } {
+            Trace::Exclusive => "<OS handle>",
             Trace::Thread => "<Thread>",
             Trace::Reply => "<Reply>",
             _ => "<Inbox>",
@@ -287,7 +289,7 @@ pub fn handle_ops(kind: Trace) -> TypeOps {
 
 // Use the same concrete tag order and padding as pattern matching, including
 // boxed results whose payload is larger than the inline layout limit.
-unsafe fn arm(out: *mut u8, ops: *const TypeOps, name: &str) -> *mut u8 {
+pub(crate) unsafe fn arm(out: *mut u8, ops: *const TypeOps, name: &str) -> *mut u8 {
     unsafe {
         let d = &*((*ops).extra as *const VariantOpsDesc);
         let base = if d.is_boxed {

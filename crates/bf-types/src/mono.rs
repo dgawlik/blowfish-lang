@@ -316,10 +316,14 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         // 5. Validate `main` signature if present.
         if let Some(mf_id) = main_fn {
             let mf = &hir_fns[mf_id.0 as usize];
-            if !mf.params.is_empty() {
+            if !mf.params.is_empty()
+                && !(mf.params.len() == 1
+                    && !mf.params[0].is_mut
+                    && mf.params[0].ty == HirType::Vec(Box::new(HirType::Str)))
+            {
                 mono.tc.diags.error(
                     "E_INVALID_MAIN_SIG",
-                    "`main` parameters (such as `args: Vec[Str]`) are not yet supported yet; use `fn main()` or `effect fn main()`",
+                    "`main` accepts no parameters or a single `args: Vec[Str]`",
                     mf.span,
                 );
             }

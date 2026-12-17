@@ -9,6 +9,7 @@ mod const_eval;
 mod interfaces;
 mod meta;
 mod mono;
+mod os;
 mod overload;
 mod patterns;
 mod smart_cast;
@@ -1322,6 +1323,7 @@ impl TypeSubst {
                 self.format_ty_with_defs(&a, defs),
                 self.format_ty_with_defs(&b, defs)
             ),
+            Ty::Handle(k, ..) if k.is_exclusive() => format!("{k:?}"),
             Ty::Handle(k, a, _) => format!("{k:?}[{}]", self.format_ty_with_defs(&a, defs)),
             Ty::Map(k, v) => format!(
                 "Map[{}, {}]",
@@ -1997,6 +1999,7 @@ struct TypeParamScope {
 }
 
 pub(crate) struct TypeChecker<'a> {
+    audit_receivers: Option<&'a mut BTreeMap<usize, &'static str>>,
     interfaces: interfaces::Registry,
     sources: Vec<&'a ast::Program>,
     metadata: HashMap<meta::Descriptor, usize>,
@@ -2078,6 +2081,31 @@ pub fn check_program(program: &ast::Program, diags: &mut DiagnosticBag) -> HirPr
 /// Runs Stage 2 HM type & effect inference + Stage 3 Monomorphization across multiple modules
 /// (enforcing `pub` and `opaque type` module boundaries).
 pub fn check_modules(modules: &[ModuleInput<'_>], diags: &mut DiagnosticBag) -> HirProgram {
+    check_inputs(modules, diags, None)
+}
+
+/// Resolve ambiguous member names before dead code removal. In particular,
+/// socket.recv and inbox.recv carry different effects. Unresolved modules
+/// leave gaps for the whole-bundle source pass to fill conservatively.
+pub fn audit_receivers(program: &ast::Program) -> BTreeMap<usize, &'static str> {
+    let mut receivers = BTreeMap::new();
+    let mut diags = DiagnosticBag::new();
+    check_inputs(
+        &[ModuleInput {
+            name: "main".into(),
+            program,
+        }],
+        &mut diags,
+        Some(&mut receivers),
+    );
+    receivers
+}
+
+fn check_inputs(
+    modules: &[ModuleInput<'_>],
+    diags: &mut DiagnosticBag,
+    audit_receivers: Option<&mut BTreeMap<usize, &'static str>>,
+) -> HirProgram {
     let mod_count = modules.len();
     let mut imported_modules = vec![HashMap::new(); mod_count];
     for map in &mut imported_modules {
@@ -2104,6 +2132,7 @@ pub fn check_modules(modules: &[ModuleInput<'_>], diags: &mut DiagnosticBag) -> 
         })
         .collect();
     let mut checker = TypeChecker {
+        audit_receivers,
         interfaces,
         sources: modules.iter().map(|m| m.program).collect(),
         metadata: HashMap::new(),
@@ -5779,6 +5808,23 @@ impl<'a> TypeChecker<'a> {
                         let v = self.resolve_type_arg_as_type(&args[1]);
                         return Ty::Map(Box::new(k), Box::new(v));
                     }
+                    "File" | "TcpStream" | "TcpListener" | "UdpSocket" | "ChildProcess" => {
+                        if !args.is_empty() {
+                            self.diags.error(
+                                "E_TYPE_ARITY",
+                                "OS handles do not take type arguments",
+                                te.span,
+                            )
+                        }
+                        let k = match name {
+                            "File" => HandleKind::File,
+                            "TcpStream" => HandleKind::TcpStream,
+                            "TcpListener" => HandleKind::TcpListener,
+                            "UdpSocket" => HandleKind::UdpSocket,
+                            _ => HandleKind::ChildProcess,
+                        };
+                        return Ty::Handle(k, Box::new(Ty::unit()), Box::new(Ty::unit()));
+                    }
                     "Thread" | "Inbox" | "Reply" => {
                         let kind = match name {
                             "Thread" => HandleKind::Thread,
@@ -6830,6 +6876,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_expr_inner(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> TypedExpr {
+        if let Some(value) = self.os_reference(expr, expected) {
+            return value;
+        }
         match &expr.kind {
             ast::ExprKind::IntLit(raw) => {
                 let ty = self.check_int_lit_ty(false, *raw, expected);
@@ -8587,6 +8636,50 @@ impl<'a> TypeChecker<'a> {
             return self.check_nominal_tuple_ctor(path, eff_targs, args, span);
         }
 
+        let std_path = match &callee.kind {
+            ast::ExprKind::Ident(id) if self.lookup_any_lexical_readonly(id).is_none() => self
+                .imported_modules[self.cur_module_id.0 as usize]
+                .get(id)
+                .cloned(),
+            ast::ExprKind::Path(parts) if parts.len() == 3 => Some(parts.clone()),
+            ast::ExprKind::Path(parts) if parts.len() == 2 => self.imported_modules
+                [self.cur_module_id.0 as usize]
+                .get(&parts[0])
+                .cloned()
+                .map(|mut p| {
+                    p.push(parts[1].clone());
+                    p
+                }),
+            _ => None,
+        };
+        if let Some([std, m, n]) = std_path.as_deref()
+            && std == "std"
+        {
+            if let Some(call) = self.os_call(m, n, None, args, span) {
+                if !type_args.is_empty() {
+                    self.diags
+                        .error("E_TYPE_ARITY", "OS operations take no type arguments", span);
+                }
+                return call;
+            }
+            if m == "io" {
+                return self.check_io_call(n, args, span);
+            }
+            // Avoid reinterpreting an unknown standard operation as an
+            // indirect call through its own first-class adapter.
+            if matches!(m.as_str(), "net" | "fs" | "proc" | "time" | "rand") {
+                self.diags.error(
+                    "E_UNKNOWN_STD_OP",
+                    format!("unknown operation std::{m}::{n}"),
+                    span,
+                );
+                return TypedExpr {
+                    kind: TypedExprKind::UnitLit,
+                    ty: self.subst.fresh_var(),
+                    span,
+                };
+            }
+        }
         // 2. Module-qualified calls: `std::io::println(...)`, `std::testing::assert_eq(...)`, `other_mod::foo(...)`
         if let ast::ExprKind::Path(parts) = &callee.kind {
             if parts.len() >= 2 && parts[parts.len() - 2] == "meta" {
@@ -9204,6 +9297,19 @@ impl<'a> TypeChecker<'a> {
                 if path == ["std", "meta"] {
                     return self.meta_call(&method.node, type_args, args, span);
                 }
+                if path.len() == 2
+                    && path[0] == "std"
+                    && let Some(call) = self.os_call(&path[1], &method.node, None, args, span)
+                {
+                    if !type_args.is_empty() {
+                        self.diags.error(
+                            "E_TYPE_ARITY",
+                            "OS operations take no type arguments",
+                            span,
+                        );
+                    }
+                    return call;
+                }
                 if path == ["std", "io"] {
                     return self.check_io_call(&method.node, args, span);
                 }
@@ -9225,6 +9331,29 @@ impl<'a> TypeChecker<'a> {
 
         // Check `receiver` ONCE for all value-method dispatch tiers!
         let recv = self.check_expr_inner(receiver, None);
+        if let Some(sites) = &mut self.audit_receivers {
+            let tag = match self.subst.resolve(&recv.ty) {
+                Ty::Handle(HandleKind::File, ..) => "fs",
+                Ty::Handle(HandleKind::ChildProcess, ..) => "proc",
+                Ty::Handle(
+                    HandleKind::TcpStream | HandleKind::UdpSocket | HandleKind::TcpListener,
+                    ..,
+                ) => "net",
+                Ty::Handle(..) => "conc",
+                Ty::Var(_) => "",
+                _ => "user",
+            };
+            if !tag.is_empty() {
+                sites.insert(method.span.start, tag);
+            }
+        }
+        if let Some(call) = self.os_call("", &method.node, Some(&recv), args, span) {
+            if !type_args.is_empty() {
+                self.diags
+                    .error("E_TYPE_ARITY", "OS operations take no type arguments", span);
+            }
+            return call;
+        }
         if let Some(call) = self.concurrent_method(&recv, &method.node, type_args, args, span) {
             return call;
         }

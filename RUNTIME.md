@@ -154,6 +154,8 @@ Decentralized package discovery hosted on GitHub (similar to Cargo's sparse HTTP
 - `inferred_effects` lets tools preview a package's direct effects before download; after download, `bf audit` **always re-infers** effects directly from `.bf` source.
 - Additional/private GitHub sparse indexes can be configured in `bundle.json` (or `~/.blowfish/config.json`) under `"registries"`.
 
+Set each registry URL to the directory containing the scope directories, including the final `/index` where applicable. A local directory also works for an offline index. For example, `"registries": {"default": "./index"}` resolves `acme/json` via `./index/acme/json.json`. The project supplies the default index location. HTTPS indexes require HTTPS archive URLs. Archive paths in an offline index can be relative to the index root.
+
 ### 3.4 Deterministic Lockfile (`bundle.lock`)
 Every `app` bundle maintains a `bundle.lock` (checked into version control) that pins exact resolved versions, download URLs/paths, archive SHA-256 hashes, FFI Cargo lock digests, and verified `inferred_effects`:
 
@@ -274,6 +276,8 @@ For every bundle `B` in the resolved dependency graph, `bf audit`:
   }
 }
 ```
+
+The scanner visits all production source files, including unimported modules. For parsed source the type checker identifies ambiguous method receivers before pruning. Unresolved imports and foreign declaration syntax use the source tokens and import bindings. This can conservatively classify ambiguous method names. FFI reporting records declared crates, bridge and local library hashes, bundled build scripts and the possibility of build-time execution by dependencies. Auditing does not compile Rust code or run Cargo. `bf lock` separately resolves declared Rust crates using a temporary data-only Cargo manifest and records the lock text and digest when no bundled `ffi/Cargo.lock` exists.
 
 ### 4.4 Optional CI Capability Drift Gate (`bf audit --check`)
 - Running `bf audit` alone **always succeeds (exit `0`)** and prints the JSON report (or writes it via `-o audit.json`), without ever blocking execution.
@@ -401,7 +405,44 @@ Every AOT executable, JIT session, and `--staticlib` host executes a minimal 2-s
 
 *(Standard OS I/O, filesystem, networking, process spawning, clocks, and OS entropy calls in `libbf_rt` wrap the platform OS APIs directly and return clean Blowfish variant errors such as `#IoError(Str)`, `#NotFound`, `#OsPermissionDenied`, or `#Timeout`.)*
 
-### 7.3 Standard Process Exit Codes
+### 7.3 OS operations in the JIT
+
+Use `use std::fs`, `use std::net`, `use std::proc`, `use std::time`, `use std::rand` or `use std::io`. The table gives the **payload of #Ok** for fallible operations. Each can also return `#IoError(Str)`. Missing keys, files or executable names can return `#NotFound`. Resource methods can return `#Closed`, and socket transfers, connects and accepts can return `#Timeout`. Direct values are marked explicitly.
+
+| Call | Result | Behavior |
+| --- | --- | --- |
+| `io.read_line()`, `io.stdin()` | `Str` | Read one line and remove its line ending. EOF yields an empty string. |
+| `io.print(text)`, `io.stdout(text)`, `io.eprint(text)`, `io.stderr(text)` | `Unit` | Write and flush without a newline. Existing `println` and `eprintln` return `Unit` directly. |
+| `io.env_get(key)` | `Str` | Read a Unicode environment variable. |
+| `fs.read_text(path)`, `fs.read_bytes(path)` | `Str`, `Bytes` | Read a whole file. Text must be UTF-8. |
+| `fs.write_text(path, text)`, `fs.append_text(path, text)`, `fs.write_bytes(path, bytes)` | `Unit` | Create or write a file. |
+| `fs.mkdir(path)`, `fs.rename(from, to)`, `fs.delete(path)` | `Unit` | Make directories including parents, move a path, remove a file or empty directory. |
+| `fs.list(path)`, `fs.stat(path)`, `fs.exists(path)` | `Vec[Str]`, `u64`, direct `Bool` | Sorted entry names, byte length, existence. |
+| `fs.open(path)`, `fs.create(path)` | `File` | Open for reading, or truncate and open for reading and writing. |
+| `net.dns(host)`, `net.connect(addr)`, `net.tcp_bind(addr)`, `net.udp_bind(addr)` | `Vec[Str]`, `TcpStream`, `TcpListener`, `UdpSocket` | Addresses include a port, for example `"127.0.0.1:0"` for an ephemeral local port. |
+| `listener.accept()`, `socket.local_addr()` | `TcpStream`, `Str` | Accept one connection or query the current local endpoint. |
+| `file.read(limit)`, `stream.read(limit)`, `file.write(bytes)`, `stream.write(bytes)` | `Bytes`, `Unit` for writes | A read consumes up to `limit: usize` bytes. Writes send the entire buffer. |
+| `udp.send_to(addr, bytes)`, `udp.recv_from(limit)` | `usize`, `Bytes` | Sent byte count or one datagram payload. The sender address is discarded. |
+| `socket.set_read_timeout(ms)` | `Unit` | Set a read deadline in milliseconds for TCP streams and UDP sockets. |
+| `proc.spawn(cmd, args)`, `child.wait()`, `child.kill()` | `ChildProcess`, `Int`, `Unit` | Pass optional `Vec[Str]` as individual arguments. Wait returns the process exit code or -1 if unavailable. |
+| `handle.close()` | `Unit` | Close for all local aliases. Dropping the final handle releases it automatically. |
+| `time.now()`, `time.monotonic()`, `time.sleep(ms)` | direct `u64`, `u64`, `Unit` | Milliseconds since Unix epoch or first monotonic reading. Sleep takes `u64` milliseconds. |
+| `rand.u64()`, `rand.fill(len)` | direct `u64`, fallible `Bytes` | OS entropy. `len` is a `usize`. Failure to obtain a direct random word traps. |
+
+```blowfish
+use std::fs
+use std::io
+
+effect fn main(args: Vec[Str]) {
+    let text = fs.read_text(args[0])?
+    io.println(text)
+    #Ok(())
+}
+```
+
+Run with `bf run example.bf -- README.md`. Only arguments following `--` are passed to the program. The trampoline creates an owned vector and releases it after a borrowed call. An owned parameter transfers this responsibility to the compiled function.
+
+### 7.4 Standard Process Exit Codes
 
 | Exit Code | Meaning |
 | :--- | :--- |

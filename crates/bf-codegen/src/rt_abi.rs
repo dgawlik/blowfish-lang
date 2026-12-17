@@ -38,6 +38,8 @@ pub struct RuntimeFuncs {
     pub weak_is_alive: FuncId,
     pub rawval_write_prepare: FuncId,
     pub mark_shared: FuncId,
+    pub os_call: FuncId,
+    pub args: FuncId,
     pub conc_spawn: FuncId,
     pub reply_new: FuncId,
     pub conc_call: FuncId,
@@ -198,6 +200,8 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_weak_is_alive);
     sym!(bf_rt_rawval_write_prepare);
     sym!(bf_rt_mark_shared);
+    sym!(bf_rt_os_call);
+    sym!(bf_rt_args);
     sym!(bf_rt_conc_spawn);
     sym!(bf_rt_reply_new);
     sym!(bf_rt_conc_call);
@@ -425,6 +429,8 @@ where
             &[p],
         )?,
         mark_shared: decl_ext(module, "bf_rt_mark_shared", c_conv, &[p, p], &[])?,
+        os_call: decl_ext(module, "bf_rt_os_call", c_conv, &[p, p, p, p, p, p], &[])?,
+        args: decl_ext(module, "bf_rt_args", c_conv, &[], &[p])?,
         conc_spawn: decl_ext(
             module,
             "bf_rt_conc_spawn",

@@ -481,6 +481,7 @@ impl fmt::Display for IrType {
             IrType::Vec(elem) => write!(f, "vec<{elem}>"),
             IrType::Map(k, v) => write!(f, "map<{k}, {v}>"),
             IrType::Handle(HandleKind::Thread, msg, ret) => write!(f, "Thread[{msg}, {ret}]"),
+            IrType::Handle(kind, ..) if kind.is_exclusive() => write!(f, "{kind:?}"),
             IrType::Handle(kind, msg, _) => write!(f, "{kind:?}[{msg}]"),
             IrType::Weak(elem) => write!(f, "weak<{elem}>"),
             IrType::RawVal(elem) => write!(f, "rawval<{elem}>"),

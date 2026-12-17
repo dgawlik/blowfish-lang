@@ -179,6 +179,28 @@ pub fn verify_function_at_pass(
             // Type-check key instruction operands.
             match inst {
                 IrInst::MarkShared { val, ty } => {
+                    // A later use of the same handle in this block proves an
+                    // external alias. Indirect graphs are checked at publication.
+                    let mut roots = vec![(*val, ty)];
+                    if let Some((b, Some(i), _)) = defs.get(val)
+                        && let IrInst::MakeClosure { captures, .. } = &f.blocks[*b].insts[*i]
+                    {
+                        roots.extend(captures.iter().map(|(v, t)| (*v, t)));
+                    }
+                    for (v, t) in roots {
+                        if matches!(t, IrType::Handle(k, ..) if k.is_exclusive())
+                            && bb
+                                .insts
+                                .iter()
+                                .skip(i_idx + 2)
+                                .any(|next| next.used_values().contains(&v))
+                        {
+                            err(format!(
+                                "E_ALIASED_HANDLE: {v} remains live after transfer in {}",
+                                bb.id
+                            ));
+                        }
+                    }
                     if !ty.is_rc() || defs.get(val).is_some_and(|(_, _, actual)| actual != ty) {
                         err(format!(
                             "invalid mark_shared descriptor for {val} in {}",

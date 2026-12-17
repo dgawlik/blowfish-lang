@@ -1,7 +1,9 @@
-//! `bf` CLI — Sprint 2 (`bf run`, `bf dump <ast|hir|perceus|clif>`, and `bf test`).
+//! `bf` CLI for source bundles, capability auditing, JIT compilation and testing.
 //!
 //! Commands:
-//! - `bf run <file.bf> [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]`
+//! - `bf lock [path]`, `bf pack [path] [-o archive.bfz]`
+//! - `bf audit [path] [--check baseline.json] [--locked] [-o report.json]`
+//! - `bf run [file.bf|path|archive.bfz] [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]`
 //! - `bf dump <ast|hir|perceus|clif> <file.bf> [--fn <glob>] [--pass <P>] [--json] [-o <out>]`
 //! - `bf test [path] [--filter <pat>] [--check-leaks] [--json] [--nocapture]`
 //!
@@ -26,10 +28,14 @@ struct CompiledPipeline {
     ir: IrModule,
 }
 
+mod bundles;
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--strip-docs") {
+    let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    if args[..split].iter().any(|a| a == "--strip-docs") {
+        let trailing = args.split_off(split);
         args.retain(|a| a != "--strip-docs");
+        args.extend(trailing);
         // Set before workers/threads start. Isolated test and thunk workers inherit it.
         unsafe {
             std::env::set_var("BF_STRIP_DOCS", "1");
@@ -41,6 +47,12 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        cmd @ ("audit" | "lock" | "pack") => {
+            bundles::dispatch(cmd, &args[1..]).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            })
+        }
         "run" => cmd_run(&args[1..]),
         "dump" => cmd_dump(&args[1..]),
         "test" => cmd_test(&args[1..]),
@@ -56,12 +68,12 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Blowfish Compiler & Runtime (bf) — Sprint 5 (all commands accept --strip-docs)\n\
+        "Blowfish Compiler & Runtime (bf) — Sprint 8 (all commands accept --strip-docs)\n\
          \n\
          USAGE:\n\
-         \x20 bf run <file.bf> [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]\n\
+         \x20 bf audit [path] [--check baseline.json] [--locked] [-o report.json]\n  bf lock [path]\n  bf pack [path] [-o archive.bfz]\n  bf run [file.bf|path|archive.bfz] [--locked] [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]\n\
          \x20 bf dump <ast|hir|perceus|clif> <file.bf> [--fn <glob>] [--pass <pre-opt|post-opt|pre-rc|post-borrow|post-rc|post-fbip>] [--json] [-o <out>]\n\
-         \x20 bf test [path] [--filter <pat>] [--check-leaks] [--json] [--nocapture]\n"
+         \x20 bf test [path] [--filter <pat>] [--check-leaks] [--json] [--nocapture] [--locked]\n"
     );
 }
 
@@ -292,6 +304,7 @@ fn compile_file(
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
+    let mut locked = false;
     let mut file: Option<PathBuf> = None;
     let mut emit_stages: Vec<String> = Vec::new();
     let mut checked_overflow = true;
@@ -318,6 +331,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     }
                 }
             }
+            "--locked" => locked = true,
             "--" => break,
             flag if flag.starts_with('-') => {
                 eprintln!("error: unknown flag `{flag}` for `bf run`");
@@ -332,10 +346,18 @@ fn cmd_run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let Some(file_path) = file else {
-        eprintln!("error: `bf run` requires a `.bf` file path");
-        return ExitCode::from(2);
+    let mut file_path = file.unwrap_or_else(|| PathBuf::from("."));
+    let stage = match bundles::prepare(&file_path, false, locked) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
     };
+    if let Some(s) = &stage {
+        file_path = s.entry.clone();
+    }
+    bf_rt::set_args(args.get(i + 1..).unwrap_or_default());
 
     set_runtime_env(&file_path);
 
@@ -702,6 +724,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut check_leaks = false;
     let mut as_json = false;
     let mut nocapture = false;
+    let mut locked = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -716,6 +739,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             "--check-leaks" => check_leaks = true,
             "--json" => as_json = true,
             "--nocapture" => nocapture = true,
+            "--locked" => locked = true,
             flag if flag.starts_with('-') => {
                 eprintln!("error: unknown flag `{flag}` for `bf test`");
                 return ExitCode::from(2);
@@ -729,7 +753,17 @@ fn cmd_test(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let root = target_path.unwrap_or_else(|| PathBuf::from("."));
+    let mut root = target_path.unwrap_or_else(|| PathBuf::from("."));
+    let stage = match bundles::prepare(&root, true, locked) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(s) = &stage {
+        root = s.entry.clone();
+    }
     let files = match discover_test_files(&root) {
         Ok(f) => f,
         Err(msg) => {

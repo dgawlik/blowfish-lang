@@ -14,11 +14,13 @@ pub mod type_ops;
 pub mod vec_rt;
 pub mod weak;
 
+mod os;
 pub use bytes_rt::*;
 pub use concurrency::*;
 pub use hash::*;
 pub use map_rt::*;
 pub use mem::*;
+pub use os::*;
 pub use rawval_rt::*;
 pub use str_rt::*;
 pub use testing_rt::*;

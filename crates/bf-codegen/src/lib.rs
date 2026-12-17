@@ -1036,6 +1036,7 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
             &mut fb_ctx,
             &mut module,
             fn_ids[main_idx],
+            main_fn.params.first().map(|p| p.mode),
             &main_fn.ret_ty,
             &ir.type_defs,
             rt,
@@ -1195,6 +1196,7 @@ fn build_main_trampoline(
     fb_ctx: &mut FunctionBuilderContext,
     module: &mut JITModule,
     main_id: FuncId,
+    args_mode: Option<bf_ir::ParamMode>,
     main_ret_ty: &IrType,
     type_defs: &[IrTypeDef],
     rt: RuntimeFuncs,
@@ -1214,8 +1216,22 @@ fn build_main_trampoline(
     fb.switch_to_block(entry);
     fb.seal_block(entry);
 
-    let call = fb.ins().call(main_ref, &[]);
+    let args = if args_mode.is_some() {
+        let f = module.declare_func_in_func(rt.args, fb.func);
+        let c = fb.ins().call(f, &[]);
+        fb.inst_results(c).to_vec()
+    } else {
+        Vec::new()
+    };
+    let call = fb.ins().call(main_ref, &args);
     let res = fb.inst_results(call).to_vec();
+    if matches!(args_mode, Some(bf_ir::ParamMode::Borrowed)) {
+        let f = module.declare_func_in_func(rt.vec_drop, fb.func);
+        let ops = fb
+            .ins()
+            .iconst(ptr_ty, &bf_rt::OPS_STR as *const _ as usize as i64);
+        fb.ins().call(f, &[args[0], ops]);
+    }
     match main_ret_ty {
         IrType::Unit => {
             let zero = fb.ins().iconst(types::I32, 0);
@@ -2960,6 +2976,26 @@ fn lower_ir_function(
                     ret_ty,
                 } => {
                     let res = match op {
+                        CtorOp::Os(operation) => {
+                            // Borrow arguments in their native layouts. The runtime
+                            // initializes one owned result using the concrete row.
+                            let (size, align) = mem_layout(ret_ty);
+                            let (_, out) = alloc_zeroed_slot(&mut fb, size.max(1), align, ptr_ty);
+                            let zero = fb.ins().iconst(ptr_ty, 0);
+                            let mut inputs = [zero; 3];
+                            for (i, (a, t)) in args.iter().zip(arg_tys).enumerate() {
+                                let slot = alloc_slot_for_type(&mut fb, t);
+                                let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                                store_val_to_mem(&mut fb, t, &vals[a], addr, 0, type_defs, ptr_ty);
+                                inputs[i] = addr;
+                            }
+                            let code = fb.ins().iconst(ptr_ty, *operation as i64);
+                            let ops = ops_const!(ret_ty);
+                            let f = get_rt!(rt.os_call);
+                            fb.ins()
+                                .call(f, &[code, inputs[0], inputs[1], inputs[2], out, ops]);
+                            load_val_from_mem(&mut fb, ret_ty, out, 0, type_defs, ptr_ty)
+                        }
                         CtorOp::Concurrent(operation) => {
                             let (size, align) = mem_layout(ret_ty);
                             let (_, out) = alloc_zeroed_slot(&mut fb, size, align, ptr_ty);

@@ -7,7 +7,16 @@ use unicode_ident::{is_xid_continue, is_xid_start};
 /// Lexes a UTF-8 source file and applies the §2.2 line-continuation filter.
 pub fn lex(db: &SourceDb, file: SourceId, diags: &mut DiagnosticBag) -> Vec<Token> {
     let raw = lex_raw(db, file, diags);
-    filter_newlines(raw)
+    let mut tokens = filter_newlines(raw);
+    // proc.spawn and std::proc::spawn use the keyword as a member name.
+    for i in 1..tokens.len() {
+        if matches!(tokens[i - 1].kind, TokenKind::Dot | TokenKind::ColonColon)
+            && tokens[i].kind == TokenKind::KwSpawn
+        {
+            tokens[i].kind = TokenKind::Ident("spawn".into());
+        }
+    }
+    tokens
 }
 
 /// Lexes a UTF-8 source file into raw tokens prior to §2.2 newline filtering.

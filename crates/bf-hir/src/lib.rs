@@ -313,6 +313,7 @@ impl fmt::Display for HirType {
             HirType::Vec(elem) => write!(f, "Vec[{elem}]"),
             HirType::Map(k, v) => write!(f, "Map[{k}, {v}]"),
             HirType::Handle(HandleKind::Thread, msg, ret) => write!(f, "Thread[{msg}, {ret}]"),
+            HirType::Handle(kind, ..) if kind.is_exclusive() => write!(f, "{kind:?}"),
             HirType::Handle(kind, msg, _) => write!(f, "{kind:?}[{msg}]"),
             HirType::Weak(elem) => write!(f, "Weak[{elem}]"),
             HirType::RawVal(elem) => write!(f, "RawVal[{elem}]"),
@@ -738,9 +739,23 @@ pub struct HirCallArg {
 /// Built-in associated constructors (`Vec.new`, `Bytes.from`, `Str.from_utf8`, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub enum HandleKind {
+    File,
+    TcpStream,
+    TcpListener,
+    UdpSocket,
+    ChildProcess,
     Thread,
     Inbox,
     Reply,
+}
+
+impl HandleKind {
+    pub fn is_exclusive(self) -> bool {
+        matches!(
+            self,
+            Self::File | Self::TcpStream | Self::TcpListener | Self::UdpSocket | Self::ChildProcess
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -760,7 +775,50 @@ pub enum ConcOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[repr(u64)]
+pub enum OsOp {
+    Env,
+    ReadLine,
+    Print,
+    Eprint,
+    ReadText,
+    WriteText,
+    AppendText,
+    ReadBytes,
+    WriteBytes,
+    Create,
+    Open,
+    Delete,
+    Rename,
+    List,
+    Mkdir,
+    Stat,
+    Exists,
+    Dns,
+    Connect,
+    Bind,
+    UdpBind,
+    Accept,
+    LocalAddr,
+    SendTo,
+    RecvFrom,
+    Read,
+    Write,
+    Timeout,
+    Close,
+    Spawn,
+    Wait,
+    Kill,
+    Now,
+    Monotonic,
+    Sleep,
+    Random,
+    Fill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum CtorOp {
+    Os(OsOp),
     Concurrent(ConcOp),
     BytesNew,
     BytesWithCapacity,

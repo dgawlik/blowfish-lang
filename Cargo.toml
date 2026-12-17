@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/bf-bundle",
     "crates/bf-diagnostics",
     "crates/bf-syntax",
     "crates/bf-types",

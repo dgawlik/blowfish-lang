@@ -47,7 +47,7 @@ flowchart LR
 - [x] **Sprint 5:** Interfaces, Ordered Coherence, Specificity Dispatch, `dyn` & `std::meta`
 - [x] **Sprint 6:** Swift-Style Sidecar Weak Pointers (`Weak[T]`)
 - [x] **Sprint 7:** CoW Message-Passing Concurrency (`spawn`, `Thread`, `Inbox`, `Reply`, `mark_shared`)
-- [ ] **Sprint 8:** Bundles, OS Stdlib & `bf audit` JSON Capability Reporting (`RUNTIME.md`)
+- [x] **Sprint 8:** Bundles, OS Stdlib & `bf audit` JSON Capability Reporting (`RUNTIME.md`)
 - [ ] **Sprint 9:** Rust FFI (`extern "C"`, `repr(C)`, `blowfish-ffi`) & AOT Compilation
 - [ ] **Sprint 10:** Full `bf` CLI (`test`, `audit --check`, `lock`, `pack`), Build Cache & End-to-End Verification
 
@@ -160,6 +160,11 @@ flowchart LR
   3. Deterministic JSON report emitter (`bf audit [-o audit.json]`) + optional baseline drift check (`bf audit --check baseline.json`, ignoring line-number shifts in `sites`).
   4. `bf-rt` & `std` OS wrappers: `std::io` (`stdin`/`stdout`/`stderr`, `env_get`, `exit(0..=99)` + `InvalidExitCode`, `main(args: Vec[Str])`), `std::fs`, `std::net` (DNS, TCP/UDP), `std::proc`, `std::time`, `std::rand` returning clean Blowfish variant errors (`#IoError`, `#NotFound`, `#Timeout`, etc.).
 - **Verification:** Resolver & SemVer diamond/major-coexistence/cycle tests, `bf audit` JSON determinism & hidden-closure detection tests, `bf audit --check` drift-detection tests (pure dep gaining `net`/`ffi`), and `io`/`fs`/`net`/`proc`/`time`/`rand` runtime integration tests.
+
+**Implementation notes**
+- `bf-bundle` resolves source packages and prepares a distinct module namespace per resolved identity. The CLI accepts bundle directories and archives, generates reproducible archives, and supports `lock`, `audit`, `audit --check` and locked verification. Configure a registry base under `registries` for online resolution.
+- OS calls share a descriptor-based ABI. Files, TCP/UDP resources and processes participate in exclusive transfer checks. See `RUNTIME.md` §7.3 for call signatures.
+- Run `cargo test -p bf-bundle --test resolver`, `cargo test -p bf-cli --test sprint8_harness` and `bf test tests/sprint8 --check-leaks`. The fixtures use local sparse indexes, temporary directories and loopback sockets. Native linking, foreign calls and AOT builds remain in Sprint 9.
 
 ---
 

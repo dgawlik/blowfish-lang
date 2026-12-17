@@ -811,6 +811,7 @@ impl TypeOpsArena {
                 bf_hir::HandleKind::Inbox => bf_rt::Trace::Inbox,
                 bf_hir::HandleKind::Thread => bf_rt::Trace::Thread,
                 bf_hir::HandleKind::Reply => bf_rt::Trace::Reply,
+                _ => bf_rt::Trace::Exclusive,
             })),
             IrType::Bytes => &OPS_BYTES as *const TypeOps,
             IrType::Dyn(_) => self.alloc_ops(bf_rt::make_dyn_ops()),
