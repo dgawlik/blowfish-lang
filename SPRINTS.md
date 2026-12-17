@@ -44,7 +44,7 @@ flowchart LR
 - [x] **Sprint 2:** Biased Perceus RC, Strings, Bytes, Collections, CoW `mut` & `std::testing` / Leak Checks
 - [x] **Sprint 3:** Nullability (`T?`), Nominal Types, Row Records & `#Tag` Open Variants
 - [x] **Sprint 4:** Const Generics `[T; N]`, Heap-Backed Large Arrays, Modules & Closures
-- [ ] **Sprint 5:** Interfaces, Ordered Coherence, Specificity Dispatch, `dyn` & `std::meta`
+- [x] **Sprint 5:** Interfaces, Ordered Coherence, Specificity Dispatch, `dyn` & `std::meta`
 - [ ] **Sprint 6:** Swift-Style Sidecar Weak Pointers (`Weak[T]`)
 - [ ] **Sprint 7:** CoW Message-Passing Concurrency (`spawn`, `Thread`, `Inbox`, `Reply`, `mark_shared`)
 - [ ] **Sprint 8:** Bundles, OS Stdlib & `bf audit` JSON Capability Reporting (`RUNTIME.md`)
@@ -113,6 +113,13 @@ flowchart LR
   5. `dyn Interface` fat pointers (`{ data_ptr, vtable_ptr }`) with closed effect ceilings.
   6. `std::meta` (Option A): lazy immortal `.rodata` `Meta` (`{ name, module, type_name, kind, doc }`), `meta.type_name`/`name`/`doc`/`info`/`field_info`/`module_info`, concrete `dyn Interface` vtable lookup, `--strip-docs` flag.
 - **Verification:** Ordered orphan-rule & ambiguity error suite, specialized `effect fn` purity-soundness tests, `grid[i].push(5)` zero-extra-clone test, `dyn Interface` + `std::meta` & `--strip-docs` tests.
+
+**Implementation notes**
+- Interface names must be unique across the loaded modules and standard prelude. Duplicate names are diagnosed before dispatch.
+- The compilation unit is the local bundle until Sprint 8. Standard interfaces are foreign. Interface implementations are checked across all loaded modules, including specializations declared outside the caller's lexical module.
+- Dynamic values use one reference-counted capture environment and a read-only table of concrete metadata and method adapters. The environment owns the concrete drop operation. A mutable method returns its result together with a new object so earlier snapshots remain valid. Cross-thread sharing belongs to Sprint 7.
+- Nested vector mutation moves a slot out of the unique parent and restores it after the update. The preallocated grid regression test checks for exactly two allocations, one for each vector.
+- Run `cargo test --test sprint5_harness` for the diagnostic, declaration-order, JIT, metadata and leak checks. Run `bf test tests/sprint5 --check-leaks` for the runtime fixtures alone.
 
 ---
 

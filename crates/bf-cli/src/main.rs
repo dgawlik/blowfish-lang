@@ -27,7 +27,14 @@ struct CompiledPipeline {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--strip-docs") {
+        args.retain(|a| a != "--strip-docs");
+        // Set before workers/threads start. Isolated test and thunk workers inherit it.
+        unsafe {
+            std::env::set_var("BF_STRIP_DOCS", "1");
+        }
+    }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
         return ExitCode::SUCCESS;
@@ -49,7 +56,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Blowfish Compiler & Runtime (bf) — Sprint 2\n\
+        "Blowfish Compiler & Runtime (bf) — Sprint 5 (all commands accept --strip-docs)\n\
          \n\
          USAGE:\n\
          \x20 bf run <file.bf> [--emit=ast,hir,perceus,clif] [--checked-overflow | --no-checked-overflow]\n\
@@ -190,7 +197,7 @@ fn load_local_modules_recursive(
                 return Err(diags.render_all(db));
             }
         };
-        let dep_ast = bf_syntax::parse_source(db, file_id, diags);
+        let dep_ast = parse_source(db, file_id, diags);
         if diags.has_errors() {
             return Err(diags.render_all(db));
         }
@@ -198,6 +205,15 @@ fn load_local_modules_recursive(
         loaded.push((mod_name, dep_ast));
     }
     Ok(())
+}
+
+fn parse_source(db: &SourceDb, id: bf_diagnostics::SourceId, diags: &mut DiagnosticBag) -> Program {
+    let mut tokens = bf_syntax::lexer::lex(db, id, diags);
+    if std::env::var_os("BF_STRIP_DOCS").is_some() {
+        use bf_syntax::token::TokenKind;
+        tokens.retain(|t| !matches!(t.kind, TokenKind::DocComment(_) | TokenKind::ModuleDoc(_)));
+    }
+    bf_syntax::parser::parse(tokens, id, diags)
 }
 
 fn compile_file_at_pass(
@@ -217,7 +233,7 @@ fn compile_file_at_pass(
         }
     };
 
-    let ast = bf_syntax::parse_source(&db, file_id, &mut diags);
+    let ast = parse_source(&db, file_id, &mut diags);
     if diags.has_errors() {
         return Err(diags.render_all(&db));
     }

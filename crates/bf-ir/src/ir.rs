@@ -122,6 +122,7 @@ impl fmt::Display for ParamMode {
 /// Concrete SSA value types in Perceus IR.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum IrType {
+    Dyn(String),
     Int(IntKind),
     Float(FloatKind),
     Bool,
@@ -219,7 +220,7 @@ impl IrType {
             | IrType::RawVal(_)
             | IrType::ReuseToken(_)
             | IrType::ClosureEnv => (8, 8),
-            IrType::Fn { .. } => (16, 8),
+            IrType::Dyn(_) | IrType::Fn { .. } => (16, 8),
             IrType::Bytes => (24, 8),
             IrType::RcStats => (48, 8),
             IrType::RcRawSnapshot => (56, 8),
@@ -382,6 +383,7 @@ impl IrType {
             | IrType::Vec(_)
             | IrType::Map(_, _)
             | IrType::RawVal(_)
+            | IrType::Dyn(_)
             | IrType::Fn { .. } => true,
             IrType::Nominal(n) => n.has_rc,
             IrType::Nullable(inner) | IrType::CheckedOverflow(inner) => inner.is_rc(),
@@ -413,6 +415,7 @@ impl IrType {
             | IrType::Vec(_)
             | IrType::Map(_, _)
             | IrType::RawVal(_)
+            | IrType::Dyn(_)
             | IrType::Fn { .. } => true,
             IrType::Nominal(n) => n.uses_null_niche,
             IrType::Record(_)
@@ -522,6 +525,7 @@ impl fmt::Display for IrType {
             IrType::Array(elem, len) => write!(f, "[{elem}; {len}]"),
             IrType::Nominal(n) => write!(f, "nom#{}", n.id.0),
             IrType::ReuseToken(inner) => write!(f, "reuse_tok<{inner}>"),
+            IrType::Dyn(name) => write!(f, "dyn {name}"),
             IrType::Fn { params, ret } => {
                 f.write_str("fn(")?;
                 for (i, p) in params.iter().enumerate() {
@@ -831,6 +835,7 @@ pub enum IrInst {
     },
     /// Constructs a closure value `{ fn_ptr, env_ptr }` capturing values by owned Perceus snapshot.
     MakeClosure {
+        vtable: Option<(usize, Vec<usize>)>,
         dst: ValueId,
         ty: IrType,
         fn_idx: usize,
@@ -853,6 +858,8 @@ pub enum IrInst {
     },
     /// Indirect call through a first-class function/closure value (`callee` borrowed, `args` owned).
     CallIndirect {
+        mut_out: Option<(ValueId, IrType)>,
+        slot: Option<usize>,
         dst: ValueId,
         callee: ValueId,
         callee_ty: IrType,
@@ -1059,6 +1066,12 @@ impl IrInst {
                 ret_ty,
                 ..
             } => vec![(*dst, ret_ty.clone()), (*new_recv, recv_ty.clone())],
+            IrInst::CallIndirect {
+                dst,
+                ret_ty,
+                mut_out: Some(out),
+                ..
+            } => vec![(*dst, ret_ty.clone()), out.clone()],
             IrInst::IndexWrite {
                 new_recv, recv_ty, ..
             } => vec![(*new_recv, recv_ty.clone())],
@@ -1308,9 +1321,10 @@ impl IrInst {
                 v.push((*receiver, Owned));
                 for &a in args {
                     let arg_mode = match op {
-                        MutMethodOp::VecPush | MutMethodOp::MapInsert | MutMethodOp::RawValWrite => {
-                            Owned
-                        }
+                        MutMethodOp::VecRestore
+                        | MutMethodOp::VecPush
+                        | MutMethodOp::MapInsert
+                        | MutMethodOp::RawValWrite => Owned,
                         _ => Borrowed,
                     };
                     v.push((a, arg_mode));

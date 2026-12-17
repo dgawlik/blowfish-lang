@@ -318,6 +318,7 @@ pub fn verify_function_at_pass(
                 IrInst::CallIndirect {
                     callee,
                     callee_ty,
+                    slot,
                     args,
                     arg_tys,
                     ret_ty,
@@ -330,7 +331,11 @@ pub fn verify_function_at_pass(
                                 bb.id
                             ));
                         }
-                        if let IrType::Fn { params, ret } = cty {
+                        if matches!(cty, IrType::Dyn(_)) && slot.is_some() {
+                            if args.len() != arg_tys.len() {
+                                err(format!("invalid dynamic arguments in {}", bb.id));
+                            }
+                        } else if let IrType::Fn { params, ret } = cty {
                             if args.len() != params.len() || arg_tys.len() != params.len() {
                                 err(format!(
                                     "call_indirect in {} passes {} args, expects {}",
@@ -377,8 +382,26 @@ pub fn verify_function_at_pass(
                     }
                 }
                 IrInst::MakeClosure {
-                    fn_idx, captures, ..
+                    fn_idx,
+                    captures,
+                    vtable,
+                    ty,
+                    ..
                 } => {
+                    if let Some((meta, methods)) = vtable {
+                        if !matches!(ty, IrType::Dyn(_))
+                            || captures.len() != 1
+                            || module.const_table.get(*meta).is_none()
+                            || methods.first() != Some(fn_idx)
+                            || methods
+                                .iter()
+                                .any(|idx| module.functions.get(*idx).is_none_or(|f| !f.is_closure))
+                        {
+                            err(format!("invalid dynamic vtable in {}", bb.id));
+                        }
+                    } else if matches!(ty, IrType::Dyn(_)) {
+                        err(format!("missing dynamic vtable in {}", bb.id));
+                    }
                     if let Some(target) = module.functions.get(*fn_idx) {
                         if !target.is_closure {
                             err(format!(

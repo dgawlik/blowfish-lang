@@ -5,6 +5,8 @@
 pub mod aliasing;
 mod builtins;
 mod const_eval;
+mod interfaces;
+mod meta;
 mod mono;
 mod overload;
 mod patterns;
@@ -148,6 +150,7 @@ pub(crate) enum Ty {
     },
     /// First-class function / closure type with an HM effect row variable (`LANGUAGE.md §3.7, §5.3`).
     Fn {
+        inout: bool,
         params: Vec<Ty>,
         ret: Box<Ty>,
         effect: u32,
@@ -638,10 +641,12 @@ impl TypeSubst {
                     .collect(),
             },
             Ty::Fn {
+                inout,
                 params,
                 ret,
                 effect,
             } => Ty::Fn {
+                inout: *inout,
                 params: params
                     .iter()
                     .map(|p| self.resolve_depth(p, depth + 1))
@@ -955,16 +960,18 @@ impl TypeSubst {
             }
             (
                 Ty::Fn {
+                    inout: mpa,
                     params: pa,
                     ret: ra,
                     effect: ea,
                 },
                 Ty::Fn {
+                    inout: mpb,
                     params: pb,
                     ret: rb,
                     effect: eb,
                 },
-            ) if pa.len() == pb.len() => {
+            ) if mpa == mpb && pa.len() == pb.len() => {
                 let mut params = Vec::with_capacity(pa.len());
                 for (x, y) in pa.iter().zip(pb.iter()) {
                     params.push(self.unify_exact(x, y)?);
@@ -972,6 +979,7 @@ impl TypeSubst {
                 let ret = self.unify_exact(&ra, &rb)?;
                 let eff = self.unify_effect_rows(ea, eb)?;
                 Ok(Ty::Fn {
+                    inout: mpa,
                     params,
                     ret: Box::new(ret),
                     effect: eff,
@@ -1344,6 +1352,7 @@ impl TypeSubst {
                 }
             }
             Ty::Fn {
+                inout,
                 params,
                 ret,
                 effect,
@@ -1362,7 +1371,8 @@ impl TypeSubst {
                     .map(|p| self.format_ty_with_defs(p, defs))
                     .collect();
                 format!(
-                    "{eff_prefix}fn({}) -> {}",
+                    "{eff_prefix}fn({}{}) -> {}",
+                    if inout { "mut " } else { "" },
                     ps.join(", "),
                     self.format_ty_with_defs(&ret, defs)
                 )
@@ -1601,6 +1611,23 @@ pub(crate) struct TypedExpr {
 
 #[derive(Debug, Clone)]
 pub(crate) enum TypedExprKind {
+    BoxDyn(Box<TypedExpr>),
+    DynCall {
+        mut_local: Option<LocalId>,
+        receiver: Box<TypedExpr>,
+        slot: usize,
+        args: Vec<(TypedExpr, Ty)>,
+    },
+    Meta {
+        target: Ty,
+        value: Option<Box<TypedExpr>>,
+    },
+    Dispatch {
+        interface: String,
+        params: Vec<Ty>,
+        method: String,
+        args: Vec<TypedCallArg>,
+    },
     IntLit {
         neg: bool,
         raw: u128,
@@ -1678,6 +1705,7 @@ pub(crate) enum TypedExprKind {
     },
     /// Indirect call through a first-class function / closure value.
     CallIndirect {
+        mut_local: Option<LocalId>,
         callee: Box<TypedExpr>,
         args: Vec<(TypedExpr, Ty)>,
     },
@@ -1732,6 +1760,7 @@ pub(crate) enum TypedExprKind {
         args: Vec<(TypedExpr, Ty)>,
     },
     MutMethodCall {
+        place: Option<Box<TypedExpr>>,
         target_id: LocalId,
         target_name: String,
         target_ty: Ty,
@@ -1857,6 +1886,7 @@ pub(crate) struct FnSig {
 
 #[derive(Debug, Clone)]
 pub(crate) enum ResolvedImport {
+    Interface,
     Nominal(NominalDefId),
     Alias(ModuleId, String),
     Const(ModuleId, String),
@@ -1944,6 +1974,9 @@ struct TypeParamScope {
 }
 
 pub(crate) struct TypeChecker<'a> {
+    interfaces: interfaces::Registry,
+    sources: Vec<&'a ast::Program>,
+    metadata: HashMap<meta::Descriptor, usize>,
     pub subst: TypeSubst,
     pub diags: &'a mut DiagnosticBag,
     pub module_names: Vec<String>,
@@ -2037,7 +2070,19 @@ pub fn check_modules(modules: &[ModuleInput<'_>], diags: &mut DiagnosticBag) -> 
     }
 
     let root_module_id = ModuleId(mod_count.saturating_sub(1) as u32);
+    let (interfaces, programs) = interfaces::expand_implementations(modules, diags);
+    let inputs: Vec<_> = modules
+        .iter()
+        .zip(&programs)
+        .map(|(m, program)| ModuleInput {
+            name: m.name.clone(),
+            program,
+        })
+        .collect();
     let mut checker = TypeChecker {
+        interfaces,
+        sources: modules.iter().map(|m| m.program).collect(),
+        metadata: HashMap::new(),
         subst: TypeSubst::default(),
         diags,
         module_names,
@@ -2079,7 +2124,7 @@ pub fn check_modules(modules: &[ModuleInput<'_>], diags: &mut DiagnosticBag) -> 
         shadow_candidates: Vec::new(),
         outer_mut_used_after_shadow: HashSet::new(),
     };
-    checker.run_modules(modules)
+    checker.run_modules(&inputs)
 }
 
 impl<'a> TypeChecker<'a> {
@@ -2252,6 +2297,7 @@ impl<'a> TypeChecker<'a> {
 
     fn run_modules(&mut self, modules: &[ModuleInput<'_>]) -> HirProgram {
         self.seed_builtin_iter_defs();
+        self.interfaces.builtin_count = self.nominal_defs.len();
 
         // =====================================================================
         // Pass 0: Collect `use`, `alias`, nominal `type` placeholders, `const` ASTs, and `fn` stubs
@@ -2268,6 +2314,13 @@ impl<'a> TypeChecker<'a> {
 
             for item in &m_in.program.items {
                 match item {
+                    ast::Item::Interface(i) => {
+                        if i.is_pub {
+                            self.module_exports[m_idx]
+                                .insert(i.name.node.clone(), ResolvedImport::Interface);
+                        }
+                    }
+                    ast::Item::Impl(_) => {}
                     ast::Item::Use(u) => {
                         use_asts.push((mod_id, u));
                     }
@@ -2676,6 +2729,12 @@ impl<'a> TypeChecker<'a> {
         // Validate overload sets: reject duplicate identical receiver signatures within a module
         // (`E_DUPLICATE_FN`) and across merged cross-module imports (`E_IMPORT_COLLISION`).
         self.validate_overload_collisions();
+        self.check_impls(&fn_asts);
+        for (idx, (_, f)) in fn_asts.iter().enumerate() {
+            if self.interfaces.methods.contains_key(&idx) {
+                self.generalize_fn_if_polymorphic(idx, f);
+            }
+        }
 
         // =====================================================================
         // Pass 2: Typecheck function bodies in callee-first SCC topological order
@@ -2706,7 +2765,12 @@ impl<'a> TypeChecker<'a> {
 
             for &idx in &scc {
                 let (mod_id, f_ast) = fn_asts[idx];
-                self.cur_module_id = mod_id;
+                self.cur_module_id = self
+                    .interfaces
+                    .methods
+                    .get(&idx)
+                    .and_then(|m| m.default_module)
+                    .unwrap_or(mod_id);
                 self.cur_fn_idx = idx;
                 self.cur_ret_ty = self.fn_sigs[idx].ret_ty.clone();
                 self.next_local_id = self.fn_sigs[idx].params.len() as u32;
@@ -2829,6 +2893,24 @@ impl<'a> TypeChecker<'a> {
         }
 
         for (idx, sig) in self.fn_sigs.iter().enumerate() {
+            if let Some(m) = self.interfaces.methods.get(&idx)
+                && let Some(tags) = m
+                    .contract
+                    .effect
+                    .as_ref()
+                    .and_then(|e| e.explicit_tags.as_ref())
+            {
+                if inferred_effects[idx]
+                    .iter()
+                    .any(|e| !tags.iter().any(|t| t.node == e.to_string()))
+                {
+                    self.diags.error(
+                        "E_EFFECT_CEILING",
+                        "implementation exceeds interface effect ceiling",
+                        sig.span,
+                    );
+                }
+            }
             if let Some(ceiling) = &sig.effect_ceiling {
                 for eff in &inferred_effects[idx] {
                     if !ceiling.contains(eff) {
@@ -3216,6 +3298,7 @@ impl<'a> TypeChecker<'a> {
     fn collect_effect_vars_in_ty(&self, ty: &Ty, out: &mut BTreeSet<u32>) {
         match self.subst.resolve(ty) {
             Ty::Fn {
+                inout: _,
                 params,
                 ret,
                 effect,
@@ -3269,10 +3352,21 @@ impl<'a> TypeChecker<'a> {
         let n = fn_asts.len();
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (idx, (mod_id, f)) in fn_asts.iter().enumerate() {
+            let mod_id = self
+                .interfaces
+                .methods
+                .get(&idx)
+                .and_then(|m| m.default_module.as_ref())
+                .unwrap_or(mod_id);
             let mut refs = CalledRefs::default();
             collect_called_refs_in_block(&f.body, &mut refs);
             let mut seen = HashSet::new();
             for cname in refs.idents {
+                for (&id, method) in &self.interfaces.methods {
+                    if method.name == cname && id != idx {
+                        edges[idx].push(id);
+                    }
+                }
                 for target_id in self.lookup_fn_candidates_in_module(*mod_id, &cname) {
                     if seen.insert(target_id.0 as usize) {
                         edges[idx].push(target_id.0 as usize);
@@ -3508,6 +3602,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Ty::Fn {
+                inout: _,
                 params,
                 ret,
                 effect,
@@ -3846,12 +3941,14 @@ impl<'a> TypeChecker<'a> {
                     .collect(),
             },
             Ty::Fn {
+                inout,
                 params,
                 ret,
                 effect,
             } => {
                 let root_e = self.subst.find_effect_row(effect);
                 Ty::Fn {
+                    inout,
                     params: params
                         .iter()
                         .map(|p| {
@@ -5499,6 +5596,7 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn resolve_type_expr(&mut self, te: &ast::TypeExpr) -> Ty {
         match &te.kind {
+            ast::TypeExprKind::Dyn(bounds) => self.dynamic_type(bounds, te.span),
             ast::TypeExprKind::Unit => Ty::unit(),
             ast::TypeExprKind::Tuple(elems) => {
                 Ty::Tuple(elems.iter().map(|e| self.resolve_type_expr(e)).collect())
@@ -5547,6 +5645,14 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             ast::TypeExprKind::Named { path, args } => {
+                if path.last().is_some_and(|s| s == "Meta") && args.is_empty() {
+                    return meta::meta_ty();
+                }
+                if path.len() == 2
+                    && let Some(&v) = self.type_param_scope.type_vars.get(&path[0])
+                {
+                    return self.projection(v, &path[1]);
+                }
                 // 1. Check active generic type parameter (`T`, `U`, ...)
                 if path.len() == 1 && args.is_empty() {
                     if let Some(&vid) = self.type_param_scope.type_vars.get(&path[0]) {
@@ -5739,6 +5845,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             ast::TypeExprKind::Fn {
+                inout,
                 effect,
                 params,
                 ret,
@@ -5783,6 +5890,7 @@ impl<'a> TypeChecker<'a> {
                     },
                 };
                 Ty::Fn {
+                    inout: *inout,
                     params: resolved_params,
                     ret: Box::new(resolved_ret),
                     effect: eff_id,
@@ -6120,6 +6228,7 @@ impl<'a> TypeChecker<'a> {
             self.subst.fresh_effect_row_closed(EffectSet::new())
         };
         let fn_ty = Ty::Fn {
+            inout: false,
             params: param_tys,
             ret: Box::new(inst_ret),
             effect: eff_id,
@@ -6175,12 +6284,14 @@ impl<'a> TypeChecker<'a> {
             let r = self.subst.resolve(e);
             match r {
                 Ty::Fn {
+                    inout: _,
                     params,
                     ret,
                     effect,
                 } => Some((params, *ret, effect)),
                 Ty::Nullable(inner) => match self.subst.resolve(&inner) {
                     Ty::Fn {
+                        inout: _,
                         params,
                         ret,
                         effect,
@@ -6231,7 +6342,13 @@ impl<'a> TypeChecker<'a> {
                     p.name.span,
                 );
             }
-            if p.is_mut {
+            if p.is_mut
+                && (i != 0
+                    || !matches!(
+                        expected.map(|t| self.subst.resolve(t)),
+                        Some(Ty::Fn { inout: true, .. })
+                    ))
+            {
                 self.diags.error(
                     "E_INVALID_CLOSURE_PARAM",
                     format!(
@@ -6249,7 +6366,7 @@ impl<'a> TypeChecker<'a> {
                     .unwrap_or_else(|| self.subst.fresh_var()),
             };
             param_tys.push(pty.clone());
-            param_specs.push((LocalId(i as u32), p.name.node.clone(), false, pty));
+            param_specs.push((LocalId(i as u32), p.name.node.clone(), p.is_mut, pty));
         }
 
         let ret_ty = match ret_type {
@@ -6396,6 +6513,7 @@ impl<'a> TypeChecker<'a> {
                 captures: capture_exprs,
             },
             ty: Ty::Fn {
+                inout: params.first().is_some_and(|p| p.is_mut),
                 params: param_tys,
                 ret: Box::new(self.subst.resolve(&ret_ty)),
                 effect: eff_row_id,
@@ -6603,6 +6721,21 @@ impl<'a> TypeChecker<'a> {
     // =========================================================================
 
     pub(crate) fn check_expr(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> TypedExpr {
+        let value = self.check_expr_inner(expr, expected);
+        if let Some(ty @ Ty::Concrete(HirType::Dyn(_))) = expected.map(|t| self.subst.resolve(t))
+            && self.subst.resolve(&value.ty) != ty
+            && !self.is_never(&value.ty)
+        {
+            return TypedExpr {
+                kind: TypedExprKind::BoxDyn(Box::new(value)),
+                ty,
+                span: expr.span,
+            };
+        }
+        value
+    }
+
+    fn check_expr_inner(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> TypedExpr {
         match &expr.kind {
             ast::ExprKind::IntLit(raw) => {
                 let ty = self.check_int_lit_ty(false, *raw, expected);
@@ -7966,6 +8099,33 @@ impl<'a> TypeChecker<'a> {
                     self.suppress_smart_cast = true;
                 }
                 let l = self.check_expr(lhs, None);
+                if !is_null_cmp
+                    && let Some(call) = self.interface_call(
+                        lhs,
+                        &l,
+                        "eq",
+                        &[],
+                        &[ast::CallArg {
+                            expr: rhs.clone(),
+                            span: rhs.span,
+                            is_mut: false,
+                        }],
+                        span,
+                    )
+                {
+                    return if op == BinaryOp::Eq {
+                        call
+                    } else {
+                        TypedExpr {
+                            kind: TypedExprKind::Unary {
+                                op: HirUnaryOp::Not,
+                                expr: Box::new(call),
+                            },
+                            ty: Ty::bool(),
+                            span,
+                        }
+                    };
+                }
                 let r = self.check_expr(rhs, Some(&l.ty));
                 self.suppress_smart_cast = prev_suppress;
 
@@ -7992,6 +8152,54 @@ impl<'a> TypeChecker<'a> {
             }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                 let l = self.check_expr(lhs, None);
+                if let Some(call) = self.interface_call(
+                    lhs,
+                    &l,
+                    "cmp",
+                    &[],
+                    &[ast::CallArg {
+                        expr: rhs.clone(),
+                        span: rhs.span,
+                        is_mut: false,
+                    }],
+                    span,
+                ) {
+                    let arms = ["Less", "Equal", "Greater"]
+                        .into_iter()
+                        .map(|tag| {
+                            let yes = match op {
+                                BinaryOp::Lt => tag == "Less",
+                                BinaryOp::Le => tag != "Greater",
+                                BinaryOp::Gt => tag == "Greater",
+                                _ => tag != "Less",
+                            };
+                            TypedMatchArm {
+                                pattern: TypedPattern {
+                                    kind: TypedPatternKind::Tag {
+                                        tag: tag.into(),
+                                        args: vec![],
+                                    },
+                                    ty: call.ty.clone(),
+                                    span,
+                                },
+                                guard: None,
+                                body: TypedExpr {
+                                    kind: TypedExprKind::BoolLit(yes),
+                                    ty: Ty::bool(),
+                                    span,
+                                },
+                            }
+                        })
+                        .collect();
+                    return TypedExpr {
+                        kind: TypedExprKind::Match {
+                            scrutinee: Box::new(call),
+                            arms,
+                        },
+                        ty: Ty::bool(),
+                        span,
+                    };
+                }
                 let r = self.check_expr(rhs, Some(&l.ty));
                 let joined = self.join_types(&l.ty, &r.ty, span);
                 let resolved = self.subst.resolve(&joined);
@@ -8028,14 +8236,29 @@ impl<'a> TypeChecker<'a> {
         args: &[ast::CallArg],
         span: Span,
     ) -> TypedExpr {
-        self.reject_mut_args(args);
         let resolved = self.subst.resolve(&callee_t.ty);
         match resolved {
             Ty::Fn {
+                inout,
                 params,
                 ret,
                 effect,
             } => {
+                let mut_local = if inout && !args.is_empty() {
+                    let first = &args[0];
+                    if !first.is_mut {
+                        self.diags.error(
+                            "E_MISSING_MUT_ARG",
+                            "expected mut callback argument",
+                            span,
+                        );
+                    }
+                    self.reject_mut_args(&args[1..]);
+                    Some(self.require_mut_receiver(&first.expr, "callback", span).0)
+                } else {
+                    self.reject_mut_args(args);
+                    None
+                };
                 let (tags, is_open) = self.subst.effect_row_info(effect);
                 if !self.cur_is_effectful() && (!tags.is_empty() || is_open) {
                     self.diags.error(
@@ -8075,6 +8298,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 TypedExpr {
                     kind: TypedExprKind::CallIndirect {
+                        mut_local,
                         callee: Box::new(callee_t),
                         args: typed_args,
                     },
@@ -8098,6 +8322,7 @@ impl<'a> TypeChecker<'a> {
                     self.subst.fresh_effect_row_closed(EffectSet::new())
                 };
                 let fn_ty = Ty::Fn {
+                    inout: false,
                     params: param_tys,
                     ret: Box::new(ret_ty.clone()),
                     effect: eff_id,
@@ -8105,6 +8330,7 @@ impl<'a> TypeChecker<'a> {
                 let _ = self.subst.unify_exact(&callee_t.ty, &fn_ty);
                 TypedExpr {
                     kind: TypedExprKind::CallIndirect {
+                        mut_local: None,
                         callee: Box::new(callee_t),
                         args: typed_args,
                     },
@@ -8242,6 +8468,9 @@ impl<'a> TypeChecker<'a> {
 
         // 2. Module-qualified calls: `std::io::println(...)`, `std::testing::assert_eq(...)`, `other_mod::foo(...)`
         if let ast::ExprKind::Path(parts) = &callee.kind {
+            if parts.len() >= 2 && parts[parts.len() - 2] == "meta" {
+                return self.meta_call(parts.last().unwrap(), type_args, args, span);
+            }
             if parts.len() >= 2 && parts[parts.len() - 2] == "io" {
                 let method = parts.last().unwrap().as_str();
                 return self.check_io_call(method, args, span);
@@ -8292,12 +8521,12 @@ impl<'a> TypeChecker<'a> {
                     self.check_arity("hash", args.len(), 1, span);
                     if let Some(a) = args.first() {
                         let ta = self.check_expr(&a.expr, None);
-                        self.check_not_foreign_opaque_for_op(
-                            &ta.ty,
-                            span,
-                            "E_OPAQUE_HASH",
-                            "hash",
-                        );
+                        if let Some(call) =
+                            self.interface_call(&a.expr, &ta, "hash", &[], &[], span)
+                        {
+                            return call;
+                        }
+                        self.check_not_foreign_opaque_for_op(&ta.ty, span, "E_OPAQUE_HASH", "hash");
                         self.check_not_fn_type_for_op(&ta.ty, span, "hash");
                         return TypedExpr {
                             kind: TypedExprKind::Hash(Box::new(ta)),
@@ -8316,6 +8545,11 @@ impl<'a> TypeChecker<'a> {
                     self.check_arity("to_str", args.len(), 1, span);
                     if let Some(a) = args.first() {
                         let ta = self.check_expr(&a.expr, None);
+                        if let Some(call) =
+                            self.interface_call(&a.expr, &ta, "to_str", &[], &[], span)
+                        {
+                            return call;
+                        }
                         return TypedExpr {
                             kind: TypedExprKind::ToStr(Box::new(ta)),
                             ty: Ty::str(),
@@ -8567,6 +8801,7 @@ impl<'a> TypeChecker<'a> {
     ) {
         match self.subst.resolve(ty) {
             Ty::Fn {
+                inout: _,
                 params,
                 ret,
                 effect,
@@ -8680,10 +8915,9 @@ impl<'a> TypeChecker<'a> {
                         mut_local = Some(b.id);
                     }
                 } else {
-                    self.diags.error(
-                        "E_MUT_REQUIRED",
-                        format!("`mut` argument to `{name}` must be a mutable variable binding"),
-                        arg_ast.span,
+                    mut_local = Some(
+                        self.require_mut_receiver(&arg_ast.expr, name, arg_ast.span)
+                            .0,
                     );
                 }
             } else if arg_ast.is_mut {
@@ -8743,6 +8977,9 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
+        if let Some(inst) = &call_inst {
+            self.solve_projections(callee_id.0 as usize, inst, span);
+        }
         // Higher-order effect polymorphism check & concrete callback effect propagation!
         if !sig.effect_param_vars.is_empty() {
             if !caller_is_effectful && (!cb_concrete_effs.is_empty() || cb_has_open) {
@@ -8796,6 +9033,33 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     recv_targs.as_slice()
                 };
+                if let Some(key) = path.last()
+                    && self.interfaces.defs.contains_key(key)
+                    && let Some(result) =
+                        self.qualified_method(key, &method.node, combined_targs, args, span)
+                {
+                    return result;
+                }
+                if method.node == "from"
+                    && args.len() == 1
+                    && self.interfaces.heads.iter().any(|h| h.interface == "From")
+                    && (self
+                        .lookup_nominal_path_readonly(self.cur_module_id, path)
+                        .is_some()
+                        || path == &["Str"])
+                {
+                    let target = ast::TypeArg::Type(ast::TypeExpr {
+                        kind: ast::TypeExprKind::Named {
+                            path: path.clone(),
+                            args: combined_targs.to_vec(),
+                        },
+                        span: receiver.span,
+                    });
+                    if let Some(result) = self.qualified_method("From", "to", &[target], args, span)
+                    {
+                        return result;
+                    }
+                }
                 return self.check_assoc_call(path, combined_targs, method, args, span);
             }
         }
@@ -8808,6 +9072,9 @@ impl<'a> TypeChecker<'a> {
                 .get(mod_name)
                 .cloned()
             {
+                if path == ["std", "meta"] {
+                    return self.meta_call(&method.node, type_args, args, span);
+                }
                 if path == ["std", "io"] {
                     return self.check_io_call(&method.node, args, span);
                 }
@@ -8829,6 +9096,93 @@ impl<'a> TypeChecker<'a> {
 
         // Check `receiver` ONCE for all value-method dispatch tiers!
         let recv = self.check_expr(receiver, None);
+
+        // A user-defined Index read is a value. A nested mutation instead
+        // passes a single in-out callback to the matching IndexMut operation.
+        if let ast::ExprKind::Index {
+            receiver: base,
+            index,
+        } = &receiver.kind
+            && let TypedExprKind::Call {
+                callee,
+                args: read_args,
+                ..
+            } = &recv.kind
+            && self
+                .interfaces
+                .methods
+                .get(&(callee.0 as usize))
+                .is_some_and(|m| m.name == "index")
+            && let Some(parent) = read_args.first()
+            && (matches!(
+                method.node.as_str(),
+                "push"
+                    | "pop"
+                    | "swap_remove"
+                    | "clear"
+                    | "insert"
+                    | "remove"
+                    | "write"
+                    | "append"
+                    | "truncate"
+                    | "shrink_to_fit"
+            ) || self.interfaces.methods.values().any(|m| {
+                m.name == method.node && m.contract.params.first().is_some_and(|p| p.is_mut)
+            }))
+        {
+            let param = ast::Param {
+                is_mut: true,
+                name: bf_diagnostics::Spanned::new("$slot".into(), span),
+                ty: None,
+                span,
+            };
+            let slot = ast::Expr {
+                kind: ast::ExprKind::Ident(param.name.node.clone()),
+                span,
+            };
+            let inner = ast::Expr {
+                kind: ast::ExprKind::MethodCall {
+                    receiver: Box::new(slot),
+                    method: method.clone(),
+                    type_args: type_args.to_vec(),
+                    args: args.to_vec(),
+                },
+                span,
+            };
+            let body = ast::Block {
+                stmts: vec![],
+                tail_expr: Some(Box::new(inner)),
+                span,
+            };
+            let callback = ast::Expr {
+                kind: ast::ExprKind::Closure {
+                    effect: None,
+                    params: vec![param],
+                    ret_type: None,
+                    body,
+                },
+                span,
+            };
+            let call_args = [
+                ast::CallArg {
+                    expr: *index.clone(),
+                    span: index.span,
+                    is_mut: false,
+                },
+                ast::CallArg {
+                    expr: callback,
+                    span,
+                    is_mut: false,
+                },
+            ];
+            if let Some(result) =
+                self.interface_call(base, &parent.expr, "index_modify", &[], &call_args, span)
+            {
+                return result;
+            }
+            self.diags
+                .error("E_INDEX_MUT", "nested mutation requires IndexMut", span);
+        }
 
         // 3. Tier 1 (`LANGUAGE.md §3.6`): Callable record field (`obj.callback(x)`).
         if type_args.is_empty()
@@ -8913,6 +9267,11 @@ impl<'a> TypeChecker<'a> {
             };
         }
 
+        if let Some(call) =
+            self.interface_call(receiver, &recv, &method.node, type_args, args, span)
+        {
+            return call;
+        }
         // 5. Built-in methods (`.to_str()`, `.hash()`, `.inner()`, `Str`/`Bytes`/`Vec`/`Map`/`RawVal`/`Array`/`Range`/Iterators).
         let recv_ty_for_err = recv.ty.clone();
         if let Some(res) =
@@ -9350,18 +9709,20 @@ impl<'a> TypeChecker<'a> {
         // Function effect subtyping: `fn(A) -> B <: effect<io> fn(A) -> B <: effect fn(A) -> B`.
         if let (
             Ty::Fn {
+                inout: mfp,
                 params: fp,
                 ret: fr,
                 effect: fe,
             },
             Ty::Fn {
+                inout: mtp,
                 params: tp,
                 ret: tr,
                 effect: te,
             },
         ) = (&f, &t)
         {
-            if fp.len() != tp.len() {
+            if mfp != mtp || fp.len() != tp.len() {
                 self.diags.error(
                     "E_TYPE_MISMATCH",
                     format!(

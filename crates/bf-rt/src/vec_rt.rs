@@ -412,3 +412,45 @@ pub unsafe extern "C" fn bf_rt_vec_to_str(
     out.push(']');
     alloc_str_from_rust(&out)
 }
+
+/// # Safety
+/// Caller owns v and must pair this move with restore on the returned unique
+/// buffer before observing, sharing or dropping it. out has room for one T.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_vec_take(
+    v: *mut BfBufHeader,
+    idx: usize,
+    out: *mut u8,
+    ops: *const TypeOps,
+) -> *mut BfBufHeader {
+    unsafe {
+        let len = (*v).len;
+        if idx >= len {
+            crate::panic_str(&format!(
+                "Vec index out of bounds: index {idx} >= len {len}"
+            ));
+        }
+        let v = ensure_unique_vec(v, len, &*ops);
+        if (*ops).size > 0 {
+            ptr::copy_nonoverlapping(vec_elem_ptr(v, idx, &*ops), out, (*ops).size);
+        }
+        v
+    }
+}
+
+/// # Safety
+/// v and idx must identify an open slot from vec_take. Consumes the value at item.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_vec_restore(
+    v: *mut BfBufHeader,
+    idx: usize,
+    item: *const u8,
+    ops: *const TypeOps,
+) -> *mut BfBufHeader {
+    unsafe {
+        if (*ops).size > 0 {
+            ptr::copy_nonoverlapping(item, vec_elem_ptr_mut(v, idx, &*ops), (*ops).size);
+        }
+    }
+    v
+}

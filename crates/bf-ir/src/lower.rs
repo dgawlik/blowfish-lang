@@ -175,6 +175,7 @@ pub fn lower_type(ty: &HirType) -> IrType {
         HirType::Tuple(elems) => IrType::Tuple(elems.iter().map(lower_type).collect()),
         HirType::Array(elem, len) => IrType::Array(Box::new(lower_type(elem)), *len),
         HirType::Nominal(nref) => IrType::Nominal(*nref),
+        HirType::Dyn(n) => IrType::Dyn(n.clone()),
         HirType::Fn { params, ret } => IrType::Fn {
             params: params.iter().map(lower_type).collect(),
             ret: Box::new(lower_type(ret)),
@@ -188,6 +189,16 @@ struct LoopTarget {
     mutated_locals: Vec<LocalId>,
     result_ty: IrType,
     exit_reached: bool,
+}
+
+enum Projection {
+    Field(IrType, usize),
+    Index(IrType, ValueId, IrType, IrType),
+}
+
+enum Parent {
+    Product(IrType, usize, Vec<(ValueId, IrType)>),
+    Index(ValueId, IrType, ValueId, IrType, IrType),
 }
 
 struct FnBuilder<'a> {
@@ -525,7 +536,44 @@ impl<'a> FnBuilder<'a> {
                     return;
                 }
                 let root_v = self.env[target_id];
-                let rebuilt = self.rebuild_field_path(root_v, path, &step_indices, leaf_v);
+                // Split up to the last indexed container before rebuilding.
+                // Keep pure record updates in the FBIP-friendly constructor order.
+                let split = path
+                    .iter()
+                    .rposition(|p| matches!(p, HirFieldStep::Index { .. }))
+                    .unwrap_or(0);
+                let steps = path[..split]
+                    .iter()
+                    .zip(&step_indices)
+                    .map(|(s, iv)| match s {
+                        HirFieldStep::Field {
+                            container_ty,
+                            index,
+                            ..
+                        }
+                        | HirFieldStep::TupleIndex {
+                            container_ty,
+                            index,
+                            ..
+                        } => Projection::Field(lower_type(container_ty), *index),
+                        HirFieldStep::Index {
+                            container_ty,
+                            elem_ty,
+                            ..
+                        } => {
+                            let (i, t) = iv.clone().unwrap();
+                            Projection::Index(lower_type(container_ty), i, t, lower_type(elem_ty))
+                        }
+                    })
+                    .collect();
+                let (container, parents) = self.split_place(root_v, steps);
+                let child = self.rebuild_field_path(
+                    container,
+                    &path[split..],
+                    &step_indices[split..],
+                    leaf_v,
+                );
+                let rebuilt = self.restore_place(child, parents);
                 self.env.insert(*target_id, rebuilt);
             }
             HirStmt::IndexAssign {
@@ -1478,7 +1526,11 @@ impl<'a> FnBuilder<'a> {
                     ty,
                 }))
             }
-            HirExprKind::MakeClosure { fn_id, captures } => {
+            HirExprKind::MakeClosure {
+                fn_id,
+                captures,
+                vtable,
+            } => {
                 let mut cap_vals = Vec::with_capacity(captures.len());
                 for c in captures {
                     let cty = lower_type(&c.ty);
@@ -1486,12 +1538,17 @@ impl<'a> FnBuilder<'a> {
                     cap_vals.push((cv, cty));
                 }
                 let dst = self.fresh_val();
-                Some(self.emit(IrInst::MakeClosure {
-                    dst,
-                    ty,
-                    fn_idx: fn_id.0 as usize,
-                    captures: cap_vals,
-                }))
+                Some(
+                    self.emit(IrInst::MakeClosure {
+                        vtable: vtable
+                            .as_ref()
+                            .map(|(id, fs)| (*id, fs.iter().map(|f| f.0 as usize).collect())),
+                        dst,
+                        ty,
+                        fn_idx: fn_id.0 as usize,
+                        captures: cap_vals,
+                    }),
+                )
             }
             HirExprKind::FnValue {
                 fn_id,
@@ -1524,24 +1581,91 @@ impl<'a> FnBuilder<'a> {
                     Some(self.emit_unit())
                 }
             }
-            HirExprKind::CallIndirect { callee, args } => {
+            HirExprKind::CallIndirect {
+                callee,
+                args,
+                slot,
+                mut_local,
+            } => {
                 let callee_ty = lower_type(&callee.ty);
+                if let (Some(id), Some(index)) = (mut_local, slot) {
+                    let path = self.projections(callee)?;
+                    let mut values = vec![];
+                    for arg in args {
+                        values.push(self.lower_expr(arg)?);
+                    }
+                    let (object, parents) = self.split_place(self.env[id], path);
+                    let pair_ty = IrType::Tuple(vec![ty.clone(), callee_ty.clone()]);
+                    let dst = self.fresh_val();
+                    let pair = self.emit(IrInst::CallIndirect {
+                        dst,
+                        slot: Some(*index),
+                        mut_out: None,
+                        callee: object,
+                        callee_ty: callee_ty.clone(),
+                        args: values,
+                        arg_tys: args.iter().map(|a| lower_type(&a.ty)).collect(),
+                        ret_ty: pair_ty.clone(),
+                    });
+                    let dst = self.fresh_val();
+                    let updated = self.emit(IrInst::TupleField {
+                        dst,
+                        val: pair,
+                        container_ty: pair_ty.clone(),
+                        index: 1,
+                        elem_ty: callee_ty,
+                    });
+                    let root = self.restore_place(updated, parents);
+                    self.env.insert(*id, root);
+                    let dst = self.fresh_val();
+                    return Some(if ty.has_runtime_repr() {
+                        self.emit(IrInst::TupleField {
+                            dst,
+                            val: pair,
+                            container_ty: pair_ty,
+                            index: 0,
+                            elem_ty: ty,
+                        })
+                    } else {
+                        self.emit_unit()
+                    });
+                }
                 let cv = self.lower_expr(callee)?;
                 let mut arg_vals = Vec::with_capacity(args.len());
                 let mut arg_tys = Vec::with_capacity(args.len());
-                for a in args {
+                let mut steps = vec![];
+                for (i, a) in args.iter().enumerate() {
                     arg_tys.push(lower_type(&a.ty));
-                    arg_vals.push(self.lower_expr(a)?);
+                    if i == 0
+                        && let Some(lid) = mut_local
+                    {
+                        steps = self.projections(a)?;
+                        arg_vals.push(self.env[lid]);
+                    } else {
+                        arg_vals.push(self.lower_expr(a)?);
+                    }
                 }
+                let mut parents = vec![];
+                let mut_out = mut_local.map(|id| {
+                    (arg_vals[0], parents) = self.split_place(self.env[&id], steps);
+                    (self.fresh_val(), arg_tys[0].clone())
+                });
                 let dst = self.fresh_val();
-                Some(self.emit(IrInst::CallIndirect {
+                self.emit_raw(IrInst::CallIndirect {
+                    slot: *slot,
+                    mut_out: mut_out.clone(),
                     dst,
                     callee: cv,
                     callee_ty,
                     args: arg_vals,
                     arg_tys,
                     ret_ty: ty,
-                }))
+                });
+                if let (Some(id), Some((v, _))) = (mut_local, mut_out) {
+                    let root = self.restore_place(v, parents);
+                    self.env.insert(*id, root);
+                }
+                Some(dst)
             }
             HirExprKind::CollectionMap { receiver, func } => {
                 self.lower_collection_map(receiver, func, &ty)
@@ -1735,12 +1859,18 @@ impl<'a> FnBuilder<'a> {
                 }))
             }
             HirExprKind::MutMethodCall {
+                place,
                 target_id,
                 target_ty,
                 op,
                 args,
                 ..
             } => {
+                let steps = if let Some(p) = place {
+                    self.projections(p)?
+                } else {
+                    vec![]
+                };
                 let recv_ty = lower_type(target_ty);
                 let mut arg_vals = Vec::with_capacity(args.len());
                 let mut arg_tys = Vec::with_capacity(args.len());
@@ -1748,6 +1878,7 @@ impl<'a> FnBuilder<'a> {
                     arg_tys.push(lower_type(&a.ty));
                     arg_vals.push(self.lower_expr(a)?);
                 }
+                let (cur_recv, parents) = self.split_place(self.env[target_id], steps);
                 // `RawVal.write(new_val)` lowers to `AllocBox` + rebind `target_id` so Perceus RC
                 // inserts `Drop(old)` right before `AllocBox`, and the FBIP pass pairs them into
                 // `DropReuse(old)` + `AllocReuse(%tok, new_val)`!
@@ -1762,10 +1893,10 @@ impl<'a> FnBuilder<'a> {
                         elem_ty,
                         val: arg_vals[0],
                     });
-                    self.env.insert(*target_id, new_cell);
+                    let root = self.restore_place(new_cell, parents);
+                    self.env.insert(*target_id, root);
                     return Some(self.emit_unit());
                 }
-                let cur_recv = self.env[target_id];
                 let dst = self.fresh_val();
                 let new_recv = self.fresh_val();
                 self.emit_raw(IrInst::MutMethod {
@@ -1778,7 +1909,8 @@ impl<'a> FnBuilder<'a> {
                     arg_tys,
                     ret_ty: ty,
                 });
-                self.env.insert(*target_id, new_recv);
+                let root = self.restore_place(new_recv, parents);
+                self.env.insert(*target_id, root);
                 Some(dst)
             }
             HirExprKind::TestingAssert { cond, msg } => {
@@ -1991,11 +2123,20 @@ impl<'a> FnBuilder<'a> {
             } => {
                 let mut arg_vals = Vec::with_capacity(args.len());
                 let mut mut_targets = Vec::new();
-                for a in args {
-                    arg_vals.push(self.lower_expr(&a.expr)?);
+                for (i, a) in args.iter().enumerate() {
                     if let Some(lid) = a.mut_local {
-                        mut_targets.push(lid);
+                        let steps = self.projections(&a.expr)?;
+                        mut_targets.push((lid, i, steps));
+                        arg_vals.push(self.env[&lid]);
+                    } else {
+                        arg_vals.push(self.lower_expr(&a.expr)?);
                     }
+                }
+                let mut restores = vec![];
+                for (lid, i, steps) in mut_targets {
+                    let (v, parents) = self.split_place(self.env[&lid], steps);
+                    arg_vals[i] = v;
+                    restores.push((lid, parents));
                 }
                 let dst = self.fresh_val();
                 let mut_out_tys = self
@@ -2015,8 +2156,9 @@ impl<'a> FnBuilder<'a> {
                     args: arg_vals,
                     ret_ty: ty.clone(),
                 });
-                for (lid, (new_val, _)) in mut_targets.into_iter().zip(mut_outs) {
-                    self.env.insert(lid, new_val);
+                for ((lid, parents), (new_val, _)) in restores.into_iter().zip(mut_outs) {
+                    let root = self.restore_place(new_val, parents);
+                    self.env.insert(lid, root);
                 }
                 if ty == IrType::Never {
                     self.terminate(IrTerminator::Unreachable);
@@ -2409,6 +2551,167 @@ impl<'a> FnBuilder<'a> {
         self.terminate(IrTerminator::Unreachable);
         self.switch_to(merge_bb);
         res_param
+    }
+
+    // Evaluate projections before the remaining arguments, then split the
+    // owned root. No early exit can occur while a Vec slot is moved out.
+    fn projections(&mut self, mut place: &HirExpr) -> Option<Vec<Projection>> {
+        let mut path = vec![];
+        loop {
+            match &place.kind {
+                HirExprKind::FieldAccess { receiver, .. }
+                | HirExprKind::TupleIndex { receiver, .. }
+                | HirExprKind::Index { receiver, .. } => {
+                    path.push(place);
+                    place = receiver;
+                }
+                HirExprKind::Local(..) => break,
+                _ => return None,
+            }
+        }
+        let mut steps = vec![];
+        for p in path.into_iter().rev() {
+            steps.push(match &p.kind {
+                HirExprKind::FieldAccess {
+                    receiver,
+                    field_index: index,
+                    ..
+                }
+                | HirExprKind::TupleIndex { receiver, index } => {
+                    Projection::Field(lower_type(&receiver.ty), *index)
+                }
+                HirExprKind::Index { receiver, index } => Projection::Index(
+                    lower_type(&receiver.ty),
+                    self.lower_expr(index)?,
+                    lower_type(&index.ty),
+                    lower_type(&p.ty),
+                ),
+                _ => unreachable!(),
+            });
+        }
+        Some(steps)
+    }
+
+    fn split_place(
+        &mut self,
+        mut value: ValueId,
+        steps: Vec<Projection>,
+    ) -> (ValueId, Vec<Parent>) {
+        let mut parents = vec![];
+        for step in steps {
+            match step {
+                Projection::Field(ty, index) => {
+                    let fields = if let IrType::Tuple(ts) = &ty {
+                        ts.clone()
+                    } else {
+                        self.record_field_tys(&ty)
+                    };
+                    let mut parts = vec![];
+                    for (i, t) in fields.into_iter().enumerate() {
+                        let dst = self.fresh_val();
+                        let v = if !t.has_runtime_repr() {
+                            self.emit_unit()
+                        } else if matches!(ty, IrType::Tuple(_)) {
+                            self.emit(IrInst::TupleField {
+                                dst,
+                                val: value,
+                                container_ty: ty.clone(),
+                                index: i,
+                                elem_ty: t.clone(),
+                            })
+                        } else {
+                            self.emit(IrInst::RecordField {
+                                dst,
+                                val: value,
+                                container_ty: ty.clone(),
+                                field_idx: i,
+                                field_ty: t.clone(),
+                            })
+                        };
+                        parts.push((v, t));
+                    }
+                    value = parts[index].0;
+                    parents.push(Parent::Product(ty, index, parts));
+                }
+                Projection::Index(ty, i, it, elem) => {
+                    let dst = self.fresh_val();
+                    if matches!(ty, IrType::Vec(_)) {
+                        let new_recv = self.fresh_val();
+                        self.emit_raw(IrInst::MutMethod {
+                            dst,
+                            new_recv,
+                            op: MutMethodOp::VecTake,
+                            receiver: value,
+                            recv_ty: ty.clone(),
+                            args: vec![i],
+                            arg_tys: vec![it.clone()],
+                            ret_ty: elem.clone(),
+                        });
+                        value = new_recv;
+                    } else {
+                        self.emit(IrInst::IndexRead {
+                            dst,
+                            receiver: value,
+                            recv_ty: ty.clone(),
+                            index: i,
+                            idx_ty: it.clone(),
+                            elem_ty: elem.clone(),
+                        });
+                    }
+                    parents.push(Parent::Index(value, ty, i, it, elem));
+                    value = dst;
+                }
+            }
+        }
+        (value, parents)
+    }
+
+    fn restore_place(&mut self, mut value: ValueId, parents: Vec<Parent>) -> ValueId {
+        for parent in parents.into_iter().rev() {
+            value = match parent {
+                Parent::Product(ty, i, mut fields) => {
+                    fields[i].0 = value;
+                    if matches!(ty, IrType::Tuple(_)) {
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::MakeTuple {
+                            dst,
+                            ty,
+                            elems: fields,
+                        })
+                    } else {
+                        self.emit_record_ctor(ty, fields)
+                    }
+                }
+                Parent::Index(receiver, recv_ty, index, idx_ty, val_ty) => {
+                    let new_recv = self.fresh_val();
+                    if matches!(recv_ty, IrType::Vec(_)) {
+                        let dst = self.fresh_val();
+                        self.emit_raw(IrInst::MutMethod {
+                            dst,
+                            new_recv,
+                            op: MutMethodOp::VecRestore,
+                            receiver,
+                            recv_ty,
+                            args: vec![index, value],
+                            arg_tys: vec![idx_ty, val_ty],
+                            ret_ty: IrType::Unit,
+                        });
+                    } else {
+                        self.emit_raw(IrInst::IndexWrite {
+                            new_recv,
+                            receiver,
+                            recv_ty,
+                            index,
+                            idx_ty,
+                            val: value,
+                            val_ty,
+                        });
+                    }
+                    new_recv
+                }
+            };
+        }
+        value
     }
 
     /// Recursively rebuilds a record/tuple path for `FieldAssign` (`a.b.c = leaf_v`), ordering
@@ -3836,6 +4139,8 @@ impl<'a> FnBuilder<'a> {
             };
             let m0_dst = self.fresh_val();
             let m0 = self.emit(IrInst::CallIndirect {
+                slot: None,
+                mut_out: None,
                 dst: m0_dst,
                 callee: func_v,
                 callee_ty: func_ty.clone(),
@@ -3919,6 +4224,8 @@ impl<'a> FnBuilder<'a> {
             });
             let mapped_d = self.fresh_val();
             let mapped = self.emit(IrInst::CallIndirect {
+                slot: None,
+                mut_out: None,
                 dst: mapped_d,
                 callee: func_v,
                 callee_ty: func_ty,
@@ -4015,6 +4322,8 @@ impl<'a> FnBuilder<'a> {
                 self.switch_to(body_bb);
                 let mapped_d = self.fresh_val();
                 let mapped = self.emit(IrInst::CallIndirect {
+                    slot: None,
+                    mut_out: None,
                     dst: mapped_d,
                     callee: func_v,
                     callee_ty: func_ty,
@@ -4077,6 +4386,8 @@ impl<'a> FnBuilder<'a> {
                 self.switch_to(body_bb);
                 let mapped_d = self.fresh_val();
                 let mapped = self.emit(IrInst::CallIndirect {
+                    slot: None,
+                    mut_out: None,
                     dst: mapped_d,
                     callee: func_v,
                     callee_ty: func_ty,
@@ -4207,6 +4518,8 @@ impl<'a> FnBuilder<'a> {
         });
         let mapped_d = self.fresh_val();
         let mapped = self.emit(IrInst::CallIndirect {
+            slot: None,
+            mut_out: None,
             dst: mapped_d,
             callee: func_v,
             callee_ty: func_ty,
@@ -4324,6 +4637,8 @@ impl<'a> FnBuilder<'a> {
                 self.switch_to(body_bb);
                 let keep_d = self.fresh_val();
                 let keep = self.emit(IrInst::CallIndirect {
+                    slot: None,
+                    mut_out: None,
                     dst: keep_d,
                     callee: func_v,
                     callee_ty: func_ty,
@@ -4411,6 +4726,8 @@ impl<'a> FnBuilder<'a> {
                 self.switch_to(body_bb);
                 let keep_d = self.fresh_val();
                 let keep = self.emit(IrInst::CallIndirect {
+                    slot: None,
+                    mut_out: None,
                     dst: keep_d,
                     callee: func_v,
                     callee_ty: func_ty,
@@ -4578,6 +4895,8 @@ impl<'a> FnBuilder<'a> {
         });
         let keep_d = self.fresh_val();
         let keep = self.emit(IrInst::CallIndirect {
+            slot: None,
+            mut_out: None,
             dst: keep_d,
             callee: func_v,
             callee_ty: func_ty,
@@ -4702,6 +5021,8 @@ impl<'a> FnBuilder<'a> {
                 self.switch_to(body_bb);
                 let next_acc_d = self.fresh_val();
                 let next_acc = self.emit(IrInst::CallIndirect {
+                    slot: None,
+                    mut_out: None,
                     dst: next_acc_d,
                     callee: func_v,
                     callee_ty: func_ty,
@@ -4752,6 +5073,8 @@ impl<'a> FnBuilder<'a> {
                 self.switch_to(body_bb);
                 let next_acc_d = self.fresh_val();
                 let next_acc = self.emit(IrInst::CallIndirect {
+                    slot: None,
+                    mut_out: None,
                     dst: next_acc_d,
                     callee: func_v,
                     callee_ty: func_ty,
@@ -4884,6 +5207,8 @@ impl<'a> FnBuilder<'a> {
         });
         let next_acc_d = self.fresh_val();
         let next_acc = self.emit(IrInst::CallIndirect {
+            slot: None,
+            mut_out: None,
             dst: next_acc_d,
             callee: func_v,
             callee_ty: func_ty,
@@ -5114,7 +5439,15 @@ fn collect_assigned_in_expr(expr: &HirExpr, out: &mut BTreeSet<LocalId>) {
             }
         }
         HirExprKind::MakeArrayRepeat { elem, .. } => collect_assigned_in_expr(elem, out),
-        HirExprKind::CallIndirect { callee, args } => {
+        HirExprKind::CallIndirect {
+            callee,
+            args,
+            mut_local,
+            ..
+        } => {
+            if let Some(id) = mut_local {
+                out.insert(*id);
+            }
             collect_assigned_in_expr(callee, out);
             for a in args {
                 collect_assigned_in_expr(a, out);
@@ -5163,8 +5496,14 @@ fn collect_assigned_in_expr(expr: &HirExpr, out: &mut BTreeSet<LocalId>) {
             }
         }
         HirExprKind::MutMethodCall {
-            target_id, args, ..
+            target_id,
+            args,
+            place,
+            ..
         } => {
+            if let Some(p) = place {
+                collect_assigned_in_expr(p, out);
+            }
             out.insert(*target_id);
             for a in args {
                 collect_assigned_in_expr(a, out);

@@ -203,6 +203,69 @@ impl<'a> Parser<'a> {
         let is_pub = self.eat(&TokenKind::KwPub).is_some();
 
         match self.kind() {
+            TokenKind::KwInterface => {
+                self.bump();
+                let name = self.expect_pascal_ident()?;
+                let type_params = self.parse_type_params()?;
+                let supers = self.parse_bounds()?;
+                self.expect(&TokenKind::LBrace)?;
+                let mut associated = vec![];
+                let mut methods = vec![];
+                loop {
+                    let docs = self.member_docs();
+                    if self.at_eof() || matches!(self.kind(), TokenKind::RBrace) {
+                        break;
+                    }
+                    if self.eat(&TokenKind::KwType).is_some() {
+                        associated.push((self.expect_pascal_ident()?, self.parse_bounds()?));
+                    } else {
+                        methods.push(self.parse_fn(docs, false, self.span(), true)?);
+                    }
+                }
+                let span = start.merge(self.expect(&TokenKind::RBrace)?.span);
+                Some(Item::Interface(InterfaceDecl {
+                    docs,
+                    is_pub,
+                    name,
+                    type_params,
+                    supers,
+                    associated,
+                    methods,
+                    span,
+                }))
+            }
+            TokenKind::KwImpl if !is_pub => {
+                self.bump();
+                let type_params = self.parse_type_params()?;
+                let interface = self.parse_base_type_expr()?;
+                self.expect(&TokenKind::KwFor)?;
+                let target = self.parse_type_expr()?;
+                self.expect(&TokenKind::LBrace)?;
+                let mut associated = vec![];
+                let mut methods = vec![];
+                loop {
+                    let docs = self.member_docs();
+                    if self.at_eof() || matches!(self.kind(), TokenKind::RBrace) {
+                        break;
+                    }
+                    if self.eat(&TokenKind::KwType).is_some() {
+                        let name = self.expect_pascal_ident()?;
+                        self.expect(&TokenKind::Eq)?;
+                        associated.push((name, self.parse_type_expr()?));
+                    } else {
+                        methods.push(self.parse_fn(docs, false, self.span(), false)?);
+                    }
+                }
+                let span = start.merge(self.expect(&TokenKind::RBrace)?.span);
+                Some(Item::Impl(ImplDecl {
+                    type_params,
+                    interface,
+                    target,
+                    associated,
+                    methods,
+                    span,
+                }))
+            }
             TokenKind::KwUse => self.parse_use(is_pub, start).map(Item::Use),
             TokenKind::KwOpaque | TokenKind::KwType => {
                 self.parse_type_decl(docs, is_pub, start).map(Item::Type)
@@ -210,7 +273,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwAlias => self.parse_alias_decl(docs, is_pub, start).map(Item::Alias),
             TokenKind::KwConst => self.parse_const_decl(docs, is_pub, start).map(Item::Const),
             TokenKind::KwEffect | TokenKind::KwFn => {
-                self.parse_fn(docs, is_pub, start).map(Item::Fn)
+                self.parse_fn(docs, is_pub, start, false).map(Item::Fn)
             }
             other => {
                 self.diags.error(
@@ -468,7 +531,35 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_fn(&mut self, docs: Vec<String>, is_pub: bool, start: Span) -> Option<FnDecl> {
+    fn member_docs(&mut self) -> Vec<String> {
+        self.skip_seps();
+        let mut docs = vec![];
+        while let TokenKind::DocComment(s) = self.kind().clone() {
+            docs.push(s);
+            self.bump();
+            self.skip_newlines();
+        }
+        docs
+    }
+    fn parse_bounds(&mut self) -> Option<Vec<TypeExpr>> {
+        let mut bs = vec![];
+        if self.eat(&TokenKind::Colon).is_some() {
+            loop {
+                bs.push(self.parse_base_type_expr()?);
+                if self.eat(&TokenKind::Plus).is_none() {
+                    break;
+                }
+            }
+        }
+        Some(bs)
+    }
+    fn parse_fn(
+        &mut self,
+        docs: Vec<String>,
+        is_pub: bool,
+        start: Span,
+        allow_sig: bool,
+    ) -> Option<FnDecl> {
         let effect = if matches!(self.kind(), TokenKind::KwEffect) {
             Some(self.parse_effect_spec()?)
         } else {
@@ -526,9 +617,19 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let body = self.parse_block()?;
+        let signature_only = allow_sig && !matches!(self.kind(), TokenKind::LBrace);
+        let body = if signature_only {
+            Block {
+                stmts: vec![],
+                tail_expr: None,
+                span: name.span,
+            }
+        } else {
+            self.parse_block()?
+        };
         let span = start.merge(body.span);
         Some(FnDecl {
+            signature_only,
             docs,
             is_pub,
             effect,
@@ -598,6 +699,31 @@ impl<'a> Parser<'a> {
     fn parse_base_type_expr(&mut self) -> Option<TypeExpr> {
         let start = self.span();
         match self.kind().clone() {
+            TokenKind::KwDyn => {
+                self.bump();
+                let grouped = self.eat(&TokenKind::LParen).is_some();
+                let mut bounds = vec![];
+                loop {
+                    let t = self.parse_base_type_expr()?;
+                    if !matches!(t.kind, TypeExprKind::Named { .. }) {
+                        self.diags
+                            .error("E_DYN_INTERFACE", "expected interface after dyn", start);
+                    }
+                    bounds.push(t);
+                    if !grouped || self.eat(&TokenKind::Plus).is_none() {
+                        break;
+                    }
+                }
+                let end = if grouped {
+                    self.expect(&TokenKind::RParen)?.span
+                } else {
+                    bounds[0].span
+                };
+                Some(TypeExpr {
+                    kind: TypeExprKind::Dyn(bounds),
+                    span: start.merge(end),
+                })
+            }
             TokenKind::KwEffect | TokenKind::KwFn => {
                 let effect = if matches!(self.kind(), TokenKind::KwEffect) {
                     Some(self.parse_effect_spec()?)
@@ -607,6 +733,11 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::KwFn)?;
                 self.expect(&TokenKind::LParen)?;
                 let mut params = Vec::new();
+                let inout = self.eat(&TokenKind::KwMut).is_some();
+                if inout && matches!(self.kind(), TokenKind::RParen) {
+                    self.diags
+                        .error("E_PARSE_EXPECTED", "expected type after mut", start);
+                }
                 if !matches!(self.kind(), TokenKind::RParen) {
                     loop {
                         params.push(self.parse_type_expr()?);
@@ -628,6 +759,7 @@ impl<'a> Parser<'a> {
                 };
                 Some(TypeExpr {
                     kind: TypeExprKind::Fn {
+                        inout,
                         effect,
                         params,
                         ret,

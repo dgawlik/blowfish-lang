@@ -103,6 +103,13 @@ pub(crate) struct Monomorphizer<'a, 'b> {
     adapter_out_ids: Vec<FnId>,
     worklist: Vec<PendingMono>,
     next_synth_local: u32,
+    builtin_adapters: HashMap<(String, HirType), FnId>,
+    dyn_adapters: HashMap<(FnId, HirType, HirType), FnId>,
+    const_count: usize,
+    descriptors: Vec<HirConstEntry>,
+    active: FnId,
+    active_idx: usize,
+    edges: Vec<(FnId, FnId)>,
 }
 
 impl<'a, 'b> Monomorphizer<'a, 'b> {
@@ -127,10 +134,18 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             adapter_out_ids: Vec::new(),
             worklist: Vec::new(),
             next_synth_local: 100_000,
+            builtin_adapters: HashMap::new(),
+            dyn_adapters: HashMap::new(),
+            const_count: 0,
+            descriptors: vec![],
+            active: FnId(0),
+            active_idx: 0,
+            edges: vec![],
         };
 
         // 0. Finalize immortal `.rodata` const entries into `HirConstEntry`s.
         let raw_consts = std::mem::take(&mut mono.tc.rodata_consts);
+        mono.const_count = raw_consts.len();
         let empty_subst = MonoSubst::default();
         let mut rodata_consts = Vec::with_capacity(raw_consts.len());
         for (name, ty, value) in raw_consts {
@@ -165,6 +180,68 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             mono.out_fns[task.fn_id.0 as usize] = Some(hir_fn);
         }
 
+        // Propagate the effects of concrete interface selections through the
+        // specialized graph, including recursive helpers, before ID remapping.
+        loop {
+            let mut changed = false;
+            for &(src, dst) in &mono.edges {
+                let Some(Some(target)) = mono.out_fns.get(dst.0 as usize) else {
+                    continue;
+                };
+                let effects = target.effects.clone();
+                if let Some(Some(f)) = mono.out_fns.get_mut(src.0 as usize) {
+                    for e in effects {
+                        changed |= f.effects.insert(e);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (idx, ids) in mono.orig_to_out_ids.iter().enumerate() {
+            let sig = &mono.tc.fn_sigs[idx];
+            for id in ids {
+                if let Some(f) = &mono.out_fns[id.0 as usize]
+                    && !f.effects.is_subset(&mono.inferred_effects[idx])
+                {
+                    if !sig.is_effectful {
+                        mono.tc.diags.error(
+                            "E_EFFECT_IN_PURE_FN",
+                            format!("specialization of {} requires effects", sig.name),
+                            sig.span,
+                        );
+                    }
+                    if let Some(m) = mono.tc.interfaces.methods.get(&idx)
+                        && let Some(tags) = m
+                            .contract
+                            .effect
+                            .as_ref()
+                            .and_then(|e| e.explicit_tags.as_ref())
+                        && f.effects
+                            .iter()
+                            .any(|e| !tags.iter().any(|t| t.node == e.as_str()))
+                    {
+                        mono.tc.diags.error(
+                            "E_EFFECT_CEILING",
+                            "specialization exceeds interface ceiling",
+                            sig.span,
+                        );
+                    }
+                    if sig
+                        .effect_ceiling
+                        .as_ref()
+                        .is_some_and(|c| !f.effects.is_subset(c))
+                    {
+                        mono.tc.diags.error(
+                            "E_EFFECT_CEILING",
+                            "specialization exceeds effect ceiling",
+                            sig.span,
+                        );
+                    }
+                }
+            }
+        }
         // 3. Re-order functions cleanly in original declaration order (+ adapters at end),
         //    remapping every `FnId` across calls, closures, and `FnValue`s.
         let mut ordered_old_ids: Vec<usize> = Vec::with_capacity(mono.out_fns.len());
@@ -269,6 +346,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             }
         }
 
+        rodata_consts.extend(mono.descriptors);
         // 6. Finalize hybrid <=32B unboxed vs >32B (or recursive) Perceus-boxed layouts!
         let mut program = HirProgram {
             type_defs: mono.type_defs,
@@ -426,7 +504,286 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         adapter_id
     }
 
+    // A vtable entry has the pinned closure ABI. Load the concrete receiver
+    // from the shared environment and forward to the ordinary specialized ABI.
+    fn dyn_adapter(
+        &mut self,
+        idx: usize,
+        object: &HirType,
+        concrete: &HirType,
+        depth: usize,
+        span: Span,
+    ) -> Option<FnId> {
+        let (ps, ret, inst) = self.tc.instantiate_fn_scheme(idx, &[], span);
+        let recv = self.from_hir(concrete);
+        if self.tc.unify_types(&recv, &ps.first()?.1, span).is_err() {
+            return None;
+        }
+        let sub = inst
+            .as_ref()
+            .map(|i| self.build_callee_subst(i, &MonoSubst::default(), span))
+            .unwrap_or_default();
+        let target = self.enqueue_specialization(idx, sub, depth + 1);
+        let key = (target, concrete.clone(), object.clone());
+        if let Some(id) = self.dyn_adapters.get(&key) {
+            return Some(*id);
+        }
+        let id = FnId(self.out_fns.len() as u32);
+        let mut args = vec![HirCallArg {
+            expr: HirExpr {
+                kind: HirExprKind::LoadCapture { index: 0 },
+                ty: concrete.clone(),
+                span,
+            },
+            mut_local: None,
+        }];
+        let mut params = vec![];
+        for (i, (_, t)) in ps.iter().skip(1).enumerate() {
+            let ty = self.finalize_ty(t, &MonoSubst::default(), span);
+            let name = format!("arg{i}");
+            let local = LocalId(i as u32);
+            params.push(HirParam {
+                id: local,
+                name: name.clone(),
+                is_mut: false,
+                ty: ty.clone(),
+            });
+            args.push(HirCallArg {
+                expr: HirExpr {
+                    kind: HirExprKind::Local(local, name),
+                    ty,
+                    span,
+                },
+                mut_local: None,
+            });
+        }
+        let ty = self.finalize_ty(&ret, &MonoSubst::default(), span);
+        let sig = &self.tc.fn_sigs[idx];
+        let expr = HirExpr {
+            kind: HirExprKind::Call {
+                callee: target,
+                callee_name: sig.name.clone(),
+                args,
+            },
+            ty: ty.clone(),
+            span,
+        };
+        self.out_fns.push(Some(HirFunction {
+            id,
+            module: self.tc.module_names[sig.module_id.0 as usize].clone(),
+            name: format!("__dyn_{}", id.0),
+            display_name: sig.name.clone(),
+            is_pub: false,
+            is_test: false,
+            is_closure: true,
+            capture_tys: vec![concrete.clone()],
+            is_effectful: sig.is_effectful,
+            effects: self.inferred_effects[idx].clone(),
+            params,
+            ret_ty: ty.clone(),
+            body: HirBlock {
+                stmts: vec![],
+                tail: Some(Box::new(expr)),
+                ty,
+                span,
+            },
+            span,
+        }));
+        self.adapter_out_ids.push(id);
+        self.dyn_adapters.insert(key, id);
+        Some(id)
+    }
+
+    /// Complete a mutable adapter after all sibling method IDs are known.
+    /// The erased return is (method result, updated object). Reboxing a new
+    /// environment preserves all outstanding snapshots of the old receiver.
+    fn finish_mut_adapter(&mut self, adapter: FnId, object: &HirType, meta: usize, table: &[FnId]) {
+        let Some(f) = &mut self.out_fns[adapter.0 as usize] else {
+            return;
+        };
+        if !f.body.stmts.is_empty() {
+            return;
+        }
+        let span = f.span;
+        let concrete = f.capture_tys[0].clone();
+        let receiver = LocalId(f.params.len() as u32);
+        let mut call = f.body.tail.take().unwrap();
+        let HirExprKind::Call { args, .. } = &mut call.kind else {
+            unreachable!()
+        };
+        let local = HirExpr {
+            kind: HirExprKind::Local(receiver, "self".into()),
+            ty: concrete.clone(),
+            span,
+        };
+        let value = std::mem::replace(&mut args[0].expr, local.clone());
+        args[0].mut_local = Some(receiver);
+        f.body.stmts.push(HirStmt::Let {
+            id: receiver,
+            name: "self".into(),
+            is_mut: true,
+            ty: concrete,
+            value,
+            span,
+        });
+        let updated = HirExpr {
+            kind: HirExprKind::MakeClosure {
+                fn_id: table[0],
+                captures: vec![local],
+                vtable: Some((meta, table.to_vec())),
+            },
+            ty: object.clone(),
+            span,
+        };
+        f.ret_ty = HirType::Tuple(vec![call.ty.clone(), object.clone()]);
+        f.body.ty = f.ret_ty.clone();
+        f.body.tail = Some(Box::new(HirExpr {
+            kind: HirExprKind::MakeTuple(vec![*call, updated]),
+            ty: f.ret_ty.clone(),
+            span,
+        }));
+    }
+
+    fn builtin_adapter(&mut self, name: &str, concrete: &HirType, span: Span) -> Option<FnId> {
+        let key = (name.to_string(), concrete.clone());
+        if let Some(id) = self.builtin_adapters.get(&key) {
+            return Some(*id);
+        }
+        let receiver = Box::new(HirExpr {
+            kind: HirExprKind::LoadCapture { index: 0 },
+            ty: concrete.clone(),
+            span,
+        });
+        let (kind, ty) = match name {
+            "Hashable" => (HirExprKind::Hash(receiver), HirType::Int(IntKind::U64)),
+            "Display" => (HirExprKind::ToStr(receiver), HirType::Str),
+            _ => return None,
+        };
+        let id = FnId(self.out_fns.len() as u32);
+        let expr = HirExpr {
+            kind,
+            ty: ty.clone(),
+            span,
+        };
+        self.out_fns.push(Some(HirFunction {
+            id,
+            module: "std".into(),
+            name: format!("__dyn_{}", id.0),
+            display_name: name.to_string(),
+            is_pub: false,
+            is_test: false,
+            is_closure: true,
+            capture_tys: vec![concrete.clone()],
+            is_effectful: false,
+            effects: EffectSet::new(),
+            params: vec![],
+            ret_ty: ty.clone(),
+            body: HirBlock {
+                stmts: vec![],
+                tail: Some(Box::new(expr)),
+                ty,
+                span,
+            },
+            span,
+        }));
+        self.adapter_out_ids.push(id);
+        self.builtin_adapters.insert(key, id);
+        Some(id)
+    }
+
+    fn descriptor(&mut self, ty: &HirType, span: Span) -> usize {
+        let concrete = self.from_hir(ty);
+        let canonical = self
+            .tc
+            .subst
+            .format_ty_with_defs(&concrete, &self.tc.nominal_defs);
+        let desc = self.tc.describe(&concrete, &canonical);
+        if let Some(id) = self.tc.metadata.get(&desc) {
+            return *id;
+        }
+        let id = self.const_count + self.descriptors.len();
+        let meta = self.finalize_ty(&crate::meta::meta_ty(), &MonoSubst::default(), span);
+        self.descriptors.push(HirConstEntry {
+            name: format!("$meta{id}"),
+            ty: meta,
+            val: desc.value(),
+        });
+        self.tc.metadata.insert(desc, id);
+        id
+    }
+    fn from_hir(&self, h: &HirType) -> Ty {
+        let rec = |t: &HirType| Box::new(self.from_hir(t));
+        match h {
+            HirType::Nominal(n) => {
+                if let Some(((id, args, cs), _)) =
+                    self.nominal_cache.iter().find(|(_, id)| **id == n.id)
+                {
+                    Ty::Nominal {
+                        def_id: *id,
+                        args: args.iter().map(|t| self.from_hir(t)).collect(),
+                        const_args: cs.iter().copied().map(ConstDim::Concrete).collect(),
+                    }
+                } else {
+                    Ty::Concrete(h.clone())
+                }
+            }
+            HirType::Variant(arms) => Ty::Variant {
+                arms: arms
+                    .iter()
+                    .map(|(tag, ts)| (tag.clone(), ts.iter().map(|t| self.from_hir(t)).collect()))
+                    .collect(),
+                open_var: None,
+            },
+            HirType::Record(fs) => Ty::Record {
+                fields: fs
+                    .iter()
+                    .map(|(n, t)| {
+                        (
+                            n.clone(),
+                            crate::RecordFieldTy {
+                                ty: self.from_hir(t),
+                                optional: false,
+                            },
+                        )
+                    })
+                    .collect(),
+                tail: None,
+            },
+            HirType::Nullable(t) => Ty::Nullable(rec(t)),
+            HirType::Vec(t) => Ty::Vec(rec(t)),
+            HirType::RawVal(t) => Ty::RawVal(rec(t)),
+            HirType::Map(k, v) => Ty::Map(rec(k), rec(v)),
+            HirType::Array(t, n) => Ty::Array(rec(t), ConstDim::Concrete(*n)),
+            HirType::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.from_hir(t)).collect()),
+            _ => Ty::Concrete(h.clone()),
+        }
+    }
+
     fn specialize_function(&mut self, task: &PendingMono) -> HirFunction {
+        self.active = task.fn_id;
+        self.active_idx = task.orig_idx;
+        self.tc.cur_module_id = self.tc.fn_sigs[task.orig_idx].module_id;
+        if let Some(bounds) = self.tc.interfaces.bounds.get(&task.orig_idx).cloned() {
+            for (t, key, args) in bounds {
+                let span = self.tc.fn_sigs[task.orig_idx].span;
+                let tuple: Vec<_> = std::iter::once(&t)
+                    .chain(&args)
+                    .map(|t| {
+                        let h = self.finalize_ty(t, &task.subst, span);
+                        self.from_hir(&h)
+                    })
+                    .collect();
+                if self.tc.select_impl(&key, &tuple, span).is_none()
+                    && !self.tc.builtin_bound(&key, &tuple)
+                {
+                    self.tc.diags.error(
+                        "E_UNSATISFIED_BOUND",
+                        format!("missing implementation of {key}"),
+                        span,
+                    );
+                }
+            }
+        }
         let sig = self.tc.fn_sigs[task.orig_idx].clone();
         // Verify any deferred const equations under this specialization's `const_vars`.
         let deferred = self.tc.subst.deferred_const_eqs.clone();
@@ -1657,6 +2014,130 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     span,
                 }
             }
+            TypedExprKind::BoxDyn(value) => {
+                let v = self.specialize_expr(value, None, subst, depth);
+                let HirType::Dyn(key) = &own_ty else {
+                    unreachable!()
+                };
+                let mut table = vec![];
+                let recv = self.from_hir(&v.ty);
+                let methods = self
+                    .tc
+                    .interfaces
+                    .objects
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_default();
+                for method in &methods {
+                    let mut tuple = vec![recv.clone()];
+                    tuple.extend(method.arguments.clone());
+                    if let Some(head) = self.tc.select_impl(&method.interface, &tuple, span) {
+                        if let Some((&idx, _)) =
+                            self.tc.interfaces.methods.iter().find(|(_, m)| {
+                                m.head == head && m.name == method.signature.name.node
+                            })
+                            && let Some(id) = self.dyn_adapter(idx, &own_ty, &v.ty, depth, span)
+                        {
+                            table.push(id);
+                        }
+                    } else if self.tc.builtin_bound(&method.interface, &tuple)
+                        && let Some(id) = self.builtin_adapter(&method.interface, &v.ty, span)
+                    {
+                        table.push(id);
+                    }
+                }
+                if table.is_empty() || table.len() != methods.len() {
+                    self.tc.diags.error(
+                        "E_UNSATISFIED_BOUND",
+                        format!("{} cannot be converted to dyn {key}", v.ty),
+                        span,
+                    );
+                    HirExpr {
+                        kind: HirExprKind::UnitLit,
+                        ty: HirType::Unit,
+                        span,
+                    }
+                } else {
+                    let meta = self.descriptor(&v.ty, span);
+                    for (method, &id) in methods.iter().zip(&table) {
+                        if method.signature.params.first().is_some_and(|p| p.is_mut) {
+                            self.finish_mut_adapter(id, &own_ty, meta, &table);
+                        }
+                    }
+                    HirExpr {
+                        kind: HirExprKind::MakeClosure {
+                            fn_id: table[0],
+                            captures: vec![v],
+                            vtable: Some((meta, table)),
+                        },
+                        ty: own_ty.clone(),
+                        span,
+                    }
+                }
+            }
+            TypedExprKind::DynCall {
+                receiver,
+                mut_local,
+                slot,
+                args,
+            } => {
+                let callee = Box::new(self.specialize_expr(receiver, None, subst, depth));
+                let args = args
+                    .iter()
+                    .map(|(a, t)| {
+                        let exp = self.finalize_ty(t, subst, span);
+                        self.specialize_expr(a, Some(&exp), subst, depth)
+                    })
+                    .collect();
+                HirExpr {
+                    kind: HirExprKind::CallIndirect {
+                        callee,
+                        mut_local: *mut_local,
+                        slot: Some(*slot),
+                        args,
+                    },
+                    ty: own_ty.clone(),
+                    span,
+                }
+            }
+            TypedExprKind::Meta { target, value } => {
+                let t = self.finalize_ty(target, subst, span);
+                if matches!(t, HirType::Dyn(_))
+                    && let Some(v) = value
+                {
+                    let callee = Box::new(self.specialize_expr(v, None, subst, depth));
+                    return HirExpr {
+                        kind: HirExprKind::CallIndirect {
+                            callee,
+                            mut_local: None,
+                            slot: Some(0),
+                            args: vec![],
+                        },
+                        ty: own_ty,
+                        span,
+                    };
+                }
+                let desc = HirExpr {
+                    kind: HirExprKind::ConstRef(self.descriptor(&t, span)),
+                    ty: own_ty.clone(),
+                    span,
+                };
+                if let Some(v) = value {
+                    let e = self.specialize_expr(v, None, subst, depth);
+                    HirExpr {
+                        kind: HirExprKind::Block(HirBlock {
+                            stmts: vec![HirStmt::Expr(e)],
+                            tail: Some(Box::new(desc)),
+                            ty: own_ty.clone(),
+                            span,
+                        }),
+                        ty: own_ty.clone(),
+                        span,
+                    }
+                } else {
+                    desc
+                }
+            }
             TypedExprKind::ConstRef { const_id } => HirExpr {
                 kind: HirExprKind::ConstRef(*const_id),
                 ty: own_ty.clone(),
@@ -1670,6 +2151,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 let spec_id = self.enqueue_specialization(fn_id.0 as usize, subst.clone(), depth + 1);
                 HirExpr {
                     kind: HirExprKind::MakeClosure {
+                        vtable: None,
                         fn_id: spec_id,
                         captures: h_caps,
                     },
@@ -1723,7 +2205,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 ty: own_ty.clone(),
                 span,
             },
-            TypedExprKind::CallIndirect { callee, args } => {
+            TypedExprKind::CallIndirect {
+                callee,
+                args,
+                mut_local,
+            } => {
                 let h_callee = self.specialize_expr(callee, None, subst, depth);
                 let mut h_args = Vec::with_capacity(args.len());
                 for (a, exp) in args {
@@ -1732,6 +2218,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 }
                 HirExpr {
                     kind: HirExprKind::CallIndirect {
+                        slot: None,
+                        mut_local: *mut_local,
                         callee: Box::new(h_callee),
                         args: h_args,
                     },
@@ -1941,6 +2429,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 }
             }
             TypedExprKind::MutMethodCall {
+                place,
                 target_id,
                 target_name,
                 target_ty,
@@ -1955,6 +2444,9 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 }
                 HirExpr {
                     kind: HirExprKind::MutMethodCall {
+                        place: place
+                            .as_ref()
+                            .map(|p| Box::new(self.specialize_expr(p, None, subst, depth))),
                         target_id: *target_id,
                         target_name: target_name.clone(),
                         target_ty: c_tty,
@@ -2116,6 +2608,160 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     span,
                 }
             }
+            TypedExprKind::Dispatch {
+                interface,
+                method,
+                params,
+                args,
+            } => {
+                let mut hargs = vec![];
+                for a in args {
+                    let t = self.finalize_ty(&a.param_ty, subst, span);
+                    hargs.push(HirCallArg {
+                        expr: self.specialize_expr(&a.expr, Some(&t), subst, depth),
+                        mut_local: a.mut_local,
+                    });
+                }
+                let mut tuple = vec![self.from_hir(&hargs[0].expr.ty)];
+                for p in params {
+                    let h = self.finalize_ty(p, subst, span);
+                    tuple.push(self.from_hir(&h));
+                }
+                let selected = self.tc.select_impl(interface, &tuple, span).and_then(|id| {
+                    self.tc
+                        .interfaces
+                        .methods
+                        .iter()
+                        .find(|(_, m)| m.head == id && m.name == *method)
+                        .map(|(&idx, _)| idx)
+                });
+                if let Some(idx) = selected {
+                    let (ps, ret, inst) = self.tc.instantiate_fn_scheme(idx, &[], span);
+                    for ((_, p), a) in ps.iter().zip(&hargs) {
+                        let t = self.from_hir(&a.expr.ty);
+                        if self.tc.unify_types(&t, p, span).is_err() {
+                            self.tc.diags.error(
+                                "E_IMPL_SIGNATURE",
+                                "incompatible specialized parameter",
+                                span,
+                            );
+                        }
+                    }
+                    let out = self.from_hir(&own_ty);
+                    if self.tc.unify_types(&ret, &out, span).is_err() {
+                        self.tc.diags.error(
+                            "E_IMPL_SIGNATURE",
+                            "incompatible specialized return type",
+                            span,
+                        );
+                    }
+                    let sub = inst
+                        .as_ref()
+                        .map(|i| self.build_callee_subst(i, subst, span))
+                        .unwrap_or_default();
+                    let callee = self.enqueue_specialization(idx, sub, depth + 1);
+                    self.edges.push((self.active, callee));
+                    if self.tc.fn_sigs[idx].is_effectful
+                        && self.out_fns.get(self.active.0 as usize).is_some()
+                        && !self.tc.fn_sigs[self.active_idx].is_effectful
+                    {
+                        self.tc.diags.error(
+                            "E_EFFECT_IN_PURE_FN",
+                            "effectful interface specialization in pure function",
+                            span,
+                        );
+                    }
+                    HirExpr {
+                        kind: HirExprKind::Call {
+                            callee,
+                            callee_name: method.clone(),
+                            args: hargs,
+                        },
+                        ty: own_ty.clone(),
+                        span,
+                    }
+                } else {
+                    if interface == "IndexMut"
+                        && method == "index_set"
+                        && hargs.len() == 3
+                        && self.tc.builtin_bound(interface, &tuple)
+                        && let HirExprKind::Local(id, name) = &hargs[0].expr.kind
+                    {
+                        let stmt = HirStmt::IndexAssign {
+                            target_id: *id,
+                            target_name: name.clone(),
+                            target_ty: hargs[0].expr.ty.clone(),
+                            index: hargs[1].expr.clone(),
+                            value: hargs[2].expr.clone(),
+                            span,
+                        };
+                        return HirExpr {
+                            kind: HirExprKind::Block(HirBlock {
+                                stmts: vec![stmt],
+                                tail: None,
+                                ty: HirType::Unit,
+                                span,
+                            }),
+                            ty: HirType::Unit,
+                            span,
+                        };
+                    }
+                    if interface == "Ord"
+                        && hargs.len() == 2
+                        && self.tc.builtin_bound(interface, &tuple)
+                    {
+                        return self.builtin_cmp(hargs, own_ty, span);
+                    }
+                    if interface == "Index"
+                        && hargs.len() == 2
+                        && self.tc.builtin_bound(interface, &tuple)
+                    {
+                        let receiver = Box::new(hargs.remove(0).expr);
+                        let index = Box::new(hargs.remove(0).expr);
+                        return HirExpr {
+                            kind: HirExprKind::Index { receiver, index },
+                            ty: own_ty,
+                            span,
+                        };
+                    }
+                    if hargs.len() == 1 && (interface == "Hashable" || interface == "Display") {
+                        let arg = Box::new(hargs.remove(0).expr);
+                        let kind = if interface == "Hashable" {
+                            HirExprKind::Hash(arg)
+                        } else {
+                            HirExprKind::ToStr(arg)
+                        };
+                        return HirExpr {
+                            kind,
+                            ty: own_ty,
+                            span,
+                        };
+                    }
+                    if interface == "Eq" && hargs.len() == 2 {
+                        let lhs = Box::new(hargs.remove(0).expr);
+                        let rhs = Box::new(hargs.remove(0).expr);
+                        return HirExpr {
+                            kind: HirExprKind::Binary {
+                                op: HirBinaryOp::Eq,
+                                lhs,
+                                rhs,
+                            },
+                            ty: own_ty,
+                            span,
+                        };
+                    }
+                    self.tc.diags.error(
+                        "E_UNSATISFIED_BOUND",
+                        format!("no implementation for {interface}.{method}"),
+                        span,
+                    );
+                    HirExpr {
+                        kind: HirExprKind::UnitLit,
+                        ty: HirType::Unit,
+                        span,
+                    }
+                }
+            }
             TypedExprKind::Call {
                 callee,
                 callee_name,
@@ -2188,6 +2834,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     }
                 };
 
+                self.edges.push((self.active, target_fn_id));
                 HirExpr {
                     kind: HirExprKind::Call {
                         callee: target_fn_id,
@@ -2347,6 +2994,75 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
+    // Bind both operands once before making the two primitive comparisons.
+    fn builtin_cmp(&mut self, args: Vec<HirCallArg>, ty: HirType, span: Span) -> HirExpr {
+        let mut stmts = vec![];
+        let mut locals = vec![];
+        for arg in args {
+            let id = self.alloc_synth_local();
+            let name = format!("cmp_{}", id.0);
+            let operand = arg.expr.ty.clone();
+            locals.push(HirExpr {
+                kind: HirExprKind::Local(id, name.clone()),
+                ty: operand.clone(),
+                span,
+            });
+            stmts.push(HirStmt::Let {
+                id,
+                name,
+                is_mut: false,
+                ty: operand,
+                value: arg.expr,
+                span,
+            });
+        }
+        let variant = |tag: &str| HirExpr {
+            kind: HirExprKind::MakeVariant {
+                tag: tag.into(),
+                payloads: vec![],
+            },
+            ty: ty.clone(),
+            span,
+        };
+        let mut result = variant("Equal");
+        for (op, tag) in [(HirBinaryOp::Gt, "Greater"), (HirBinaryOp::Lt, "Less")] {
+            let cond = HirExpr {
+                kind: HirExprKind::Binary {
+                    op,
+                    lhs: Box::new(locals[0].clone()),
+                    rhs: Box::new(locals[1].clone()),
+                },
+                ty: HirType::Bool,
+                span,
+            };
+            let then_block = HirBlock {
+                stmts: vec![],
+                tail: Some(Box::new(variant(tag))),
+                ty: ty.clone(),
+                span,
+            };
+            result = HirExpr {
+                kind: HirExprKind::If {
+                    cond: Box::new(cond),
+                    then_block,
+                    else_branch: Some(Box::new(result)),
+                },
+                ty: ty.clone(),
+                span,
+            };
+        }
+        HirExpr {
+            kind: HirExprKind::Block(HirBlock {
+                stmts,
+                tail: Some(Box::new(result)),
+                ty: ty.clone(),
+                span,
+            }),
+            ty,
+            span,
+        }
+    }
+
     fn build_callee_subst(
         &mut self,
         inst: &CallInst,
@@ -2435,7 +3151,18 @@ fn remap_fn_ids_in_expr(expr: &mut HirExpr, map: &HashMap<FnId, FnId>) {
                 remap_fn_ids_in_expr(&mut a.expr, map);
             }
         }
-        HirExprKind::MakeClosure { fn_id, captures } => {
+        HirExprKind::MakeClosure {
+            fn_id,
+            captures,
+            vtable,
+        } => {
+            if let Some((_, fs)) = vtable {
+                for f in fs {
+                    if let Some(&id) = map.get(f) {
+                        *f = id;
+                    }
+                }
+            }
             if let Some(&new_id) = map.get(fn_id) {
                 *fn_id = new_id;
             }
@@ -2449,7 +3176,7 @@ fn remap_fn_ids_in_expr(expr: &mut HirExpr, map: &HashMap<FnId, FnId>) {
             }
         }
         HirExprKind::MakeArrayRepeat { elem, .. } => remap_fn_ids_in_expr(elem, map),
-        HirExprKind::CallIndirect { callee, args } => {
+        HirExprKind::CallIndirect { callee, args, .. } => {
             remap_fn_ids_in_expr(callee, map);
             for a in args {
                 remap_fn_ids_in_expr(a, map);
@@ -2522,10 +3249,17 @@ fn remap_fn_ids_in_expr(expr: &mut HirExpr, map: &HashMap<FnId, FnId>) {
         | HirExprKind::MakeTuple(payloads)
         | HirExprKind::MakeArray(payloads)
         | HirExprKind::CtorCall { args: payloads, .. }
-        | HirExprKind::MutMethodCall { args: payloads, .. }
         | HirExprKind::CallIntrinsic { args: payloads, .. } => {
             for p in payloads {
                 remap_fn_ids_in_expr(p, map);
+            }
+        }
+        HirExprKind::MutMethodCall { place, args, .. } => {
+            if let Some(p) = place {
+                remap_fn_ids_in_expr(p, map);
+            }
+            for a in args {
+                remap_fn_ids_in_expr(a, map);
             }
         }
         HirExprKind::MakeRecord { fields } => {

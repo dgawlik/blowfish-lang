@@ -851,6 +851,42 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
         const_data_reprs.push(repr);
     }
 
+    // One read-only table per concrete descriptor and adapter sequence.
+    // The JIT relocates both data and code references before execution.
+    let mut vtables = HashMap::new();
+    for inst in ir
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+    {
+        if let IrInst::MakeClosure {
+            vtable: Some(key), ..
+        } = inst
+            && !vtables.contains_key(key)
+        {
+            let RodataConstRepr::DirectPtr(meta) = const_data_reprs[key.0] else {
+                return Err("invalid dynamic descriptor".into());
+            };
+            let id = module
+                .declare_anonymous_data(false, false)
+                .map_err(|e| e.to_string())?;
+            data_desc.clear();
+            data_desc.set_align(8);
+            data_desc.define(vec![0u8; (key.1.len() + 1) * 8].into_boxed_slice());
+            let gv = module.declare_data_in_data(meta, &mut data_desc);
+            data_desc.write_data_addr(0, gv, 0);
+            for (i, &idx) in key.1.iter().enumerate() {
+                let func = module.declare_func_in_data(fn_ids[idx], &mut data_desc);
+                data_desc.write_function_addr(((i + 1) * 8) as u32, func);
+            }
+            module
+                .define_data(id, &data_desc)
+                .map_err(|e| e.to_string())?;
+            vtables.insert(key.clone(), id);
+        }
+    }
+
     // Emit immortal 24-byte `BfClosureEnvHeader` descriptors for first-class named functions.
     let mut fn_name_meta_ids: HashMap<StringId, DataId> = HashMap::new();
     for f in &ir.functions {
@@ -885,6 +921,7 @@ pub fn compile_jit(ir: &IrModule) -> Result<CompiledJit, String> {
             &string_data_ids,
             &bytes_data_ids,
             &const_data_reprs,
+            &vtables,
             &fn_name_meta_ids,
             default_assert_fail_data,
             rt,
@@ -1531,6 +1568,7 @@ fn lower_ir_function(
     string_data_ids: &[(DataId, usize)],
     bytes_data_ids: &[(DataId, usize)],
     const_data_reprs: &[RodataConstRepr],
+    vtables: &HashMap<(usize, Vec<usize>), DataId>,
     fn_name_meta_ids: &HashMap<StringId, DataId>,
     default_assert_fail_data: DataId,
     rt: RuntimeFuncs,
@@ -2403,6 +2441,7 @@ fn lower_ir_function(
                 }
                 IrInst::MakeClosure {
                     dst,
+                    vtable,
                     fn_idx,
                     captures,
                     ..
@@ -2441,7 +2480,13 @@ fn lower_ir_function(
                                 ptr_ty,
                             );
                         }
-                        vals.insert(*dst, vec![fn_ptr, env_ptr]);
+                        if let Some(key) = vtable {
+                            let gv = module.declare_data_in_func(vtables[key], fb.func);
+                            let table = fb.ins().symbol_value(ptr_ty, gv);
+                            vals.insert(*dst, vec![env_ptr, table]);
+                        } else {
+                            vals.insert(*dst, vec![fn_ptr, env_ptr]);
+                        }
                     }
                 }
                 IrInst::FnValue {
@@ -2500,6 +2545,8 @@ fn lower_ir_function(
                 }
                 IrInst::CallIndirect {
                     dst,
+                    slot,
+                    mut_out,
                     callee,
                     args,
                     arg_tys,
@@ -2516,15 +2563,38 @@ fn lower_ir_function(
                     for ct in clif_types(ret_ty, type_defs, ptr_ty) {
                         sig.returns.push(AbiParam::new(ct));
                     }
+                    let ret_len = sig.returns.len();
+                    if let Some((_, t)) = mut_out {
+                        for ct in clif_types(t, type_defs, ptr_ty) {
+                            sig.returns.push(AbiParam::new(ct));
+                        }
+                    }
                     let sig_ref = fb.import_signature(sig);
-                    let fn_ptr = vals[callee][0];
-                    let env_ptr = vals[callee][1];
+                    let (fn_ptr, env_ptr) = if let Some(index) = slot {
+                        let addr = fb.ins().load(
+                            ptr_ty,
+                            MemFlagsData::new(),
+                            vals[callee][1],
+                            (*index * 8) as i32,
+                        );
+                        if *index == 0 {
+                            vals.insert(*dst, vec![addr]);
+                            continue;
+                        }
+                        (addr, vals[callee][0])
+                    } else {
+                        (vals[callee][0], vals[callee][1])
+                    };
                     let mut call_args = vec![env_ptr];
                     for a in args {
                         call_args.extend_from_slice(&vals[a]);
                     }
                     let call = fb.ins().call_indirect(sig_ref, fn_ptr, &call_args);
-                    vals.insert(*dst, fb.inst_results(call).to_vec());
+                    let results = fb.inst_results(call);
+                    if let Some((id, _)) = mut_out {
+                        vals.insert(*id, results[ret_len..].to_vec());
+                    }
+                    vals.insert(*dst, results[..ret_len].to_vec());
                 }
                 IrInst::ArrayElem {
                     dst,
@@ -3327,6 +3397,41 @@ fn lower_ir_function(
                             let e_ops = ops_const!(elem_ty);
                             let call = fb.ins().call(fref, &[recv[0], item_ptr, e_ops]);
                             (Vec::new(), vec![fb.inst_results(call)[0]])
+                        }
+                        MutMethodOp::VecTake | MutMethodOp::VecRestore => {
+                            let IrType::Vec(elem_ty) = recv_ty else {
+                                unreachable!()
+                            };
+                            let slot = alloc_slot_for_type(&mut fb, elem_ty);
+                            let addr = fb.ins().stack_addr(ptr_ty, slot, 0);
+                            let take = *op == MutMethodOp::VecTake;
+                            if !take {
+                                store_val_to_mem(
+                                    &mut fb,
+                                    elem_ty,
+                                    &vals[&args[1]],
+                                    addr,
+                                    0,
+                                    type_defs,
+                                    ptr_ty,
+                                );
+                            }
+                            let fref = if take {
+                                get_rt!(rt.vec_take)
+                            } else {
+                                get_rt!(rt.vec_restore)
+                            };
+                            let ops = ops_const!(elem_ty);
+                            let call = fb
+                                .ins()
+                                .call(fref, &[recv[0], vals[&args[0]][0], addr, ops]);
+                            let updated = fb.inst_results(call)[0];
+                            let result = if take {
+                                load_val_from_mem(&mut fb, elem_ty, addr, 0, type_defs, ptr_ty)
+                            } else {
+                                vec![]
+                            };
+                            (result, vec![updated])
                         }
                         MutMethodOp::VecPop => {
                             let IrType::Vec(elem_ty) = recv_ty else {

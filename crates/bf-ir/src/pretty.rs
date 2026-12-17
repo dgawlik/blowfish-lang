@@ -360,9 +360,14 @@ fn format_inst(
             dst,
             ty,
             fn_idx,
+            vtable,
             captures,
         } => {
-            let _ = write!(out, "{dst} = make_closure {ty} @fn#{fn_idx}(");
+            if let Some((id, fs)) = vtable {
+                let _ = write!(out, "{dst} = make_dyn {ty} meta#{id} vtable{fs:?}(");
+            } else {
+                let _ = write!(out, "{dst} = make_closure {ty} @fn#{fn_idx}(");
+            }
             for (i, (c, _)) in captures.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
@@ -400,9 +405,18 @@ fn format_inst(
             callee,
             args,
             ret_ty,
+            slot,
+            mut_out,
             ..
         } => {
-            let _ = write!(out, "{dst} = call_indirect {callee}(");
+            if let Some((updated, _)) = mut_out {
+                let _ = write!(out, "{updated}, ");
+            }
+            let _ = write!(out, "{dst} = call_indirect {callee}");
+            if let Some(slot) = slot {
+                let _ = write!(out, ".vtable[{slot}]");
+            }
+            out.push('(');
             fmt_val_list(args, out);
             let _ = write!(out, ") -> {ret_ty}");
         }

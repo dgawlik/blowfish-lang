@@ -605,7 +605,9 @@ unsafe extern "C" fn nullable_to_str(a: *const u8, ops: *const TypeOps) -> *mut 
     unsafe { inner.to_str_elem(nullable_val_ptr(a, ops)) }
 }
 
-pub fn make_nullable_ops(inner_ops: *const TypeOps, uses_niche: bool) -> TypeOps {
+/// # Safety
+/// The inner descriptor must be valid and outlive every use of the resulting operations.
+pub unsafe fn make_nullable_ops(inner_ops: *const TypeOps, uses_niche: bool) -> TypeOps {
     let inner = unsafe { &*inner_ops };
     let (size, align) = if uses_niche {
         (inner.size, inner.align)
@@ -1528,6 +1530,25 @@ unsafe extern "C" fn fn_val_hash(a: *const u8, _: *const TypeOps) -> u64 {
 unsafe extern "C" fn fn_val_to_str(a: *const u8, _: *const TypeOps) -> *mut BfBufHeader {
     let env = unsafe { *(a.add(8) as *const *const u8) };
     unsafe { bf_rt_fn_to_str(env) }
+}
+
+/// Dynamic values store the managed environment first (the null niche).
+pub fn make_dyn_ops() -> TypeOps {
+    unsafe extern "C" fn dup(p: *const u8, _: *const TypeOps) {
+        unsafe { bf_rt_rc_dup(*(p as *const *mut BfHeader)) }
+    }
+    unsafe extern "C" fn drop_value(p: *mut u8, _: *const TypeOps) {
+        unsafe { bf_rt_closure_drop(*(p as *const *mut u8)) }
+    }
+    unsafe extern "C" fn display(p: *const u8, _: *const TypeOps) -> *mut BfBufHeader {
+        unsafe { bf_rt_fn_to_str(*(p as *const *const u8)) }
+    }
+    TypeOps {
+        dup_fn: Some(dup),
+        drop_fn: Some(drop_value),
+        to_str_fn: display,
+        ..make_fn_ops()
+    }
 }
 
 pub fn make_fn_ops() -> TypeOps {

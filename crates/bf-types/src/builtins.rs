@@ -696,6 +696,30 @@ impl<'a> TypeChecker<'a> {
         if target.projections.len() == 1
             && let ast::PlaceProj::Index(idx_ast) = &target.projections[0]
         {
+            if matches!(
+                self.subst.resolve(&target_ty),
+                Ty::Nominal { .. } | Ty::Var(_)
+            ) {
+                let receiver = ast::Expr {
+                    kind: ast::ExprKind::Ident(target.base.node.clone()),
+                    span: target.base.span,
+                };
+                let recv = TypedExpr {
+                    kind: TypedExprKind::Local(target_id, target.base.node.clone()),
+                    ty: target_ty.clone(),
+                    span,
+                };
+                let args = [idx_ast, value].map(|a| ast::CallArg {
+                    expr: a.clone(),
+                    span: a.span,
+                    is_mut: false,
+                });
+                if let Some(call) =
+                    self.interface_call(&receiver, &recv, "index_set", &[], &args, span)
+                {
+                    return TypedStmt::Expr(call);
+                }
+            }
             let (idx_expected, val_expected) =
                 self.resolve_index_elem_ty(&target_ty, target.span, true);
             let idx_t = self.check_expr(idx_ast, Some(&idx_expected));
@@ -803,6 +827,20 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) -> TypedExpr {
         let recv_t = self.check_expr(receiver, None);
+        if let Some(call) = self.interface_call(
+            receiver,
+            &recv_t,
+            "index",
+            &[],
+            &[ast::CallArg {
+                expr: index.clone(),
+                span: index.span,
+                is_mut: false,
+            }],
+            span,
+        ) {
+            return call;
+        }
         let (idx_expected, elem_ty) = self.resolve_index_elem_ty(&recv_t.ty, receiver.span, false);
         let idx_t = self.check_expr(index, Some(&idx_expected));
         self.coerce_or_error(&idx_t.ty, &idx_expected, index.span);
@@ -882,7 +920,9 @@ impl<'a> TypeChecker<'a> {
                 },
                 ast::InterpPart::Expr(e) => {
                     let te = self.check_expr(e, None);
-                    if matches!(self.subst.resolve(&te.ty), Ty::Concrete(HirType::Str)) {
+                    if let Some(call) = self.interface_call(e, &te, "to_str", &[], &[], span) {
+                        call
+                    } else if matches!(self.subst.resolve(&te.ty), Ty::Concrete(HirType::Str)) {
                         te
                     } else {
                         let es = te.span;
@@ -1632,6 +1672,7 @@ impl<'a> TypeChecker<'a> {
                 let out_elem = self.subst.fresh_var();
                 let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
                 let exp_cb = Ty::Fn {
+                    inout: false,
                     params: vec![elem_ty],
                     ret: Box::new(out_elem.clone()),
                     effect: cb_eff,
@@ -1667,6 +1708,7 @@ impl<'a> TypeChecker<'a> {
                 self.check_arity("filter", args.len(), 1, span);
                 let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
                 let exp_cb = Ty::Fn {
+                    inout: false,
                     params: vec![elem_ty.clone()],
                     ret: Box::new(Ty::bool()),
                     effect: cb_eff,
@@ -1707,6 +1749,7 @@ impl<'a> TypeChecker<'a> {
                 let acc_ty = init_t.ty.clone();
                 let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
                 let exp_cb = Ty::Fn {
+                    inout: false,
                     params: vec![acc_ty.clone(), elem_ty],
                     ret: Box::new(acc_ty.clone()),
                     effect: cb_eff,
@@ -1796,6 +1839,7 @@ impl<'a> TypeChecker<'a> {
                 let out_elem = self.subst.fresh_var();
                 let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
                 let exp_cb = Ty::Fn {
+                    inout: false,
                     params: vec![elem_ty.clone()],
                     ret: Box::new(out_elem.clone()),
                     effect: cb_eff,
@@ -1822,6 +1866,7 @@ impl<'a> TypeChecker<'a> {
 
                 let call_f = TypedExpr {
                     kind: TypedExprKind::CallIndirect {
+                        mut_local: None,
                         callee: Box::new(TypedExpr {
                             kind: TypedExprKind::Local(fn_id, fn_name.clone()),
                             ty: fn_ty.clone(),
@@ -1834,6 +1879,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 let push_stmt = TypedStmt::Expr(TypedExpr {
                     kind: TypedExprKind::MutMethodCall {
+                        place: None,
                         target_id: out_id,
                         target_name: out_name.clone(),
                         target_ty: vec_ty.clone(),
@@ -1900,6 +1946,7 @@ impl<'a> TypeChecker<'a> {
                 self.check_arity("filter", args.len(), 1, span);
                 let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
                 let exp_cb = Ty::Fn {
+                    inout: false,
                     params: vec![elem_ty.clone()],
                     ret: Box::new(Ty::bool()),
                     effect: cb_eff,
@@ -1925,6 +1972,7 @@ impl<'a> TypeChecker<'a> {
 
                 let call_pred = TypedExpr {
                     kind: TypedExprKind::CallIndirect {
+                        mut_local: None,
                         callee: Box::new(TypedExpr {
                             kind: TypedExprKind::Local(fn_id, fn_name.clone()),
                             ty: fn_ty.clone(),
@@ -1937,6 +1985,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 let push_stmt = TypedStmt::Expr(TypedExpr {
                     kind: TypedExprKind::MutMethodCall {
+                        place: None,
                         target_id: out_id,
                         target_name: out_name.clone(),
                         target_ty: vec_ty.clone(),
@@ -2027,6 +2076,7 @@ impl<'a> TypeChecker<'a> {
                 let acc_ty = init_t.ty.clone();
                 let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
                 let exp_cb = Ty::Fn {
+                    inout: false,
                     params: vec![acc_ty.clone(), elem_ty.clone()],
                     ret: Box::new(acc_ty.clone()),
                     effect: cb_eff,
@@ -2052,6 +2102,7 @@ impl<'a> TypeChecker<'a> {
 
                 let call_f = TypedExpr {
                     kind: TypedExprKind::CallIndirect {
+                        mut_local: None,
                         callee: Box::new(TypedExpr {
                             kind: TypedExprKind::Local(fn_id, fn_name.clone()),
                             ty: fn_ty.clone(),
@@ -2164,6 +2215,79 @@ impl<'a> TypeChecker<'a> {
         }
 
         let resolved_recv = self.subst.resolve(&recv.ty);
+
+        if matches!(
+            resolved_recv,
+            Ty::Vec(_) | Ty::Array(..) | Ty::Map(..) | Ty::Concrete(HirType::Bytes)
+        ) {
+            match (m, args) {
+                ("index", [a]) => return Some(self.check_index_expr(receiver_ast, &a.expr, span)),
+                ("index_set", [index, value]) => {
+                    let (target_id, target_name) = self.require_mut_receiver(receiver_ast, m, span);
+                    if !matches!(recv.kind, TypedExprKind::Local(..)) {
+                        self.diags.error(
+                            "E_MUT_REQUIRED",
+                            "use indexed assignment for a nested receiver",
+                            span,
+                        );
+                    }
+                    let (index_expected, value_expected) =
+                        self.resolve_index_elem_ty(&resolved_recv, span, true);
+                    let index = self.check_expr(&index.expr, Some(&index_expected));
+                    self.coerce_or_error(&index.ty, &index_expected, index.span);
+                    let value = self.check_expr(&value.expr, Some(&value_expected));
+                    self.coerce_or_error(&value.ty, &value_expected, value.span);
+                    let stmt = TypedStmt::IndexAssign {
+                        target_id,
+                        target_name,
+                        target_ty: resolved_recv,
+                        index,
+                        index_expected,
+                        value,
+                        value_expected,
+                        span,
+                    };
+                    return Some(TypedExpr {
+                        kind: TypedExprKind::Block(TypedBlock {
+                            stmts: vec![stmt],
+                            tail: None,
+                            ty: Ty::unit(),
+                            span,
+                        }),
+                        ty: Ty::unit(),
+                        span,
+                    });
+                }
+                ("index_modify", [idx, f]) => {
+                    let (_, elem) = self.resolve_index_elem_ty(&resolved_recv, span, true);
+                    let expected = Ty::Fn {
+                        inout: true,
+                        params: vec![elem],
+                        ret: Box::new(self.subst.fresh_var()),
+                        effect: self.subst.fresh_effect_row_open(EffectSet::new()),
+                    };
+                    let cb = self.check_expr(&f.expr, Some(&expected));
+                    self.coerce_or_error(&cb.ty, &expected, f.span);
+                    let expr = ast::Expr {
+                        kind: ast::ExprKind::Index {
+                            receiver: Box::new(receiver_ast.clone()),
+                            index: Box::new(idx.expr.clone()),
+                        },
+                        span,
+                    };
+                    return Some(self.check_indirect_call(
+                        cb,
+                        &[ast::CallArg {
+                            expr,
+                            span,
+                            is_mut: true,
+                        }],
+                        span,
+                    ));
+                }
+                _ => {}
+            }
+        }
 
         // `.inner()` explicit unwrap on non-opaque nominal newtypes and nominal ADTs (`LANGUAGE.md §3.3`).
         if m == "inner" {
@@ -2477,13 +2601,20 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn require_mut_receiver(
+    pub(super) fn require_mut_receiver(
         &mut self,
         receiver_ast: &ast::Expr,
         method_name: &str,
         span: Span,
     ) -> (LocalId, String) {
-        if let ast::ExprKind::Ident(name) = &receiver_ast.kind {
+        let mut root = receiver_ast;
+        while let ast::ExprKind::FieldAccess { receiver, .. }
+        | ast::ExprKind::Index { receiver, .. }
+        | ast::ExprKind::TupleIndex { receiver, .. } = &root.kind
+        {
+            root = receiver;
+        }
+        if let ast::ExprKind::Ident(name) = &root.kind {
             if let Some(b) = self.lookup_local_for_mutation(name, span) {
                 if !b.is_mut {
                     self.diags.error(
@@ -2693,6 +2824,8 @@ impl<'a> TypeChecker<'a> {
                 kind: TypedExprKind::MutMethodCall {
                     target_id,
                     target_name,
+                    place: (!matches!(recv.kind, TypedExprKind::Local(..)))
+                        .then(|| Box::new(recv.clone())),
                     target_ty: recv.ty,
                     op,
                     args: targs,
@@ -2778,6 +2911,8 @@ impl<'a> TypeChecker<'a> {
                 kind: TypedExprKind::MutMethodCall {
                     target_id,
                     target_name,
+                    place: (!matches!(recv.kind, TypedExprKind::Local(..)))
+                        .then(|| Box::new(recv.clone())),
                     target_ty: recv.ty,
                     op,
                     args: targs,
@@ -2862,6 +2997,8 @@ impl<'a> TypeChecker<'a> {
                 kind: TypedExprKind::MutMethodCall {
                     target_id,
                     target_name,
+                    place: (!matches!(recv.kind, TypedExprKind::Local(..)))
+                        .then(|| Box::new(recv.clone())),
                     target_ty: recv.ty,
                     op,
                     args: targs,
@@ -2934,6 +3071,8 @@ impl<'a> TypeChecker<'a> {
                     kind: TypedExprKind::MutMethodCall {
                         target_id,
                         target_name,
+                        place: (!matches!(recv.kind, TypedExprKind::Local(..)))
+                            .then(|| Box::new(recv.clone())),
                         target_ty: recv.ty,
                         op: MutMethodOp::RawValWrite,
                         args: targs,

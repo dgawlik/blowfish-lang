@@ -23,6 +23,27 @@ pub fn check_program_aliasing(program: &HirProgram, diags: &mut DiagnosticBag) {
     }
 }
 
+/// Only actual projections can be split and restored. In particular a
+/// user-defined Index getter returns a value, never a writable reference.
+fn check_place(mut expr: &HirExpr, root: LocalId, diags: &mut DiagnosticBag) {
+    loop {
+        match &expr.kind {
+            HirExprKind::FieldAccess { receiver, .. }
+            | HirExprKind::Index { receiver, .. }
+            | HirExprKind::TupleIndex { receiver, .. } => expr = receiver,
+            HirExprKind::Local(id, _) if *id == root => return,
+            _ => {
+                diags.error(
+                    "E_MUT_REQUIRED",
+                    "mutation requires a writable place",
+                    expr.span,
+                );
+                return;
+            }
+        }
+    }
+}
+
 fn check_block(block: &HirBlock, diags: &mut DiagnosticBag) {
     for stmt in &block.stmts {
         check_stmt(stmt, diags);
@@ -205,7 +226,30 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
                 check_expr(p, diags);
             }
         }
-        HirExprKind::CallIndirect { callee, args } => {
+        HirExprKind::CallIndirect {
+            callee,
+            args,
+            slot,
+            mut_local,
+        } => {
+            if let Some(root) = mut_local {
+                if slot.is_some() {
+                    check_place(callee, *root, diags);
+                } else if let Some(first) = args.first() {
+                    check_place(first, *root, diags);
+                }
+                for arg in std::iter::once(callee.as_ref()).chain(args) {
+                    let mut mutated = HashMap::new();
+                    collect_mutated_in_expr(arg, &mut mutated);
+                    if mutated.contains_key(root) {
+                        diags.error(
+                            "E_MUT_ALIAS",
+                            "sibling mutation of an in-out argument",
+                            arg.span,
+                        );
+                    }
+                }
+            }
             check_expr(callee, diags);
             for a in args {
                 check_expr(a, diags);
@@ -260,9 +304,13 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
             target_id,
             target_name,
             args,
+            place,
             ..
         } => {
-            for a in args {
+            if let Some(p) = place {
+                check_place(p, *target_id, diags);
+            }
+            for a in place.iter().map(|x| x.as_ref()).chain(args) {
                 check_expr(a, diags);
                 let mut mutated = HashMap::new();
                 collect_mutated_in_expr(a, &mut mutated);
@@ -283,6 +331,16 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
             for (idx, arg) in args.iter().enumerate() {
                 check_expr(&arg.expr, diags);
                 if let Some(id) = arg.mut_local {
+                    check_place(&arg.expr, id, diags);
+                    let mut mutated = HashMap::new();
+                    collect_mutated_in_expr(&arg.expr, &mut mutated);
+                    if mutated.contains_key(&id) {
+                        diags.error(
+                            "E_MUT_ALIAS",
+                            "cannot mutate a root in its own index expression",
+                            arg.expr.span,
+                        );
+                    }
                     let name = match &arg.expr.kind {
                         HirExprKind::Local(_, n) => n.clone(),
                         _ => format!("#{id:?}"),
@@ -532,7 +590,15 @@ fn collect_mutated_in_expr(expr: &HirExpr, out: &mut HashMap<LocalId, Span>) {
                 collect_mutated_in_expr(p, out);
             }
         }
-        HirExprKind::CallIndirect { callee, args } => {
+        HirExprKind::CallIndirect {
+            callee,
+            args,
+            mut_local,
+            ..
+        } => {
+            if let Some(id) = mut_local {
+                out.insert(*id, expr.span);
+            }
             collect_mutated_in_expr(callee, out);
             for a in args {
                 collect_mutated_in_expr(a, out);
@@ -584,8 +650,14 @@ fn collect_mutated_in_expr(expr: &HirExpr, out: &mut HashMap<LocalId, Span>) {
             }
         }
         HirExprKind::MutMethodCall {
-            target_id, args, ..
+            target_id,
+            args,
+            place,
+            ..
         } => {
+            if let Some(p) = place {
+                collect_mutated_in_expr(p, out);
+            }
             out.insert(*target_id, expr.span);
             for a in args {
                 collect_mutated_in_expr(a, out);

@@ -37,7 +37,7 @@ pub(crate) fn receiver_matches_param(
     match_ty(subst, nominal_defs, recv, param, &mut tv_binds, &mut cv_binds)
 }
 
-fn match_ty(
+pub(super) fn match_ty(
     subst: &TypeSubst,
     nominal_defs: &[NominalDef],
     recv: &Ty,
@@ -258,7 +258,7 @@ fn match_const_dim(
 fn types_compatible(subst: &TypeSubst, a: &Ty, b: &Ty) -> bool {
     let ra = subst.resolve(a);
     let rb = subst.resolve(b);
-    ra == rb || matches!(ra, Ty::Var(_)) || matches!(rb, Ty::Var(_))
+    ra == rb
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -406,6 +406,10 @@ pub(crate) fn subsumes(
     }
 
     match (&ra, &rb) {
+        // Unconstrained literals nested inside structural receivers take the
+        // language default at dispatch, just like top-level literal receivers.
+        (Ty::IntLit(_), Ty::Concrete(bf_hir::HirType::Int(bf_hir::IntKind::I64)))
+        | (Ty::FloatLit(_), Ty::Concrete(bf_hir::HirType::Float(bf_hir::FloatKind::F64))) => true,
         (Ty::Concrete(ca), Ty::Concrete(cb)) => ca == cb,
         (Ty::Vec(ea), Ty::Vec(eb))
         | (Ty::RawVal(ea), Ty::RawVal(eb))
@@ -617,7 +621,13 @@ pub(crate) fn resolve_overload(
         .iter()
         .filter_map(|(id, p0)| {
             let p_ty = p0.as_ref()?;
-            if receiver_matches_param(subst, nominal_defs, recv_ty, p_ty) {
+            // An open row cannot assume fields supplied only by later callers.
+            let applicable = if matches!(subst.resolve(recv_ty), Ty::Record { tail: Some(_), .. }) {
+                subsumes(subst, nominal_defs, recv_ty, p_ty)
+            } else {
+                receiver_matches_param(subst, nominal_defs, recv_ty, p_ty)
+            };
+            if applicable {
                 Some((*id, p_ty.clone()))
             } else {
                 None

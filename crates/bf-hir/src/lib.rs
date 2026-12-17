@@ -209,6 +209,7 @@ impl HirTypeDef {
 /// Concrete resolved Blowfish types supported in Stage 3 HIR.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum HirType {
+    Dyn(String),
     Int(IntKind),
     Float(FloatKind),
     Bool,
@@ -271,6 +272,7 @@ impl HirType {
             | HirType::Vec(_)
             | HirType::Map(_, _)
             | HirType::RawVal(_)
+            | HirType::Dyn(_)
             | HirType::Fn { .. } => true,
             HirType::Nominal(n) => n.uses_null_niche,
             HirType::Record(_)
@@ -359,6 +361,7 @@ impl fmt::Display for HirType {
             }
             HirType::Array(elem, len) => write!(f, "[{elem}; {len}]"),
             HirType::Nominal(n) => write!(f, "Nominal#{}", n.id.0),
+            HirType::Dyn(name) => write!(f, "dyn {name}"),
             HirType::Fn { params, ret } => {
                 f.write_str("fn(")?;
                 for (i, p) in params.iter().enumerate() {
@@ -782,6 +785,9 @@ pub enum ReadMethodOp {
 /// In-out `mut self` methods on Sprint 2 built-in types (`Bytes`, `Vec`, `Map`, `RawVal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum MutMethodOp {
+    /// Internal paired moves. No user expression executes with an open slot.
+    VecTake,
+    VecRestore,
     BytesPush,
     BytesAppend,
     BytesClear,
@@ -889,6 +895,9 @@ pub enum HirExprKind {
     ConstRef(usize),
     /// Constructs a closure value `{ fn_ptr, env_ptr }` capturing values by immutable CoW snapshot.
     MakeClosure {
+        /// Object environments use the same capture ABI. The table contains
+        /// a static metadata constant followed by method adapter IDs.
+        vtable: Option<(usize, Vec<FnId>)>,
         fn_id: FnId,
         captures: Vec<HirExpr>,
     },
@@ -903,6 +912,9 @@ pub enum HirExprKind {
     },
     /// Indirect call through a first-class function / closure value.
     CallIndirect {
+        mut_local: Option<LocalId>,
+        /// None for a closure, zero for metadata, one-based method slot otherwise.
+        slot: Option<usize>,
         callee: Box<HirExpr>,
         args: Vec<HirExpr>,
     },
@@ -963,6 +975,7 @@ pub enum HirExprKind {
         args: Vec<HirExpr>,
     },
     MutMethodCall {
+        place: Option<Box<HirExpr>>,
         target_id: LocalId,
         target_name: String,
         target_ty: HirType,
@@ -1313,7 +1326,7 @@ fn patch_expr_refs(e: &mut HirExpr, refs_map: &HashMap<HirNominalId, HirNominalR
             }
         }
         HirExprKind::MakeArrayRepeat { elem, .. } => patch_expr_refs(elem, refs_map),
-        HirExprKind::CallIndirect { callee, args } => {
+        HirExprKind::CallIndirect { callee, args, .. } => {
             patch_expr_refs(callee, refs_map);
             for a in args {
                 patch_expr_refs(a, refs_map);
@@ -1360,8 +1373,14 @@ fn patch_expr_refs(e: &mut HirExpr, refs_map: &HashMap<HirNominalId, HirNominalR
             }
         }
         HirExprKind::MutMethodCall {
-            target_ty, args, ..
+            target_ty,
+            args,
+            place,
+            ..
         } => {
+            if let Some(p) = place {
+                patch_expr_refs(p, refs_map);
+            }
             layout::patch_type_refs(target_ty, refs_map);
             for a in args {
                 patch_expr_refs(a, refs_map);
@@ -1842,7 +1861,9 @@ fn fmt_expr(expr: &HirExpr, indent: usize, out: &mut String) {
         HirExprKind::ConstRef(id) => {
             let _ = write!(out, "@const#{id}");
         }
-        HirExprKind::MakeClosure { fn_id, captures } => {
+        HirExprKind::MakeClosure {
+            fn_id, captures, ..
+        } => {
             let _ = write!(out, "closure#fn{}(", fn_id.0);
             for (i, c) in captures.iter().enumerate() {
                 if i > 0 {
@@ -1861,7 +1882,7 @@ fn fmt_expr(expr: &HirExpr, indent: usize, out: &mut String) {
         HirExprKind::LoadCapture { index } => {
             let _ = write!(out, "capture[{index}]");
         }
-        HirExprKind::CallIndirect { callee, args } => {
+        HirExprKind::CallIndirect { callee, args, .. } => {
             out.push('(');
             fmt_expr(callee, indent, out);
             out.push_str(")(");

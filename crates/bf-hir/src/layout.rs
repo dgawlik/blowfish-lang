@@ -120,7 +120,7 @@ pub fn mem_layout(ty: &HirType) -> (usize, usize) {
         HirType::Bool => (1, 1),
         HirType::Char => (4, 4),
         HirType::Str | HirType::Vec(_) | HirType::Map(_, _) | HirType::RawVal(_) => (8, 8),
-        HirType::Fn { .. } => (16, 8),
+        HirType::Dyn(_) | HirType::Fn { .. } => (16, 8),
         HirType::Bytes => (24, 8),
         HirType::RcStats => (48, 8),
         HirType::Unit | HirType::Never => (0, 1),
@@ -316,6 +316,7 @@ pub fn type_has_rc(ty: &HirType) -> bool {
         | HirType::Vec(_)
         | HirType::Map(_, _)
         | HirType::RawVal(_)
+        | HirType::Dyn(_)
         | HirType::Fn { .. } => true,
         HirType::Nominal(n) => n.has_rc,
         HirType::Nullable(inner) | HirType::CheckedOverflow(inner) => type_has_rc(inner),

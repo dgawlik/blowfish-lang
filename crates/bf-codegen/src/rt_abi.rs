@@ -98,6 +98,8 @@ pub struct RuntimeFuncs {
     pub vec_get: FuncId,
     pub vec_index: FuncId,
     pub vec_set: FuncId,
+    pub vec_take: FuncId,
+    pub vec_restore: FuncId,
     pub vec_eq: FuncId,
     pub vec_hash: FuncId,
     pub vec_to_str: FuncId,
@@ -243,6 +245,8 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_vec_get);
     sym!(bf_rt_vec_index);
     sym!(bf_rt_vec_set);
+    sym!(bf_rt_vec_take);
+    sym!(bf_rt_vec_restore);
     sym!(bf_rt_vec_eq);
     sym!(bf_rt_vec_hash);
     sym!(bf_rt_vec_to_str);
@@ -458,6 +462,8 @@ where
         vec_get: decl_ext(module, "bf_rt_vec_get", c_conv, &[p, p, p, p], &[I8])?,
         vec_index: decl_ext(module, "bf_rt_vec_index", c_conv, &[p, p, p, p], &[])?,
         vec_set: decl_ext(module, "bf_rt_vec_set", c_conv, &[p, p, p, p], &[p])?,
+        vec_take: decl_ext(module, "bf_rt_vec_take", c_conv, &[p, p, p, p], &[p])?,
+        vec_restore: decl_ext(module, "bf_rt_vec_restore", c_conv, &[p, p, p, p], &[p])?,
         vec_eq: decl_ext(module, "bf_rt_vec_eq", c_conv, &[p, p, p], &[I8])?,
         vec_hash: decl_ext(module, "bf_rt_vec_hash", c_conv, &[p, p], &[I64])?,
         vec_to_str: decl_ext(module, "bf_rt_vec_to_str", c_conv, &[p, p], &[p])?,

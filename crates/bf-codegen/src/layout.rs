@@ -112,7 +112,7 @@ pub fn clif_types(ty: &IrType, type_defs: &[IrTypeDef], ptr_ty: Type) -> Vec<Typ
         | IrType::RawVal(_)
         | IrType::ReuseToken(_)
         | IrType::ClosureEnv => vec![ptr_ty],
-        IrType::Fn { .. } => vec![ptr_ty, ptr_ty],
+        IrType::Dyn(_) | IrType::Fn { .. } => vec![ptr_ty, ptr_ty],
         IrType::Bytes => vec![ptr_ty, ptr_ty, ptr_ty],
         IrType::RcStats => vec![ptr_ty; 6],
         IrType::RcRawSnapshot => vec![ptr_ty; 7],
@@ -234,7 +234,7 @@ pub fn store_val_to_mem(
         | IrType::ClosureEnv => {
             fb.ins().store(flags, vals[0], base_ptr, offset);
         }
-        IrType::Fn { .. } => {
+        IrType::Dyn(_) | IrType::Fn { .. } => {
             fb.ins().store(flags, vals[0], base_ptr, offset);
             fb.ins().store(flags, vals[1], base_ptr, offset + 8);
         }
@@ -438,7 +438,7 @@ pub fn load_val_from_mem(
         | IrType::RawVal(_)
         | IrType::ReuseToken(_)
         | IrType::ClosureEnv => vec![fb.ins().load(ptr_ty, flags, base_ptr, offset)],
-        IrType::Fn { .. } => vec![
+        IrType::Dyn(_) | IrType::Fn { .. } => vec![
             fb.ins().load(ptr_ty, flags, base_ptr, offset),
             fb.ins().load(ptr_ty, flags, base_ptr, offset + 8),
         ],
@@ -794,6 +794,7 @@ impl TypeOpsArena {
             IrType::Char => OPS_CHAR as *const TypeOps,
             IrType::Str => &OPS_STR as *const TypeOps,
             IrType::Bytes => &OPS_BYTES as *const TypeOps,
+            IrType::Dyn(_) => self.alloc_ops(bf_rt::make_dyn_ops()),
             IrType::Fn { .. } => self.alloc_ops(make_fn_ops()),
             IrType::RcStats => &OPS_RC_STATS as *const TypeOps,
             IrType::Unit | IrType::Never | IrType::Range(RangeKind::Full, _) => {
@@ -814,7 +815,8 @@ impl TypeOpsArena {
             }
             IrType::Nullable(inner) => {
                 let inner_ops = self.get_or_build(inner, type_defs);
-                self.alloc_ops(make_nullable_ops(inner_ops, inner.uses_null_niche()))
+                // Both descriptors are stable allocations in this JIT's TypeOps arena.
+                self.alloc_ops(unsafe { make_nullable_ops(inner_ops, inner.uses_null_niche()) })
             }
             IrType::CheckedOverflow(inner) => {
                 let mut arms = BTreeMap::new();

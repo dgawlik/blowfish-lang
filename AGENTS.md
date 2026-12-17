@@ -30,6 +30,7 @@ This repository is for Blowfish language. Closest match is Rust programming lang
 3. After finished sprint implement documented tests and run them
 4. After sprint summarize progress and ask for feedback
 5. Stress test for gaps in logic and underspecification
+6. Make sure the code is descriptive and properly formatted and human readable
 
 ## Rules for writing spec 
 

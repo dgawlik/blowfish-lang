@@ -12,11 +12,35 @@ pub struct Program {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Item {
+    Interface(InterfaceDecl),
+    Impl(ImplDecl),
     Use(UseDecl),
     Type(TypeDecl),
     Alias(AliasDecl),
     Const(ConstDecl),
     Fn(FnDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InterfaceDecl {
+    pub docs: Vec<String>,
+    pub is_pub: bool,
+    pub name: Spanned<String>,
+    pub type_params: Vec<TypeParam>,
+    pub supers: Vec<TypeExpr>,
+    pub associated: Vec<(Spanned<String>, Vec<TypeExpr>)>,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ImplDecl {
+    pub type_params: Vec<TypeParam>,
+    pub interface: TypeExpr,
+    pub target: TypeExpr,
+    pub associated: Vec<(Spanned<String>, TypeExpr)>,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -105,6 +129,7 @@ pub struct Param {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FnDecl {
+    pub signature_only: bool,
     pub docs: Vec<String>,
     pub is_pub: bool,
     pub effect: Option<EffectSpec>,
@@ -185,6 +210,7 @@ pub struct TypeExpr {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum TypeExprKind {
+    Dyn(Vec<TypeExpr>),
     Named {
         path: Vec<String>,
         args: Vec<TypeArg>,
@@ -207,6 +233,7 @@ pub enum TypeExprKind {
         tail: Option<Spanned<String>>,
     },
     Fn {
+        inout: bool,
         effect: Option<EffectSpec>,
         params: Vec<TypeExpr>,
         ret: Option<Box<TypeExpr>>,
@@ -608,6 +635,42 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
                 fmt_expr(&c.value, 0, &mut out);
                 out.push('\n');
             }
+            Item::Interface(i) => {
+                if i.is_pub {
+                    out.push_str("pub ");
+                }
+                write!(out, "interface {}", i.name.node).unwrap();
+                fmt_type_params(&i.type_params, &mut out);
+                for (j, b) in i.supers.iter().enumerate() {
+                    out.push_str(if j == 0 { ": " } else { " + " });
+                    fmt_type(b, &mut out);
+                }
+                out.push_str(" {\n");
+                for (n, bs) in &i.associated {
+                    write!(out, "  type {}", n.node).unwrap();
+                    for (j, b) in bs.iter().enumerate() {
+                        out.push_str(if j == 0 { ": " } else { " + " });
+                        fmt_type(b, &mut out);
+                    }
+                    out.push('\n');
+                }
+                fmt_methods(&i.methods, &mut out);
+            }
+            Item::Impl(i) => {
+                out.push_str("impl");
+                fmt_type_params(&i.type_params, &mut out);
+                out.push(' ');
+                fmt_type(&i.interface, &mut out);
+                out.push_str(" for ");
+                fmt_type(&i.target, &mut out);
+                out.push_str(" {\n");
+                for (n, t) in &i.associated {
+                    write!(out, "  type {} = ", n.node).unwrap();
+                    fmt_type(t, &mut out);
+                    out.push('\n');
+                }
+                fmt_methods(&i.methods, &mut out);
+            }
             Item::Fn(f) => {
                 let full_name = match &f.assoc_type {
                     Some(path) => {
@@ -658,12 +721,25 @@ pub fn format_program(program: &Program, fn_filter: Option<&dyn Fn(&str) -> bool
                     fmt_type(ret, &mut out);
                 }
                 out.push(' ');
-                fmt_block(&f.body, 0, &mut out);
+                if !f.signature_only {
+                    fmt_block(&f.body, 0, &mut out);
+                }
                 out.push('\n');
             }
         }
     }
     out
+}
+
+fn fmt_methods(methods: &[FnDecl], out: &mut String) {
+    let program = Program {
+        module_docs: vec![],
+        items: methods.iter().cloned().map(Item::Fn).collect(),
+    };
+    for line in format_program(&program, None).lines() {
+        let _ = writeln!(out, "  {}", line.trim_end());
+    }
+    out.push_str("}\n");
 }
 
 fn fmt_type_params(params: &[TypeParam], out: &mut String) {
@@ -770,7 +846,7 @@ fn fmt_type_args(args: &[TypeArg], out: &mut String) {
     out.push(']');
 }
 
-fn fmt_type(ty: &TypeExpr, out: &mut String) {
+pub fn fmt_type(ty: &TypeExpr, out: &mut String) {
     match &ty.kind {
         TypeExprKind::Unit => out.push_str("()"),
         TypeExprKind::Tuple(elems) => {
@@ -818,7 +894,27 @@ fn fmt_type(ty: &TypeExpr, out: &mut String) {
             fmt_type(inner, out);
             out.push('?');
         }
-        TypeExprKind::Fn { effect, params, ret } => {
+        TypeExprKind::Dyn(bounds) => {
+            out.push_str("dyn ");
+            if bounds.len() > 1 {
+                out.push('(');
+            }
+            for (i, b) in bounds.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" + ");
+                }
+                fmt_type(b, out);
+            }
+            if bounds.len() > 1 {
+                out.push(')');
+            }
+        }
+        TypeExprKind::Fn {
+            effect,
+            params,
+            ret,
+            inout,
+        } => {
             if let Some(e) = effect {
                 match &e.explicit_tags {
                     None => out.push_str("effect "),
@@ -829,6 +925,9 @@ fn fmt_type(ty: &TypeExpr, out: &mut String) {
                 }
             }
             out.push_str("fn(");
+            if *inout {
+                out.push_str("mut ");
+            }
             for (i, p) in params.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
