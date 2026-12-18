@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "name": "bench/one-brc",
+  "version": "1.0.0",
+  "kind": "app",
+  "main": "src/main.bf"
+}
