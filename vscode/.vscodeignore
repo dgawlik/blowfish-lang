@@ -1,0 +1,8 @@
+**/*
+!dist/*.js
+!syntaxes/*.json
+!language-configuration.json
+!package.json
+!README.md
+!stdlib/*.bf
+!dist/THIRD_PARTY_NOTICES.txt

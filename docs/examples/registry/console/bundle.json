@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "learn/console",
+  "version": "0.1.0",
+  "kind": "app",
+  "main": "src/main.bf",
+  "registries": { "local": "../index" },
+  "dependencies": {
+    "learn/catalog": {
+      "alias": "stations",
+      "source": { "registry": "local", "version": "^1.0.0" }
+    }
+  }
+}

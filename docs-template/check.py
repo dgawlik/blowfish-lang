@@ -1,0 +1,153 @@
+"""Run manual examples in a disposable project. No changes to user lockfiles."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from markdown_it import MarkdownIt
+
+SOURCE = Path(__file__).resolve().parent
+WINDOWS = os.name == "nt"
+EXT = ".exe" if WINDOWS else ""
+BF = SOURCE.parent / "target" / "release" / ("bf" + EXT)
+
+
+def run(*args, expected=0):
+    proc = subprocess.run(args, cwd=work, capture_output=True, timeout=180,
+                          encoding="utf-8", errors="replace")
+    if proc.returncode != expected:
+        raise RuntimeError(f"{args} returned {proc.returncode}\n{proc.stdout}{proc.stderr}")
+    return proc.stdout if not expected else proc.stderr
+
+
+def equal(actual, expected):
+    if actual != expected:
+        raise AssertionError(f"Expected {expected!r}, got {actual!r}")
+
+
+def examples():
+    # Parse the actual Markdown fences. A text output fence belongs only to
+    # the immediately preceding file, never to an earlier test or helper.
+    files, outputs = {}, {}
+    md = MarkdownIt()
+    for page in SOURCE.glob("*.md"):
+        previous = None
+        for token in md.parse(page.read_text(encoding="utf-8")):
+            if token.type != "fence":
+                continue
+            lang, _, name = token.info.partition(" ")
+            if lang == "text" and name == "output":
+                outputs[previous] = token.content
+            elif lang in {"blowfish", "c", "rust", "json"}:
+                if not name or Path(name).is_absolute() or ".." in Path(name).parts:
+                    raise ValueError(f"Missing or invalid filename in {page}")
+                if lang == "json":
+                    json.loads(token.content)
+                previous = (page.stem, name)
+                files[previous] = token.content
+    return files, outputs
+
+
+def write(name, text):
+    dest = work / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+
+
+def install(page):
+    for (chapter, name), text in files.items():
+        if chapter == page and name != "excerpt":
+            write(name, text)
+
+
+def standalone():
+    for (page, name), text in files.items():
+        if "/" in name or not name.endswith(".bf") or page == "c-abi":
+            continue
+        write(name, text)
+        if name.endswith("_test.bf"):
+            report = json.loads(run(BF, "test", name, "--check-leaks", "--json"))
+            if not report["total"] or report["failed"]:
+                raise AssertionError(report)
+        else:
+            equal(run(BF, "run", name), outputs[page, name])
+    equal(run(BF, "run", "describe.bf", "--strip-docs"),
+          "no module docs\nno function docs\nno alias docs\nno field docs\n")
+    for stage, extra in [("hir", []), ("perceus", ["--pass", "post-fbip"]),
+                         ("clif", ["--pass", "post-opt"])]:
+        run(BF, "dump", stage, "sum.bf", "--fn", "sum", *extra)
+    for name in ("hello", "sum"):
+        run(BF, "build", name + ".bf", "--release", "-o", name + EXT)
+        equal(run(work / (name + EXT)), outputs["index" if name == "hello" else "performance", name + ".bf"])
+    for _ in range(10):
+        for name in ("worker.bf", "request.bf"):
+            equal(run(BF, "run", name), outputs["threads", name])
+    print("Standalone programs, leak checks, stripped docs, IR dumps and repeated worker runs passed.")
+
+
+def packages():
+    install("modules")
+    install("packages")
+    expected = outputs["packages", "console/src/main.bf"]
+    run(BF, "lock", "console")
+    equal(run(BF, "run", "console", "--locked"), expected)
+    run(BF, "test", "console", "--locked", "--check-leaks")
+    run(BF, "build", "console", "--locked", "--release", "-o", "station" + EXT)
+    equal(run(work / ("station" + EXT)), expected)
+    install("registry")
+    run(BF, "lock", "catalog")
+    (work / "index").mkdir()
+    digest = run(BF, "pack", "catalog", "--locked", "-o", "index/catalog-1.0.0.bfz").strip()
+    record = {"name": "learn/catalog", "versions": {"1.0.0": {
+        "url": "catalog-1.0.0.bfz", "sha256": digest}}}
+    write("index/learn/catalog.json", json.dumps(record))
+    run(BF, "lock", "console")
+    run(BF, "test", "console", "--locked")
+    equal(run(BF, "run", "console", "--locked"), expected)
+    run(BF, "audit", "console", "--locked", "-o", "approved.json")
+    report = json.loads((work / "approved.json").read_text(encoding="utf-8"))
+    for key, value in json.loads(files["audit", "excerpt"]).items():
+        equal(report[key], value)
+    run(BF, "audit", "console", "--locked", "--check", "approved.json")
+    install("audit")
+    run(BF, "lock", "console")
+    diff = json.loads(run(BF, "audit", "console", "--locked", "--check", "approved.json", expected=1))
+    if "fs" not in diff[report["root"]]["direct_effects"]["after"]:
+        raise AssertionError(diff)
+    print("Path and sparse packages, tests, audit baseline and expected drift passed.")
+
+
+def interop():
+    install("rust")
+    run(BF, "lock", "greeting")
+    run(BF, "audit", "greeting", "--locked")
+    expected = outputs["rust", "greeting/src/main.bf"]
+    equal(run(BF, "run", "greeting", "--locked"), expected)
+    run(BF, "build", "greeting", "--locked", "--release", "-o", "greeting" + EXT)
+    equal(run(work / ("greeting" + EXT)), expected)
+    install("c-abi")
+    run(BF, "build", "geometry.bf", "--staticlib", "-o", "geometry.lib" if WINDOWS else "libgeometry.a")
+    run("rustc", "--edition", "2024", "host.rs", "-L", "native=.", "-o", "host" + EXT)
+    equal(run(work / ("host" + EXT)), "x = 5\n")
+    target = next(s[6:] for s in run("rustc", "-vV").splitlines() if s.startswith("host: "))
+    run("clang", "--target=" + target, "-c", "provider.c", "-o", "provider.obj")
+    lib = "reader/ffi/provider.lib" if WINDOWS else "reader/ffi/libprovider.a"
+    if not WINDOWS:
+        write("reader/bundle.json", files["c-abi", "reader/bundle.json"].replace("provider.lib", "libprovider.a"))
+    (work / "reader/ffi").mkdir()
+    run("llvm-ar", "rcs", lib, "provider.obj")
+    run(BF, "lock", "reader")
+    run(BF, "build", "reader", "--locked", "-o", "reader" + EXT)
+    equal(run(work / ("reader" + EXT)), "true\n")
+    print("Rust bridge, Rust host and C provider passed.")
+
+
+if __name__ == "__main__":
+    files, outputs = examples()
+    with tempfile.TemporaryDirectory(prefix="blowfish manual ") as temp:
+        work = Path(temp)
+        standalone()
+        packages()
+        interop()
+    print(sum(name.endswith(".bf") for _, name in files), "Blowfish files checked")

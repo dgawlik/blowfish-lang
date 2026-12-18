@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "kind": "app",
+  "name": "learn/greeting",
+  "version": "0.1.0",
+  "main": "src/main.bf",
+  "ffi": { "rust_bridge": "ffi/bridge.rs" }
+}

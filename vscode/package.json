@@ -1,0 +1,83 @@
+{
+  "name": "blowfish-language",
+  "displayName": "Blowfish",
+  "publisher": "blowfish-local",
+  "version": "0.1.0",
+  "description": "Syntax highlighting, completions, hover documentation and definitions for Blowfish.",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Only the current document and built-in APIs are indexed in restricted mode."
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "blowfish",
+        "aliases": [
+          "Blowfish",
+          "blowfish"
+        ],
+        "extensions": [
+          ".bf"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "blowfish",
+        "scopeName": "source.blowfish",
+        "path": "./syntaxes/blowfish.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Blowfish",
+      "properties": {
+        "blowfish.packages": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Local package source directories or .bfz files keyed by bundle name (owner/package). Relative paths start at the importing bundle."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc --noEmit && node build.mjs",
+    "vscode:prepublish": "npm run build",
+    "test": "npm run build && node --test test/*.test.cjs",
+    "package": "vsce package --allow-missing-repository --skip-license --no-dependencies --out blowfish.vsix",
+    "test:host": "npm run build && node test/run-host.cjs"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "semver": "^7.8.6",
+    "vscode-languageclient": "9.0.1",
+    "vscode-languageserver": "9.0.1",
+    "vscode-languageserver-textdocument": "^1.0.12",
+    "vscode-uri": "^3.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/semver": "^7.8.0",
+    "@types/vscode": "1.90.0",
+    "@vscode/test-electron": "^4.0.0",
+    "@vscode/vsce": "^3.6.0",
+    "esbuild": "^0.25.0",
+    "prettier": "^3.5.0",
+    "typescript": "^5.8.0",
+    "vscode-jsonrpc": "^8.2.0",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.2.0"
+  }
+}

@@ -1,0 +1,39 @@
+Blowfish manual
+===============
+
+Run these commands in PowerShell from the repository root with Python 3.10+
+and pip available. A virtual environment is optional.
+
+    python -m pip install -r docs-template/requirements.txt
+    python -X utf8 docs-template/build.py
+    Start-Process .\docs\index.html
+
+The site works offline. The builder checks links, anchors and search targets
+before copying pages, assets, examples and .nojekyll into docs/. Keep the
+generated .generated.json inventory with the site so later builds can
+remove obsolete output. Edit the sources in docs-template/ and regenerate.
+
+Checking programs
+-----------------
+
+Install the repository's Rust toolchain, native linker, clang and llvm-ar.
+Run these commands with the native build environment available.
+
+    cargo build --release --locked -p bf-cli
+    python -X utf8 -u docs-template/check.py
+
+The checker extracts named files into a temporary directory, runs programs,
+checks expected output and exercises multi-file projects in chapter order.
+It also checks an intentional capability change. The sparse repository is
+local. The checker executes the sample code, so review new examples first.
+
+Editing
+-------
+
+Register each chapter in PARTS in build.py. Start with one level-one
+heading and use level-two headings for sections. Link to other .md files.
+For a downloadable file put the language and relative filename on its
+opening fence, for example ```blowfish hello.bf. Use a text fence marked
+output immediately after a standalone program. Extend check.py for new
+multi-file exercises or special command sequences. Run both scripts after
+edits and include the rebuilt docs/ alongside the sources.

@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "name": "learn/catalog",
+  "version": "1.0.0",
+  "kind": "lib",
+  "root": "src/lib.bf"
+}

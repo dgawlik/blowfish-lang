@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Threads and mailboxes · Learn Blowfish with practical programs and checked examples.">
+  <title>Threads and mailboxes · Blowfish</title>
+  <link rel="icon" href="fish.svg">
+  <link rel="stylesheet" href="style.css">
+  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <script defer src="search.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body class="threads">
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="top">
+  <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
+  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <button type="button" id="find" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
+    <span>Search manual</span><kbd>Ctrl K</kbd>
+  </button>
+  <a class="reference-link" href="reference.html">Quick reference</a>
+  <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
+</div></header>
+<div class="layout">
+  <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
+<a href="index.html"><small>01</small>Your first program</a>
+<a href="numbers.html"><small>02</small>Values and numbers</a>
+<a href="text.html"><small>03</small>Strings and bytes</a>
+<a href="control.html"><small>04</small>Control flow</a>
+<a href="functions.html"><small>05</small>Functions and inference</a>
+<h2>Working with data</h2>
+<a href="records.html"><small>06</small>Records and rows</a>
+<a href="variants.html"><small>07</small>Tagged variants</a>
+<a href="nullable.html"><small>08</small>Nullability</a>
+<a href="errors.html"><small>09</small>Effects and errors</a>
+<a href="collections.html"><small>10</small>Collections</a>
+<h2>Abstraction</h2>
+<a href="closures.html"><small>11</small>Closures and iteration</a>
+<a href="generics.html"><small>12</small>Generics</a>
+<a href="interfaces.html"><small>13</small>Methods and interfaces</a>
+<h2>Runtime</h2>
+<a href="memory.html"><small>14</small>Memory and Perceus</a>
+<a href="reuse.html"><small>15</small>FBIP and weak references</a>
+<a href="threads.html" aria-current="page"><small>16</small>Threads and mailboxes</a>
+<a href="testing.html"><small>17</small>Testing and debugging</a>
+<h2>Projects</h2>
+<a href="modules.html"><small>18</small>Modules and visibility</a>
+<a href="metadata.html"><small>19</small>Documentation and meta</a>
+<a href="packages.html"><small>20</small>Packages and lockfiles</a>
+<a href="registry.html"><small>21</small>Sparse repositories</a>
+<a href="audit.html"><small>22</small>Capability reports</a>
+<h2>Native code</h2>
+<a href="c-abi.html"><small>23</small>The C ABI</a>
+<a href="rust.html"><small>24</small>Rust interop</a>
+<a href="performance.html"><small>25</small>Performance</a>
+<a href="reference.html"><small>26</small>Quick reference</a></nav>
+  <main id="main">
+    <div class="kicker">Runtime <span>/</span> 16 of 26</div>
+    <article><h1 id="threads-and-mailboxes">Threads and mailboxes</h1>
+<p>A worker thread can own a running total while the caller owns the input. Instead of letting two threads modify one counter, give the worker a mailbox and send it requests.</p>
+<h2 id="send-close-and-join">Send, close and join</h2>
+<figure class="code blowfish"><figcaption><span>worker.bf</span><a download href="examples/threads/worker.bf" aria-label="Download worker.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">worker</span> <span class="o">=</span> <span class="k">spawn</span>(<span class="n">inbox</span>, <span class="n">cap</span>: <span class="m">2</span>) {
+        <span class="k">let</span> <span class="k">mut</span> <span class="n">total</span> <span class="o">=</span> <span class="m">0</span>
+        <span class="k">loop</span> {
+            <span class="k">match</span> <span class="n">inbox</span>.<span class="nf">recv</span>() {
+                <span class="nt">#Msg</span>(<span class="nt">#Add</span>(<span class="n">n</span>)) <span class="o">=&gt;</span> { <span class="n">total</span> <span class="o">=</span> <span class="n">total</span> <span class="o">+</span> <span class="n">n</span> }
+                <span class="nt">#Closed</span> <span class="o">=&gt;</span> <span class="k">break</span> <span class="n">total</span>
+            }
+        }
+    }
+
+    <span class="n">worker</span>.<span class="nf">send</span>(<span class="nt">#Add</span>(<span class="m">15</span>))<span class="o">?</span>
+    <span class="n">worker</span>.<span class="nf">send</span>(<span class="nt">#Add</span>(<span class="m">27</span>))<span class="o">?</span>
+    <span class="n">worker</span>.<span class="nf">close</span>()
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">worker</span>.<span class="nf">join</span>())
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>42
+</code></pre></figure>
+<p><code>spawn</code> starts an OS thread. The caller receives a <code>Thread[Msg, Ret]</code> handle. Here <code>Msg</code> carries an <code>#Add</code> tag, and <code>Ret</code> is the final total. The <code>Inbox[Msg]</code> belongs to the worker. You can pass it to a synchronous helper on that thread.</p>
+<p>The queue holds up to two pending messages. A successful send means the message was accepted. Processing may still be in progress. Closing rejects new sends and lets the worker drain accepted messages. Once drained, <code>recv</code> returns <code>#Closed</code> and the loop delivers its total.</p>
+<p><strong>Close before joining a worker that waits for closure.</strong> Joining first could leave the caller waiting for the worker while the worker waits for the caller. Join once. Dropping the last handle detaches the thread, and returning from <code>main</code> ends the process.</p>
+<h2 id="ask-for-one-answer">Ask for one answer</h2>
+<figure class="code blowfish"><figcaption><span>request.bf</span><a download href="examples/threads/request.bf" aria-label="Download request.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">server</span> <span class="o">=</span> <span class="k">spawn</span>(<span class="n">q</span>, <span class="n">cap</span>: <span class="m">1</span>) {
+        <span class="k">loop</span> {
+            <span class="k">match</span> <span class="n">q</span>.<span class="nf">recv</span>() {
+                <span class="nt">#Msg</span>(<span class="nt">#Double</span>(<span class="n">n</span>, <span class="n">reply</span>)) <span class="o">=&gt;</span> {
+                    <span class="k">let</span> <span class="n">_</span> <span class="o">=</span> <span class="n">reply</span>.<span class="nf">send</span>(<span class="n">n</span> <span class="o">*</span> <span class="m">2</span>)
+                }
+                <span class="nt">#Closed</span> <span class="o">=&gt;</span> <span class="k">break</span> ()
+            }
+        }
+    }
+    <span class="k">let</span> <span class="n">result</span> <span class="o">=</span> <span class="n">server</span>.<span class="nf">ask_timeout</span>(<span class="m">5000</span>, <span class="k">fn</span>(<span class="n">r</span>) { <span class="nt">#Double</span>(<span class="m">21</span>, <span class="n">r</span>) })
+    <span class="n">server</span>.<span class="nf">close</span>()
+    <span class="n">server</span>.<span class="nf">join</span>()
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">result</span><span class="o">?</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>42
+</code></pre></figure>
+<p>An <code>ask</code> builds a message containing a one-shot <code>Reply[R]</code>. The caller waits for the answer. Here we retain the result until cleanup is complete, then propagate a possible error. Timing out does not undo work that already started.</p>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Situation</th>
+<th>What to expect</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The mailbox is full</td>
+<td><code>send</code> waits. <code>try_send</code> returns <code>#Full</code></td>
+</tr>
+<tr>
+<td>No message is ready</td>
+<td><code>try_recv</code> returns <code>#Empty</code> on an open mailbox</td>
+</tr>
+<tr>
+<td>The worker drops every reply handle unused</td>
+<td>The caller sees <code>#NoReply</code></td>
+</tr>
+<tr>
+<td>The deadline expires</td>
+<td><code>ask_timeout</code> or <code>recv_timeout</code> returns <code>#Timeout</code></td>
+</tr>
+<tr>
+<td>A late reply arrives after the caller leaves</td>
+<td><code>reply.send</code> can return <code>#CallerGone</code></td>
+</tr>
+<tr>
+<td>A second join is attempted</td>
+<td><code>try_join</code> returns <code>#AlreadyJoined</code>. Plain <code>join</code> traps</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="share-data-deliberately">Share data deliberately</h2>
+<p>Captures are immutable snapshots. Heap data can cross threads using shared RC and CoW. An OS resource such as a file has stricter transfer rules. Keeping the reader in one thread and sending complete byte blocks makes ownership straightforward.</p>
+<p>Use <code>try_spawn { ... }</code> when thread creation failure should become a recoverable result. For several workers, close and join every worker you started even when a later operation fails. A bounded mailbox limits pending messages, but you still choose how large each message may be.</p>
+<p><strong>Try it.</strong> Set capacity to 1 and send 100 additions of 1 in a loop. The total must be 100 regardless of scheduling.</p>
+</article>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="reuse.html"><small>← Previous</small>FBIP and weak references</a><a href="testing.html"><small>Next →</small>Testing and debugging</a></nav>
+  </main>
+  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#send-close-and-join">Send, close and join</a><a href="#ask-for-one-answer">Ask for one answer</a><a href="#share-data-deliberately">Share data deliberately</a></nav>
+    <a class="up" href="#main">Back to top ↑</a>
+  </aside>
+</div>
+<dialog id="search" aria-label="Search the manual">
+  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <div id="results"></div>
+</dialog>
+</body>
+</html>

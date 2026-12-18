@@ -1,0 +1,152 @@
+{
+  "name": "Blowfish",
+  "scopeName": "source.blowfish",
+  "patterns": [
+    {
+      "name": "comment.line.documentation.blowfish",
+      "match": "//[/!].*$"
+    },
+    {
+      "name": "comment.line.double-slash.blowfish",
+      "match": "//.*$"
+    },
+    {
+      "include": "#block"
+    },
+    {
+      "name": "string.quoted.double.bytes.blowfish",
+      "begin": "\\bb\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.blowfish",
+          "match": "\\\\(?:x[\\da-fA-F]{2}|u\\{[\\da-fA-F]+\\}|.)"
+        }
+      ]
+    },
+    {
+      "name": "string.quoted.double.blowfish",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.blowfish",
+          "match": "\\\\(?:x[\\da-fA-F]{2}|u\\{[\\da-fA-F]+\\}|.)"
+        },
+        {
+          "name": "meta.interpolation.blowfish",
+          "begin": "\\{",
+          "end": "\\}",
+          "patterns": [
+            {
+              "include": "#braces"
+            },
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "string.quoted.single.blowfish",
+      "begin": "'",
+      "end": "'",
+      "patterns": [
+        {
+          "name": "constant.character.escape.blowfish",
+          "match": "\\\\(?:x[\\da-fA-F]{2}|u\\{[\\da-fA-F]+\\}|.)"
+        }
+      ]
+    },
+    {
+      "name": "constant.other.variant.blowfish",
+      "match": "#\\p{Lu}[\\p{L}\\p{M}\\p{N}_]*"
+    },
+    {
+      "name": "constant.numeric.blowfish",
+      "match": "\\b(?:0[xX][a-fA-F0-9_]+|0[bB][01_]+|\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?[\\d_]+)?)\\b"
+    },
+    {
+      "name": "constant.language.blowfish",
+      "match": "\\b(?:true|false|null)\\b"
+    },
+    {
+      "name": "keyword.control.blowfish",
+      "match": "\\b(?:if|else|while|for|in|loop|break|continue|return|match|spawn|try_spawn)\\b"
+    },
+    {
+      "name": "keyword.operator.word.blowfish",
+      "match": "\\b(?:and|or|not|as)\\b"
+    },
+    {
+      "name": "storage.modifier.blowfish",
+      "match": "\\b(?:mut|pub|opaque|effect|extern|ref|dyn)\\b"
+    },
+    {
+      "name": "storage.type.blowfish",
+      "match": "\\b(?:fn|let|type|alias|interface|impl|const|use)\\b"
+    },
+    {
+      "name": "support.type.blowfish",
+      "match": "\\b(?:Int|Float|Char|Bool|Str|Bytes|Unit|Never|Vec|Map|Weak|RawVal|RawPtr|Thread|Inbox|Reply|[iu](?:size|8|16|32|64|128)|f(?:32|64))\\b"
+    },
+    {
+      "name": "variable.language.blowfish",
+      "match": "\\bself\\b"
+    },
+    {
+      "name": "entity.name.namespace.blowfish",
+      "match": "\\b[\\p{L}_]\\w*(?=::)"
+    },
+    {
+      "name": "constant.other.blowfish",
+      "match": "\\b[A-Z][A-Z_0-9]+\\b"
+    },
+    {
+      "name": "entity.name.type.blowfish",
+      "match": "\\b\\p{Lu}\\w*"
+    },
+    {
+      "name": "entity.name.function.blowfish",
+      "match": "\\b[\\p{L}_]\\w*(?=\\s*(?:\\[[^\\n]*?\\])?\\s*\\()"
+    },
+    {
+      "name": "variable.other.property.blowfish",
+      "match": "(?<=\\.)[\\p{L}_]\\w*"
+    },
+    {
+      "name": "keyword.operator.blowfish",
+      "match": "::|->|=>|\\.\\.=?|\\?\\.|\\?\\?|==|!=|>=|<=|[+*/%=<>?|\\\\-]"
+    },
+    {
+      "name": "punctuation.separator.blowfish",
+      "match": "[.:,;]"
+    }
+  ],
+  "repository": {
+    "block": {
+      "name": "comment.block.blowfish",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        {
+          "include": "#block"
+        }
+      ]
+    },
+    "braces": {
+      "name": "meta.block.blowfish",
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [
+        {
+          "include": "#braces"
+        },
+        {
+          "include": "$self"
+        }
+      ]
+    }
+  }
+}

@@ -11,6 +11,7 @@ type User = {
 alias UserLike = {
     name: Str,
     age: Int
+    job: Char
 }
 
 effect fn handle_userlike(r: {name: Str, ..m}) {

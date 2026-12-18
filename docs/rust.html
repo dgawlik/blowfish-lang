@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Calling Rust from Blowfish · Learn Blowfish with practical programs and checked examples.">
+  <title>Calling Rust from Blowfish · Blowfish</title>
+  <link rel="icon" href="fish.svg">
+  <link rel="stylesheet" href="style.css">
+  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <script defer src="search.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body class="rust">
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="top">
+  <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
+  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <button type="button" id="find" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
+    <span>Search manual</span><kbd>Ctrl K</kbd>
+  </button>
+  <a class="reference-link" href="reference.html">Quick reference</a>
+  <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
+</div></header>
+<div class="layout">
+  <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
+<a href="index.html"><small>01</small>Your first program</a>
+<a href="numbers.html"><small>02</small>Values and numbers</a>
+<a href="text.html"><small>03</small>Strings and bytes</a>
+<a href="control.html"><small>04</small>Control flow</a>
+<a href="functions.html"><small>05</small>Functions and inference</a>
+<h2>Working with data</h2>
+<a href="records.html"><small>06</small>Records and rows</a>
+<a href="variants.html"><small>07</small>Tagged variants</a>
+<a href="nullable.html"><small>08</small>Nullability</a>
+<a href="errors.html"><small>09</small>Effects and errors</a>
+<a href="collections.html"><small>10</small>Collections</a>
+<h2>Abstraction</h2>
+<a href="closures.html"><small>11</small>Closures and iteration</a>
+<a href="generics.html"><small>12</small>Generics</a>
+<a href="interfaces.html"><small>13</small>Methods and interfaces</a>
+<h2>Runtime</h2>
+<a href="memory.html"><small>14</small>Memory and Perceus</a>
+<a href="reuse.html"><small>15</small>FBIP and weak references</a>
+<a href="threads.html"><small>16</small>Threads and mailboxes</a>
+<a href="testing.html"><small>17</small>Testing and debugging</a>
+<h2>Projects</h2>
+<a href="modules.html"><small>18</small>Modules and visibility</a>
+<a href="metadata.html"><small>19</small>Documentation and meta</a>
+<a href="packages.html"><small>20</small>Packages and lockfiles</a>
+<a href="registry.html"><small>21</small>Sparse repositories</a>
+<a href="audit.html"><small>22</small>Capability reports</a>
+<h2>Native code</h2>
+<a href="c-abi.html"><small>23</small>The C ABI</a>
+<a href="rust.html" aria-current="page"><small>24</small>Rust interop</a>
+<a href="performance.html"><small>25</small>Performance</a>
+<a href="reference.html"><small>26</small>Quick reference</a></nav>
+  <main id="main">
+    <div class="kicker">Native code <span>/</span> 24 of 26</div>
+    <article><h1 id="calling-rust-from-blowfish">Calling Rust from Blowfish</h1>
+<p>Use the generated Rust bridge when you own a Rust function working with strings, byte slices or result types. Blowfish declares the callable shape. The bridge translates values at the boundary.</p>
+<h2 id="create-a-bridge-project">Create a bridge project</h2>
+<p>In a fresh directory create <code>greeting/src</code> and <code>greeting/ffi</code>. All paths in this manifest are relative to <code>greeting</code>.</p>
+<figure class="code json"><figcaption><span>greeting/bundle.json</span><a download href="examples/rust/greeting/bundle.json" aria-label="Download greeting/bundle.json" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">&quot;schema_version&quot;</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">&quot;kind&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;app&quot;</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">&quot;name&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;learn/greeting&quot;</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">&quot;version&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;0.1.0&quot;</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">&quot;main&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;src/main.bf&quot;</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">&quot;ffi&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">&quot;rust_bridge&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;ffi/bridge.rs&quot;</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></figure>
+<figure class="code rust"><figcaption><span>greeting/ffi/bridge.rs</span><a download href="examples/rust/greeting/ffi/bridge.rs" aria-label="Download greeting/ffi/bridge.rs" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">greet</span><span class="p">(</span><span class="n">name</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="kt">str</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Result</span><span class="o">&lt;</span><span class="nb">String</span><span class="p">,</span><span class="w"> </span><span class="nb">String</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">name</span><span class="p">.</span><span class="n">is_empty</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="nb">Err</span><span class="p">(</span><span class="s">&quot;name required&quot;</span><span class="p">.</span><span class="n">to_owned</span><span class="p">());</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="nb">Ok</span><span class="p">(</span><span class="fm">format!</span><span class="p">(</span><span class="s">&quot;Hello, {name}&quot;</span><span class="p">))</span>
+<span class="p">}</span>
+</code></pre></figure>
+<h2 id="declare-the-same-contract">Declare the same contract</h2>
+<figure class="code blowfish"><figcaption><span>greeting/src/main.bf</span><a download href="examples/rust/greeting/src/main.bf" aria-label="Download greeting/src/main.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">extern</span> <span class="s">&quot;rust&quot;</span> <span class="n">from</span> <span class="s">&quot;bridge&quot;</span> {
+    <span class="k">effect</span> <span class="k">fn</span> <span class="nf">greet</span>(<span class="n">name</span>: <span class="nc">Str</span>) <span class="o">-&gt;</span> [<span class="nt">#Ok</span>(<span class="nc">Str</span>) | <span class="nt">#Err</span>(<span class="nc">Str</span>)]
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">for</span> <span class="n">name</span> <span class="k">in</span> [<span class="s">&quot;Ada&quot;</span>, <span class="s">&quot;&quot;</span>] {
+        <span class="k">match</span> <span class="nf">greet</span>(<span class="n">name</span>) {
+            <span class="nt">#Ok</span>(<span class="n">text</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">text</span>)
+            <span class="nt">#Err</span>(<span class="n">reason</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;Cannot greet: </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s">&quot;</span>)
+        }
+    }
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Hello, Ada
+Cannot greet: name required
+</code></pre></figure>
+<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">bf</span> <span class="n">lock</span> <span class="n">greeting</span>
+<span class="n">bf</span> <span class="n">audit</span> <span class="n">greeting</span> <span class="p">-</span><span class="n">-locked</span>
+<span class="n">bf</span> <span class="n">run</span> <span class="n">greeting</span> <span class="p">-</span><span class="n">-locked</span>
+<span class="n">bf</span> <span class="n">build</span> <span class="n">greeting</span> <span class="p">-</span><span class="n">-locked</span> <span class="p">-</span><span class="n">-release</span> <span class="n">-o</span> <span class="n">greeting</span><span class="p">.</span><span class="n">exe</span>
+</code></pre></figure>
+<p>The Rust input borrows text for the call. The output owns the returned string. Returning <code>Err</code> makes a predictable failure available to <code>match</code>. A Rust panic is a failing execution path, so reserve it for bugs and use <code>Result</code> for expected failures.</p>
+<h2 id="common-translations">Common translations</h2>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Blowfish side</th>
+<th>Rust side in a bridge</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Input <code>Str</code></td>
+<td><code>&amp;str</code></td>
+</tr>
+<tr>
+<td>Output <code>Str</code></td>
+<td><code>String</code></td>
+</tr>
+<tr>
+<td>Input <code>Bytes</code></td>
+<td><code>&amp;[u8]</code></td>
+</tr>
+<tr>
+<td>Output <code>Bytes</code></td>
+<td><code>Vec&lt;u8&gt;</code></td>
+</tr>
+<tr>
+<td><code>Int?</code></td>
+<td><code>Option&lt;i64&gt;</code></td>
+</tr>
+<tr>
+<td><code>[#Ok(Str) | #Err(Str)]</code></td>
+<td><code>Result&lt;String, String&gt;</code></td>
+</tr>
+</tbody>
+</table></div>
+<p><code>extern &quot;rust&quot; from &quot;bridge&quot;</code> selects the package’s bridge source. To import a supported function from a crate, declare the crate and version under <code>ffi.rust_crates</code> and use that crate name in <code>from</code>. Rerun <code>bf lock</code> and review both the package lock and the audit report. Native code can do work outside the Blowfish effect scanner’s view.</p>
+<p><strong>Try it.</strong> Make the Rust function reject whitespace-only names with <code>name.trim().is_empty()</code>. Add a corresponding input and rebuild. The Blowfish signature can stay unchanged because the same two outcomes cover the new case.</p>
+</article>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="c-abi.html"><small>← Previous</small>The C ABI</a><a href="performance.html"><small>Next →</small>Performance</a></nav>
+  </main>
+  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#create-a-bridge-project">Create a bridge project</a><a href="#declare-the-same-contract">Declare the same contract</a><a href="#common-translations">Common translations</a></nav>
+    <a class="up" href="#main">Back to top ↑</a>
+  </aside>
+</div>
+<dialog id="search" aria-label="Search the manual">
+  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <div id="results"></div>
+</dialog>
+</body>
+</html>

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Blowfish programmer’s manual · Learn Blowfish with practical programs and checked examples.">
+  <title>Blowfish programmer’s manual · Blowfish</title>
+  <link rel="icon" href="fish.svg">
+  <link rel="stylesheet" href="style.css">
+  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <script defer src="search.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body class="index">
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="top">
+  <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
+  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <button type="button" id="find" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
+    <span>Search manual</span><kbd>Ctrl K</kbd>
+  </button>
+  <a class="reference-link" href="reference.html">Quick reference</a>
+  <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
+</div></header>
+<div class="layout">
+  <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
+<a href="index.html" aria-current="page"><small>01</small>Your first program</a>
+<a href="numbers.html"><small>02</small>Values and numbers</a>
+<a href="text.html"><small>03</small>Strings and bytes</a>
+<a href="control.html"><small>04</small>Control flow</a>
+<a href="functions.html"><small>05</small>Functions and inference</a>
+<h2>Working with data</h2>
+<a href="records.html"><small>06</small>Records and rows</a>
+<a href="variants.html"><small>07</small>Tagged variants</a>
+<a href="nullable.html"><small>08</small>Nullability</a>
+<a href="errors.html"><small>09</small>Effects and errors</a>
+<a href="collections.html"><small>10</small>Collections</a>
+<h2>Abstraction</h2>
+<a href="closures.html"><small>11</small>Closures and iteration</a>
+<a href="generics.html"><small>12</small>Generics</a>
+<a href="interfaces.html"><small>13</small>Methods and interfaces</a>
+<h2>Runtime</h2>
+<a href="memory.html"><small>14</small>Memory and Perceus</a>
+<a href="reuse.html"><small>15</small>FBIP and weak references</a>
+<a href="threads.html"><small>16</small>Threads and mailboxes</a>
+<a href="testing.html"><small>17</small>Testing and debugging</a>
+<h2>Projects</h2>
+<a href="modules.html"><small>18</small>Modules and visibility</a>
+<a href="metadata.html"><small>19</small>Documentation and meta</a>
+<a href="packages.html"><small>20</small>Packages and lockfiles</a>
+<a href="registry.html"><small>21</small>Sparse repositories</a>
+<a href="audit.html"><small>22</small>Capability reports</a>
+<h2>Native code</h2>
+<a href="c-abi.html"><small>23</small>The C ABI</a>
+<a href="rust.html"><small>24</small>Rust interop</a>
+<a href="performance.html"><small>25</small>Performance</a>
+<a href="reference.html"><small>26</small>Quick reference</a></nav>
+  <main id="main">
+    <div class="kicker">Getting started <span>/</span> 01 of 26</div>
+    <article><h1 id="blowfish-programmer-s-manual">Blowfish programmer’s manual</h1>
+<p>Start with a temperature reading. By the end of this guide, you’ll be able to parse readings, summarize them on worker threads, publish a library and inspect what a program can do before you run it.</p>
+<h2 id="your-first-program">Your first program</h2>
+<p>Save the following as <code>hello.bf</code> in an empty directory. Each code sample with a filename is a complete file. Later chapters put several files in the same project.</p>
+<figure class="code blowfish"><figcaption><span>hello.bf</span><a download href="examples/index/hello.bf" aria-label="Download hello.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">fn</span> <span class="nf">describe</span>(<span class="n">city</span>: <span class="nc">Str</span>, <span class="n">degrees</span>: <span class="nc">Int</span>) <span class="o">-&gt;</span> <span class="nc">Str</span> {
+    <span class="s">&quot;</span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s"> reports </span><span class="si">{</span><span class="n">degrees</span><span class="si">}</span><span class="s"> degrees&quot;</span>
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">describe</span>(<span class="s">&quot;Oslo&quot;</span>, <span class="m">7</span>))
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Oslo reports 7 degrees
+</code></pre></figure>
+<p><code>main</code> is the entry point. <code>describe</code> calculates a string. Its last expression supplies the return value. <code>main</code> prints the string, so it declares an <code>effect</code>. Keeping the calculation separate makes it easy to test without capturing terminal output.</p>
+<h2 id="build-and-run">Build and run</h2>
+<p>You need the Blowfish repository, a Rust toolchain with Cargo that supports this workspace, and a native linker. On Windows, install the Visual Studio C++ build tools and Windows SDK for your architecture. Start PowerShell at the repository root.</p>
+<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">cargo</span> <span class="n">build</span> <span class="p">-</span><span class="n">-release</span> <span class="p">-</span><span class="n">-locked</span> <span class="n">-p</span> <span class="n">bf-cli</span>
+<span class="nv">$env:Path</span> <span class="p">=</span> <span class="s2">&quot;</span><span class="p">$(</span><span class="nb">Resolve-Path</span> <span class="p">.\</span><span class="n">target</span><span class="p">\</span><span class="n">release</span><span class="p">)</span><span class="s2">;$env:Path&quot;</span>
+<span class="n">bf</span> <span class="p">-</span><span class="n">-help</span>
+</code></pre></figure>
+<p>Change into the directory containing <code>hello.bf</code>. The PATH change lasts for this terminal session. On Linux or macOS you can instead put the repository’s <code>target/release</code> directory on your shell’s PATH.</p>
+<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">bf</span> <span class="n">run</span> <span class="n">hello</span><span class="p">.</span><span class="n">bf</span>
+<span class="n">bf</span> <span class="n">build</span> <span class="n">hello</span><span class="p">.</span><span class="n">bf</span> <span class="p">-</span><span class="n">-release</span> <span class="n">-o</span> <span class="n">hello</span><span class="p">.</span><span class="n">exe</span>
+<span class="p">.\</span><span class="n">hello</span><span class="p">.</span><span class="n">exe</span>
+</code></pre></figure>
+<p><code>run</code> compiles and executes the program immediately. <code>build</code> makes a native executable you can run again. If PowerShell cannot find <code>bf</code>, run <code>Get-Command bf</code> and check the PATH in that terminal. If the compiler mentions a file and a line, fix the first reported problem before tackling the rest.</p>
+<h2 id="choose-a-path">Choose a path</h2>
+<ul>
+<li><strong>New to Blowfish?</strong> Read <a href="numbers.html">values and numbers</a> through <a href="collections.html">collections</a> in order. Change one example at a time and predict the result.</li>
+<li><strong>Designing a library?</strong> Start with <a href="records.html">records and rows</a>, then read <a href="interfaces.html">interfaces</a>, <a href="modules.html">modules</a> and <a href="metadata.html">documentation metadata</a>.</li>
+<li><strong>Working on a service?</strong> Study <a href="errors.html">effects and errors</a>, <a href="threads.html">threads</a>, <a href="testing.html">testing</a> and <a href="audit.html">capability reports</a>.</li>
+<li><strong>Connecting native code?</strong> Compare the <a href="c-abi.html">C ABI</a> with the <a href="rust.html">Rust bridge</a>. Use the <a href="performance.html">performance chapter</a> to check where time goes.</li>
+</ul>
+<h2 id="try-it">Try it</h2>
+<p>Run <code>describe(&quot;Lima&quot;, 21)</code> instead. Next, remove <code>effect</code> from <code>main</code> and read the diagnostic. Restore it before continuing. You have just seen the compiler check a property that a return type alone cannot describe.</p>
+</article>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="numbers.html"><small>Next →</small>Values and numbers</a></nav>
+  </main>
+  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#your-first-program">Your first program</a><a href="#build-and-run">Build and run</a><a href="#choose-a-path">Choose a path</a><a href="#try-it">Try it</a></nav>
+    <a class="up" href="#main">Back to top ↑</a>
+  </aside>
+</div>
+<dialog id="search" aria-label="Search the manual">
+  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <div id="results"></div>
+</dialog>
+</body>
+</html>
