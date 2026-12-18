@@ -1,4 +1,4 @@
-"""Build the Blowfish 1BRC sample, verify its output and time native runs."""
+"""Build the Blowfish or Rust 1BRC sample, verify its output and time native runs."""
 import argparse
 import os
 from pathlib import Path
@@ -68,6 +68,26 @@ def label(workers):
     return "1 worker" if workers == 1 else f"{workers} workers"
 
 
+def build(directory, language, compiler):
+    binaries = {}
+    if language in ("blowfish", "both"):
+        if compiler:
+            bf = compiler.resolve()
+        else:
+            subprocess.run(["cargo", "build", "--release", "--locked", "-p", "bf-cli"],
+                           cwd=ROOT, check=True)
+            bf = ROOT / os.getenv("CARGO_TARGET_DIR", "target") / "release" / ("bf" + SUFFIX)
+        exe = directory / ("one-brc" + SUFFIX)
+        subprocess.run([bf, "build", HERE, "--locked", "--release", "-o", exe], check=True)
+        binaries["Blowfish"] = exe
+    if language in ("rust", "both"):
+        target = HERE / "rust" / "target"
+        subprocess.run(["cargo", "build", "--release", "--locked", "--target-dir", target],
+                       cwd=HERE / "rust", check=True)
+        binaries["Rust"] = target / "release" / ("onebrc-rust" + SUFFIX)
+    return binaries
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
@@ -80,6 +100,7 @@ def main():
                         help="compare the serial baseline with one or more worker counts")
     parser.add_argument("--expected", type=Path, help="reference output for --input")
     parser.add_argument("--bf", type=Path, help="use an existing bf compiler")
+    parser.add_argument("--language", choices=["blowfish", "rust", "both"], default="blowfish")
     args = parser.parse_args()
     if any(n < 1 or n > 64 for n in args.workers):
         parser.error("--workers values must be between 1 and 64")
@@ -98,21 +119,13 @@ def main():
     if args.input and not args.input.is_file():
         parser.error(f"input file not found: {args.input}")
 
-    if args.bf:
-        bf = args.bf.resolve()
-    else:
-        subprocess.run(["cargo", "build", "--release", "--locked", "-p", "bf-cli"],
-                       cwd=ROOT, check=True)
-        bf = ROOT / os.getenv("CARGO_TARGET_DIR", "target") / "release" / ("bf" + SUFFIX)
-
     with tempfile.TemporaryDirectory(prefix="one-brc-") as directory:
-        exe = Path(directory) / ("one-brc" + SUFFIX)
-        subprocess.run([bf, "build", HERE, "--locked", "--release", "-o", exe], check=True)
+        binaries = build(Path(directory), args.language, args.bf)
         if args.input:
             path = args.input.resolve()
             expected = args.expected.read_text(encoding="utf-8").rstrip("\r\n") if args.expected else None
         else:
-            path = exe.parent / "measurements.txt"
+            path = Path(directory) / "measurements.txt"
             print(f"Generating {rows:,} rows, {stations:,} stations, seed {args.seed}", flush=True)
             expected = generate(path, rows, stations, args.seed)
         verified = expected is not None
@@ -120,11 +133,11 @@ def main():
         print(f"Input: {mib:,.2f} MiB", flush=True)
         # Always include the direct serial path. One worker also measures
         # the cost of transferring blocks and collecting partial results.
-        modes = [0, *args.workers]
+        modes = [(lang, n) for n in [0, *args.workers] for lang in binaries]
         times = {n: [] for n in modes}
         for i in range(args.runs):
-            for n in (modes if i % 2 == 0 else reversed(modes)):
-                command = [exe, path] + ([str(n)] if n else [])
+            for lang, n in (modes if i % 2 == 0 else reversed(modes)):
+                command = [binaries[lang], path] + ([str(n)] if n else [])
                 start = time.perf_counter()
                 result = subprocess.run(command, stdout=subprocess.PIPE, check=True)
                 elapsed = time.perf_counter() - start
@@ -134,23 +147,26 @@ def main():
                 if actual != expected:
                     offset = next((j for j, (a, b) in enumerate(zip(actual, expected)) if a != b),
                                   min(len(actual), len(expected)))
-                    raise SystemExit(f"{label(n)} mismatch at character {offset}: "
+                    raise SystemExit(f"{lang} {label(n)} mismatch at character {offset}: "
                                      f"{actual[offset:offset+80]!r} vs {expected[offset:offset+80]!r}")
-                times[n].append(elapsed)
-                print(f"Run {i + 1}, {label(n)}: {elapsed:.4f} s", flush=True)
+                times[lang, n].append(elapsed)
+                print(f"Run {i + 1}, {lang} {label(n)}: {elapsed:.4f} s", flush=True)
 
         trimmed = args.runs >= 3
         seconds = {n: statistics.mean(sorted(t)[1:-1] if trimmed else t)
                    for n, t in times.items()}
         print("Trimmed mean" if trimmed else "Mean")
-        for n, duration in seconds.items():
+        for (lang, n), duration in seconds.items():
             rate = "" if args.input else f", {rows / duration / 1e6:.2f} M rows/s"
-            print(f"{label(n):>12}: {duration:.4f} s, {mib / duration:.2f} MiB/s"
-                  f"{rate}, {seconds[0] / duration:.2f}x")
+            print(f"{lang:>8} {label(n):>12}: {duration:.4f} s, {mib / duration:.2f} MiB/s"
+                  f"{rate}, {seconds[lang, 0] / duration:.2f}x serial")
+            if lang == "Rust" and "Blowfish" in binaries:
+                ratio = seconds["Blowfish", n] / duration
+                print(f"  Rust throughput / Blowfish throughput: {ratio:.2f}x")
         if verified:
             print("Every run matched the reference output.")
         else:
-            print("No reference supplied. Only repeatability was checked.")
+            print("No reference supplied. Compared against the first serial output.")
 
 
 if __name__ == "__main__":

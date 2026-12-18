@@ -158,3 +158,53 @@ fn test_bytes_endian_and_zero_copy_from_vec_u8() {
     testing.assert_eq(from_vec.get(99) ?? 0xFF, 0xFF)?
     #Ok(())
 }
+
+fn test_checked_nested_views_and_word_probes() {
+    let source = Bytes.from("!example?")
+    let kept = source.slice(1..=7)
+    let name = match kept {
+        #Ok(bytes) => bytes
+        _ => b""
+    }
+    let nested = name.slice(1..=3)?
+    testing.assert_eq(nested[0], b"x"[0])?
+    testing.assert_eq(nested[2], b"m"[0])?
+    testing.assert_eq(kept, #Ok(b"example"))?
+    let maximum: usize = 18446744073709551615
+    testing.assert_eq(name.slice(..=maximum), #OutOfBounds)?
+    testing.assert_eq(name.slice(2..=1)?, b"")?
+    testing.assert_eq(name.slice(3..=1), #OutOfBounds)?
+
+    let mut ids = Map.new[Bytes, Int]()
+    testing.assert(ids.get(nested) == null)?
+    ids.insert(b"xam", -42)
+    testing.assert_eq(ids.get(nested) ?? 0, -42)?
+    ids.insert(nested, 0)
+    testing.assert_eq(ids.get(b"xam") ?? 1, 0)?
+    testing.assert_eq(ids.remove(nested)?, 0)?
+    testing.assert(ids.get(b"xam") == null)?
+    #Ok(())
+}
+
+fn test_word_probes_after_cow_and_backward_shifts() {
+    let mut ids = Map.new[Bytes, Int]()
+    for i in 0..1024 {
+        ids.insert(Bytes.from("prefix-{i}"), -i)
+    }
+    let snapshot = ids
+    for i in 0..1024 {
+        if i % 3 == 0 {
+            testing.assert_eq(ids.remove(Bytes.from("prefix-{i}"))?, -i)?
+        }
+    }
+    for i in 0..1024 {
+        let view = Bytes.from("!prefix-{i}").slice(1..)?
+        testing.assert_eq(snapshot.get(view) ?? 1, -i)?
+        if i % 3 == 0 {
+            testing.assert(ids.get(view) == null)?
+        } else {
+            testing.assert_eq(ids.get(view) ?? 1, -i)?
+        }
+    }
+    #Ok(())
+}

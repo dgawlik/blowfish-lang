@@ -53,11 +53,54 @@ impl Drop for Resource {
 enum Output {
     Text(String),
     Bytes(Vec<u8>),
+    Buffer(BfBytes),
     List(Vec<String>),
     Num(u64),
     Handle(Object),
     Unit,
 }
+// Read directly into the final RC allocation. Read requires initialized
+// memory, even when the OS usually overwrites the entire destination.
+fn read_buffer(file: &mut fs::File, cap: usize) -> io::Result<BfBytes> {
+    let header = size_of::<BfBufHeader>();
+    let size = cap
+        .checked_add(header)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| io::Error::other("read buffer too large"))?;
+    unsafe {
+        let raw = try_alloc(size, align_of::<BfBufHeader>())
+            .ok_or_else(|| io::Error::other("read buffer allocation failed"))?;
+        let data = raw.add(header);
+        data.write_bytes(0, cap);
+        let len = match file.read(std::slice::from_raw_parts_mut(data, cap)) {
+            Ok(n) => n,
+            Err(e) => {
+                bf_free(raw, size);
+                return Err(e);
+            }
+        };
+        // Keep EOF immortal and avoid pinning large allocations on short reads.
+        let buf = if len == 0 || len < cap / 4 {
+            let compact = bf_alloc_bytes(data, len);
+            bf_free(raw, size);
+            compact
+        } else {
+            let buf = raw.cast::<BfBufHeader>();
+            buf.write(BfBufHeader {
+                header: 1,
+                cap,
+                len,
+            });
+            buf
+        };
+        Ok(BfBytes {
+            buf,
+            offset: 0,
+            len,
+        })
+    }
+}
+
 fn buffer(n: usize) -> io::Result<Vec<u8>> {
     let mut b = Vec::new();
     b.try_reserve_exact(n).map_err(io::Error::other)?;
@@ -231,12 +274,7 @@ pub unsafe extern "C" fn bf_rt_os_call(
                             f.write_all(data(b))?;
                             Unit
                         }
-                        (Read, Object::File(f)) => {
-                            let mut buf = buffer(number(b))?;
-                            let n = f.read(&mut buf)?;
-                            buf.truncate(n);
-                            Bytes(buf)
-                        }
+                        (Read, Object::File(f)) => Output::Buffer(read_buffer(f, number(b))?),
                         (Read, Object::Tcp(s)) => {
                             let mut buf = buffer(number(b))?;
                             let n = s.read(&mut buf)?;
@@ -327,6 +365,7 @@ pub unsafe extern "C" fn bf_rt_os_call(
         };
         match v {
             Text(s) => *ptr.cast() = alloc_str_from_rust(&s),
+            Output::Buffer(b) => *ptr.cast() = b,
             Bytes(b) => {
                 *ptr.cast() = BfBytes {
                     buf: bf_alloc_bytes(b.as_ptr(), b.len()),

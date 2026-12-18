@@ -74,15 +74,21 @@ pub const fn align_up(offset: usize, align: usize) -> usize {
 /// # Safety
 /// Caller must eventually pair this with `bf_free(ptr, size)`.
 pub unsafe fn bf_alloc(size: usize, align: usize) -> *mut u8 {
+    unsafe { try_alloc(size, align) }
+        .unwrap_or_else(|| crate::panic_str("out of memory in mimalloc allocation"))
+}
+
+// OS reads accept caller-provided sizes and report allocation failures as IO errors.
+pub(crate) unsafe fn try_alloc(size: usize, align: usize) -> Option<*mut u8> {
     let eff_size = size.max(8);
     let eff_align = align.max(8);
     let ptr = unsafe { libmimalloc_sys::mi_malloc_aligned(eff_size, eff_align) as *mut u8 };
     if ptr.is_null() {
-        crate::panic_str("out of memory in mimalloc allocation");
+        return None;
     }
     STAT_ALLOCS.fetch_add(1, Ordering::Relaxed);
     STAT_ALLOC_BYTES.fetch_add(eff_size, Ordering::Relaxed);
-    ptr
+    Some(ptr)
 }
 
 /// Frees a `mimalloc` allocation of `size` bytes and records RC telemetry.

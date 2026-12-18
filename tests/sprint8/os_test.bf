@@ -38,8 +38,18 @@ effect fn test_files() {
     testing.assert_eq((fs.list(dir)?).len(), 1)?
     let file = fs.open(g)?
     let copy = file
+    testing.assert_eq(copy.read(0)?, b"")?
     let bytes = copy.read(6)?
     testing.assert_eq(bytes.len(), 6)?
+    testing.assert_eq(copy.read(4096)?, b"")?
+    let again = fs.open(g)?
+    let mut part = again.read(4)?
+    let kept = part
+    part[0] = 0x41
+    testing.assert_eq(kept, b"abcd")?
+    testing.assert_eq(part, b"Abcd")?
+    testing.assert_eq(again.read(4096)?, b"ef")?
+    again.close()?
     file.close()?
     testing.assert_eq(copy.read(1), #Closed)?
     fs.delete(g)?

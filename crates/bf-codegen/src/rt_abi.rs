@@ -67,7 +67,6 @@ pub struct RuntimeFuncs {
     pub bytes_new: FuncId,
     pub bytes_with_capacity: FuncId,
     pub bytes_from_buf_owned: FuncId,
-    pub bytes_slice: FuncId,
     pub bytes_compact: FuncId,
     pub bytes_get: FuncId,
     pub bytes_index: FuncId,
@@ -123,6 +122,7 @@ pub struct RuntimeFuncs {
     pub map_insert: FuncId,
     pub map_remove: FuncId,
     pub map_get: FuncId,
+    pub map_get_bytes_word: FuncId,
     pub map_contains_key: FuncId,
     pub map_index: FuncId,
     pub map_clear: FuncId,
@@ -228,7 +228,6 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_bytes_new);
     sym!(bf_rt_bytes_with_capacity);
     sym!(bf_rt_bytes_from_buf_owned);
-    sym!(bf_rt_bytes_slice);
     sym!(bf_rt_bytes_compact);
     sym!(bf_rt_bytes_get);
     sym!(bf_rt_bytes_index);
@@ -282,6 +281,7 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_map_insert);
     sym!(bf_rt_map_remove);
     sym!(bf_rt_map_get);
+    sym!(bf_rt_map_get_bytes_word);
     sym!(bf_rt_map_contains_key);
     sym!(bf_rt_map_index);
     sym!(bf_rt_map_clear);
@@ -470,13 +470,6 @@ where
         bytes_new: decl_ext(module, "bf_rt_bytes_new", c_conv, &[p], &[])?,
         bytes_with_capacity: decl_ext(module, "bf_rt_bytes_with_capacity", c_conv, &[p, p], &[])?,
         bytes_from_buf_owned: decl_ext(module, "bf_rt_bytes_from_buf_owned", c_conv, &[p, p], &[])?,
-        bytes_slice: decl_ext(
-            module,
-            "bf_rt_bytes_slice",
-            c_conv,
-            &[p, I8, p, I8, p, I8, p],
-            &[I8],
-        )?,
         bytes_compact: decl_ext(module, "bf_rt_bytes_compact", c_conv, &[p, p], &[])?,
         bytes_get: decl_ext(module, "bf_rt_bytes_get", c_conv, &[p, p, p], &[I8])?,
         bytes_index: decl_ext(module, "bf_rt_bytes_index", c_conv, &[p, p], &[I8])?,
@@ -529,6 +522,13 @@ where
         map_drop: decl_ext(module, "bf_rt_map_drop", c_conv, &[p, p, p], &[])?,
         map_insert: decl_ext(module, "bf_rt_map_insert", c_conv, &[p, p, p, p, p], &[p])?,
         map_remove: decl_ext(module, "bf_rt_map_remove", c_conv, &[p, p, p, p, p], &[I8])?,
+        map_get_bytes_word: decl_ext(
+            module,
+            "bf_rt_map_get_bytes_word",
+            c_conv,
+            &[p, p, p],
+            &[I8],
+        )?,
         map_get: decl_ext(module, "bf_rt_map_get", c_conv, &[p, p, p, p, p], &[I8])?,
         map_contains_key: decl_ext(module, "bf_rt_map_contains_key", c_conv, &[p, p, p, p], &[I8])?,
         map_index: decl_ext(module, "bf_rt_map_index", c_conv, &[p, p, p, p, p], &[])?,

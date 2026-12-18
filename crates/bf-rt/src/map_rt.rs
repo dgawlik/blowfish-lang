@@ -127,6 +127,7 @@ pub unsafe extern "C" fn bf_rt_map_drop(
     }
 }
 
+#[inline]
 unsafe fn find_slot(
     m: *const BfBufHeader,
     key: *const u8,
@@ -336,6 +337,30 @@ pub unsafe extern "C" fn bf_rt_map_remove(
         }
 
         *m_inout = m;
+    }
+    1
+}
+
+/// Lookup for byte keys and plain 64-bit integer values. Both signed and
+/// unsigned values have the same layout and require no ownership operations.
+/// Use the ordinary probe so insertion, removal and lookup always agree.
+///
+/// # Safety
+/// The map and borrowed key must have these layouts and out must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_map_get_bytes_word(
+    m: *const BfBufHeader,
+    key: *const u8,
+    out: *mut u64,
+) -> u8 {
+    let k = &crate::OPS_BYTES;
+    let v = crate::OPS_U64;
+    let Some(slot) = (unsafe { find_slot(m, key, k, v) }) else {
+        return 0;
+    };
+    unsafe {
+        let lay = map_layout((*m).cap, k, v);
+        *out = *val_ptr(m, slot, &lay, v).cast::<u64>();
     }
     1
 }

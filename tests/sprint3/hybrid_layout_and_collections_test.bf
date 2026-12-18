@@ -147,3 +147,45 @@ fn test_collections_of_sprint3_composites_and_boxed_pop() {
     testing.assert_eq(rv.read().c, 33)?
     #Ok(())
 }
+
+fn test_inline_vector_index_cow() {
+    let mut items = Vec.new[Rec32]()
+    for i in 0..64 {
+        items.push(Rec32 { a: i, b: i + 1, c: i + 2, d: i + 3 })
+    }
+    let snapshot = items
+    for i in 0..64 {
+        let old = items[i]
+        items[i] = Rec32 { ..old, d: old.d + 100 }
+    }
+    testing.assert_eq(snapshot[0].d, 3)?
+    testing.assert_eq(snapshot[63].d, 66)?
+    testing.assert_eq(items[0].d, 103)?
+    testing.assert_eq(items[63].d, 166)?
+    #Ok(())
+}
+
+// Taking one field must still release siblings and preserve shared boxes.
+fn take_first(v: [#Pair(Str, Str) | #Empty]) -> Str {
+    match v {
+        #Pair(first, _) => first
+        #Empty => ""
+    }
+}
+
+fn take_boxed(v: [#View(Bytes) | #Wide(Int, Int, Int, Int)]) -> Bytes {
+    match v {
+        #View(view) => view
+        #Wide(_, _, _, _) => b""
+    }
+}
+
+fn test_payload_ownership() {
+    testing.assert_eq(take_first(#Pair("a" + "b", "c" + "d")), "ab")?
+    let boxed: [#View(Bytes) | #Wide(Int, Int, Int, Int)] = #View(Bytes.from("keep"))
+    let mut copy = take_boxed(boxed)
+    copy.push(0x21)
+    testing.assert_eq(copy, b"keep!")?
+    testing.assert_eq(take_boxed(boxed), b"keep")?
+    #Ok(())
+}

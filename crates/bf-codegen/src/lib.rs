@@ -1851,8 +1851,8 @@ fn emit_exit_code_range_check(
     fb.seal_block(ok_bb);
 }
 
-/// Inline Perceus biased strong RC increment fast path:
-/// `if ptr != 0 && *(i64*)ptr > 0 { *(i64*)ptr += 1 }`.
+/// Increment local counts inline. Send shared, sidecar and saturated
+/// counts through the runtime, which handles synchronization and overflow.
 fn emit_rc_dup_ptr(fb: &mut FunctionBuilder, ptr: Value, slow: FuncRef) {
     let non_null = fb.ins().icmp_imm_s(IntCC::NotEqual, ptr, 0);
     let check_bb = fb.create_block();
@@ -1862,12 +1862,15 @@ fn emit_rc_dup_ptr(fb: &mut FunctionBuilder, ptr: Value, slow: FuncRef) {
 
     fb.switch_to_block(check_bb);
     let hdr = fb.ins().atomic_load(types::I64, MemFlagsData::new(), ptr);
-    let is_local = fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, hdr, 0);
+    let biased = fb.ins().iadd_imm_s(hdr, -1);
+    let is_local = fb
+        .ins()
+        .icmp_imm_s(IntCC::UnsignedLessThan, biased, i64::MAX - 1);
     let nonlocal = fb.create_block();
     fb.ins().brif(is_local, inc_bb, &[], nonlocal, &[]);
 
     fb.switch_to_block(nonlocal);
-    let managed = fb.ins().icmp_imm_s(IntCC::SignedLessThan, hdr, 0);
+    let managed = fb.ins().icmp_imm_s(IntCC::NotEqual, hdr, 0);
     let slow_bb = fb.create_block();
     fb.ins().brif(managed, slow_bb, &[], done_bb, &[]);
     fb.switch_to_block(slow_bb);
@@ -1992,6 +1995,53 @@ fn pack_ok_unit_err_variant(
     out
 }
 
+// The fast path must neither duplicate nor destroy owned fields. Restrict it
+// to inline values whose complete layout is known to the backend.
+fn direct_vec_element(ty: &IrType) -> bool {
+    !ty.is_rc()
+        && !ty.is_boxed()
+        && matches!(
+            ty,
+            IrType::Int(_)
+                | IrType::Float(_)
+                | IrType::Char
+                | IrType::Bool
+                | IrType::Record(_)
+                | IrType::Tuple(_)
+                | IrType::Nominal(_)
+        )
+        && mem_layout(ty).0 != 0
+}
+
+// Enter the in-bounds block and return the cold block for the existing
+// runtime diagnostic or CoW path. Never speculate a payload load.
+fn checked_access(
+    fb: &mut FunctionBuilder,
+    idx: Value,
+    len: Value,
+    unique: Option<Value>,
+) -> Block {
+    let fast = fb.create_block();
+    let slow = fb.create_block();
+    fb.set_cold_block(slow);
+    let valid = fb.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+    let ok = match unique {
+        Some(one) => fb.ins().band(valid, one),
+        None => valid,
+    };
+    fb.ins().brif(ok, fast, &[], slow, &[]);
+    fb.switch_to_block(fast);
+    slow
+}
+
+fn vec_slot(fb: &mut FunctionBuilder, base: Value, idx: Value, ty: &IrType) -> Value {
+    let (size, align) = mem_layout(ty);
+    let data = align_up(size_of::<BfBufHeader>(), align);
+    let offset = fb.ins().imul_imm_s(idx, size as i64);
+    let addr = fb.ins().iadd(base, offset);
+    fb.ins().iadd_imm_s(addr, data as i64)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_ir_function(
     f: &IrFunction,
@@ -2068,7 +2118,8 @@ fn lower_ir_function(
         let cb = block_map[&bb.id];
         fb.switch_to_block(cb);
 
-        for inst in &bb.insts {
+        let mut insts = bb.insts.iter().peekable();
+        while let Some(inst) = insts.next() {
             match inst {
                 IrInst::ConstInt { dst, ty, val } => {
                     let IrType::Int(k) = ty else { unreachable!() };
@@ -2554,7 +2605,21 @@ fn lower_ir_function(
                                 ptr_ty,
                             )
                         };
-                        if payload_ty.is_rc() {
+                        // A matched inline arm with a single field owns exactly
+                        // that field. Transfer its ownership if the very next
+                        // instruction destroys the wrapper. Boxed arms can be
+                        // shared and multi-field arms still need sibling drops.
+                        let take = payload_ty.is_rc()
+                            && !variant_ty.is_boxed()
+                            && arms
+                                .values()
+                                .nth(*tag_idx as usize)
+                                .is_some_and(|fields| fields.len() == 1)
+                            && matches!(insts.peek(), Some(IrInst::Drop { val: v, ty })
+                                if v == val && ty == variant_ty);
+                        if take {
+                            insts.next();
+                        } else if payload_ty.is_rc() {
                             emit_dup_value(
                                 &mut fb,
                                 payload_ty,
@@ -3623,15 +3688,10 @@ fn lower_ir_function(
                             vec![hit, byte]
                         }
                         ReadMethodOp::BytesSlice => {
-                            let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
-                            let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
-                            store_val_to_mem(&mut fb, &IrType::Bytes, recv, b_ptr, 0, type_defs, ptr_ty);
                             let IrType::Range(kind, elem_opt) = &arg_tys[0] else {
                                 unreachable!("Bytes.slice expects Range");
                             };
                             let r_vals = &vals[&args[0]];
-                            let z_u8 = fb.ins().iconst(types::I8, 0);
-                            let o_u8 = fb.ins().iconst(types::I8, 1);
                             let z_p = fb.ins().iconst(ptr_ty, 0);
                             let mut to_usize = |v: Value| -> Value {
                                 if let Some(IrType::Int(k)) = elem_opt.as_deref()
@@ -3642,28 +3702,52 @@ fn lower_ir_function(
                                     v
                                 }
                             };
-                            let (hs, s, he, e, inc) = match kind {
-                                RangeKind::Full => (z_u8, z_p, z_u8, z_p, z_u8),
-                                RangeKind::From => (o_u8, to_usize(r_vals[0]), z_u8, z_p, z_u8),
-                                RangeKind::To => (z_u8, z_p, o_u8, to_usize(r_vals[0]), z_u8),
-                                RangeKind::ToInclusive => {
-                                    (z_u8, z_p, o_u8, to_usize(r_vals[0]), o_u8)
+                            let (lo, end) = match kind {
+                                RangeKind::Full => (z_p, recv[2]),
+                                RangeKind::From => (to_usize(r_vals[0]), recv[2]),
+                                RangeKind::To | RangeKind::ToInclusive => {
+                                    (z_p, to_usize(r_vals[0]))
                                 }
-                                RangeKind::HalfOpen => {
-                                    (o_u8, to_usize(r_vals[0]), o_u8, to_usize(r_vals[1]), z_u8)
-                                }
-                                RangeKind::Inclusive => {
-                                    (o_u8, to_usize(r_vals[0]), o_u8, to_usize(r_vals[1]), o_u8)
+                                RangeKind::HalfOpen | RangeKind::Inclusive => {
+                                    (to_usize(r_vals[0]), to_usize(r_vals[1]))
                                 }
                             };
-                            let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, 24, 8, ptr_ty);
-                            let fref = get_rt!(rt.bytes_slice);
-                            let call = fb
+                            // Validate inclusive ends before incrementing: usize::MAX
+                            // must never wrap into a successful empty slice.
+                            let inclusive =
+                                matches!(kind, RangeKind::ToInclusive | RangeKind::Inclusive);
+                            let cmp = if inclusive {
+                                IntCC::UnsignedLessThan
+                            } else {
+                                IntCC::UnsignedLessThanOrEqual
+                            };
+                            let fits = fb.ins().icmp(cmp, end, recv[2]);
+                            let hi = if inclusive {
+                                fb.ins().iadd_imm_s(end, 1)
+                            } else {
+                                end
+                            };
+                            let ordered = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
+                            let ok = fb.ins().band(fits, ordered);
+                            // The inline result is tag + three words. Keep the error
+                            // payload zeroed and retain the buffer only on success.
+                            debug_assert!(!ret_ty.is_boxed());
+                            let yes = fb
                                 .ins()
-                                .call(fref, &[b_ptr, hs, s, he, e, inc, out_ptr]);
-                            let ok = fb.inst_results(call)[0];
-                            let ab = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
-                            pack_ok_unit_err_variant(&mut fb, ok, ret_ty, "OutOfBounds", out_ptr, type_defs, ptr_ty, ab)
+                                .iconst(types::I8, ret_ty.variant_tag_index("Ok").unwrap() as i64);
+                            let no = fb.ins().iconst(
+                                types::I8,
+                                ret_ty.variant_tag_index("OutOfBounds").unwrap() as i64,
+                            );
+                            let tag = fb.ins().select(ok, yes, no);
+                            let offset = fb.ins().iadd(recv[1], lo);
+                            let len = fb.ins().isub(hi, lo);
+                            let buf = fb.ins().select(ok, recv[0], z_p);
+                            let offset = fb.ins().select(ok, offset, z_p);
+                            let len = fb.ins().select(ok, len, z_p);
+                            let dup = get_rt!(rt.rc_dup);
+                            emit_rc_dup_ptr(&mut fb, buf, dup);
+                            vec![tag, buf, offset, len]
                         }
                         ReadMethodOp::BytesCompact => {
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
@@ -3789,11 +3873,25 @@ fn lower_ir_function(
                             store_val_to_mem(&mut fb, k_ty, &vals[&args[0]], k_ptr, 0, type_defs, ptr_ty);
                             let (vsz, val) = mem_layout(v_ty);
                             let (_o, out_ptr) = alloc_zeroed_slot(&mut fb, vsz, val, ptr_ty);
-                            let fref = get_rt!(rt.map_get);
-                            let k_ops = ops_const!(k_ty);
-                            let v_ops = ops_const!(v_ty);
-                            let call =
-                                fb.ins().call(fref, &[recv[0], k_ptr, out_ptr, k_ops, v_ops]);
+                            let call = if matches!(**k_ty, IrType::Bytes)
+                                && matches!(
+                                    **v_ty,
+                                    IrType::Int(
+                                        IntKind::I64
+                                            | IntKind::U64
+                                            | IntKind::Usize
+                                            | IntKind::Isize
+                                    )
+                                ) {
+                                let fref = get_rt!(rt.map_get_bytes_word);
+                                fb.ins().call(fref, &[recv[0], k_ptr, out_ptr])
+                            } else {
+                                let fref = get_rt!(rt.map_get);
+                                let k_ops = ops_const!(k_ty);
+                                let v_ops = ops_const!(v_ty);
+                                fb.ins()
+                                    .call(fref, &[recv[0], k_ptr, out_ptr, k_ops, v_ops])
+                            };
                             let hit = fb.inst_results(call)[0];
                             pack_nullable_get_result(&mut fb, hit, v_ty, ret_ty, out_ptr, type_defs, ptr_ty)
                         }
@@ -4247,6 +4345,20 @@ fn lower_ir_function(
                     let recv = &vals[receiver];
                     let res = match recv_ty {
                         IrType::Bytes => {
+                            // Bytes is already (buffer, offset, length) in SSA.
+                            let idx = vals[index][0];
+                            let slow = checked_access(&mut fb, idx, recv[2], None);
+                            let base = fb.ins().iadd(recv[0], recv[1]);
+                            let addr = fb.ins().iadd(base, idx);
+                            let byte = fb.ins().load(
+                                types::I8,
+                                MemFlagsData::new(),
+                                addr,
+                                size_of::<BfBufHeader>() as i32,
+                            );
+                            let done = fb.create_block();
+                            fb.ins().jump(done, &[]);
+                            fb.switch_to_block(slow);
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);
                             store_val_to_mem(
@@ -4259,8 +4371,34 @@ fn lower_ir_function(
                                 ptr_ty,
                             );
                             let fref = get_rt!(rt.bytes_index);
-                            let call = fb.ins().call(fref, &[b_ptr, vals[index][0]]);
-                            vec![fb.inst_results(call)[0]]
+                            fb.ins().call(fref, &[b_ptr, idx]);
+                            fb.ins().trap(TrapCode::unwrap_user(1));
+                            fb.switch_to_block(done);
+                            vec![byte]
+                        }
+                        IrType::Vec(_) if direct_vec_element(elem_ty) => {
+                            let idx = vals[index][0];
+                            let len = fb.ins().load(
+                                ptr_ty,
+                                MemFlagsData::new(),
+                                recv[0],
+                                std::mem::offset_of!(BfBufHeader, len) as i32,
+                            );
+                            let slow = checked_access(&mut fb, idx, len, None);
+                            let addr = vec_slot(&mut fb, recv[0], idx, elem_ty);
+                            let item =
+                                load_val_from_mem(&mut fb, elem_ty, addr, 0, type_defs, ptr_ty);
+                            let done = fb.create_block();
+                            fb.ins().jump(done, &[]);
+                            fb.switch_to_block(slow);
+                            let slot = alloc_slot_for_type(&mut fb, elem_ty);
+                            let out = fb.ins().stack_addr(ptr_ty, slot, 0);
+                            let fref = get_rt!(rt.vec_index);
+                            let ops = ops_const!(elem_ty);
+                            fb.ins().call(fref, &[recv[0], idx, out, ops]);
+                            fb.ins().trap(TrapCode::unwrap_user(1));
+                            fb.switch_to_block(done);
+                            item
                         }
                         IrType::Vec(_) => {
                             let out_slot = alloc_slot_for_type(&mut fb, elem_ty);
@@ -4378,6 +4516,32 @@ fn lower_ir_function(
                             load_val_from_mem(&mut fb, &IrType::Bytes, b_ptr, 0, type_defs, ptr_ty)
                         }
                         IrType::Vec(elem_ty) => {
+                            let done = if direct_vec_element(elem_ty) {
+                                let idx = vals[index][0];
+                                let len = fb.ins().load(
+                                    ptr_ty,
+                                    MemFlagsData::new(),
+                                    recv[0],
+                                    std::mem::offset_of!(BfBufHeader, len) as i32,
+                                );
+                                // Shared and sidecar headers require the runtime CoW path.
+                                let hdr =
+                                    fb.ins()
+                                        .atomic_load(types::I64, MemFlagsData::new(), recv[0]);
+                                let one = fb.ins().icmp_imm_s(IntCC::Equal, hdr, 1);
+                                let slow = checked_access(&mut fb, idx, len, Some(one));
+                                let addr = vec_slot(&mut fb, recv[0], idx, elem_ty);
+                                store_val_to_mem(
+                                    &mut fb, elem_ty, &vals[val], addr, 0, type_defs, ptr_ty,
+                                );
+                                let done = fb.create_block();
+                                fb.append_block_param(done, ptr_ty);
+                                fb.ins().jump(done, &[recv[0].into()]);
+                                fb.switch_to_block(slow);
+                                Some(done)
+                            } else {
+                                None
+                            };
                             let item_slot = alloc_slot_for_type(&mut fb, elem_ty);
                             let item_ptr = fb.ins().stack_addr(ptr_ty, item_slot, 0);
                             store_val_to_mem(
@@ -4394,7 +4558,14 @@ fn lower_ir_function(
                             let call = fb
                                 .ins()
                                 .call(fref, &[recv[0], vals[index][0], item_ptr, e_ops]);
-                            vec![fb.inst_results(call)[0]]
+                            let updated = fb.inst_results(call)[0];
+                            if let Some(done) = done {
+                                fb.ins().jump(done, &[updated.into()]);
+                                fb.switch_to_block(done);
+                                fb.block_params(done).to_vec()
+                            } else {
+                                vec![updated]
+                            }
                         }
                         IrType::Map(k_ty, v_ty) => {
                             let k_slot = alloc_slot_for_type(&mut fb, k_ty);

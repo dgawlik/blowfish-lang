@@ -139,6 +139,19 @@ effect fn test_expect_exit_traps_and_custom_codes() {
         let _x = b[5]
     })?
 
+    testing.expect_exit(101, effect fn() {
+        let mut v = Vec.new[Int]()
+        v.push(1)
+        v[1] = 2
+    })?
+    testing.expect_exit(101, effect fn() {
+        let b = match b"abc".slice(1..2) {
+            #Ok(view) => view
+            _ => b""
+        }
+        let _x = b[1]
+    })?
+
     // 4. Map missing key index -> 101
     testing.expect_exit(101, effect fn() {
         let m = Map.new[Str, Int]()

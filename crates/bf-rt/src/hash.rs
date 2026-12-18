@@ -93,6 +93,7 @@ impl SipHash13 {
         self.v0 ^= m;
     }
 
+    #[inline]
     pub fn write(&mut self, mut bytes: &[u8]) {
         self.total_len = self.total_len.wrapping_add(bytes.len());
 
@@ -136,6 +137,7 @@ impl SipHash13 {
         self.write(&[v]);
     }
 
+    #[inline]
     pub fn finish(mut self) -> u64 {
         let b = ((self.total_len as u64 & 0xff) << 56) | self.tail;
         self.compress(b);
@@ -154,6 +156,9 @@ impl Default for SipHash13 {
     }
 }
 
+// Single-buffer hashing starts with an empty tail. Let LLVM specialize
+// away streaming state management in byte-key probes.
+#[inline]
 pub fn siphash_bytes(bytes: &[u8]) -> u64 {
     let mut h = SipHash13::new();
     h.write(bytes);
