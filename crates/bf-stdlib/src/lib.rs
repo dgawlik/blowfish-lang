@@ -22,6 +22,7 @@ const EMBEDDED_MODULES: &[(&str, &str, &str)] = &[
     ("std::str", "str.bf", include_str!("../../../stdlib/str.bf")),
     ("std::path", "path.bf", include_str!("../../../stdlib/path.bf")),
     ("std::iter", "iter.bf", include_str!("../../../stdlib/iter.bf")),
+    ("std::json", "json.bf", include_str!("../../../stdlib/json.bf")),
 ];
 
 /// Returns all Blowfish-written `std::*` module names shipped in `bf-stdlib`.

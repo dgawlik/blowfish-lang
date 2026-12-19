@@ -34,6 +34,16 @@ mod bridge;
 mod bundles;
 mod native;
 fn main() -> ExitCode {
+    // Match `bf-analyzer`: give the compiler a 16 MB stack even on Windows' 1 MB default main stack.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_cli)
+        .expect("failed to spawn bf main thread")
+        .join()
+        .expect("bf main thread panicked")
+}
+
+fn run_cli() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
     if args[..split].iter().any(|a| a == "--strip-docs") {

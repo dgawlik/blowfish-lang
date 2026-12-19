@@ -38,7 +38,10 @@ fn stdlib_bf_test_suite_check_leaks() {
 
     let json: Value = serde_json::from_str(&stdout).expect("valid JSON test report");
     assert_eq!(json["failed"].as_u64().unwrap(), 0, "{stdout}");
-    assert_eq!(json["passed"].as_u64().unwrap(), 5, "{stdout}");
+    assert!(
+        json["passed"].as_u64().unwrap() >= 9,
+        "expected >= 9 stdlib tests (5 core + 4 json), got:\n{stdout}"
+    );
     for t in json["tests"].as_array().unwrap() {
         let rc = &t["rc_stats"];
         assert_eq!(rc["live_bytes"].as_u64().unwrap(), 0, "leak in {t}");

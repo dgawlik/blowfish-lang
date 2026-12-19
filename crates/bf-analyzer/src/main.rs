@@ -252,12 +252,31 @@ mod tests {
                 .iter()
                 .any(|t| t[2] == "Str")
         );
-        // Editing stdlib/*.bf directly with module name `std::fs` must allow `std::__os::*` cleanly.
+        // Editing stdlib/*.bf directly with module name `std::fs` and `std::json` must produce zero errors.
         let std_edit = analyze(vec![module(
             "std::fs",
             include_str!("../../../stdlib/fs.bf"),
             &[],
         )]);
         assert_eq!(std_edit["diagnostics"], json!([]));
+        let json_edit = analyze(vec![module(
+            "std::json",
+            include_str!("../../../stdlib/json.bf"),
+            &[],
+        )]);
+        assert!(
+            json_edit["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["severity"] != 1),
+            "unexpected error in stdlib/json.bf: {json_edit}"
+        );
+        let json_user = analyze(vec![module(
+            "main",
+            "use std::json\nfn roundtrip(s: Str) -> Str { match json.parse(s) { #Ok(v) => json.stringify(v)\n #JsonError(e) => e } }\n",
+            &[],
+        )]);
+        assert_eq!(json_user["diagnostics"], json!([]));
     }
 }

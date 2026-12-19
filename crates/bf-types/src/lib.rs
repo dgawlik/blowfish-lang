@@ -5627,6 +5627,11 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn contains_fn_type(&self, ty: &Ty) -> bool {
+        let mut seen = HashSet::new();
+        self.contains_fn_type_inner(ty, &mut seen)
+    }
+
+    fn contains_fn_type_inner(&self, ty: &Ty, seen: &mut HashSet<NominalDefId>) -> bool {
         match self.subst.resolve(ty) {
             // Weak equality and hashing inspect identity only, even for recursive targets.
             Ty::Weak(_) => false,
@@ -5635,29 +5640,40 @@ impl<'a> TypeChecker<'a> {
             | Ty::RawVal(i)
             | Ty::Nullable(i)
             | Ty::CheckedOverflow(i)
-            | Ty::Array(i, _) => self.contains_fn_type(&i),
-            Ty::Map(k, v) => self.contains_fn_type(&k) || self.contains_fn_type(&v),
-            Ty::Tuple(es) => es.iter().any(|e| self.contains_fn_type(e)),
-            Ty::Nominal { def_id, args, const_args } => {
-                if args.iter().any(|a| self.contains_fn_type(a)) {
+            | Ty::Array(i, _) => self.contains_fn_type_inner(&i, seen),
+            Ty::Map(k, v) => {
+                self.contains_fn_type_inner(&k, seen) || self.contains_fn_type_inner(&v, seen)
+            }
+            Ty::Tuple(es) => es.iter().any(|e| self.contains_fn_type_inner(e, seen)),
+            Ty::Nominal {
+                def_id,
+                args,
+                const_args,
+            } => {
+                if args.iter().any(|a| self.contains_fn_type_inner(a, seen)) {
                     return true;
                 }
-                match self.instantiate_nominal_body(def_id, &args, &const_args) {
-                    NominalBodyKind::Newtype(inner) => self.contains_fn_type(&inner),
-                    NominalBodyKind::Record(fs) => {
-                        fs.iter().any(|(_, rf)| self.contains_fn_type(&rf.ty))
-                    }
+                if !seen.insert(def_id) {
+                    return false;
+                }
+                let res = match self.instantiate_nominal_body(def_id, &args, &const_args) {
+                    NominalBodyKind::Newtype(inner) => self.contains_fn_type_inner(&inner, seen),
+                    NominalBodyKind::Record(fs) => fs
+                        .iter()
+                        .any(|(_, rf)| self.contains_fn_type_inner(&rf.ty, seen)),
                     NominalBodyKind::Adt(arms) => arms
                         .values()
-                        .any(|ps| ps.iter().any(|p| self.contains_fn_type(p))),
-                }
+                        .any(|ps| ps.iter().any(|p| self.contains_fn_type_inner(p, seen))),
+                };
+                seen.remove(&def_id);
+                res
             }
-            Ty::Record { fields, .. } => {
-                fields.values().any(|rf| self.contains_fn_type(&rf.ty))
-            }
+            Ty::Record { fields, .. } => fields
+                .values()
+                .any(|rf| self.contains_fn_type_inner(&rf.ty, seen)),
             Ty::Variant { arms, .. } => arms
                 .values()
-                .any(|ps| ps.iter().any(|p| self.contains_fn_type(p))),
+                .any(|ps| ps.iter().any(|p| self.contains_fn_type_inner(p, seen))),
             _ => false,
         }
     }
