@@ -101,10 +101,193 @@ Temperature in tenths of a degree.
 <span class="n">bf</span> <span class="n">run</span> <span class="n">describe</span><span class="p">.</span><span class="n">bf</span> <span class="p">-</span><span class="n">-strip-docs</span>
 </code></pre></figure>
 <p>The second run should print the four fallback messages. Keep essential validation and behavior independent of documentation strings. If you ship in-program help based on these strings, include them in the release build and test that build.</p>
+<h2 id="reflect-on-a-structural-record">Reflect on a structural record</h2>
+<p><code>meta.field_count[T]()</code> gives you a <code>usize</code> constant. <code>meta.field_names[T]()</code> builds a <code>Vec[Str]</code> in the same canonical order the compiler uses for structural records. Both work inside generic functions once the compiler knows the concrete record type. They do not depend on documentation strings.</p>
+<h2 id="convert-a-record-to-json-and-back">Convert a record to JSON and back</h2>
+<p>Use <code>json.encode</code> when you know your values fit JSON. When reading a document, supply the target type to <code>json.decode</code> and handle either <code>#Ok(value)</code> or <code>#JsonError(message)</code>.</p>
+<figure class="code blowfish"><figcaption><span>typed-json.bf</span><a download href="examples/metadata/typed-json.bf" aria-label="Download typed-json.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">json</span>, <span class="n">meta</span>}
+
+<span class="k">alias</span> <span class="nc">Station</span> <span class="o">=</span> { <span class="n">name</span>: <span class="nc">Str</span>, <span class="n">degrees</span>: <span class="kt">f64</span>, <span class="n">note</span>: <span class="nc">Str</span><span class="o">?</span> }
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">station</span>: <span class="nc">Station</span> <span class="o">=</span> { <span class="n">name</span>: <span class="s">&quot;Oslo&quot;</span>, <span class="n">degrees</span>: <span class="m">7.5</span>, <span class="n">note</span>: <span class="kc">null</span> }
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">meta</span>.<span class="n">field_count</span>[<span class="nc">Station</span>]())
+    <span class="k">let</span> <span class="n">text</span> <span class="o">=</span> <span class="n">json</span>.<span class="nf">encode</span>(<span class="n">station</span>)
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">text</span>)
+    <span class="k">match</span> <span class="n">json</span>.<span class="n">decode</span>[<span class="nc">Station</span>](<span class="n">text</span>) {
+        <span class="nt">#Ok</span>(<span class="n">s</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">s</span>.<span class="n">name</span>)
+        <span class="nt">#JsonError</span>(<span class="n">e</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">e</span>)
+    }
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>3
+{&quot;degrees&quot;:7.5,&quot;name&quot;:&quot;Oslo&quot;,&quot;note&quot;:null}
+Oslo
+</code></pre></figure>
+<p>Changing the order of the input keys is fine. The decoder ignores unknown keys and treats a missing nullable field as <code>null</code>. It rejects missing required fields, wrong types and out-of-range numbers. For instance, a string in the <code>degrees</code> field produces <code>degrees: expected number</code>. Input with repeated keys keeps the last value, just like <code>json.parse</code>.</p>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Task</th>
+<th>Function</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Produce compact or indented text</td>
+<td><code>json.encode(value)</code>, <code>json.encode_pretty(value, 2)</code></td>
+</tr>
+<tr>
+<td>Return an error if encoding fails</td>
+<td><code>json.try_encode(value)</code></td>
+</tr>
+<tr>
+<td>Read text or UTF-8 bytes</td>
+<td><code>json.decode[T](text)</code>, <code>json.decode_bytes[T](bytes)</code></td>
+</tr>
+<tr>
+<td>Build a JSON tree directly</td>
+<td><code>json.to_json(value)</code> or the checked <code>json.to_value(value)</code></td>
+</tr>
+<tr>
+<td>Validate an existing tree</td>
+<td><code>json.from_json[T](tree)</code> or <code>json.from_value[T](tree)</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>The checked functions return <code>json.CodecResult[T]</code>, an alias for <code>[#Ok(T) | #JsonError(Str)]</code>. You can use <code>?</code> to propagate an error. The convenience functions <code>encode</code>, <code>encode_pretty</code> and <code>to_json</code> panic if conversion fails. Use checked conversion for untrusted values.</p>
+<h3 id="how-values-are-represented">How values are represented</h3>
+<ul>
+<li>Strings and booleans keep their JSON types. Integer fields accept integer tokens that fit both <code>Int</code> and the target type. Floating-point fields accept finite numbers. <code>Float.parse</code> rounds the decimal input once to a finite double.</li>
+<li>Records become objects. Vectors, fixed arrays and tuples become arrays. Fixed arrays and tuples require the exact number of entries. <code>Bytes</code> uses integers from 0 through 255.</li>
+<li>Unit and absent nullable values both encode as JSON <code>null</code>. Avoid nullable unit when you need to distinguish those cases.</li>
+<li>A variant uses one key for the tag. <code>#Idle</code> becomes <code>{&quot;Idle&quot;:null}</code>, <code>#Text(&quot;hi&quot;)</code> becomes <code>{&quot;Text&quot;:&quot;hi&quot;}</code>, and <code>#Pair(1,2)</code> becomes <code>{&quot;Pair&quot;:[1,2]}</code>.</li>
+<li>Transparent nominal records and variants use their underlying shape. Newtypes use the inner value. Implement <code>ToJson</code> and <code>FromJson</code> from <code>std::json</code> to choose a custom representation. Opaque types require an explicit implementation for each direction you use.</li>
+<li>Functions, handles, maps and other unsupported types produce a compile-time error. Use a record or a vector of key-value pairs to describe the data you want to send.</li>
+</ul>
+<p>The compiler specializes the conversion for each type you use. Ordinary records carry no extra reflection data. Converting a record still has a cost because it builds a JSON tree and writing text creates an output buffer.</p>
+<h2 id="write-your-own-codec">Write your own codec</h2>
+<p>A codec converts values to and from a representation you choose. For example, a file format can use <code>Bytes</code>, a text format can use <code>Str</code>, and a document format can define its own tree type. The compiler supplies the field reads and checked construction. Your module supplies the format rules.</p>
+<p>This example stores a flat record of flags as one byte per field. The compiler visits <code>archived</code> first and <code>visible</code> second because structural fields are ordered by name. The encoded bytes are <code>00 01</code>. A positional format needs a stable schema because renaming a field can change its position.</p>
+<figure class="code blowfish"><figcaption><span>flags.bf</span><a download href="examples/metadata/flags.bf" aria-label="Download flags.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">meta</span>}
+
+<span class="k">alias</span> <span class="nc">Result</span>[<span class="nc">T</span>] <span class="o">=</span> [<span class="nt">#Ok</span>(<span class="nc">T</span>) | <span class="nt">#FlagError</span>(<span class="nc">Str</span>)]
+<span class="k">alias</span> <span class="nc">Flags</span> <span class="o">=</span> { <span class="n">archived</span>: <span class="nc">Bool</span>, <span class="n">visible</span>: <span class="nc">Bool</span> }
+
+<span class="k">fn</span> <span class="n">to_value</span>[<span class="nc">T</span>](<span class="n">v</span>: <span class="nc">T</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bytes</span>] { <span class="n">meta</span>.<span class="n">project</span>[<span class="nc">Bytes</span>](<span class="n">v</span>) }
+<span class="k">fn</span> <span class="n">from_value</span>[<span class="nc">T</span>](<span class="n">v</span>: <span class="nc">Bytes</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">T</span>] { <span class="n">meta</span>.<span class="n">construct</span>[<span class="nc">T</span>](<span class="n">v</span>) }
+
+<span class="k">fn</span> <span class="nf">encode_bool</span>(<span class="n">v</span>: <span class="nc">Bool</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bytes</span>] {
+    <span class="k">if</span> <span class="n">v</span> { <span class="nt">#Ok</span>(<span class="s">b&quot;</span><span class="se">\x</span><span class="s">01&quot;</span>) } <span class="k">else</span> { <span class="nt">#Ok</span>(<span class="s">b&quot;</span><span class="se">\x</span><span class="s">00&quot;</span>) }
+}
+
+<span class="k">fn</span> <span class="nf">encode_record</span>(<span class="n">fields</span>: <span class="nc">Vec</span>[(<span class="nc">Str</span>, <span class="nc">Bytes</span>)]) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bytes</span>] {
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">out</span> <span class="o">=</span> <span class="nc">Bytes</span>.<span class="nf">with_capacity</span>(<span class="n">fields</span>.<span class="nf">len</span>())
+    <span class="k">for</span> (<span class="n">_</span>, <span class="n">data</span>) <span class="k">in</span> <span class="n">fields</span> { <span class="n">out</span>.<span class="nf">append</span>(<span class="n">data</span>) }
+    <span class="nt">#Ok</span>(<span class="n">out</span>)
+}
+
+<span class="k">fn</span> <span class="nf">check_record</span>(<span class="n">data</span>: <span class="nc">Bytes</span>, <span class="n">count</span>: <span class="kt">usize</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[()] {
+    <span class="k">if</span> <span class="n">data</span>.<span class="nf">len</span>() <span class="o">==</span> <span class="n">count</span> { <span class="nt">#Ok</span>(()) } <span class="k">else</span> { <span class="nt">#FlagError</span>(<span class="s">&quot;wrong length&quot;</span>) }
+}
+
+<span class="k">fn</span> <span class="nf">decode_bool</span>(<span class="n">data</span>: <span class="nc">Bytes</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bool</span>] {
+    <span class="k">if</span> <span class="n">data</span> <span class="o">==</span> <span class="s">b&quot;</span><span class="se">\x</span><span class="s">01&quot;</span> { <span class="k">return</span> <span class="nt">#Ok</span>(<span class="kc">true</span>) }
+    <span class="k">if</span> <span class="n">data</span> <span class="o">==</span> <span class="s">b&quot;</span><span class="se">\x</span><span class="s">00&quot;</span> { <span class="k">return</span> <span class="nt">#Ok</span>(<span class="kc">false</span>) }
+    <span class="nt">#FlagError</span>(<span class="s">&quot;invalid flag&quot;</span>)
+}
+
+<span class="k">fn</span> <span class="n">decode_field</span>[<span class="nc">T</span>](<span class="n">data</span>: <span class="nc">Bytes</span>, <span class="n">key</span>: <span class="nc">Str</span>, <span class="n">index</span>: <span class="kt">usize</span>, <span class="n">optional</span>: <span class="nc">Bool</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">T</span>] {
+    <span class="k">let</span> <span class="n">_</span> <span class="o">=</span> <span class="n">optional</span>
+    <span class="k">match</span> <span class="n">data</span>.<span class="nf">slice</span>(<span class="n">index</span>..<span class="n">index</span> <span class="o">+</span> <span class="m">1</span>) {
+        <span class="nt">#Ok</span>(<span class="n">part</span>) <span class="o">=&gt;</span> <span class="n">from_value</span>[<span class="nc">T</span>](<span class="n">part</span>)
+        <span class="nt">#OutOfBounds</span> <span class="o">=&gt;</span> <span class="nt">#FlagError</span>(<span class="s">&quot;missing </span><span class="si">{</span><span class="n">key</span><span class="si">}</span><span class="s">&quot;</span>)
+    }
+}
+
+<span class="k">fn</span> <span class="nf">round_trip</span>() <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Flags</span>] {
+    <span class="k">let</span> <span class="n">bytes</span> <span class="o">=</span> <span class="nf">to_value</span>({ <span class="n">visible</span>: <span class="kc">true</span>, <span class="n">archived</span>: <span class="kc">false</span> })<span class="o">?</span>
+    <span class="n">from_value</span>[<span class="nc">Flags</span>](<span class="n">bytes</span>)
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">match</span> <span class="nf">round_trip</span>() {
+        <span class="nt">#Ok</span>(<span class="n">flags</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">flags</span>.<span class="n">visible</span>)
+        <span class="nt">#FlagError</span>(<span class="n">e</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">e</span>)
+    }
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>true
+</code></pre></figure>
+<p>Put each codec in its own module. Make <code>to_value</code> and <code>from_value</code> public to use them from other modules. Keep the helpers private. You can implement just one direction. For a representation called <code>Wire</code>, the entry points are</p>
+<figure class="code blowfish"><figcaption><span>Report excerpt</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">meta</span>
+<span class="k">pub</span> <span class="k">alias</span> <span class="nc">Result</span>[<span class="nc">T</span>] <span class="o">=</span> [<span class="nt">#Ok</span>(<span class="nc">T</span>) | <span class="nt">#FormatError</span>(<span class="nc">Str</span>)]
+
+<span class="k">pub</span> <span class="k">fn</span> <span class="n">to_value</span>[<span class="nc">T</span>](<span class="n">v</span>: <span class="nc">T</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Wire</span>] { <span class="n">meta</span>.<span class="n">project</span>[<span class="nc">Wire</span>](<span class="n">v</span>) }
+<span class="k">pub</span> <span class="k">fn</span> <span class="n">from_value</span>[<span class="nc">T</span>](<span class="n">v</span>: <span class="nc">Wire</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">T</span>] { <span class="n">meta</span>.<span class="n">construct</span>[<span class="nc">T</span>](<span class="n">v</span>) }
+</code></pre></figure>
+<p>Choose your own error tag with one <code>Str</code> payload. Use it consistently throughout the codec. Pass the wrapper parameter directly to the reflection operation. The compiler generates ordinary typed calls to pure functions in the same module. It checks each required signature when a concrete type is used. Missing helpers cause a compile-time error. You can start with just the shapes your format supports.</p>
+<h3 id="codec-helper-reference">Codec helper reference</h3>
+<p>In this table, <code>R[T]</code> means your result alias and <code>W</code> means the representation. All helpers take immutable arguments.</p>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Shape</th>
+<th>Encoding helper</th>
+<th>Decoding helper</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Scalar <code>S</code></td>
+<td><code>encode_suffix(S) -&gt; R[W]</code></td>
+<td><code>decode_suffix(W) -&gt; R[S]</code></td>
+</tr>
+<tr>
+<td>Record</td>
+<td><code>encode_record(Vec[(Str, W)]) -&gt; R[W]</code></td>
+<td><code>check_record(W, usize) -&gt; R[()]</code> followed by <code>decode_field[T](W, Str, usize, Bool) -&gt; R[T]</code></td>
+</tr>
+<tr>
+<td>Tuple</td>
+<td><code>encode_tuple(Vec[W]) -&gt; R[W]</code></td>
+<td><code>check_array(W, usize) -&gt; R[()]</code> followed by <code>decode_index[T](W, usize) -&gt; R[T]</code></td>
+</tr>
+<tr>
+<td>Nullable</td>
+<td><code>encode_nullable[T](T?) -&gt; R[W]</code></td>
+<td><code>decode_nullable[T](W) -&gt; R[T?]</code></td>
+</tr>
+<tr>
+<td>Vector</td>
+<td><code>encode_vec[T](Vec[T]) -&gt; R[W]</code></td>
+<td><code>decode_vec[T](W) -&gt; R[Vec[T]]</code></td>
+</tr>
+<tr>
+<td>Fixed array</td>
+<td><code>encode_fixed[T, const N: usize]([T; N]) -&gt; R[W]</code></td>
+<td><code>decode_fixed[T, const N: usize](W) -&gt; R[[T; N]]</code></td>
+</tr>
+<tr>
+<td>Variant</td>
+<td><code>encode_tag[T](Str, T) -&gt; R[W]</code></td>
+<td><code>tag_name(W) -&gt; R[Str]</code> followed by <code>decode_payload[T](W) -&gt; R[T]</code></td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li>Replace <code>suffix</code> with the exact numeric type name, or <code>bool</code>, <code>char</code>, <code>str</code>, <code>buffer</code> for <code>Bytes</code>, or <code>unit</code>. Use <code>i64</code> for <code>Int</code> and <code>f64</code> for <code>Float</code>. Numeric range and precision policies belong to the codec.</li>
+<li>Record encoding receives names paired with <strong>already encoded</strong> values. Record decoding first receives the expected field count. Then each field receives the input, its name, its zero-based position and whether it is nullable. Use the name for keyed formats and the position for positional formats.</li>
+<li>Tuple validation receives the expected length. A zero-length fixed array uses <code>check_array(input, 0)</code> and needs no element to initialize it.</li>
+<li>Variant helpers receive the declared tag name without <code>#</code>. The payload type is unit for a bare tag, the argument type for one argument, or a tuple for multiple arguments. The compiler checks the decoded name against the declared tags.</li>
+<li>For nested values, call your own <code>to_value[T]</code> and <code>from_value[T]</code>. A codec can represent a sequence as a binary block, delimited text or child nodes. The compiler does not impose a JSON number range or require an intermediate JSON tree.</li>
+</ul>
+<h3 id="custom-nominal-conversions">Custom nominal conversions</h3>
+<p>For a nominal representation named <code>Packet</code>, declare <code>ToPacket</code> and <code>FromPacket</code> in the codec module to allow explicit overrides. For a built-in representation such as <code>Bytes</code>, use <code>ToWire</code> and <code>FromWire</code>. Each interface has one pure method. The encoder takes <code>self</code> and returns the representation directly. The decoder takes the representation and returns the codec result containing <code>Self</code>. The compiler selects implementations statically. An opaque type requires an explicit conversion in each direction you use.</p>
 </article>
     <nav class="pager" aria-label="Adjacent chapters"><a href="modules.html"><small>← Previous</small>Modules and visibility</a><a href="packages.html"><small>Next →</small>Packages and lockfiles</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#attach-a-comment-to-the-right-thing">Attach a comment to the right thing</a><a href="#query-a-declaration-or-value">Query a declaration or value</a><a href="#ship-with-or-without-documentation">Ship with or without documentation</a></nav>
+  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#attach-a-comment-to-the-right-thing">Attach a comment to the right thing</a><a href="#query-a-declaration-or-value">Query a declaration or value</a><a href="#ship-with-or-without-documentation">Ship with or without documentation</a><a href="#reflect-on-a-structural-record">Reflect on a structural record</a><a href="#convert-a-record-to-json-and-back">Convert a record to JSON and back</a><a href="#how-values-are-represented">How values are represented</a><a href="#write-your-own-codec">Write your own codec</a><a href="#codec-helper-reference">Codec helper reference</a><a href="#custom-nominal-conversions">Custom nominal conversions</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>

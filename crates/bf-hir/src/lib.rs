@@ -852,6 +852,7 @@ pub enum CtorOp {
     BytesFromArrayU8,
     StrFromUtf8,
     IntParse,
+    FloatParse,
     VecNew,
     VecWithCapacity,
     MapNew,

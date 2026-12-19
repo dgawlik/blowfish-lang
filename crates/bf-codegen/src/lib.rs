@@ -3614,14 +3614,20 @@ fn lower_ir_function(
                             let payload = fb.ins().select(ok, str_v, err_v);
                             vec![tag, payload]
                         }
-                        CtorOp::IntParse => {
+                        CtorOp::IntParse | CtorOp::FloatParse => {
                             let s = vals[&args[0]][0];
                             let (_s1, out_val) = alloc_zeroed_slot(&mut fb, 8, 8, ptr_ty);
-                            let fref = get_rt!(rt.int_parse);
+                            // Both success payloads occupy one 64-bit variant slot.
+                            let (fref, error) = if matches!(op, CtorOp::FloatParse) {
+                                let parse = rt_abi::declare_float_parse(module)?;
+                                (get_rt!(parse), "InvalidFloat")
+                            } else {
+                                (get_rt!(rt.int_parse), "InvalidInt")
+                            };
                             let call = fb.ins().call(fref, &[s, out_val]);
                             let ok = fb.inst_results(call)[0];
                             let ok_idx = ret_ty.variant_tag_index("Ok").unwrap();
-                            let err_idx = ret_ty.variant_tag_index("InvalidInt").unwrap();
+                            let err_idx = ret_ty.variant_tag_index(error).unwrap();
 
                             let ok_bb = fb.create_block();
                             let err_bb = fb.create_block();

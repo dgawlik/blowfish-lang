@@ -1637,6 +1637,16 @@ pub(crate) struct TypedExpr {
 
 #[derive(Debug, Clone)]
 pub(crate) enum TypedExprKind {
+    RecordFields {
+        target: Ty,
+        count: bool,
+    },
+    Codec {
+        error_tag: String,
+        decode: bool,
+        value: Box<TypedExpr>,
+        target: Ty,
+    },
     BoxDyn(Box<TypedExpr>),
     DynCall {
         mut_local: Option<LocalId>,

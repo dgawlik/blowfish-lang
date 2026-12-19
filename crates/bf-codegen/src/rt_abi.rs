@@ -241,6 +241,7 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_str_hash);
     sym!(bf_rt_str_from_utf8);
     sym!(bf_rt_int_parse);
+    sym!(bf_rt_float_parse);
 
     sym!(bf_rt_bytes_new);
     sym!(bf_rt_bytes_with_capacity);
@@ -336,6 +337,13 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_closure_drop);
     sym!(bf_rt_fn_to_str);
     sym!(bf_rt_init);
+}
+
+// Keep symbol numbers and imports unchanged for programs without Float.parse.
+pub(super) fn declare_float_parse(module: &mut impl Module) -> Result<FuncId, String> {
+    let c_conv = module.isa().default_call_conv();
+    let p = module.target_config().pointer_type();
+    decl_ext(module, "bf_rt_float_parse", c_conv, &[p, p], &[types::I8])
 }
 
 fn decl_ext(

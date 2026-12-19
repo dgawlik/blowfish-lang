@@ -1483,7 +1483,7 @@ impl<'a> FnBuilder<'a> {
             HirExprKind::TupleIndex { receiver, index } => {
                 let recv_ty = lower_type(&receiver.ty);
                 let rv = self.lower_expr(receiver)?;
-                if ty.has_runtime_repr() {
+                if !matches!(ty, IrType::Unit | IrType::Never) {
                     let dst = self.fresh_val();
                     Some(self.emit(IrInst::TupleField {
                         dst,
@@ -1792,7 +1792,7 @@ impl<'a> FnBuilder<'a> {
                         field_idx,
                         field_ty: ty,
                     }))
-                } else if ty.has_runtime_repr() {
+                } else if !matches!(ty, IrType::Unit | IrType::Never) {
                     let dst = self.fresh_val();
                     Some(self.emit(IrInst::RecordField {
                         dst,
@@ -3051,7 +3051,9 @@ impl<'a> FnBuilder<'a> {
 
                 // Ok path: extract payload of `#Ok(T)`.
                 self.switch_to(ok_bb);
-                if ok_ty.has_runtime_repr() {
+                // Zero-sized products still carry a static type at call sites.
+                // The backend omits their payload bytes, not the IR projection.
+                if !matches!(ok_ty, IrType::Unit | IrType::Never) {
                     let p_dst = self.fresh_val();
                     Some(self.emit(IrInst::VariantPayload {
                         dst: p_dst,

@@ -1,6 +1,7 @@
 use std::testing
 use std::json
-use std::json::Json
+use std::json::{Json, ParseResult, parse, stringify}
+use std::meta
 use std::str
 
 fn test_json_primitives_and_escapes() {
@@ -158,6 +159,90 @@ fn test_json_rfc8259_rejects_invalid_inputs() {
     // Adversarial nesting beyond MAX_DEPTH (128) must return #JsonError without stack overflow
     let deep = str.repeat("[", 140) + str.repeat("]", 140)
     expect_json_err(deep)?
+    #Ok(())
+}
+
+fn test_json_number_edge_cases() {
+    // Leading fractional zeros must not burn significant-digit precision.
+    let tiny = json.parse("0.000000000000000000001")?
+    let tiny_f = json.as_float(tiny) ?? 0.0
+    testing.assert(tiny_f > 0.5e-21 and tiny_f < 1.5e-21)?
+
+    // Excess integer digits paired with a negative exponent must not overflow mantissa.
+    let scaled = json.parse("10000000000000000000000000e-25")?
+    let scaled_f = json.as_float(scaled) ?? 0.0
+    testing.assert(scaled_f > 0.999999 and scaled_f < 1.000001)?
+
+    // Large valid exponents and overflow rejection.
+    let small = json.parse("1e-300")?
+    testing.assert((json.as_float(small) ?? 0.0) > 0.0)?
+    let huge = json.parse("1e308")?
+    testing.assert((json.as_float(huge) ?? 0.0) > 1e307)?
+    expect_json_err("1e309")?
+    expect_json_err("-1e309")?
+
+    // Non-finite floats serialize to `null` per RFC 8259.
+    let inf = 1.0 / 0.0
+    let nan = 0.0 / 0.0
+    testing.assert_eq(json.stringify(json.float_val(inf)), "null")?
+    testing.assert_eq(json.stringify(json.float_val(nan)), "null")?
+
+    // `stringify_pretty` with indent == 0 matches compact `stringify`.
+    let doc = json.parse_bytes(b"{\"a\":[1,2],\"b\":true}")?
+    testing.assert_eq(json.stringify_pretty(doc, 0), json.stringify(doc))?
+    #Ok(())
+}
+
+fn expect_json_bytes_err(input: Bytes) -> [#Ok(()) | #Fail(Str)] {
+    let res: ParseResult = json.parse_bytes(input)
+    match res {
+        #JsonError(_) => #Ok(())
+        #Ok(v) => testing.fail("expected JSON bytes parse error, got " + json.stringify(v))
+    }
+}
+
+fn test_json_invalid_utf8_and_bulk_escaping() {
+    // Invalid UTF-8 rejected in both unescaped fast path and escaped slow path.
+    expect_json_bytes_err(b"\"\xFF\"")?
+    expect_json_bytes_err(b"\"\\n\xFF\"")?
+
+    // Long string with contiguous unescaped runs around quotes, backslashes, and control bytes.
+    let long_run = str.repeat("abcdefghij", 16)
+    let raw = long_run + "\"\\" + long_run + "\n\t" + long_run
+    let encoded = json.stringify(json.str_val(raw))
+    let decoded = json.parse(encoded)?
+    testing.assert_eq(json.as_str(decoded) ?? "", raw)?
+    #Ok(())
+}
+
+fn test_json_fbip_and_metadata() {
+    // Pre-sized unique array updates in place with zero heap allocations (FBIP).
+    let mut arr = json.array_val(Vec.with_capacity[Json](16))
+    let arr_stats = testing.rc_stats(fn() {
+        for i in 0..8 {
+            let _ = json.push(mut arr, json.int_val(i))
+        }
+    })
+    testing.assert_eq(json.len(arr), 8)?
+    testing.assert_eq(json.as_int(json.get_index(arr, 7) ?? json.null_val()) ?? -1, 7)?
+    testing.assert_eq(arr_stats.allocs, 0)?
+
+    // Pre-sized unique object updates and inserts in place with zero heap allocations (FBIP).
+    let mut obj = json.object_val(Vec.with_capacity[(Str, Json)](8))
+    let obj_stats = testing.rc_stats(fn() {
+        let _ = json.set(mut obj, "a", json.int_val(1))
+        let _ = json.set(mut obj, "b", json.int_val(2))
+        let _ = json.set(mut obj, "a", json.int_val(42))
+    })
+    testing.assert_eq(json.len(obj), 2)?
+    testing.assert_eq(json.as_int(json.get(obj, "a") ?? json.null_val()) ?? 0, 42)?
+    testing.assert_eq(obj_stats.allocs, 0)?
+
+    // Documentation metadata is preserved on public types, aliases, and functions.
+    testing.assert(meta.info[Json]().doc != null)?
+    testing.assert(meta.info[ParseResult]().doc != null)?
+    testing.assert(meta.doc(parse) != null)?
+    testing.assert(meta.doc(stringify) != null)?
     #Ok(())
 }
 

@@ -206,6 +206,22 @@ pub unsafe extern "C" fn bf_rt_int_parse(s: *const BfBufHeader, out_val: *mut i6
     }
 }
 
+/// Parse a finite binary64 with a single rounding step, including subnormals.
+/// The JSON lexer separately enforces the narrower JSON number grammar.
+///
+/// # Safety
+/// `s` must reference a live Str and `out_val` a writable f64 slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_float_parse(s: *const BfBufHeader, out_val: *mut f64) -> u8 {
+    if let Ok(value) = unsafe { str_as_rust(s) }.parse::<f64>()
+        && value.is_finite()
+    {
+        unsafe { *out_val = value };
+        return 1;
+    }
+    0
+}
+
 /// Prints a Blowfish `Str` followed by newline (`is_err == 0` -> stdout, `!= 0` -> stderr).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_print_bf_str(is_err: u8, s: *const BfBufHeader) {

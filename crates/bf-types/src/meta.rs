@@ -164,6 +164,87 @@ impl TypeChecker<'_> {
                 span,
             }
         };
+        if matches!(op, "field_names" | "field_count") && targs.len() == 1 && args.is_empty() {
+            let count = op == "field_count";
+            return TypedExpr {
+                kind: TypedExprKind::RecordFields {
+                    target: self.resolve_type_arg_as_type(&targs[0]),
+                    count,
+                },
+                ty: if count {
+                    Ty::int(IntKind::Usize)
+                } else {
+                    Ty::Vec(Box::new(Ty::str()))
+                },
+                span,
+            };
+        }
+        // A codec entry point owns its wire type and error tag. Generated
+        // early returns must have exactly the declared wrapper result type.
+        if matches!(op, "project" | "construct") {
+            let decode = op == "construct";
+            let wrapper = if decode { "from_value" } else { "to_value" };
+            if targs.len() != 1
+                || args.len() != 1
+                || !self.closure_frames.is_empty()
+                || self.fn_sigs.get(self.cur_fn_idx).is_none_or(|sig| {
+                    sig.name != wrapper
+                        || sig.params.len() != 1
+                        || sig.params[0].2
+                        || sig.is_effectful
+                })
+            {
+                return fail(
+                    "expected meta.project[Wire](value) in to_value or meta.construct[T](value) in from_value",
+                );
+            }
+            let Ty::Variant {
+                arms,
+                open_var: None,
+            } = self.subst.resolve(&self.cur_ret_ty)
+            else {
+                return fail("codec must return [#Ok(T) | #ErrorName(Str)]");
+            };
+            let Some((error_tag, _)) = arms
+                .iter()
+                .find(|(tag, fields)| tag.as_str() != "Ok" && fields.as_slice() == [Ty::str()])
+            else {
+                return fail("codec error must have a single Str payload");
+            };
+            if arms.len() != 2 || !matches!(arms.get("Ok").map(Vec::as_slice), Some([_])) {
+                return fail("codec must return [#Ok(T) | #ErrorName(Str)]");
+            }
+            self.reject_mut_args(args);
+            let target = self.resolve_type_arg_as_type(&targs[0]);
+            let value = Box::new(self.check_expr(&args[0].expr, None));
+            let param = self.fn_sigs[self.cur_fn_idx].params[0].0;
+            if !matches!(&value.kind, TypedExprKind::Local(id, _) if *id == param)
+                || self.subst.resolve(&target) != arms["Ok"][0]
+            {
+                self.diags.error(
+                    "E_CODEC",
+                    "pass the wrapper parameter directly and use its declared #Ok type",
+                    span,
+                );
+            }
+            let ty = Ty::Variant {
+                arms: BTreeMap::from([
+                    ("Ok".into(), vec![target.clone()]),
+                    (error_tag.clone(), vec![Ty::str()]),
+                ]),
+                open_var: None,
+            };
+            return TypedExpr {
+                kind: TypedExprKind::Codec {
+                    error_tag: error_tag.clone(),
+                    decode,
+                    value,
+                    target,
+                },
+                ty,
+                span,
+            };
+        }
         if op == "module_info" && args.is_empty() && targs.is_empty() {
             let n = &self.module_names[m];
             return self.descriptor_expr(

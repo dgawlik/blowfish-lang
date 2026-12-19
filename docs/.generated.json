@@ -32,6 +32,8 @@
   "examples/interfaces/methods.bf",
   "examples/memory/snapshot.bf",
   "examples/metadata/describe.bf",
+  "examples/metadata/flags.bf",
+  "examples/metadata/typed-json.bf",
   "examples/modules/catalog/src/lib.bf",
   "examples/modules/catalog/src/station.bf",
   "examples/nullable/nickname.bf",

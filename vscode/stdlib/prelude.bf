@@ -85,6 +85,8 @@ pub fn Bytes.read_f64_le(self, offset: usize) -> [#Ok(f64) | #OutOfBounds]
 pub opaque type Bool = {}
 pub opaque type Char = {}
 pub opaque type Float = {}
+/// Parse a finite double-precision number, rejecting invalid input and overflow.
+pub fn Float.parse(text: Str) -> [#Ok(Float) | #InvalidFloat(Str)]
 pub opaque type i8 = {}
 pub opaque type i16 = {}
 pub opaque type i32 = {}

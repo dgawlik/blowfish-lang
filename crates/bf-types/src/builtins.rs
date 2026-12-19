@@ -1516,8 +1516,13 @@ impl<'a> TypeChecker<'a> {
                     span,
                 }
             }
-            ("Int", "parse") => {
-                self.check_arity("Int.parse", args.len(), 1, span);
+            (name @ ("Int" | "Float"), "parse") => {
+                let (op, ty, error) = if name == "Float" {
+                    (CtorOp::FloatParse, Ty::float(FloatKind::F64), "InvalidFloat")
+                } else {
+                    (CtorOp::IntParse, Ty::int(IntKind::I64), "InvalidInt")
+                };
+                self.check_arity(&format!("{name}.parse"), args.len(), 1, span);
                 let mut targs = Vec::new();
                 if let Some(a) = args.first() {
                     let s = self.check_expr(&a.expr, Some(&Ty::str()));
@@ -1526,10 +1531,10 @@ impl<'a> TypeChecker<'a> {
                 }
                 TypedExpr {
                     kind: TypedExprKind::CtorCall {
-                        op: CtorOp::IntParse,
+                        op,
                         args: targs,
                     },
-                    ty: Ty::ok_err(Ty::int(IntKind::I64), "InvalidInt", Some(Ty::str())),
+                    ty: Ty::ok_err(ty, error, Some(Ty::str())),
                     span,
                 }
             }

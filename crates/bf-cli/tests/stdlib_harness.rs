@@ -106,3 +106,88 @@ fn bf_stdlib_dir_override_works() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "777");
 }
+
+#[test]
+fn structural_json_is_opt_in_and_respects_opacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.bf");
+    let path = file.to_str().unwrap();
+    fs::write(
+        &file,
+        "use std::json\nfn main() { let _ = json.parse(\"null\") }\n",
+    )
+    .unwrap();
+    let out = run_bf(&["dump", "hir", path]);
+    let hir = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(hir.contains("parse_number"));
+    for helper in ["encode_vec", "decode_field", "decode_f64", "to_value"] {
+        assert!(!hir.contains(helper), "unused codec emitted: {helper}");
+    }
+
+    for (source, code) in [
+        (
+            "use std::meta\nfn main() { let _ = meta.field_names[Int]() }",
+            "E_META",
+        ),
+        (
+            "use std::json\nopaque type Secret = Int\nfn main() { let _ = json.encode({ secret: Secret(7) }) }",
+            "E_CODEC_TYPE",
+        ),
+        (
+            "use std::json\nopaque type Secret = Int\nfn main() { let _ = json.decode[Secret](\"1\") }",
+            "E_CODEC_TYPE",
+        ),
+        (
+            "use std::json\nfn main() { let _ = json.encode(fn(x: Int) { x }) }",
+            "E_CODEC_TYPE",
+        ),
+    ] {
+        fs::write(&file, source).unwrap();
+        let out = run_bf(&["run", path]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(code) && error.contains("main.bf:"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn codec_contract_is_checked_in_the_defining_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.bf");
+    let module = dir.path().join("wire.bf");
+    // A compatible helper in the caller must never satisfy a codec's
+    // dependency. Try a missing, mistyped, mutable and effectful definition.
+    fs::write(
+        &main,
+        r#"use wire
+fn encode_bool(b: Bool) -> [#Ok(Str) | #WireError(Str)] { #Ok("caller") }
+fn main() { let _ = wire.to_value(true) }
+"#,
+    )
+    .unwrap();
+    for helper in [
+        "",
+        "fn encode_bool(b: Int) -> R[Str] { #Ok(\"bad\") }",
+        "fn encode_bool(mut b: Bool) -> R[Str] { #Ok(\"bad\") }",
+        "effect fn encode_bool(b: Bool) -> R[Str] { #Ok(\"bad\") }",
+        "fn encode_bool(b: Bool) -> [#Ok(Str) | #Other(Str)] { #Ok(\"bad\") }",
+    ] {
+        fs::write(&module, format!("use std::meta\nalias R[T] = [#Ok(T) | #WireError(Str)]\npub fn to_value[T](v: T) -> R[Str] {{ meta.project[Str](v) }}\n{helper}\n")).unwrap();
+        let out = run_bf(&["run", main.to_str().unwrap()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && err.contains("E_CODEC")
+                && err.contains("encode_bool")
+                && err.contains("main.bf:3"),
+            "{helper}: {err}"
+        );
+    }
+}

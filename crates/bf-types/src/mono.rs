@@ -14,13 +14,15 @@
 
 use crate::const_eval::ConstDim;
 use crate::{
-    CallInst, GenericParamSpec, NominalBodyKind, NominalDefId, RecordRowState, Ty, TypeChecker,
-    TypedBlock, TypedCallArg, TypedExpr, TypedExprKind, TypedFieldStep, TypedMatchArm,
+    CallInst, GenericParamSpec, ModuleId, NominalBodyKind, NominalDefId, RecordRowState, Ty,
+    TypeChecker, TypedBlock, TypedCallArg, TypedExpr, TypedExprKind, TypedFieldStep, TypedMatchArm,
     TypedPattern, TypedPatternKind, TypedStmt, VariantRowState,
 };
 use bf_diagnostics::{SourceId, Span};
 use bf_hir::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+mod reflect;
 
 const MAX_MONO_DEPTH: usize = 64;
 
@@ -109,6 +111,9 @@ pub(crate) struct Monomorphizer<'a, 'b> {
     descriptors: Vec<HirConstEntry>,
     active: FnId,
     active_idx: usize,
+    // Preserve the user call site through nested codec specializations.
+    codec_modules: HashSet<ModuleId>,
+    codec_origins: HashMap<FnId, Span>,
     edges: Vec<(FnId, FnId)>,
 }
 
@@ -120,7 +125,19 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         raw_thunks: Vec<(TypedBlock, Span)>,
     ) -> HirProgram {
         let fn_count = tc.fn_sigs.len();
+        let codec_modules = typed_bodies
+            .iter()
+            .zip(&tc.fn_sigs)
+            .filter(|(body, _)| {
+                matches!(
+                    body.tail.as_deref().map(|e| &e.kind),
+                    Some(TypedExprKind::Codec { .. })
+                )
+            })
+            .map(|(_, sig)| sig.module_id)
+            .collect();
         let mut mono = Self {
+            codec_modules,
             tc,
             typed_bodies,
             inferred_effects,
@@ -140,6 +157,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             descriptors: vec![],
             active: FnId(0),
             active_idx: 0,
+            codec_origins: HashMap::new(),
             edges: vec![],
         };
 
@@ -163,7 +181,12 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         let mut main_fn = None;
         for idx in 0..fn_count {
             let sig = &mono.tc.fn_sigs[idx];
-            if !sig.is_polymorphic && !sig.is_closure {
+            // Private codec helpers are reachable through typed calls and
+            // codec expansion. Do not emit all codecs for a parser-only import.
+            let lazy = sig.module_id != root_mod
+                && !sig.is_pub
+                && mono.codec_modules.contains(&sig.module_id);
+            if !lazy && !sig.is_polymorphic && !sig.is_closure {
                 let is_root_main =
                     sig.module_id == root_mod && sig.assoc_type.is_none() && sig.name == "main";
                 let fn_id = mono.enqueue_specialization(idx, MonoSubst::default(), 0);
@@ -2138,6 +2161,31 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     span,
                 }
             }
+            TypedExprKind::RecordFields { target, count } => {
+                let t = self.finalize_ty(target, subst, span);
+                self.record_fields(t, *count, span)
+            }
+            TypedExprKind::Codec {
+                error_tag,
+                decode,
+                value,
+                target,
+            } => {
+                let input = self.specialize_expr(value, None, subst, depth);
+                let output = self.finalize_ty(target, subst, span);
+                let origin = self
+                    .codec_origins
+                    .get(&self.active)
+                    .copied()
+                    .unwrap_or(span);
+                let codec = reflect::Codec {
+                    decode: *decode,
+                    error_tag,
+                    depth,
+                    span: origin,
+                };
+                self.expand_codec(&codec, input, output)
+            }
             TypedExprKind::Meta { target, value } => {
                 let t = self.finalize_ty(target, subst, span);
                 if matches!(t, HirType::Dyn(_))
@@ -2215,12 +2263,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         .unwrap_or_else(|| self.tc.fn_sigs[orig_idx].name.clone());
                     (spec_id, name)
                 } else {
-                    let key = MonoFnKey::new(orig_idx, &MonoSubst::default());
-                    if let Some((id, name)) = self.fn_cache.get(&key) {
-                        (*id, name.clone())
-                    } else {
-                        (*target_fn, self.tc.fn_sigs[orig_idx].name.clone())
-                    }
+                    let id = self.enqueue_specialization(orig_idx, MonoSubst::default(), depth + 1);
+                    (id, self.tc.fn_sigs[orig_idx].name.clone())
                 };
                 let adapter_id = self.get_or_create_fn_value_adapter(
                     spec_target_id,
@@ -2872,14 +2916,19 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         .unwrap_or_else(|| callee_name.clone());
                     (spec_id, name)
                 } else {
-                    let key = MonoFnKey::new(orig_idx, &MonoSubst::default());
-                    if let Some((id, name)) = self.fn_cache.get(&key) {
-                        (*id, name.clone())
-                    } else {
-                        (*callee, callee_name.clone())
-                    }
+                    let id = self.enqueue_specialization(orig_idx, MonoSubst::default(), depth + 1);
+                    (id, self.tc.fn_sigs[orig_idx].name.clone())
                 };
 
+                let callee_sig = &self.tc.fn_sigs[orig_idx];
+                if callee_sig.is_polymorphic && self.codec_modules.contains(&callee_sig.module_id) {
+                    let origin = self
+                        .codec_origins
+                        .get(&self.active)
+                        .copied()
+                        .unwrap_or(span);
+                    self.codec_origins.entry(target_fn_id).or_insert(origin);
+                }
                 self.edges.push((self.active, target_fn_id));
                 HirExpr {
                     kind: HirExprKind::Call {

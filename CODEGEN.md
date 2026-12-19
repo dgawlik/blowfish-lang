@@ -2,6 +2,12 @@
 
 These are the rules and conventions for generating Blowfish (`.bf`) code directly, grounded in the Blowfish Programmer's Manual (`docs-template/`) and standard library (`stdlib/`). All rules in `AGENTS.md` apply alongside this guide.
 
+# Overriding rules
+
+1. Prefer UFCS over plain methods.
+2. Implement with Nominal Types + Interfaces.
+3. Assume single threaded if not stated explicitly.
+
 ---
 
 ## 1. Syntax and Grammar Essentials
