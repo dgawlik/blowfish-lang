@@ -50,6 +50,11 @@ This repository is for Blowfish language. Closest match is Rust programming lang
 
 You are working in Windows machine with Powershell cmd. Don't format commands like bash.
 
+## Stdlib code generation
+
+All the above rules apply.
+Use `CODEGEN.md` for additional preferences for generating code directly in Blowfish.
+
 
 
 
