@@ -1,4 +1,4 @@
-# Standalone Blowfish distributions
+# Standalone Blowfish distributions (Cargo-free)
 
 Run `python scripts/release.py` from the repository root. Output goes to
 `target/distributions/bf-<version>-standalone/`. The script reads versions from
@@ -7,29 +7,36 @@ the Cargo workspace and VS Code manifest and prepares local files only.
 ## Using the archives
 
 Extract the entire archive and keep `runtime/` beside `bf`. The compiler,
-analyzer, tests, and ordinary native builds need no external development
-tools. The bundled linker combines a Cranelift object, its embedded type
-descriptors and a precompiled runtime. Copy the resulting executable alone
-to a compatible machine. Programs that read data files still need their data.
+analyzer, tests, ordinary native builds, **`--staticlib` C ABI exports**, and
+**`extern "C"` (`ffi.c_libs`) programs** are **completely Cargo-free** and need
+no Rust or Cargo installation. No Rust source files or vendored Cargo crates
+are shipped inside the standalone archives.
+
+The bundled linker (`rust-lld.exe` on Windows, `zig` on Linux and macOS)
+combines Cranelift's native object, embedded type descriptors, and the
+precompiled runtime (`libbf_standalone.a` for executables, `bf_staticlib.lib` /
+`libbf_staticlib.a` for `--staticlib`). Copy the resulting executable alone to
+a compatible machine. Programs that read data files still need their data.
 
 The macOS archives support Apple Silicon (`darwin-arm64`) and Intel
 (`darwin-x64`). The compiler and analyzer target macOS 11. The bundled
 linker requires macOS 13, so use 13 or later for the full distribution.
 The archives are not Developer ID signed or notarized. Apple Silicon
 executables carry ad hoc signatures. Native builds use the bundled Zig
-Mach-O linker and libSystem stub. No Xcode installation is needed for
-ordinary programs.
+Mach-O linker/archiver and libSystem stub. No Xcode installation is needed for
+ordinary programs or C ABI builds.
 
 Windows uses the OS interfaces available on Windows 10 and later. The Linux
 executables are statically linked with musl. The extension requires VS Code
 and includes a matching analyzer. Each archive also contains a standalone
 copy of the analyzer for clients of its JSON-lines protocol.
 
-Building foreign bindings or a static library uses the Cargo backend. Keep a
-matching Rust toolchain, C compiler and native linker for these workflows.
-The Linux static compiler cannot load a foreign shared object into its JIT.
-Building foreign projects can require additional package dependencies.
-Fetching remote dependencies requires network access.
+Source-level `extern "rust"` bridges (`ffi.rust_bridge` / `ffi.rust_crates`)
+require building from a Rust workspace with Cargo. For Cargo-free FFI in the
+standalone release, use the [C ABI](../docs-template/c-abi.md) (`extern "C"`
+and `bf build --staticlib`). The Linux static compiler cannot load a foreign
+shared object into its JIT (`bf run`); use `bf build` for C ABI projects on
+Linux.
 
 ## Building the release on Windows ARM64
 
@@ -62,7 +69,7 @@ under `target/standalone/`. The expected SHA-256 is
 The packager uses its per-architecture CRT and import libraries with the
 Rust toolchain's Windows linker.
 
-4. Obtain the Linux x64 Zig binary and license for the embedded LLD driver.
+4. Obtain the Linux x64 Zig binary and license for the embedded LLD/ar driver.
 Verify the wheel SHA-256 against
 `6eb9d4d759b292c83810dbee2e9e8e3fbfbf01d864e6e9811bae711fd74e1c2f`
 before extracting it.
@@ -94,15 +101,13 @@ archives and VSIX files already present in the release directory.
 Use `--package-only` with existing, up-to-date target builds. The host extension
 build still runs. Each architecture gets its own VSIX with the matching
 analyzer and platform identifier. The packager sets Linux and macOS execute permissions.
-The archive also carries the runtime sources and locked dependencies for the
-Cargo backend.
 
 ## Validation
 
 - Run `cargo test --workspace --locked` and `npm test --prefix vscode`.
 - Check SHA256SUMS, extract each archive, then run
   `python scripts/test_release.py <extracted-directory>` on its target platform.
-  This tests compiler and analyzer behavior with an empty PATH and isolated
-  caches. It exercises byte arrays, maps, threads, and debug and release builds.
+  This tests compiler, analyzer, ordinary builds, and Cargo-free C ABI
+  (`--staticlib` and `extern "C"`) with an empty PATH and isolated caches.
 - Run `node test/run-host.cjs` from `vscode/` with BLOWFISH_TEST_EXTENSION set to
   the absolute path of the extracted VSIX's extension directory.

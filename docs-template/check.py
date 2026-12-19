@@ -131,6 +131,20 @@ def interop():
     run("rustc", "--edition", "2024", "host.rs", "-L", "native=.", "-o", "host" + EXT)
     equal(run(work / ("host" + EXT)), "x = 5\n")
     target = next(s[6:] for s in run("rustc", "-vV").splitlines() if s.startswith("host: "))
+    if WINDOWS:
+        vs = list(Path(r"C:\Program Files\Microsoft Visual Studio").glob("*/Community/VC/Auxiliary/Build/vcvarsall.bat"))
+        if vs:
+            arch = "arm64" if target.startswith("aarch64") else "x64"
+            write(
+                "build_c.cmd",
+                f'@call "{vs[0]}" {arch} >nul\r\n'
+                '@cl /nologo /MD host.c geometry.lib advapi32.lib ws2_32.lib bcrypt.lib userenv.lib ntdll.lib synchronization.lib /Fe:host_c.exe\r\n',
+            )
+            run("cmd", "/c", "build_c.cmd")
+            equal(run(work / "host_c.exe"), "x = 5, mid = 3.5\n")
+    else:
+        run("cc", "host.c", "libgeometry.a", "-lpthread", "-ldl", "-lm", "-o", "host_c")
+        equal(run(work / "host_c"), "x = 5, mid = 3.5\n")
     run("clang", "--target=" + target, "-c", "provider.c", "-o", "provider.obj")
     lib = "reader/ffi/provider.lib" if WINDOWS else "reader/ffi/libprovider.a"
     if not WINDOWS:
@@ -140,7 +154,7 @@ def interop():
     run(BF, "lock", "reader")
     run(BF, "build", "reader", "--locked", "-o", "reader" + EXT)
     equal(run(work / ("reader" + EXT)), "true\n")
-    print("Rust bridge, Rust host and C provider passed.")
+    print("Rust bridge, C host, Rust host and C provider passed.")
 
 
 if __name__ == "__main__":

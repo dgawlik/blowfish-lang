@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/bf-analyzer",
     "crates/bf-standalone",
+    "crates/bf-staticlib",
     "crates/bf-bundle",
     "crates/bf-diagnostics",
     "crates/bf-syntax",
@@ -15,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [workspace.dependencies]

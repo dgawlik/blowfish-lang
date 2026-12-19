@@ -1,4 +1,4 @@
-"""Build the standalone BF toolchains. See scripts/RELEASE.md for prerequisites."""
+"""Build the Cargo-free standalone BF toolchains. See scripts/RELEASE.md for prerequisites."""
 import argparse
 import hashlib
 import json
@@ -30,38 +30,6 @@ OUTPUT = ROOT / "target" / "distributions" / f"bf-{VERSION}-standalone"
 
 def run(*args, cwd=ROOT, **kwargs):
     subprocess.run(args, cwd=cwd, check=True, **kwargs)
-
-
-def runtime(dest):
-    # Generate precisely the dependency graph used by native.rs. The generated
-    # program runs Cargo offline in a temporary directory on the user's machine.
-    crates = ["bf-diagnostics", "bf-hir", "bf-ir", "bf-rt"]
-    for name in crates:
-        src = ROOT / "crates" / name
-        target = dest / "crates" / name
-        shutil.copytree(src / "src", target / "src")
-        shutil.copyfile(src / "Cargo.toml", target / "Cargo.toml")
-    manifest = """[package]
-name = "bf_program"
-version = "0.0.0"
-edition = "2024"
-[lib]
-path = "program.rs"
-[dependencies]
-bf-rt.workspace = true
-[build-dependencies]
-cc = "1"
-[workspace]
-resolver = "3"
-members = ["crates/*"]
-"""
-    manifest += "[workspace.package]" + CARGO.split("[workspace.package]", 1)[1]
-    (dest / "Cargo.toml").write_text(manifest, encoding="utf-8")
-    (dest / "program.rs").touch()
-    shutil.copyfile(ROOT / "Cargo.lock", dest / "Cargo.lock")
-    run("cargo", "tree", "--offline", cwd=dest, stdout=subprocess.DEVNULL)
-    run("cargo", "vendor", "--locked", "--quiet", "vendor", cwd=dest,
-        stdout=subprocess.DEVNULL)
 
 
 def extension(stage, platform, analyzer, out):
@@ -130,7 +98,7 @@ def darwin_linker(platform, dest, tools, zig):
 
 
 def standalone_runtime(platform, triple, dest):
-    """Ship the target linker, static startup archive and its system libraries."""
+    """Ship only precompiled runtimes (exe + staticlib), bundled linker, and system libs (zero Cargo)."""
     dest.mkdir()
     tools = ROOT / "target/standalone"
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
@@ -143,9 +111,11 @@ def standalone_runtime(platform, triple, dest):
     shutil.copy(ROOT / "target" / runtime_triple / "release/libbf_standalone.a", dest)
     zig = ROOT / "target/release-tools/ziglang"
     if platform.startswith("darwin"):
+        shutil.copy(ROOT / "target" / triple / "release/libbf_staticlib.a", dest)
         darwin_linker(platform, dest, tools, zig)
     elif linux:
-        # Zig's ld.lld subcommand is contained in the static x86-64 binary.
+        shutil.copy(ROOT / "target" / triple / "release/libbf_staticlib.a", dest)
+        # Zig's ld.lld and ar subcommands are contained in the static x86-64 binary.
         shutil.copy(tools / "ziglang/zig", dest)
         check_machine(dest / "zig", platform)
         shutil.copy(tools / "ziglang/LICENSE", licenses / "Zig.txt")
@@ -155,6 +125,7 @@ def standalone_runtime(platform, triple, dest):
                      "libc.a", "crtendS.o", "crtn.o"):
             shutil.copy(crt / name, dest)
     else:
+        shutil.copy(ROOT / "target" / triple / "release/bf_staticlib.lib", dest)
         arch = triple.split("-")[0]
         linker = sysroot / "lib/rustlib" / triple / "bin/rust-lld.exe"
         if not linker.is_file():
@@ -195,7 +166,7 @@ def package(stage, platform, bindir, files):
     prefix = "./" if unix else ".\\"
     system = ("Requires macOS 13 or later. Apple has not notarized this build.\n"
               if platform.startswith("darwin") else "")
-    (folder / "README.txt").write_text(f"""Blowfish {VERSION} for {platform}
+    (folder / "README.txt").write_text(f"""Blowfish {VERSION} for {platform} (Cargo-free standalone)
 VS Code extension {EXTENSION}
 {system}
 Extract this entire directory and keep runtime/ beside bf.
@@ -209,34 +180,31 @@ Expected output from hello.bf is Oslo reports 7 degrees.
 The extension bundles its own analyzer. The separate bf-analyzer executable
 is its JSON-lines compiler worker, not a standalone LSP server.
 
-Ordinary Blowfish programs build and run offline. The compiler uses a
-precompiled runtime and the included linker. The resulting executable can
-run independently of this folder on the same platform and CPU family.
-The extension requires VS Code. Foreign bindings and --staticlib use the
-Cargo-based backend and require the matching development toolchains.
-Static Linux builds cannot dynamically load foreign plugins with bf run.
-Use bf build with the appropriate host tools for foreign projects.
+This standalone toolchain is Cargo-free: ordinary Blowfish executables,
+`--staticlib` C ABI libraries, and `extern "C"` (`ffi.c_libs`) programs
+build and link offline using the bundled precompiled runtime and linker
+(no Rust, Cargo, or external C compiler required by `bf`).
 
     {prefix}bf build hello.bf -o hello{suffix}
     {prefix}hello{suffix}
+
+Static Linux builds cannot dynamically load foreign shared objects with `bf run`;
+use `bf build` for C ABI projects on Linux. Source-level `extern "rust"` bridges
+require building from a Rust workspace with Cargo.
 """, encoding="utf-8")
     archive = stage / (name + (".tar.gz" if unix else ".zip"))
     if unix:
         def mode(info):
-            info.mode = 0o755 if info.isdir() or info.name in (name+"/bf",name+"/bf-analyzer",name+"/runtime/zig") else 0o644
+            info.mode = 0o755 if info.isdir() or info.name in (name + "/bf", name + "/bf-analyzer", name + "/runtime/zig") else 0o644
             return info
         with tarfile.open(archive, "w:gz", compresslevel=5) as tar:
             tar.add(folder, arcname=name, filter=mode)
-            tar.add(stage / "runtime", arcname=name + "/runtime", filter=mode)
     else:
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
-            for src in (folder, stage / "runtime"):
-                for path in sorted(src.rglob("*")):
-                    if path.is_file():
-                        relative = path.relative_to(src)
-                        if src != folder:
-                            relative = Path("runtime") / relative
-                        z.write(path, name + "/" + relative.as_posix())
+            for path in sorted(folder.rglob("*")):
+                if path.is_file():
+                    relative = path.relative_to(folder)
+                    z.write(path, name + "/" + relative.as_posix())
     files.append(archive)
 
 
@@ -252,7 +220,6 @@ def main():
     files = []
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
         stage = Path(tmp)
-        runtime(stage / "runtime")
         for platform, triple in TARGETS.items():
             if args.macos_only and not platform.startswith("darwin"):
                 continue
@@ -267,7 +234,7 @@ def main():
                         # Zig cc crashes on the large compiler link on Windows ARM64.
                         # Keep its cross C toolchain but delegate that link to rust-lld.
                         run("cargo", "zigbuild", *common, "-p", "bf-standalone",
-                            "-p", "bf-analyzer", env=env)
+                            "-p", "bf-staticlib", "-p", "bf-analyzer", env=env)
                         wrapper = stage / "darwin-link.cmd"
                         wrapper.write_text(
                             f'@"{sys.executable}" "{ROOT / "scripts/darwin/link.py"}" %*\n',
@@ -277,7 +244,7 @@ def main():
                             "--", f"-Clinker={wrapper}", f"-Lnative={stubs}", env=env)
                     else:
                         run("cargo", "zigbuild", *common, "-p", "bf-standalone",
-                            "-p", "bf-cli", "-p", "bf-analyzer", env=env)
+                            "-p", "bf-staticlib", "-p", "bf-cli", "-p", "bf-analyzer", env=env)
                 else:
                     arch = triple.split("-")[0]
                     target = triple.replace("msvc", "gnullvm")
@@ -286,6 +253,8 @@ def main():
                     env["AR_" + target.replace("-", "_")] = str(tools / "llvm-ar.exe")
                     run("cargo", "build", "--locked", "--release", "--target", target,
                         "-p", "bf-standalone", env=env)
+                    # Build bf-staticlib with default MSVC CRT so MSVC rustc/clang/cl hosts link cleanly.
+                    run("cargo", "build", *common, "-p", "bf-staticlib", env=env)
                     key = "CARGO_TARGET_" + triple.upper().replace("-", "_") + "_RUSTFLAGS"
                     env[key] = "-C target-feature=+crt-static"
                     run("cargo", "build", *common, "-p", "bf-cli", "-p", "bf-analyzer", env=env)

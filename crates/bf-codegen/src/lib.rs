@@ -914,6 +914,9 @@ fn host_isa(ir: &IrModule, aot: bool, release: bool) -> Result<Arc<dyn TargetIsa
         .set("enable_multi_ret_implicit_sret", "true")
         .map_err(|e| format!("failed to configure multi-value returns: {e}"))?;
     flag_builder
+        .set("enable_llvm_abi_extensions", "true")
+        .map_err(|e| format!("failed to configure LLVM ABI extensions: {e}"))?;
+    flag_builder
         .set("opt_level", if release { "speed" } else { "none" })
         .map_err(|e| format!("failed to set Cranelift opt_level: {e}"))?;
     flag_builder
@@ -1017,9 +1020,13 @@ pub fn compile_object(ir: &IrModule, release: bool) -> Result<NativeObject, Stri
     let metadata = serde_json::to_vec(&(&ir.type_defs, &compiled.recipes))
         .map_err(|e| e.to_string())?;
     let mut module = compiled.module;
-    if ir.main_fn.is_some() {
+    let has_exports = ir
+        .functions
+        .iter()
+        .any(|f| f.foreign.as_ref().is_some_and(|e| e.export));
+    if ir.main_fn.is_some() || has_exports {
         // The prebuilt runtime reads this table directly, so ordinary builds
-        // need no per-program Rust wrapper or generated Rust source.
+        // and Cargo-free `--staticlib` exports need no generated Rust wrapper.
         let id = module
             .declare_data("bf_program_metadata", Linkage::Export, false, false)
             .map_err(|e| e.to_string())?;
@@ -1076,12 +1083,17 @@ pub unsafe fn compile_with_assembly(
     assembly: bool,
 ) -> Result<CompiledJit, String> {
     for (i, f) in ir.functions.iter().enumerate() {
-        if f.foreign.as_ref().is_some_and(|ext| !ext.export)
-            && !symbols
-                .iter()
-                .any(|(key, _)| key == &format!("__bf_import_{i}"))
+        if let Some(ext) = &f.foreign
+            && !ext.export
         {
-            return Err(format!("unresolved foreign import {}", f.name));
+            let expected = if ext.source.is_some() {
+                format!("__bf_import_{i}")
+            } else {
+                ext.symbol.clone()
+            };
+            if !symbols.iter().any(|(key, _)| key == &expected) {
+                return Err(format!("unresolved foreign import {}", f.name));
+            }
         }
     }
     let isa = host_isa(ir, false, true)?;

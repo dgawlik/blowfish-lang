@@ -164,6 +164,7 @@ pub struct RuntimeFuncs {
     pub boxed_array_slice: FuncId,
     pub closure_drop: FuncId,
     pub fn_to_str: FuncId,
+    pub rt_init: FuncId,
 }
 
 pub fn register_runtime_symbols(builder: &mut JITBuilder) {
@@ -334,6 +335,7 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_boxed_array_slice);
     sym!(bf_rt_closure_drop);
     sym!(bf_rt_fn_to_str);
+    sym!(bf_rt_init);
 }
 
 fn decl_ext(
@@ -631,6 +633,7 @@ where
         )?,
         closure_drop: decl_ext(module, "bf_rt_closure_drop", c_conv, &[p], &[])?,
         fn_to_str: decl_ext(module, "bf_rt_fn_to_str", c_conv, &[p], &[p])?,
+        rt_init: decl_ext(module, "bf_rt_init", c_conv, &[], &[])?,
     };
     Ok((rt, user_val))
 }

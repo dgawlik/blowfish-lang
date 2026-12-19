@@ -1,0 +1,12 @@
+[package]
+name = "bf-staticlib"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+bf-rt.workspace = true

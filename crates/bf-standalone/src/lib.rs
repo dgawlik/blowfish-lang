@@ -8,6 +8,11 @@ unsafe extern "C" {
     static bf_program_metadata: u8;
 }
 
+/// Sentinel symbol referenced by MSVC-compiled C objects that use floating point.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub static _fltused: i32 = 0;
+
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_native_descriptor(index: usize) -> usize {
     static TABLE: OnceLock<NativeDescriptors> = OnceLock::new();

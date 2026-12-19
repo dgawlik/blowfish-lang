@@ -59,7 +59,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bf-analyzer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bf-diagnostics",
  "bf-syntax",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "bf-bundle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bf-diagnostics",
  "bf-syntax",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "bf-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bf-bundle",
  "bf-codegen",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "bf-codegen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bf-diagnostics",
  "bf-hir",
@@ -122,14 +122,14 @@ dependencies = [
 
 [[package]]
 name = "bf-diagnostics"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bf-hir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bf-diagnostics",
  "serde",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "bf-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bf-diagnostics",
  "bf-hir",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "bf-rt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bf-hir",
  "bf-ir",
@@ -158,14 +158,21 @@ dependencies = [
 
 [[package]]
 name = "bf-standalone"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "bf-rt",
+]
+
+[[package]]
+name = "bf-staticlib"
+version = "0.2.0"
 dependencies = [
  "bf-rt",
 ]
 
 [[package]]
 name = "bf-syntax"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bf-diagnostics",
  "serde",
@@ -174,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "bf-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bf-diagnostics",
  "bf-hir",

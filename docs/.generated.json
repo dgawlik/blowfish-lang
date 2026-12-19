@@ -9,6 +9,8 @@
   "examples/audit/console/src/main.bf",
   "examples/c-abi/geometry.bf",
   "examples/c-abi/geometry.h",
+  "examples/c-abi/handle_example.bf",
+  "examples/c-abi/host.c",
   "examples/c-abi/host.rs",
   "examples/c-abi/provider.c",
   "examples/c-abi/reader/bundle.json",

@@ -1,22 +1,35 @@
-//! Native link driver. Cargo invokes the host's configured linker and
-//! packages the Cranelift object with the same runtime used by the JIT.
+//! Native link driver.
+//! - Ordinary executables, `--staticlib` exports, and `extern "C"` (`ffi.c_libs`)
+//!   programs build and link completely Cargo-free using the prebuilt runtime
+//!   archives (`libbf_standalone.a` / `bf_staticlib.lib` / `libbf_staticlib.a`)
+//!   and the bundled linker (`rust-lld.exe` on Windows, `zig` on Linux/macOS).
+//! - `extern "rust"` (and dev checkouts without staged `runtime/`) fall back to
+//!   Cargo + the host toolchain.
 use super::*;
-use std::process::Command;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Ordinary programs only need the matching startup archive and linker.
-/// Use absolute paths throughout so neither PATH nor the current project
-/// selects a linker or supplies an implicit library search directory.
-fn link_standalone(runtime: &Path, dir: &Path, out: &Path) -> Result<(), String> {
+fn bundled_runtime_dir() -> Result<PathBuf, String> {
+    Ok(std::env::current_exe().map_err(err)?.with_file_name("runtime"))
+}
+
+/// Ordinary executables and `extern "C"` programs link directly with the
+/// bundled linker and precompiled runtime archive — zero Cargo required.
+fn link_standalone(
+    runtime: &Path,
+    dir: &Path,
+    out: &Path,
+    local_c_libs: &[PathBuf],
+    system_c_libs: &[String],
+) -> Result<(), String> {
     let exe = dir.join(if cfg!(windows) { "app.exe" } else { "app" });
     let mut ld = Command::new(runtime.join(if cfg!(windows) { "rust-lld.exe" } else { "zig" }));
     ld.current_dir(dir);
     if cfg!(target_os = "macos") {
-        // Zig's Mach-O linker uses its bundled libSystem stub. No SDK,
-        // compiler runtime, or host architecture detection is required.
         let target = if cfg!(target_arch = "aarch64") {
             "aarch64-macos.11.0"
         } else {
@@ -35,7 +48,11 @@ fn link_standalone(runtime: &Path, dir: &Path, out: &Path) -> Result<(), String>
         ])
         .arg(runtime.join("lib"))
         .args(["-femit-bin=app", "program.o"])
+        .args(local_c_libs)
         .arg(runtime.join("libbf_standalone.a"));
+        for sys in system_c_libs {
+            ld.arg(format!("-l{sys}"));
+        }
     } else if cfg!(windows) {
         let machine = if cfg!(target_arch = "aarch64") {
             "arm64pe"
@@ -69,30 +86,36 @@ fn link_standalone(runtime: &Path, dir: &Path, out: &Path) -> Result<(), String>
         ld.args(["--gc-sections", "-s", "-o"])
             .arg(&exe)
             .arg("program.o")
+            .args(local_c_libs)
             .arg(runtime.join("libbf_standalone.a"));
         if cfg!(windows) {
-            ld.arg("-L")
-                .arg(runtime)
-                .args([
-                    "-lmingw32",
-                    "-lbuiltins",
-                    "-lunwind",
-                    "-lmoldname",
-                    "-lmingwex",
-                    "-lmsvcrt",
-                    "-ladvapi32",
-                    "-lshell32",
-                    "-luser32",
-                    "-lkernel32",
-                    "-lntdll",
-                    "-lws2_32",
-                    "-lbcrypt",
-                    "-lbcryptprimitives",
-                    "-luserenv",
-                    "-lsynchronization",
-                ])
-                .arg(runtime.join("crtend.o"));
+            ld.arg("-L").arg(runtime);
+            for sys in system_c_libs {
+                ld.arg(format!("-l{sys}"));
+            }
+            ld.args([
+                "-lmingw32",
+                "-lbuiltins",
+                "-lunwind",
+                "-lmoldname",
+                "-lmingwex",
+                "-lmsvcrt",
+                "-ladvapi32",
+                "-lshell32",
+                "-luser32",
+                "-lkernel32",
+                "-lntdll",
+                "-lws2_32",
+                "-lbcrypt",
+                "-lbcryptprimitives",
+                "-luserenv",
+                "-lsynchronization",
+            ])
+            .arg(runtime.join("crtend.o"));
         } else {
+            for sys in system_c_libs {
+                ld.arg(format!("-l{sys}"));
+            }
             for file in ["libunwind.a", "libc.a", "crtendS.o", "crtn.o"] {
                 ld.arg(runtime.join(file));
             }
@@ -111,6 +134,215 @@ fn link_standalone(runtime: &Path, dir: &Path, out: &Path) -> Result<(), String>
     fs::copy(exe, out).map_err(err)?;
     Ok(())
 }
+
+/// Packages `program.o` + the prebuilt staticlib runtime (+ optional local C archives)
+/// into a standalone `.lib` / `.a` archive without Cargo.
+fn archive_staticlib(
+    runtime: &Path,
+    staticlib_rt: &Path,
+    dir: &Path,
+    out: &Path,
+    local_c_libs: &[PathBuf],
+) -> Result<(), String> {
+    if cfg!(windows) {
+        let tmp_lib = dir.join("out.lib");
+        let mut cmd = Command::new(runtime.join("rust-lld.exe"));
+        cmd.current_dir(dir)
+            .args(["-flavor", "link", "/lib"])
+            .arg(format!("/out:{}", tmp_lib.display()))
+            .arg("program.o")
+            .arg(staticlib_rt)
+            .args(local_c_libs);
+        let result = cmd
+            .output()
+            .map_err(|e| format!("cannot start bundled archiver: {e}"))?;
+        if !result.status.success() {
+            return Err(format!(
+                "staticlib archive failed ({}): {}",
+                result.status,
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
+        fs::copy(tmp_lib, out).map_err(err)?;
+    } else {
+        let tmp_a = dir.join("out.a");
+        let fmt = if cfg!(target_os = "macos") {
+            "--format=darwin"
+        } else {
+            "--format=gnu"
+        };
+        if local_c_libs.is_empty() {
+            fs::copy(staticlib_rt, &tmp_a).map_err(err)?;
+            let result = Command::new(runtime.join("zig"))
+                .current_dir(dir)
+                .args(["ar", fmt, "rcs", "out.a", "program.o"])
+                .output()
+                .map_err(|e| format!("cannot start bundled archiver: {e}"))?;
+            if !result.status.success() {
+                return Err(format!(
+                    "staticlib archive failed ({}): {}",
+                    result.status,
+                    String::from_utf8_lossy(&result.stderr)
+                ));
+            }
+        } else {
+            fs::copy(staticlib_rt, dir.join("rt.a")).map_err(err)?;
+            let mut mri = String::from("CREATE out.a\nADDLIB rt.a\nADDMOD program.o\n");
+            for (i, lib) in local_c_libs.iter().enumerate() {
+                let local = format!("c{i}.a");
+                fs::copy(lib, dir.join(&local)).map_err(err)?;
+                mri.push_str(&format!("ADDLIB {local}\n"));
+            }
+            mri.push_str("SAVE\nEND\n");
+            let mut child = Command::new(runtime.join("zig"))
+                .current_dir(dir)
+                .args(["ar", fmt, "-M"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("cannot start bundled archiver: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(mri.as_bytes()).map_err(err)?;
+            }
+            let result = child.wait_with_output().map_err(err)?;
+            if !result.status.success() {
+                return Err(format!(
+                    "staticlib archive failed ({}): {}",
+                    result.status,
+                    String::from_utf8_lossy(&result.stderr)
+                ));
+            }
+        }
+        fs::copy(tmp_a, out).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Links static C archives into a temporary shared library for `bf run` / `bf test`
+/// using the bundled linker (Cargo-free).
+pub fn link_c_jit_dylib(
+    static_files: &[PathBuf],
+    system_libs: &[String],
+    symbols: &[String],
+) -> Result<(libloading::Library, tempfile::TempDir), String> {
+    let runtime = bundled_runtime_dir()?;
+    let temp = tempfile::tempdir().map_err(err)?;
+    let dir = temp.path();
+
+    if cfg!(windows) {
+        let lld = runtime.join("rust-lld.exe");
+        if !lld.is_file() {
+            return Err("bundled rust-lld.exe not found".into());
+        }
+        let mut def = String::from("EXPORTS\n");
+        for s in symbols {
+            def.push_str("  ");
+            def.push_str(s);
+            def.push('\n');
+        }
+        let def_path = dir.join("exports.def");
+        fs::write(&def_path, def).map_err(err)?;
+        let dll = dir.join("bf_cjit.dll");
+        let machine = if cfg!(target_arch = "aarch64") {
+            "/machine:arm64"
+        } else {
+            "/machine:x64"
+        };
+        let mut ld = Command::new(&lld);
+        ld.current_dir(dir)
+            .args([
+                "-flavor",
+                "link",
+                "/dll",
+                "/noentry",
+                "/alternatename:_fltused=__ImageBase",
+                machine,
+            ])
+            .arg(format!("/def:{}", def_path.display()))
+            .arg(format!("/out:{}", dll.display()))
+            .arg(format!("/libpath:{}", runtime.display()))
+            .args(static_files);
+        for sys in system_libs {
+            ld.arg(format!("lib{sys}.a"));
+        }
+        for lib in [
+            "libmingw32.a",
+            "libbuiltins.a",
+            "libunwind.a",
+            "libmoldname.a",
+            "libmingwex.a",
+            "libmsvcrt.a",
+            "libadvapi32.a",
+            "libshell32.a",
+            "libuser32.a",
+            "libkernel32.a",
+            "libntdll.a",
+            "libws2_32.a",
+            "libbcrypt.a",
+            "libbcryptprimitives.a",
+            "libuserenv.a",
+            "libsynchronization.a",
+        ] {
+            ld.arg(runtime.join(lib));
+        }
+        let res = ld.output().map_err(err)?;
+        if !res.status.success() {
+            return Err(format!(
+                "JIT C link failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            ));
+        }
+        let lib = unsafe { libloading::Library::new(&dll).map_err(err)? };
+        Ok((lib, temp))
+    } else if cfg!(target_os = "macos") {
+        let zig = runtime.join("zig");
+        if !zig.is_file() {
+            return Err("bundled zig linker not found".into());
+        }
+        let target = if cfg!(target_arch = "aarch64") {
+            "aarch64-macos.11.0"
+        } else {
+            "x86_64-macos.11.0"
+        };
+        let dylib = dir.join("libbf_cjit.dylib");
+        let mut ld = Command::new(&zig);
+        ld.current_dir(dir)
+            .args([
+                "build-lib",
+                "-dynamic",
+                "-O",
+                "ReleaseFast",
+                "-target",
+                target,
+                "-lc",
+                "-fno-compiler-rt",
+                "-fno-ubsan-rt",
+                "--zig-lib-dir",
+            ])
+            .arg(runtime.join("lib"))
+            .arg(format!("-femit-bin={}", dylib.display()))
+            .args(static_files);
+        for s in symbols {
+            ld.arg(format!("-Wl,-exported_symbol,_{s}"));
+        }
+        for sys in system_libs {
+            ld.arg(format!("-l{sys}"));
+        }
+        let res = ld.output().map_err(err)?;
+        if !res.status.success() {
+            return Err(format!(
+                "JIT C link failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            ));
+        }
+        let lib = unsafe { libloading::Library::new(&dylib).map_err(err)? };
+        Ok((lib, temp))
+    } else {
+        Err("static Linux JIT cannot dlopen foreign shared objects; use `bf build` instead".into())
+    }
+}
+
 pub fn object(
     db: &SourceDb,
     ir: &IrModule,
@@ -127,7 +359,6 @@ pub fn object(
     for source in db.sources() {
         key.add(source)
     }
-    // Includes concrete instantiations and every reachable dependency.
     key.add(serde_json::to_vec(ir).map_err(err)?);
     let cached = key.entry("objects");
     if let Some(obj) = cached.read().and_then(|b| serde_json::from_slice(&b).ok()) {
@@ -137,6 +368,7 @@ pub fn object(
     cached.publish(&serde_json::to_vec(&obj).map_err(err)?);
     Ok(obj)
 }
+
 pub fn build(args: &[String]) -> Result<ExitCode, String> {
     let mut input = None;
     let mut output = None;
@@ -207,22 +439,36 @@ pub fn build(args: &[String]) -> Result<ExitCode, String> {
         };
         fs::write(out.with_extension(st), bytes).map_err(err)?;
     }
+
     let tmp = tempfile::tempdir().map_err(err)?;
     let dir = tmp.path();
     fs::write(dir.join("program.o"), native.object).map_err(err)?;
-    let runtime = std::env::current_exe()
-        .map_err(err)?
-        .with_file_name("runtime");
-    if !library
-        && p.ir.functions.iter().all(|f| f.foreign.is_none())
-        && runtime.join("libbf_standalone.a").is_file()
-    {
-        link_standalone(&runtime, dir, &out)?;
+
+    let runtime = bundled_runtime_dir()?;
+    let has_rust = bridge::has_rust_imports(&p.ir);
+    let (local_c_libs, system_c_libs) = bridge::resolve_c_libs(source, &p.ir)?;
+
+    if !library && !has_rust && runtime.join("libbf_standalone.a").is_file() {
+        link_standalone(&runtime, dir, &out, &local_c_libs, &system_c_libs)?;
         return Ok(ExitCode::SUCCESS);
     }
+
+    let staticlib_rt = runtime.join(if cfg!(windows) {
+        "bf_staticlib.lib"
+    } else {
+        "libbf_staticlib.a"
+    });
+    if library && !has_rust && staticlib_rt.is_file() {
+        archive_staticlib(&runtime, &staticlib_rt, dir, &out, &local_c_libs)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Cargo fallback: used for `extern "rust"` bridges or dev builds without staged `runtime/`.
     fs::write(dir.join("metadata.json"), native.metadata).map_err(err)?;
-    // Installed toolchains carry the Rust runtime and its locked dependencies
-    // beside bf. A development build can use the original workspace directly.
+    let workspace_rt = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("bf-rt");
     let rt = if runtime.join("Cargo.lock").is_file() {
         fs::copy(runtime.join("Cargo.lock"), dir.join("Cargo.lock")).map_err(err)?;
         let vendor = runtime.join("vendor");
@@ -230,14 +476,17 @@ pub fn build(args: &[String]) -> Result<ExitCode, String> {
         fs::write(
             dir.join(".cargo/config.toml"),
             format!("[source.crates-io]\nreplace-with='bundled'\n[source.bundled]\ndirectory={vendor:?}\n"),
-        ).map_err(err)?;
+        )
+        .map_err(err)?;
         runtime.join("crates/bf-rt")
+    } else if workspace_rt.is_dir() {
+        workspace_rt
     } else {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("bf-rt")
+        return Err(
+            "this standalone release is Cargo-free and supports pure Blowfish, `extern \"C\"`, and `--staticlib` directly; `extern \"rust\"` requires building from a Rust workspace with Cargo".into(),
+        );
     };
+
     let target = if library {
         "[lib]\npath='program.rs'\ncrate-type=['staticlib']"
     } else {
@@ -248,7 +497,13 @@ pub fn build(args: &[String]) -> Result<ExitCode, String> {
     );
     fs::write(dir.join("Cargo.toml"), manifest).map_err(err)?;
     let (ffi, links) = bridge::native_source(source, &p.ir, dir, release)?;
-    fs::write(dir.join("build.rs"),format!(r#"const _: &str=env!("BF_GENERATED_ROOT"); fn main(){{ cc::Build::new().object("program.o").compile("bf_native_code"); {links} }}"#)).map_err(err)?;
+    fs::write(
+        dir.join("build.rs"),
+        format!(
+            r#"const _: &str=env!("BF_GENERATED_ROOT"); fn main(){{ cc::Build::new().object("program.o").compile("bf_native_code"); {links} }}"#
+        ),
+    )
+    .map_err(err)?;
     let mut source = String::from(
         r#"
 const _: &str=env!("BF_GENERATED_ROOT");
@@ -301,9 +556,6 @@ pub fn cargo(dir: &Path, release: bool, file: &str, offline: bool) -> Result<Pat
     let cache = std::path::absolute(cache).map_err(err)?;
     let lock = fs::File::create(cache.join("build.lock")).map_err(err)?;
     lock.lock().map_err(err)?;
-    // Generated crates have stable package names so Cargo can reuse their
-    // dependencies. Force Cargo to notice a new source root even if another
-    // build finished after this one staged its files.
     let mut cmd = Command::new("cargo");
     cmd.env("BF_GENERATED_ROOT", dir);
     cmd.current_dir(dir)
@@ -320,15 +572,8 @@ pub fn cargo(dir: &Path, release: bool, file: &str, offline: bool) -> Result<Pat
     }
     let result = cmd.output().map_err(err)?;
     if !result.status.success() {
-        return Err(String::from_utf8_lossy(&result.stderr).to_string());
+        return Err(String::from_utf8_lossy(&result.stderr).into_owned());
     }
-    let dst = dir.join(file);
-    fs::copy(
-        cache
-            .join(if release { "release" } else { "debug" })
-            .join(file),
-        &dst,
-    )
-    .map_err(err)?;
-    Ok(dst)
+    let profile = if release { "release" } else { "debug" };
+    Ok(cache.join(profile).join(file))
 }
