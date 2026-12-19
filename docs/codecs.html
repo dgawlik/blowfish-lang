@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Using codecs · Learn Blowfish with practical programs and checked examples.">
+  <title>Using codecs · Blowfish</title>
+  <link rel="icon" href="fish.svg">
+  <link rel="stylesheet" href="style.css">
+  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <script defer src="search.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body class="codecs">
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="top">
+  <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
+  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <button type="button" id="find" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
+    <span>Search manual</span><kbd>Ctrl K</kbd>
+  </button>
+  <a class="reference-link" href="reference.html">Quick reference</a>
+  <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
+</div></header>
+<div class="layout">
+  <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
+<a href="index.html"><small>01</small>Your first program</a>
+<a href="numbers.html"><small>02</small>Values and numbers</a>
+<a href="text.html"><small>03</small>Strings and bytes</a>
+<a href="control.html"><small>04</small>Control flow</a>
+<a href="functions.html"><small>05</small>Functions and inference</a>
+<h2>Working with data</h2>
+<a href="records.html"><small>06</small>Records and rows</a>
+<a href="variants.html"><small>07</small>Tagged variants</a>
+<a href="nullable.html"><small>08</small>Nullability</a>
+<a href="errors.html"><small>09</small>Effects and errors</a>
+<a href="collections.html"><small>10</small>Collections</a>
+<a href="codecs.html" aria-current="page"><small>11</small>Using codecs</a>
+<h2>Abstraction</h2>
+<a href="closures.html"><small>12</small>Closures and iteration</a>
+<a href="generics.html"><small>13</small>Generics</a>
+<a href="interfaces.html"><small>14</small>Methods and interfaces</a>
+<h2>Runtime</h2>
+<a href="memory.html"><small>15</small>Memory and Perceus</a>
+<a href="reuse.html"><small>16</small>FBIP and weak references</a>
+<a href="threads.html"><small>17</small>Threads and mailboxes</a>
+<a href="testing.html"><small>18</small>Testing and debugging</a>
+<h2>Projects</h2>
+<a href="modules.html"><small>19</small>Modules and visibility</a>
+<a href="metadata.html"><small>20</small>Documentation and meta</a>
+<a href="packages.html"><small>21</small>Packages and lockfiles</a>
+<a href="registry.html"><small>22</small>Sparse repositories</a>
+<a href="audit.html"><small>23</small>Capability reports</a>
+<h2>Native code</h2>
+<a href="c-abi.html"><small>24</small>The C ABI</a>
+<a href="rust.html"><small>25</small>Rust interop</a>
+<a href="performance.html"><small>26</small>Performance</a>
+<a href="reference.html"><small>27</small>Quick reference</a></nav>
+  <main id="main">
+    <div class="kicker">Working with data <span>/</span> 11 of 27</div>
+    <article><h1 id="using-codecs">Using codecs</h1>
+<p>A codec converts a Blowfish value into a representation you can store or send, then reads that representation back into a typed value. <strong>Encode</strong> when sending data. <strong>Decode</strong> when receiving it. Both sides need to agree on the format and the meaning of the fields.</p>
+<h2 id="read-and-write-json">Read and write JSON</h2>
+<p>Suppose a weather station sends UTF-8 bytes containing <code>{&quot;name&quot;:&quot;Oslo&quot;,&quot;degrees&quot;:7.5}</code>. Define the fields your application needs in a <a href="records.html">record</a>. The station sometimes includes a note, so give that field the <a href="nullable.html">nullable</a> type <code>Str?</code>.</p>
+<p>Save this file and run <code>bf run receive.bf</code>.</p>
+<figure class="code blowfish"><figcaption><span>receive.bf</span><a download href="examples/codecs/receive.bf" aria-label="Download receive.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">json</span>}
+
+<span class="k">alias</span> <span class="nc">Reading</span> <span class="o">=</span> { <span class="n">name</span>: <span class="nc">Str</span>, <span class="n">degrees</span>: <span class="kt">f64</span>, <span class="n">note</span>: <span class="nc">Str</span><span class="o">?</span> }
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">packet</span> <span class="o">=</span> <span class="s">b&quot;{</span><span class="se">\&quot;</span><span class="s">name</span><span class="se">\&quot;</span><span class="s">:</span><span class="se">\&quot;</span><span class="s">Oslo</span><span class="se">\&quot;</span><span class="s">,</span><span class="se">\&quot;</span><span class="s">degrees</span><span class="se">\&quot;</span><span class="s">:7.5}&quot;</span>
+    <span class="k">match</span> <span class="n">json</span>.<span class="n">decode_bytes</span>[<span class="nc">Reading</span>](<span class="n">packet</span>) {
+        <span class="nt">#Ok</span>(<span class="n">r</span>) <span class="o">=&gt;</span> {
+            <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">r</span>.<span class="n">name</span><span class="si">}</span><span class="s">: </span><span class="si">{</span><span class="n">r</span>.<span class="n">degrees</span><span class="si">}</span><span class="s"> degrees&quot;</span>)
+            <span class="n">io</span>.<span class="nf">println</span>(<span class="n">r</span>.<span class="n">note</span> <span class="o">??</span> <span class="s">&quot;No note&quot;</span>)
+            <span class="n">io</span>.<span class="nf">println</span>(<span class="n">json</span>.<span class="nf">encode</span>(<span class="n">r</span>))
+        }
+        <span class="nt">#JsonError</span>(<span class="n">message</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">message</span>)
+    }
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Oslo: 7.5 degrees
+No note
+{&quot;degrees&quot;:7.5,&quot;name&quot;:&quot;Oslo&quot;,&quot;note&quot;:null}
+</code></pre></figure>
+<p><code>[Reading]</code> tells the decoder what to construct. On success, <code>r.degrees</code> is already an <code>f64</code>, so you can calculate with it immediately. On encoding, the compiler infers the type from <code>r</code>.</p>
+<p>Notice that the output has a different key order and includes <code>&quot;note&quot;:null</code>. Decoding and encoding preserve the typed data, but the original text may change. Keep the original bytes if you need an exact copy.</p>
+<h2 id="choose-the-right-function">Choose the right function</h2>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>What you have</th>
+<th>What you need</th>
+<th>Call</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>JSON text in a <code>Str</code></td>
+<td>A typed reading</td>
+<td><code>json.decode[Reading](text)</code></td>
+</tr>
+<tr>
+<td>UTF-8 JSON in <code>Bytes</code></td>
+<td>A typed reading</td>
+<td><code>json.decode_bytes[Reading](packet)</code></td>
+</tr>
+<tr>
+<td>An existing <code>Json</code> tree</td>
+<td>A typed reading</td>
+<td><code>json.from_value[Reading](tree)</code></td>
+</tr>
+<tr>
+<td>A reading</td>
+<td>A <code>Json</code> tree</td>
+<td><code>json.to_value(reading)</code></td>
+</tr>
+<tr>
+<td>A reading</td>
+<td>Compact text with error handling</td>
+<td><code>json.try_encode(reading)</code></td>
+</tr>
+<tr>
+<td>A reading known to fit JSON</td>
+<td>Compact or indented text</td>
+<td><code>json.encode(reading)</code> or <code>json.encode_pretty(reading, 2)</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>The first five calls return either <code>#Ok(value)</code> or <code>#JsonError(message)</code>. The last two return a string directly and panic if conversion fails. Use <code>try_encode</code> when a calculation could produce infinity or an unsigned integer could exceed the signed 64-bit JSON integer range.</p>
+<p>If you already have a tree from <code>json.parse</code>, pass it to <code>from_value</code> directly. This saves writing the tree to text and parsing it again.</p>
+<h2 id="handle-invalid-input">Handle invalid input</h2>
+<p>A document can be valid JSON and still contain a value your program cannot use. In this example the sender quoted a number. The helper uses <a href="errors.html">the question mark operator</a> to return a decoding error to its caller. The caller decides what to display.</p>
+<figure class="code blowfish"><figcaption><span>sensor.bf</span><a download href="examples/codecs/sensor.bf" aria-label="Download sensor.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">json</span>}
+<span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">json</span><span class="o">::</span>{<span class="nc">CodecResult</span>}
+
+<span class="k">alias</span> <span class="nc">Sensor</span> <span class="o">=</span> { <span class="n">id</span>: <span class="kt">u8</span>, <span class="n">name</span>: <span class="nc">Str</span> }
+
+<span class="k">fn</span> <span class="nf">normalize</span>(<span class="n">text</span>: <span class="nc">Str</span>) <span class="o">-&gt;</span> <span class="nc">CodecResult</span>[<span class="nc">Str</span>] {
+    <span class="k">let</span> <span class="n">sensor</span> <span class="o">=</span> <span class="n">json</span>.<span class="n">decode</span>[<span class="nc">Sensor</span>](<span class="n">text</span>)<span class="o">?</span>
+    <span class="n">json</span>.<span class="nf">try_encode</span>(<span class="n">sensor</span>)
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">text</span> <span class="o">=</span> <span class="s">&quot;</span><span class="se">\{\&quot;</span><span class="s">id</span><span class="se">\&quot;</span><span class="s">:</span><span class="se">\&quot;</span><span class="s">42</span><span class="se">\&quot;</span><span class="s">,</span><span class="se">\&quot;</span><span class="s">name</span><span class="se">\&quot;</span><span class="s">:</span><span class="se">\&quot;</span><span class="s">Oslo</span><span class="se">\&quot;</span><span class="s">}&quot;</span>
+    <span class="k">match</span> <span class="nf">normalize</span>(<span class="n">text</span>) {
+        <span class="nt">#Ok</span>(<span class="n">clean</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">clean</span>)
+        <span class="nt">#JsonError</span>(<span class="n">message</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;Cannot read sensor: </span><span class="si">{</span><span class="n">message</span><span class="si">}</span><span class="s">&quot;</span>)
+    }
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Cannot read sensor: id: expected integer
+</code></pre></figure>
+<p>Try replacing the quoted <code>&quot;42&quot;</code> in the input with the number <code>42</code>. Then try <code>256</code>. The latter is an integer, but it does not fit in a <code>u8</code>.</p>
+<p>When a sender changes its schema, remember these rules for <code>std::json</code>.</p>
+<ul>
+<li>Adding a key is safe for readers that ignore it. Unknown keys disappear when you encode the decoded record again.</li>
+<li>Removing a required key causes a decoding error. A missing nullable key and an explicit <code>null</code> both produce <code>null</code>.</li>
+<li>Field types enforce representation limits. Your application still needs to check business rules, such as whether a sensor ID is registered.</li>
+</ul>
+<h2 id="use-a-binary-codec">Use a binary codec</h2>
+<p>A codec module can use <code>Bytes</code> directly. Download the example <a href="examples/codecs/framed.bf">framed.bf</a> and save it beside <code>binary.bf</code>. The <code>framed</code> module is a teaching example supplied with this chapter. The compiler finds it through <code>use framed</code>.</p>
+<figure class="code blowfish"><figcaption><span>binary.bf</span><a download href="examples/codecs/binary.bf" aria-label="Download binary.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+<span class="k">use</span> <span class="n">framed</span>
+
+<span class="k">alias</span> <span class="nc">Station</span> <span class="o">=</span> { <span class="n">code</span>: <span class="kt">u64</span>, <span class="n">name</span>: <span class="nc">Str</span> }
+
+<span class="k">fn</span> <span class="nf">round_trip</span>(<span class="n">station</span>: <span class="nc">Station</span>) <span class="o">-&gt;</span> [<span class="nt">#Ok</span>(<span class="nc">Station</span>) | <span class="nt">#FrameError</span>(<span class="nc">Str</span>)] {
+    <span class="k">let</span> <span class="n">packet</span> <span class="o">=</span> <span class="n">framed</span>.<span class="nf">to_value</span>(<span class="n">station</span>)<span class="o">?</span>
+    <span class="n">framed</span>.<span class="n">from_value</span>[<span class="nc">Station</span>](<span class="n">packet</span>)
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">station</span>: <span class="nc">Station</span> <span class="o">=</span> { <span class="n">code</span>: <span class="m">42</span>, <span class="n">name</span>: <span class="s">&quot;Oslo&quot;</span> }
+    <span class="k">match</span> <span class="nf">round_trip</span>(<span class="n">station</span>) {
+        <span class="nt">#Ok</span>(<span class="n">copy</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">copy</span>.<span class="n">code</span><span class="si">}</span><span class="s">: </span><span class="si">{</span><span class="n">copy</span>.<span class="n">name</span><span class="si">}</span><span class="s">&quot;</span>)
+        <span class="nt">#FrameError</span>(<span class="n">message</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">message</span>)
+    }
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>42: Oslo
+</code></pre></figure>
+<p>Run <code>bf run binary.bf</code>. Here <code>to_value</code> produces a binary packet and <code>from_value</code> reads one. The error tag is now <code>#FrameError</code>. No JSON conversion is involved.</p>
+<p>This example stores field offsets and values in canonical field order. It supports the full <code>u64</code> range. Because the packet omits field names, both programs must agree on field order and types. Renaming a field can change its position. Test a new schema against packets written by the previous version before deploying it.</p>
+<h2 id="test-a-codec">Test a codec</h2>
+<p>Start with a round trip and compare the decoded value with the original. Also check a known input from another program so that matching mistakes in the encoder and decoder cannot hide each other. Include at least one invalid input and verify that the decoder rejects it.</p>
+<p>Save this test beside <code>framed.bf</code> and run <code>bf test packet_test.bf --check-leaks</code>. The first four bytes give the header length, the next four give the end of the only field, and the final two spell <code>BF</code>.</p>
+<figure class="code blowfish"><figcaption><span>packet_test.bf</span><a download href="examples/codecs/packet_test.bf" aria-label="Download packet_test.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">testing</span>
+<span class="k">use</span> <span class="n">framed</span>
+
+<span class="k">alias</span> <span class="nc">Label</span> <span class="o">=</span> { <span class="n">name</span>: <span class="nc">Str</span> }
+
+<span class="k">fn</span> <span class="nf">test_known_packet</span>() {
+    <span class="k">let</span> <span class="n">packet</span> <span class="o">=</span> <span class="s">b&quot;</span><span class="se">\x</span><span class="s">08</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">0A</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00BF&quot;</span>
+    <span class="k">let</span> <span class="n">label</span>: <span class="nc">Label</span> <span class="o">=</span> { <span class="n">name</span>: <span class="s">&quot;BF&quot;</span> }
+    <span class="n">testing</span>.<span class="nf">assert_eq</span>(<span class="n">framed</span>.<span class="nf">to_value</span>(<span class="n">label</span>)<span class="o">?</span>, <span class="n">packet</span>)<span class="o">?</span>
+    <span class="n">testing</span>.<span class="nf">assert_eq</span>(<span class="n">framed</span>.<span class="n">from_value</span>[<span class="nc">Label</span>](<span class="n">packet</span>)<span class="o">?</span>, <span class="n">label</span>)<span class="o">?</span>
+    <span class="nt">#Ok</span>(())
+}
+
+<span class="k">fn</span> <span class="nf">test_truncated_packet</span>() {
+    <span class="k">let</span> <span class="n">short</span> <span class="o">=</span> <span class="s">b&quot;</span><span class="se">\x</span><span class="s">08</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">0A</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00B&quot;</span>
+    <span class="k">match</span> <span class="n">framed</span>.<span class="n">from_value</span>[<span class="nc">Label</span>](<span class="n">short</span>) {
+        <span class="nt">#FrameError</span>(<span class="n">_</span>) <span class="o">=&gt;</span> <span class="nt">#Ok</span>(())
+        <span class="nt">#Ok</span>(<span class="n">_</span>) <span class="o">=&gt;</span> <span class="n">testing</span>.<span class="nf">fail</span>(<span class="s">&quot;accepted a truncated packet&quot;</span>)
+    }
+}
+</code></pre></figure>
+<p>For the JSON mapping of arrays, tuples and variants, see <a href="metadata.html#how-values-are-represented">how values are represented</a>. To implement a format or customize an opaque type, see <a href="metadata.html#write-your-own-codec">write your own codec</a>.</p>
+</article>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="collections.html"><small>← Previous</small>Collections</a><a href="closures.html"><small>Next →</small>Closures and iteration</a></nav>
+  </main>
+  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#read-and-write-json">Read and write JSON</a><a href="#choose-the-right-function">Choose the right function</a><a href="#handle-invalid-input">Handle invalid input</a><a href="#use-a-binary-codec">Use a binary codec</a><a href="#test-a-codec">Test a codec</a></nav>
+    <a class="up" href="#main">Back to top ↑</a>
+  </aside>
+</div>
+<dialog id="search" aria-label="Search the manual">
+  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <div id="results"></div>
+</dialog>
+</body>
+</html>

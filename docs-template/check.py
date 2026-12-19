@@ -62,6 +62,7 @@ def install(page):
 
 
 def standalone():
+    write("framed.bf", (SOURCE.parent / "tests/stdlib/framed.bf").read_text(encoding="utf-8"))
     for (page, name), text in files.items():
         if "/" in name or not name.endswith(".bf") or page == "c-abi":
             continue

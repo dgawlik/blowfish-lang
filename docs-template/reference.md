@@ -32,6 +32,16 @@ Use this page when you remember the idea but have forgotten the spelling. Follow
 | A reference that can expire | [Weak references](reuse.md) |
 | A private state machine with several callers | [Mailboxes](threads.md) |
 
+## Convert data
+
+See [using codecs](codecs.md) for complete examples and error handling.
+
+| Task | Call |
+| --- | --- |
+| Decode JSON text or UTF-8 bytes | `json.decode[T](text)` or `json.decode_bytes[T](bytes)` |
+| Encode JSON with error handling | `json.try_encode(value)` |
+| Convert to or from a codec’s representation | `codec.to_value(value)` or `codec.from_value[T](data)` |
+
 ## Find a command
 
 Run `bf --help` for the compiler’s complete option list. Replace the sample path with your file or project directory.

@@ -56,6 +56,8 @@ The second run should print the four fallback messages. Keep essential validatio
 
 ## Reflect on a structural record
 
+For a first example of sending and receiving data, start with [using codecs](codecs.md).
+
 `meta.field_count[T]()` gives you a `usize` constant. `meta.field_names[T]()` builds a `Vec[Str]` in the same canonical order the compiler uses for structural records. Both work inside generic functions once the compiler knows the concrete record type. They do not depend on documentation strings.
 
 ## Convert a record to JSON and back

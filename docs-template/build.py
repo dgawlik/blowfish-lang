@@ -27,7 +27,7 @@ PARTS = {
     "Working with data": [
         ("records", "Records and rows"), ("variants", "Tagged variants"),
         ("nullable", "Nullability"), ("errors", "Effects and errors"),
-        ("collections", "Collections"),
+        ("collections", "Collections"), ("codecs", "Using codecs"),
     ],
     "Abstraction": [
         ("closures", "Closures and iteration"), ("generics", "Generics"),
@@ -201,6 +201,8 @@ def build(out):
         fields = dict(title=escape(title), part=part, num=f"{i+1:02}", total=len(PAGES),
                       nav=sidebar(slug), toc=toc, article=content, pager=pager(i), slug=slug)
         (out / (slug + ".html")).write_text(template.format(**fields), encoding="utf-8", newline="\n")
+    # Ship the same binary codec exercised by the standard library tests.
+    shutil.copyfile(HERE.parent / "tests/stdlib/framed.bf", out / "examples/codecs/framed.bf")
     for item in ("style.css", "site.js", "fish.svg", "install.ps1"):
         shutil.copyfile(ASSETS / item, out / item)
     # Keep Unix LF line endings on install.sh so `curl ... | bash` always works cleanly.

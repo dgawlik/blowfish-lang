@@ -68,7 +68,7 @@ On Linux or macOS, omit `.exe` and run `./hello`.
 
 - **New to Blowfish?** Read [values and numbers](numbers.md) through [collections](collections.md) in order. Change one example at a time and predict the result.
 - **Designing a library?** Start with [records and rows](records.md), then read [interfaces](interfaces.md), [modules](modules.md) and [documentation metadata](metadata.md).
-- **Working on a service?** Study [effects and errors](errors.md), [threads](threads.md), [testing](testing.md) and [capability reports](audit.md).
+- **Working on a service?** Study [effects and errors](errors.md), [using codecs](codecs.md), [threads](threads.md), [testing](testing.md) and [capability reports](audit.md).
 - **Connecting native code?** Compare the [C ABI](c-abi.md) with the [Rust bridge](rust.md). Use the [performance chapter](performance.md) to check where time goes.
 
 ## Try it

@@ -36,28 +36,29 @@
 <a href="nullable.html"><small>08</small>Nullability</a>
 <a href="errors.html"><small>09</small>Effects and errors</a>
 <a href="collections.html"><small>10</small>Collections</a>
+<a href="codecs.html"><small>11</small>Using codecs</a>
 <h2>Abstraction</h2>
-<a href="closures.html" aria-current="page"><small>11</small>Closures and iteration</a>
-<a href="generics.html"><small>12</small>Generics</a>
-<a href="interfaces.html"><small>13</small>Methods and interfaces</a>
+<a href="closures.html" aria-current="page"><small>12</small>Closures and iteration</a>
+<a href="generics.html"><small>13</small>Generics</a>
+<a href="interfaces.html"><small>14</small>Methods and interfaces</a>
 <h2>Runtime</h2>
-<a href="memory.html"><small>14</small>Memory and Perceus</a>
-<a href="reuse.html"><small>15</small>FBIP and weak references</a>
-<a href="threads.html"><small>16</small>Threads and mailboxes</a>
-<a href="testing.html"><small>17</small>Testing and debugging</a>
+<a href="memory.html"><small>15</small>Memory and Perceus</a>
+<a href="reuse.html"><small>16</small>FBIP and weak references</a>
+<a href="threads.html"><small>17</small>Threads and mailboxes</a>
+<a href="testing.html"><small>18</small>Testing and debugging</a>
 <h2>Projects</h2>
-<a href="modules.html"><small>18</small>Modules and visibility</a>
-<a href="metadata.html"><small>19</small>Documentation and meta</a>
-<a href="packages.html"><small>20</small>Packages and lockfiles</a>
-<a href="registry.html"><small>21</small>Sparse repositories</a>
-<a href="audit.html"><small>22</small>Capability reports</a>
+<a href="modules.html"><small>19</small>Modules and visibility</a>
+<a href="metadata.html"><small>20</small>Documentation and meta</a>
+<a href="packages.html"><small>21</small>Packages and lockfiles</a>
+<a href="registry.html"><small>22</small>Sparse repositories</a>
+<a href="audit.html"><small>23</small>Capability reports</a>
 <h2>Native code</h2>
-<a href="c-abi.html"><small>23</small>The C ABI</a>
-<a href="rust.html"><small>24</small>Rust interop</a>
-<a href="performance.html"><small>25</small>Performance</a>
-<a href="reference.html"><small>26</small>Quick reference</a></nav>
+<a href="c-abi.html"><small>24</small>The C ABI</a>
+<a href="rust.html"><small>25</small>Rust interop</a>
+<a href="performance.html"><small>26</small>Performance</a>
+<a href="reference.html"><small>27</small>Quick reference</a></nav>
   <main id="main">
-    <div class="kicker">Abstraction <span>/</span> 11 of 26</div>
+    <div class="kicker">Abstraction <span>/</span> 12 of 27</div>
     <article><h1 id="closures-and-iteration">Closures and iteration</h1>
 <p>A closure is a function value that remembers values from its surroundings. You can pass one to a collection operation to describe what to do for each element.</p>
 <h2 id="capture-a-snapshot">Capture a snapshot</h2>
@@ -96,7 +97,7 @@
 <p>A <code>for</code> loop is often clearer if you will stop early or maintain several totals. To make a custom type iterable, provide <code>iter</code> to produce an iterator and <code>next</code> on its mutable state returning <code>#Next(value)</code> or <code>#Done</code>.</p>
 <p><strong>Try it.</strong> Compute the sum of squares in a single <code>fold</code> using <code>total + n * n</code>. Check that the answer is unchanged.</p>
 </article>
-    <nav class="pager" aria-label="Adjacent chapters"><a href="collections.html"><small>← Previous</small>Collections</a><a href="generics.html"><small>Next →</small>Generics</a></nav>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="codecs.html"><small>← Previous</small>Using codecs</a><a href="generics.html"><small>Next →</small>Generics</a></nav>
   </main>
   <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#capture-a-snapshot">Capture a snapshot</a><a href="#transform-a-sequence">Transform a sequence</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
