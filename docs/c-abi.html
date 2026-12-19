@@ -45,20 +45,21 @@
 <a href="memory.html"><small>15</small>Memory and Perceus</a>
 <a href="reuse.html"><small>16</small>FBIP and weak references</a>
 <a href="threads.html"><small>17</small>Threads and mailboxes</a>
-<a href="testing.html"><small>18</small>Testing and debugging</a>
+<a href="http.html"><small>18</small>HTTP clients and servers</a>
+<a href="testing.html"><small>19</small>Testing and debugging</a>
 <h2>Projects</h2>
-<a href="modules.html"><small>19</small>Modules and visibility</a>
-<a href="metadata.html"><small>20</small>Documentation and meta</a>
-<a href="packages.html"><small>21</small>Packages and lockfiles</a>
-<a href="registry.html"><small>22</small>Sparse repositories</a>
-<a href="audit.html"><small>23</small>Capability reports</a>
+<a href="modules.html"><small>20</small>Modules and visibility</a>
+<a href="metadata.html"><small>21</small>Documentation and meta</a>
+<a href="packages.html"><small>22</small>Packages and lockfiles</a>
+<a href="registry.html"><small>23</small>Sparse repositories</a>
+<a href="audit.html"><small>24</small>Capability reports</a>
 <h2>Native code</h2>
-<a href="c-abi.html" aria-current="page"><small>24</small>The C ABI</a>
-<a href="rust.html"><small>25</small>Rust interop</a>
-<a href="performance.html"><small>26</small>Performance</a>
-<a href="reference.html"><small>27</small>Quick reference</a></nav>
+<a href="c-abi.html" aria-current="page"><small>25</small>The C ABI</a>
+<a href="rust.html"><small>26</small>Rust interop</a>
+<a href="performance.html"><small>27</small>Performance</a>
+<a href="reference.html"><small>28</small>Quick reference</a></nav>
   <main id="main">
-    <div class="kicker">Native code <span>/</span> 24 of 27</div>
+    <div class="kicker">Native code <span>/</span> 25 of 28</div>
     <article><h1 id="the-c-abi">The C ABI</h1>
 <p>An application binary interface (ABI) is the agreement about how two pieces of compiled code pass arguments and results. Blowfish lowers <code>extern &quot;C&quot;</code> imports and <code>pub extern &quot;C&quot; fn</code> exports directly to the target platform's native C calling convention (System V AMD64, Windows x64, and AAPCS64 on ARM64).</p>
 <p>In standalone releases (<code>v0.2.0</code>+), both <strong>exporting a static library (<code>bf build --staticlib</code>)</strong> and <strong>importing C libraries (<code>extern &quot;C&quot;</code> + <code>ffi.c_libs</code>)</strong> work <strong>Cargo-free</strong>—no Rust toolchain or Cargo installation is required.</p>
@@ -254,6 +255,7 @@
 
 <span class="cp">#[cfg(windows)]</span>
 <span class="cp">#[link(name = </span><span class="s">&quot;advapi32&quot;</span><span class="cp">)]</span>
+<span class="cp">#[link(name = </span><span class="s">&quot;bcrypt&quot;</span><span class="cp">)]</span>
 <span class="k">unsafe</span><span class="w"> </span><span class="k">extern</span><span class="w"> </span><span class="s">&quot;C&quot;</span><span class="w"> </span><span class="p">{}</span>
 
 <span class="cp">#[link(name = </span><span class="s">&quot;geometry&quot;</span><span class="cp">, kind = </span><span class="s">&quot;static&quot;</span><span class="cp">)]</span>
@@ -362,7 +364,7 @@
 <li><strong>No unwinding across C frames:</strong> Never let C++ exceptions or Rust panics unwind across an <code>extern &quot;C&quot;</code> boundary.</li>
 <li><strong>Pointer validity and aliasing:</strong> Keep pointers passed to <code>ref</code> and <code>mut</code> live and properly aligned for the entire duration of the call, and do not retain borrowed pointers past return unless documented by the library.</li>
 <li><strong>Initialize the runtime:</strong> Call <code>bf_rt_init()</code> once at startup in hosts linking <code>--staticlib</code> (safe to call multiple times).</li>
-<li><strong>Platform link libraries for <code>--staticlib</code> hosts:</strong> On Windows, link <code>advapi32</code> (plus <code>ws2_32</code>, <code>bcrypt</code>, <code>userenv</code>, <code>ntdll</code>, and <code>synchronization</code> when linking with a C compiler directly); on Linux, link <code>-lpthread -ldl -lm</code>.</li>
+<li><strong>Platform link libraries for <code>--staticlib</code> hosts:</strong> On Windows, link <code>advapi32</code> and <code>bcrypt</code> (plus <code>ws2_32</code>, <code>userenv</code>, <code>ntdll</code>, and <code>synchronization</code> when linking with a C compiler directly); on Linux, link <code>-lpthread -ldl -lm</code>.</li>
 </ul>
 </article>
     <nav class="pager" aria-label="Adjacent chapters"><a href="audit.html"><small>← Previous</small>Capability reports</a><a href="rust.html"><small>Next →</small>Rust interop</a></nav>

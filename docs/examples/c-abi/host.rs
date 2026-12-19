@@ -6,6 +6,7 @@ struct Point {
 
 #[cfg(windows)]
 #[link(name = "advapi32")]
+#[link(name = "bcrypt")]
 unsafe extern "C" {}
 
 #[link(name = "geometry", kind = "static")]

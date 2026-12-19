@@ -136,6 +136,7 @@ struct Point {
 
 #[cfg(windows)]
 #[link(name = "advapi32")]
+#[link(name = "bcrypt")]
 unsafe extern "C" {}
 
 #[link(name = "geometry", kind = "static")]
@@ -265,4 +266,4 @@ extern "C" {
 - **No unwinding across C frames:** Never let C++ exceptions or Rust panics unwind across an `extern "C"` boundary.
 - **Pointer validity and aliasing:** Keep pointers passed to `ref` and `mut` live and properly aligned for the entire duration of the call, and do not retain borrowed pointers past return unless documented by the library.
 - **Initialize the runtime:** Call `bf_rt_init()` once at startup in hosts linking `--staticlib` (safe to call multiple times).
-- **Platform link libraries for `--staticlib` hosts:** On Windows, link `advapi32` (plus `ws2_32`, `bcrypt`, `userenv`, `ntdll`, and `synchronization` when linking with a C compiler directly); on Linux, link `-lpthread -ldl -lm`.
+- **Platform link libraries for `--staticlib` hosts:** On Windows, link `advapi32` and `bcrypt` (plus `ws2_32`, `userenv`, `ntdll`, and `synchronization` when linking with a C compiler directly); on Linux, link `-lpthread -ldl -lm`.

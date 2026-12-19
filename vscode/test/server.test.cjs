@@ -144,7 +144,11 @@ const includes = (a, ...items) =>
   items.forEach((x) => assert.ok(a.includes(x), x + " missing from " + a));
 test("std imports, grouped aliases, qualified calls, I/O results and constructors", async () => {
   includes(await labels("use std::|@|"), "io", "collections", "fs");
-  includes(await labels("use std::{io, |@|}"), "net");
+  includes(await labels("use std::{io, |@|}"), "net", "http");
+  includes(
+    await labels("use std::http\neffect fn main(){ http.|@| }"),
+    "get", "head", "options", "post", "put", "patch", "delete", "request_with_ca", "accept_tls", "read_request", "respond",
+  );
   includes(
     await labels("use std::io as console\nfn main(){ console.|@| }"),
     "println",

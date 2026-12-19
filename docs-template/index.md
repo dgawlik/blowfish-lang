@@ -4,7 +4,7 @@ Start with a temperature reading. By the end of this guide, you’ll be able to 
 
 ## Install Blowfish
 
-Install the Cargo-free standalone Blowfish 0.2.0 toolchain (`bf`, `bf-analyzer`, bundled runtime and linker, and the matching VS Code extension) in one command. Each script detects your platform (`win32-x64`, `win32-arm64`, `linux-x64`, `darwin-arm64`, `darwin-x64`), verifies the archive against the release `SHA256SUMS`, and adds `bf` to your `PATH`.
+Install the Cargo-free standalone Blowfish 0.3.0 toolchain (`bf`, `bf-analyzer`, bundled runtime and linker, and the matching VS Code extension) in one command. Each script detects your platform (`win32-x64`, `win32-arm64`, `linux-x64`, `darwin-arm64`, `darwin-x64`), verifies the archive against the release `SHA256SUMS`, and adds `bf` to your `PATH`.
 
 **Windows (PowerShell)**
 
@@ -18,7 +18,7 @@ irm https://dgawlik.github.io/blowfish-lang/install.ps1 | iex
 curl -fsSL https://dgawlik.github.io/blowfish-lang/install.sh | bash
 ```
 
-Prefer to inspect or download the installer first? Grab [install.ps1](install.ps1) or [install.sh](install.sh) directly, or download an archive manually from the [GitHub releases](https://github.com/dgawlik/blowfish-lang/releases/tag/v0.2.0).
+Prefer to inspect or download the installer first? Grab [install.ps1](install.ps1) or [install.sh](install.sh) directly, or download an archive manually from the [GitHub releases](https://github.com/dgawlik/blowfish-lang/releases/tag/v0.3.0).
 
 Verify the installation:
 
@@ -68,7 +68,7 @@ On Linux or macOS, omit `.exe` and run `./hello`.
 
 - **New to Blowfish?** Read [values and numbers](numbers.md) through [collections](collections.md) in order. Change one example at a time and predict the result.
 - **Designing a library?** Start with [records and rows](records.md), then read [interfaces](interfaces.md), [modules](modules.md) and [documentation metadata](metadata.md).
-- **Working on a service?** Study [effects and errors](errors.md), [using codecs](codecs.md), [threads](threads.md), [testing](testing.md) and [capability reports](audit.md).
+- **Working on a service?** Study [effects and errors](errors.md), [using codecs](codecs.md), [threads](threads.md), [HTTP](http.md), [testing](testing.md) and [capability reports](audit.md).
 - **Connecting native code?** Compare the [C ABI](c-abi.md) with the [Rust bridge](rust.md). Use the [performance chapter](performance.md) to check where time goes.
 
 ## Try it

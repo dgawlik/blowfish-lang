@@ -191,3 +191,62 @@ fn main() { let _ = wire.to_value(true) }
         );
     }
 }
+
+#[test]
+fn http_audit_reports_endpoints_without_query_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::create_dir(path.join("src")).unwrap();
+    fs::write(path.join("bundle.json"), r#"{"schema_version":1,"name":"lab/http-test","kind":"app","version":"0.1.0","main":"src/main.bf"}"#).unwrap();
+    fs::write(
+        path.join("src/main.bf"),
+        r#"use std::http as web
+use std::http::{post}
+effect fn fetch(url: Str) { let _ = web.get(url) }
+effect fn main() {
+    let _ = web.get("http://example.test/items?key=private")
+    let _ = web.request("DELETE", "http://[::1]:8099/abc", web.headers(), Bytes.new())
+    let _ = post("http://localhost:9000/x", "text/plain", b"x")
+    let _ = web.get("HTTPS://secure.test/path?key=private")
+    let _ = web.request_with_ca("GET", "https://[::1]:9443/", web.headers(), Bytes.new(), b"pem")
+    let _ = web.head("http://head.test/")
+    let _ = web.options("http://options.test/")
+    let _ = web.put("http://put.test/", "text/plain", b"x")
+    let _ = web.patch("http://patch.test/", "text/plain", b"y")
+    let _ = web.delete("http://delete.test/")
+}
+"#,
+    )
+    .unwrap();
+    let out = run_bf(&["audit", path.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let net = &report["bundles"]["lab/http-test@0.1.0"]["capabilities"]["net"];
+    for target in [
+        "<dynamic>",
+        "example.test:80",
+        "[::1]:8099",
+        "localhost:9000",
+        "secure.test:443",
+        "[::1]:9443",
+        "head.test:80",
+        "options.test:80",
+        "put.test:80",
+        "patch.test:80",
+        "delete.test:80",
+    ] {
+        assert!(
+            net["hosts"]
+                .as_array()
+                .unwrap()
+                .contains(&Value::from(target)),
+            "{report}"
+        );
+    }
+    assert!(net["ports"].as_array().unwrap().contains(&Value::from(80)));
+    assert!(!report.to_string().contains("private"));
+}

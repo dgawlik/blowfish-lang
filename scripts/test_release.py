@@ -1,4 +1,5 @@
 """Exercise an extracted Cargo-free BF distribution with all external tools off PATH."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
+
+
+@contextmanager
+def isolated_directory():
+    directory = tempfile.TemporaryDirectory(prefix="BF isolated ")
+    try:
+        yield Path(directory.name)
+    finally:
+        # Windows x64 emulation on ARM64 can release image locks after exit.
+        for attempt in range(21):
+            try:
+                directory.cleanup()
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 20:
+                    raise
+                time.sleep(0.25)
 
 
 def check(folder):
@@ -29,8 +48,7 @@ def check(folder):
         if not suffix:
             assert vsix.getinfo(embedded).external_attr >> 16 & 0o111
 
-    with tempfile.TemporaryDirectory(prefix="BF isolated ") as tmp:
-        work = Path(tmp)
+    with isolated_directory() as work:
         # Prevent success via a machine-wide compiler, cached objects or user Cargo home.
         env = dict(os.environ, PATH="", BF_CACHE_DIR=str(work / "cache"),
                    CARGO_HOME=str(work / "cargo"), RUSTUP_HOME=str(work / "rustup"),
@@ -58,7 +76,9 @@ def check(folder):
             output = run(bf, "run", src.name)
             assert output.decode().strip().splitlines() == expected.splitlines()
             for flags in ([], ["--release"]):
-                exe = work / ("isolated" + suffix)
+                # Windows can keep a just-exited executable mapped briefly.
+                profile = "release" if flags else "debug"
+                exe = work / f"{src.stem}-{profile}{suffix}"
                 run(bf, "build", src.name, *flags, "-o", exe)
                 assert run(exe) == output
             print(src.name, "passed JIT, debug and release", flush=True)

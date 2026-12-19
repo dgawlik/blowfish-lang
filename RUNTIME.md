@@ -317,7 +317,7 @@ bf build tests/sprint9/exports.bf --staticlib -o geometry.lib
 rustc --edition 2024 tests/sprint9/host.rs -L native=. -o host.exe
 ```
 
-A static-library host links the platform libraries required by the runtime (including `advapi32` on Windows) and calls `bf_rt_init()` before effectful exports. The initializer is idempotent.
+A static-library host links the platform libraries required by the runtime (including `advapi32` and `bcrypt` on Windows) and calls `bf_rt_init()` before effectful exports. The initializer is idempotent.
 
 ---
 

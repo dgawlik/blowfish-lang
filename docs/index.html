@@ -45,31 +45,32 @@
 <a href="memory.html"><small>15</small>Memory and Perceus</a>
 <a href="reuse.html"><small>16</small>FBIP and weak references</a>
 <a href="threads.html"><small>17</small>Threads and mailboxes</a>
-<a href="testing.html"><small>18</small>Testing and debugging</a>
+<a href="http.html"><small>18</small>HTTP clients and servers</a>
+<a href="testing.html"><small>19</small>Testing and debugging</a>
 <h2>Projects</h2>
-<a href="modules.html"><small>19</small>Modules and visibility</a>
-<a href="metadata.html"><small>20</small>Documentation and meta</a>
-<a href="packages.html"><small>21</small>Packages and lockfiles</a>
-<a href="registry.html"><small>22</small>Sparse repositories</a>
-<a href="audit.html"><small>23</small>Capability reports</a>
+<a href="modules.html"><small>20</small>Modules and visibility</a>
+<a href="metadata.html"><small>21</small>Documentation and meta</a>
+<a href="packages.html"><small>22</small>Packages and lockfiles</a>
+<a href="registry.html"><small>23</small>Sparse repositories</a>
+<a href="audit.html"><small>24</small>Capability reports</a>
 <h2>Native code</h2>
-<a href="c-abi.html"><small>24</small>The C ABI</a>
-<a href="rust.html"><small>25</small>Rust interop</a>
-<a href="performance.html"><small>26</small>Performance</a>
-<a href="reference.html"><small>27</small>Quick reference</a></nav>
+<a href="c-abi.html"><small>25</small>The C ABI</a>
+<a href="rust.html"><small>26</small>Rust interop</a>
+<a href="performance.html"><small>27</small>Performance</a>
+<a href="reference.html"><small>28</small>Quick reference</a></nav>
   <main id="main">
-    <div class="kicker">Getting started <span>/</span> 01 of 27</div>
+    <div class="kicker">Getting started <span>/</span> 01 of 28</div>
     <article><h1 id="blowfish-programmer-s-manual">Blowfish programmer’s manual</h1>
 <p>Start with a temperature reading. By the end of this guide, you’ll be able to parse readings, summarize them on worker threads, publish a library and inspect what a program can do before you run it.</p>
 <h2 id="install-blowfish">Install Blowfish</h2>
-<p>Install the Cargo-free standalone Blowfish 0.2.0 toolchain (<code>bf</code>, <code>bf-analyzer</code>, bundled runtime and linker, and the matching VS Code extension) in one command. Each script detects your platform (<code>win32-x64</code>, <code>win32-arm64</code>, <code>linux-x64</code>, <code>darwin-arm64</code>, <code>darwin-x64</code>), verifies the archive against the release <code>SHA256SUMS</code>, and adds <code>bf</code> to your <code>PATH</code>.</p>
+<p>Install the Cargo-free standalone Blowfish 0.3.0 toolchain (<code>bf</code>, <code>bf-analyzer</code>, bundled runtime and linker, and the matching VS Code extension) in one command. Each script detects your platform (<code>win32-x64</code>, <code>win32-arm64</code>, <code>linux-x64</code>, <code>darwin-arm64</code>, <code>darwin-x64</code>), verifies the archive against the release <code>SHA256SUMS</code>, and adds <code>bf</code> to your <code>PATH</code>.</p>
 <p><strong>Windows (PowerShell)</strong></p>
 <figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="nb">irm </span><span class="n">https</span><span class="p">://</span><span class="n">dgawlik</span><span class="p">.</span><span class="n">github</span><span class="p">.</span><span class="n">io</span><span class="p">/</span><span class="n">blowfish-lang</span><span class="p">/</span><span class="n">install</span><span class="p">.</span><span class="n">ps1</span> <span class="p">|</span> <span class="nb">iex</span>
 </code></pre></figure>
 <p><strong>Linux &amp; macOS (Bash)</strong></p>
 <figure class="code bash"><figcaption><span>Bash</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>curl<span class="w"> </span>-fsSL<span class="w"> </span>https://dgawlik.github.io/blowfish-lang/install.sh<span class="w"> </span><span class="p">|</span><span class="w"> </span>bash
 </code></pre></figure>
-<p>Prefer to inspect or download the installer first? Grab <a href="install.ps1">install.ps1</a> or <a href="install.sh">install.sh</a> directly, or download an archive manually from the <a href="https://github.com/dgawlik/blowfish-lang/releases/tag/v0.2.0">GitHub releases</a>.</p>
+<p>Prefer to inspect or download the installer first? Grab <a href="install.ps1">install.ps1</a> or <a href="install.sh">install.sh</a> directly, or download an archive manually from the <a href="https://github.com/dgawlik/blowfish-lang/releases/tag/v0.3.0">GitHub releases</a>.</p>
 <p>Verify the installation:</p>
 <figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">bf</span> <span class="p">-</span><span class="n">-version</span>
 </code></pre></figure>
@@ -101,7 +102,7 @@
 <ul>
 <li><strong>New to Blowfish?</strong> Read <a href="numbers.html">values and numbers</a> through <a href="collections.html">collections</a> in order. Change one example at a time and predict the result.</li>
 <li><strong>Designing a library?</strong> Start with <a href="records.html">records and rows</a>, then read <a href="interfaces.html">interfaces</a>, <a href="modules.html">modules</a> and <a href="metadata.html">documentation metadata</a>.</li>
-<li><strong>Working on a service?</strong> Study <a href="errors.html">effects and errors</a>, <a href="codecs.html">using codecs</a>, <a href="threads.html">threads</a>, <a href="testing.html">testing</a> and <a href="audit.html">capability reports</a>.</li>
+<li><strong>Working on a service?</strong> Study <a href="errors.html">effects and errors</a>, <a href="codecs.html">using codecs</a>, <a href="threads.html">threads</a>, <a href="http.html">HTTP</a>, <a href="testing.html">testing</a> and <a href="audit.html">capability reports</a>.</li>
 <li><strong>Connecting native code?</strong> Compare the <a href="c-abi.html">C ABI</a> with the <a href="rust.html">Rust bridge</a>. Use the <a href="performance.html">performance chapter</a> to check where time goes.</li>
 </ul>
 <h2 id="try-it">Try it</h2>

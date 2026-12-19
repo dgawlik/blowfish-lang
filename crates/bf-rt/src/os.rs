@@ -29,6 +29,7 @@ pub extern "C" fn bf_rt_args() -> *mut BfBufHeader {
 enum Object {
     File(fs::File),
     Tcp(TcpStream),
+    Tls(Box<tls::Tls>),
     Listener(TcpListener),
     Udp(UdpSocket),
     Process(Child),
@@ -215,6 +216,11 @@ pub unsafe extern "C" fn bf_rt_os_call(
                         .collect(),
                 ),
                 Connect => Handle(Object::Tcp(TcpStream::connect(text(a))?)),
+                TlsConnect => Handle(Object::Tls(tls::Tls::connect(
+                    text(a),
+                    number(b) as u64,
+                    data(c),
+                )?)),
                 Bind => Handle(Object::Listener(TcpListener::bind(text(a))?)),
                 UdpBind => Handle(Object::Udp(UdpSocket::bind(text(a))?)),
                 Spawn => {
@@ -255,12 +261,34 @@ pub unsafe extern "C" fn bf_rt_os_call(
                     };
                     match (op, obj) {
                         (Close, _) => {
-                            let closed = Resource {
+                            let mut closed = Resource {
                                 header: 1,
                                 object: handle.object.take(),
                             };
+                            if let Some(Object::Tls(stream)) = closed.object.as_mut() {
+                                stream.close()?;
+                            }
                             drop(closed);
                             Unit
+                        }
+                        (TlsAccept, Object::Listener(l)) => {
+                            Handle(Object::Tls(tls::Tls::accept(l, data(b), data(c))?))
+                        }
+                        (LocalAddr, Object::Tls(s)) => Text(s.socket.local_addr()?.to_string()),
+                        (Timeout, Object::Tls(s)) => {
+                            s.socket
+                                .set_read_timeout(Some(Duration::from_millis(number(b) as u64)))?;
+                            Unit
+                        }
+                        (Write, Object::Tls(s)) => {
+                            s.write_all(data(b))?;
+                            Unit
+                        }
+                        (Read, Object::Tls(s)) => {
+                            let mut buf = buffer(number(b))?;
+                            let n = s.read(&mut buf)?;
+                            buf.truncate(n);
+                            Bytes(buf)
                         }
                         (Accept, Object::Listener(l)) => Handle(Object::Tcp(l.accept()?.0)),
                         (LocalAddr, Object::Listener(l)) => Text(l.local_addr()?.to_string()),
@@ -329,7 +357,16 @@ pub unsafe extern "C" fn bf_rt_os_call(
                         "NotFound"
                     }
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        if matches!(op, Read | RecvFrom | Connect | Accept | Write | SendTo) =>
+                        if matches!(
+                            op,
+                            Read | RecvFrom
+                                | Connect
+                                | TlsConnect
+                                | TlsAccept
+                                | Accept
+                                | Write
+                                | SendTo
+                        ) =>
                     {
                         "Timeout"
                     }
@@ -339,6 +376,7 @@ pub unsafe extern "C" fn bf_rt_os_call(
                             Read | Write
                                 | Close
                                 | Accept
+                                | TlsAccept
                                 | LocalAddr
                                 | Timeout
                                 | SendTo

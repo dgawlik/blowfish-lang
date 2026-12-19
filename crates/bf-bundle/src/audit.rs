@@ -3,6 +3,33 @@
 use super::*;
 use bf_diagnostics::{DiagnosticBag, SourceDb};
 use bf_syntax::token::TokenKind::*;
+
+// Report only the endpoint. Paths, queries and fragments can contain secrets.
+fn http_endpoint(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return None;
+    };
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    let has_port = if host.starts_with('[') {
+        !host.split_once(']')?.1.is_empty()
+    } else {
+        host.contains(':')
+    };
+    Some(if has_port {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    })
+}
+
 fn classify(module: &str, name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match module {
         "io" => (
@@ -33,6 +60,14 @@ fn classify(module: &str, name: &str) -> Option<(&'static str, &'static str, &'s
             },
             "paths",
         ),
+        "http" => match name {
+            "get" | "head" | "options" | "post" | "put" | "patch" | "delete" | "request"
+            | "request_timeout" | "request_with_ca" => ("net", "connect", "hosts"),
+            "read_request" | "read_response" => ("net", "read", ""),
+            "accept_tls" => ("net", "accept", ""),
+            "respond" => ("net", "write", ""),
+            _ => return None,
+        },
         "net" => (
             "net",
             match name {
@@ -352,7 +387,25 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
                             json!("<dynamic>")
                         }
                     };
-                    target = lit(arg);
+                    target = if module == "http" {
+                        let url =
+                            if matches!(name, "request" | "request_timeout" | "request_with_ca") {
+                                if *k(arg + 1) == Comma {
+                                    lit(arg + 2)
+                                } else {
+                                    Value::Null
+                                }
+                            } else {
+                                lit(arg)
+                            };
+                        json!(
+                            url.as_str()
+                                .and_then(http_endpoint)
+                                .unwrap_or_else(|| "<dynamic>".into())
+                        )
+                    } else {
+                        lit(arg)
+                    };
                     if name == "rename" {
                         add(cap, key, lit(arg + 2))
                     }
@@ -363,7 +416,9 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
                             .and_then(|(_, p)| p.parse::<u16>().ok())
                         {
                             add(cap, "ports", json!(port))
-                        } else if let IntLit(port) = k(arg + 2) {
+                        } else if module != "http"
+                            && let IntLit(port) = k(arg + 2)
+                        {
                             add(cap, "ports", json!(*port as u64))
                         }
                     }

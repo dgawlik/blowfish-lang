@@ -2,7 +2,7 @@
   "name": "blowfish-language",
   "displayName": "Blowfish",
   "publisher": "blowfish-local",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Compiler diagnostics, inferred completions, syntax highlighting, hover documentation and definitions for Blowfish.",
   "engines": {
     "vscode": "^1.90.0"

@@ -18,6 +18,7 @@ const EMBEDDED_MODULES: &[(&str, &str, &str)] = &[
     ("std::time", "time.bf", include_str!("../../../stdlib/time.bf")),
     ("std::rand", "rand.bf", include_str!("../../../stdlib/rand.bf")),
     ("std::net", "net.bf", include_str!("../../../stdlib/net.bf")),
+    ("std::http", "http.bf", include_str!("../../../stdlib/http.bf")),
     ("std::math", "math.bf", include_str!("../../../stdlib/math.bf")),
     ("std::str", "str.bf", include_str!("../../../stdlib/str.bf")),
     ("std::path", "path.bf", include_str!("../../../stdlib/path.bf")),

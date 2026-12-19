@@ -839,6 +839,8 @@ pub enum OsOp {
     Sleep,
     Random,
     Fill,
+    TlsConnect,
+    TlsAccept,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

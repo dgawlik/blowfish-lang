@@ -46,6 +46,12 @@ Use Cargo's default target directory. Install the build inputs as follows.
 
 1. Install the Rust targets and dependencies.
 
+For Windows ARM64 MSVC source builds, put Clang on PATH and use a Visual
+Studio developer shell with the Windows SDK and UCRT headers available in
+`INCLUDE`. The TLS provider compiles native code. These tools are only
+needed when building from source. Run `python scripts/test_https.py target/release/bf.exe`
+to check TLS interoperability offline after building the compiler.
+
 ```powershell
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-gnullvm x86_64-pc-windows-gnullvm x86_64-unknown-linux-musl

@@ -63,6 +63,14 @@ impl TypeChecker<'_> {
             ("fs", "exists", _) => (Exists, vec![s()], Ty::bool()),
             ("net", "dns" | "resolve", _) => (Dns, vec![s()], strings()),
             ("net", "connect" | "tcp_connect", _) => (Connect, vec![s()], handle(TcpStream)),
+            ("net", "tls_connect", _) if module == "__os" => {
+                (TlsConnect, vec![s(), ms(), b()], handle(TcpStream))
+            }
+            ("net", "tls_accept", _) if module == "__os" => (
+                TlsAccept,
+                vec![handle(TcpListener), b(), b()],
+                handle(TcpStream),
+            ),
             ("net", "bind" | "tcp_bind", _) => (Bind, vec![s()], handle(TcpListener)),
             ("net", "udp_bind", _) => (UdpBind, vec![s()], handle(UdpSocket)),
             ("net", "send_to", _) => (SendTo, vec![handle(UdpSocket), s(), b()], n()),
@@ -134,10 +142,13 @@ impl TypeChecker<'_> {
             ) {
                 arms.insert("NotFound".into(), vec![]);
             }
-            if matches!(op, Read | RecvFrom | Connect | Accept | Write | SendTo) {
+            if matches!(
+                op,
+                Read | RecvFrom | Connect | TlsConnect | TlsAccept | Accept | Write | SendTo
+            ) {
                 arms.insert("Timeout".into(), vec![]);
             }
-            if receiver.is_some() || op == SendTo {
+            if receiver.is_some() || matches!(op, SendTo | TlsAccept) {
                 arms.insert("Closed".into(), vec![]);
             }
             Ty::Variant {

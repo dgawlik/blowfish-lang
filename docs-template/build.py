@@ -35,7 +35,8 @@ PARTS = {
     ],
     "Runtime": [
         ("memory", "Memory and Perceus"), ("reuse", "FBIP and weak references"),
-        ("threads", "Threads and mailboxes"), ("testing", "Testing and debugging"),
+        ("threads", "Threads and mailboxes"), ("http", "HTTP clients and servers"),
+        ("testing", "Testing and debugging"),
     ],
     "Projects": [
         ("modules", "Modules and visibility"), ("metadata", "Documentation and meta"),

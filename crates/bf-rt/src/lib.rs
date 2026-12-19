@@ -16,6 +16,7 @@ pub mod weak;
 
 pub mod arena;
 mod os;
+mod tls;
 pub use arena::bf_rt_c_field;
 pub mod ffi_api;
 pub static FFI_API: ffi_api::BfRtVtable = ffi_api::BfRtVtable {
