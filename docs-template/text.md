@@ -51,6 +51,34 @@ The first `?` returns early if there are fewer than two bytes. The next checks t
 
 A half-open range `2..5` includes indexes 2, 3 and 4. `2..=4` selects the same bytes. `2..` takes the rest. A slice initially shares its backing buffer. Call `compact()` if a tiny retained name would otherwise keep a whole input block alive.
 
+## Convert a buffer to a fixed-size array
+
+A `Bytes` view has a runtime length. An [array](collections.md) such as `[u8; 3]` has a length known at compile time. To pass a three-byte reading to an array function, check the exact length with `try_to_array[3]()`.
+
+```blowfish header.bf
+use std::io
+
+effect fn main() {
+    let packet = b"!sun?"
+    let view = packet.slice(1..4)?
+    let mut header: [u8; 3] = view.try_to_array[3]()?
+    header[0] = 83
+    let modified = header.to[Bytes]()
+    io.println(Str.from_utf8(modified)?)
+    io.println(Str.from_utf8(view)?)
+    #Ok(())
+}
+```
+
+```text output
+Sun
+sun
+```
+
+The first byte changes to uppercase S in the array. The original slice still reads `sun`. Both conversions copy only the visible bytes. You can also write `Bytes.from(header)` to convert the array back.
+
+A short or long view gives `#LengthMismatch`. Here `?` forwards that error to the caller. To extract a prefix from a longer packet, slice it first. An empty view succeeds with `try_to_array[0]()`.
+
 ## Decide where to validate
 
 - Use `Bytes.from(text)` to work with the UTF-8 encoding of a string.

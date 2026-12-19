@@ -869,6 +869,7 @@ pub enum ReadMethodOp {
     BytesGet,
     BytesSlice,
     BytesCompact,
+    BytesTryToArray,
     BytesReadU16Be,
     BytesReadU16Le,
     BytesReadU32Be,

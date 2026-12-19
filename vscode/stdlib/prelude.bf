@@ -37,6 +37,8 @@ pub fn Bytes.get(self, index: usize) -> u8?
 pub fn Bytes.slice(self, range) -> [#Ok(Bytes) | #OutOfBounds]
 /// Copy only the bytes visible in this view.
 pub fn Bytes.compact(self) -> Bytes
+/// Copy the visible bytes into an array, returning #LengthMismatch unless the length is exactly N.
+pub fn Bytes.try_to_array[const N: usize](self) -> [#Ok([u8; N]) | #LengthMismatch]
 /// Append one byte.
 pub fn Bytes.push(mut self, byte: u8) -> Unit
 /// Append the contents of another view.

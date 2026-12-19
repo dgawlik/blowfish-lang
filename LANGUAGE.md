@@ -323,7 +323,9 @@ let first = nums.try_get(0)        // [#Ok(Int) | #OutOfBounds]
   - `b"\x89PNG\r\n"` — static `.rodata` buffer (`rc == 0` immortal sentinel, zero heap allocation).
   - `Bytes.new()` / `Bytes.with_capacity(cap: usize)` — empty unique buffer (`rc == 1`, `offset == 0`).
   - `Bytes.from(s: Str)` / `s.to[Bytes]()` — explicit conversion from UTF-8 `Str`.
-  - `Bytes.from(arr: [u8; N])` / `Bytes.from(v: Vec[u8])` — explicit conversion from byte arrays/vectors (`Vec[u8]` transfers zero-copy when `rc == 1`).
+  - `Bytes.from(arr: [u8; N])` / `arr.to[Bytes]()` — copy all N bytes into an independent buffer.
+  - `b.try_to_array[N]() -> [#Ok([u8; N]) | #LengthMismatch]` — for a compile-time `usize` length N, copy the visible view into an independent array if `b.len() == N`. Both shorter and longer views fail. N may be zero or a const generic parameter. Both directions take O(N) time on success.
+  - `Bytes.from(v: Vec[u8])` — explicit conversion from a byte vector (zero-copy when `rc == 1`).
 - **Reading, Iteration & Endian Decoding:**
   - `b.len() -> usize`, `b.is_empty() -> Bool`.
   - `b.get(idx: usize) -> u8?` (safe nullable access) and `b[idx] -> u8` (bounds-checked; traps on out-of-bounds).

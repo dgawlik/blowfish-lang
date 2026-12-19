@@ -3749,6 +3749,44 @@ fn lower_ir_function(
                             emit_rc_dup_ptr(&mut fb, buf, dup);
                             vec![tag, buf, offset, len]
                         }
+                        ReadMethodOp::BytesTryToArray => {
+                            let IrType::Variant(arms) = ret_ty else { unreachable!() };
+                            let array = &arms["Ok"][0];
+                            let IrType::Array(_, len) = array else { unreachable!() };
+                            let (size, align) = mem_layout(array);
+                            // The result carries either inline bytes or a single owned box
+                            // pointer. Zero padding and the inactive payload on failure.
+                            let (_, out) = alloc_zeroed_slot(&mut fb, size, align, ptr_ty);
+                            let hit = fb.ins().icmp_imm_s(IntCC::Equal, recv[2], *len as i64);
+                            let copy = fb.create_block();
+                            let done = fb.create_block();
+                            fb.ins().brif(hit, copy, &[], done, &[]);
+                            fb.switch_to_block(copy);
+                            let dest = if array.is_boxed() {
+                                let (offset, bytes) = array.boxed_alloc_metrics(type_defs);
+                                let alloc = get_rt!(rt.alloc_box);
+                                let size = fb.ins().iconst(ptr_ty, bytes as i64);
+                                let align = fb.ins().iconst(ptr_ty, 8);
+                                let call = fb.ins().call(alloc, &[size, align]);
+                                let object = fb.inst_results(call)[0];
+                                fb.ins().store(MemFlagsData::new(), object, out, 0);
+                                fb.ins().iadd_imm_u(object, offset as i64)
+                            } else {
+                                out
+                            };
+                            // Slices may start at any byte, even in a shared buffer.
+                            let base = fb.ins().iadd(recv[0], recv[1]);
+                            let src = fb.ins().iadd_imm_u(base, size_of::<BfBufHeader>() as i64);
+                            fb.emit_small_memory_copy(
+                                frontend_config, dest, src, *len as u64, 8, 1, true, MemFlagsData::new(),
+                            );
+                            fb.ins().jump(done, &[]);
+                            fb.switch_to_block(done);
+                            let alloc = ret_ty.is_boxed().then(|| get_rt!(rt.alloc_box));
+                            pack_ok_unit_err_variant(
+                                &mut fb, hit, ret_ty, "LengthMismatch", out, type_defs, ptr_ty, alloc,
+                            )
+                        }
                         ReadMethodOp::BytesCompact => {
                             let b_slot = alloc_slot_for_type(&mut fb, &IrType::Bytes);
                             let b_ptr = fb.ins().stack_addr(ptr_ty, b_slot, 0);

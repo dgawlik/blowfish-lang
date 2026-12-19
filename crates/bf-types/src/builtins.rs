@@ -2368,18 +2368,50 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        // `s.to[Bytes]()` explicit conversion (`LANGUAGE.md §3.1 & §3.3`).
+        if m == "try_to_array" && matches!(resolved_recv, Ty::Concrete(HirType::Bytes)) {
+            self.reject_mut_args(args);
+            self.check_arity("Bytes.try_to_array", args.len(), 0, span);
+            let dim = if let [arg] = type_args {
+                self.resolve_type_arg_as_const(arg)
+            } else {
+                self.diags.error(
+                    "E_TYPE_ARITY",
+                    "`Bytes.try_to_array[N]()` requires one compile-time length",
+                    span,
+                );
+                self.subst.fresh_const_var()
+            };
+            let array = Ty::Array(Box::new(Ty::int(IntKind::U8)), dim);
+            return Some(TypedExpr {
+                kind: TypedExprKind::MethodCall {
+                    receiver: Box::new(recv),
+                    op: ReadMethodOp::BytesTryToArray,
+                    args: Vec::new(),
+                },
+                ty: Ty::ok_err(array, "LengthMismatch", None),
+                span,
+            });
+        }
+
+        // Reuse the Bytes.from constructors for explicit conversions.
         if m == "to" && type_args.len() == 1 {
             self.reject_mut_args(args);
             self.check_arity("to", args.len(), 0, span);
             let target = self.resolve_type_arg_as_type(&type_args[0]);
-            if matches!(resolved_recv, Ty::Concrete(HirType::Str))
-                && matches!(self.subst.resolve(&target), Ty::Concrete(HirType::Bytes))
-            {
+            if matches!(self.subst.resolve(&target), Ty::Concrete(HirType::Bytes)) {
+                let (op, source) = match &resolved_recv {
+                    Ty::Concrete(HirType::Str) => (CtorOp::BytesFromStr, Ty::str()),
+                    Ty::Array(elem, dim) => {
+                        let byte = Ty::int(IntKind::U8);
+                        self.coerce_or_error(elem, &byte, receiver_ast.span);
+                        (CtorOp::BytesFromArrayU8, Ty::Array(Box::new(byte), dim.clone()))
+                    }
+                    _ => return None,
+                };
                 return Some(TypedExpr {
                     kind: TypedExprKind::CtorCall {
-                        op: CtorOp::BytesFromStr,
-                        args: vec![(recv, Ty::str())],
+                        op,
+                        args: vec![(recv, source)],
                     },
                     ty: Ty::bytes(),
                     span,

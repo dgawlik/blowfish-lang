@@ -9630,7 +9630,9 @@ impl<'a> TypeChecker<'a> {
             };
         }
 
-        if let Some(suffix) = method.node.strip_prefix("try_to_") {
+        if let Some(suffix) = method.node.strip_prefix("try_to_")
+            && suffix != "array"
+        {
             self.reject_mut_args(args);
             if !args.is_empty() {
                 self.diags.error(

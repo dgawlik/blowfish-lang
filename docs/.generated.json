@@ -50,6 +50,7 @@
   "examples/rust/greeting/src/main.bf",
   "examples/testing/bounds_test.bf",
   "examples/testing/limits_test.bf",
+  "examples/text/header.bf",
   "examples/text/message.bf",
   "examples/text/packet.bf",
   "examples/threads/request.bf",

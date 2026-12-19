@@ -94,6 +94,26 @@ Literal braces: {ok}
 </code></pre></figure>
 <p>The first <code>?</code> returns early if there are fewer than two bytes. The next checks the requested range. The last checks UTF-8. <a href="errors.html">Effects and errors</a> explains how <code>?</code> forwards the failing tag.</p>
 <p>A half-open range <code>2..5</code> includes indexes 2, 3 and 4. <code>2..=4</code> selects the same bytes. <code>2..</code> takes the rest. A slice initially shares its backing buffer. Call <code>compact()</code> if a tiny retained name would otherwise keep a whole input block alive.</p>
+<h2 id="convert-a-buffer-to-a-fixed-size-array">Convert a buffer to a fixed-size array</h2>
+<p>A <code>Bytes</code> view has a runtime length. An <a href="collections.html">array</a> such as <code>[u8; 3]</code> has a length known at compile time. To pass a three-byte reading to an array function, check the exact length with <code>try_to_array[3]()</code>.</p>
+<figure class="code blowfish"><figcaption><span>header.bf</span><a download href="examples/text/header.bf" aria-label="Download header.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">packet</span> <span class="o">=</span> <span class="s">b&quot;!sun?&quot;</span>
+    <span class="k">let</span> <span class="n">view</span> <span class="o">=</span> <span class="n">packet</span>.<span class="nf">slice</span>(<span class="m">1</span>..<span class="m">4</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">header</span>: [<span class="kt">u8</span>; <span class="m">3</span>] <span class="o">=</span> <span class="n">view</span>.<span class="n">try_to_array</span>[<span class="m">3</span>]()<span class="o">?</span>
+    <span class="n">header</span>[<span class="m">0</span>] <span class="o">=</span> <span class="m">83</span>
+    <span class="k">let</span> <span class="n">modified</span> <span class="o">=</span> <span class="n">header</span>.<span class="n">to</span>[<span class="nc">Bytes</span>]()
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nc">Str</span>.<span class="nf">from_utf8</span>(<span class="n">modified</span>)<span class="o">?</span>)
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nc">Str</span>.<span class="nf">from_utf8</span>(<span class="n">view</span>)<span class="o">?</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Sun
+sun
+</code></pre></figure>
+<p>The first byte changes to uppercase S in the array. The original slice still reads <code>sun</code>. Both conversions copy only the visible bytes. You can also write <code>Bytes.from(header)</code> to convert the array back.</p>
+<p>A short or long view gives <code>#LengthMismatch</code>. Here <code>?</code> forwards that error to the caller. To extract a prefix from a longer packet, slice it first. An empty view succeeds with <code>try_to_array[0]()</code>.</p>
 <h2 id="decide-where-to-validate">Decide where to validate</h2>
 <ul>
 <li>Use <code>Bytes.from(text)</code> to work with the UTF-8 encoding of a string.</li>
@@ -104,7 +124,7 @@ Literal braces: {ok}
 </article>
     <nav class="pager" aria-label="Adjacent chapters"><a href="numbers.html"><small>← Previous</small>Values and numbers</a><a href="control.html"><small>Next →</small>Control flow</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#format-a-message">Format a message</a><a href="#read-a-binary-header">Read a binary header</a><a href="#decide-where-to-validate">Decide where to validate</a></nav>
+  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#format-a-message">Format a message</a><a href="#read-a-binary-header">Read a binary header</a><a href="#convert-a-buffer-to-a-fixed-size-array">Convert a buffer to a fixed-size array</a><a href="#decide-where-to-validate">Decide where to validate</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>
