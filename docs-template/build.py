@@ -79,7 +79,8 @@ class Blowfish(RegexLexer):
 def fence(renderer, tokens, i, options, env):
     tok = tokens[i]
     lang, _, label = tok.info.partition(" ")
-    caption = label or "PowerShell"
+    default_captions = {"bash": "Bash", "sh": "Shell", "powershell": "PowerShell"}
+    caption = label or default_captions.get(lang, "PowerShell")
     if lang == "text":
         caption = "Expected output"
     elif label == "excerpt":
@@ -175,6 +176,8 @@ def validate(out, search):
         pages[page.name] = parser
     for page, data in pages.items():
         for link in data.paths:
+            if link.startswith(("http://", "https://")):
+                continue
             name, _, fragment = unquote(link).partition("#")
             name = name or page
             if not (out / name).is_file() or (fragment and fragment not in pages[name].ids):
@@ -198,8 +201,14 @@ def build(out):
         fields = dict(title=escape(title), part=part, num=f"{i+1:02}", total=len(PAGES),
                       nav=sidebar(slug), toc=toc, article=content, pager=pager(i), slug=slug)
         (out / (slug + ".html")).write_text(template.format(**fields), encoding="utf-8", newline="\n")
-    for item in ("style.css", "site.js", "fish.svg"):
+    for item in ("style.css", "site.js", "fish.svg", "install.ps1"):
         shutil.copyfile(ASSETS / item, out / item)
+    # Keep Unix LF line endings on install.sh so `curl ... | bash` always works cleanly.
+    (out / "install.sh").write_text(
+        (ASSETS / "install.sh").read_text(encoding="utf-8"),
+        encoding="utf-8",
+        newline="\n",
+    )
     # A local script works even when the manual is opened via file://.
     (out / "search.js").write_text("window.chapters=" + json.dumps(search, ensure_ascii=False) + ";\n",
                                    encoding="utf-8", newline="\n")

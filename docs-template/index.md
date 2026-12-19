@@ -2,6 +2,30 @@
 
 Start with a temperature reading. By the end of this guide, you’ll be able to parse readings, summarize them on worker threads, publish a library and inspect what a program can do before you run it.
 
+## Install Blowfish
+
+Install the Cargo-free standalone Blowfish 0.2.0 toolchain (`bf`, `bf-analyzer`, bundled runtime and linker, and the matching VS Code extension) in one command. Each script detects your platform (`win32-x64`, `win32-arm64`, `linux-x64`, `darwin-arm64`, `darwin-x64`), verifies the archive against the release `SHA256SUMS`, and adds `bf` to your `PATH`.
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://dgawlik.github.io/blowfish-lang/install.ps1 | iex
+```
+
+**Linux & macOS (Bash)**
+
+```bash
+curl -fsSL https://dgawlik.github.io/blowfish-lang/install.sh | bash
+```
+
+Prefer to inspect or download the installer first? Grab [install.ps1](install.ps1) or [install.sh](install.sh) directly, or download an archive manually from the [GitHub releases](https://github.com/dgawlik/blowfish-lang/releases/tag/v0.2.0).
+
+Verify the installation:
+
+```powershell
+bf --version
+```
+
 ## Your first program
 
 Save the following as `hello.bf` in an empty directory. Each code sample with a filename is a complete file. Later chapters put several files in the same project.
@@ -26,15 +50,7 @@ Oslo reports 7 degrees
 
 ## Build and run
 
-You need the Blowfish repository, a Rust toolchain with Cargo that supports this workspace, and a native linker. On Windows, install the Visual Studio C++ build tools and Windows SDK for your architecture. Start PowerShell at the repository root.
-
-```powershell
-cargo build --release --locked -p bf-cli
-$env:Path = "$(Resolve-Path .\target\release);$env:Path"
-bf --help
-```
-
-Change into the directory containing `hello.bf`. The PATH change lasts for this terminal session. On Linux or macOS you can instead put the repository’s `target/release` directory on your shell’s PATH.
+Change into the directory containing `hello.bf`. No Rust toolchain, Cargo, or external C compiler is needed—ordinary executables, `--staticlib` exports, and `extern "C"` libraries build offline with the bundled runtime and linker.
 
 ```powershell
 bf run hello.bf
@@ -42,7 +58,11 @@ bf build hello.bf --release -o hello.exe
 .\hello.exe
 ```
 
-`run` compiles and executes the program immediately. `build` makes a native executable you can run again. If PowerShell cannot find `bf`, run `Get-Command bf` and check the PATH in that terminal. If the compiler mentions a file and a line, fix the first reported problem before tackling the rest.
+On Linux or macOS, omit `.exe` and run `./hello`.
+
+`run` compiles and executes the program immediately. `build` produces a standalone native executable you can run anywhere on the same platform. If your shell cannot find `bf`, restart the terminal (or on PowerShell run `Get-Command bf`) and confirm the install directory is on your `PATH`. If the compiler mentions a file and a line, fix the first reported problem before tackling the rest.
+
+*(Building from the repository source instead? Run `cargo build --release --locked -p bf-cli` and add `target/release` to your `PATH`.)*
 
 ## Choose a path
 

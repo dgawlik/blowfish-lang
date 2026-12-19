@@ -60,6 +60,18 @@
     <div class="kicker">Getting started <span>/</span> 01 of 26</div>
     <article><h1 id="blowfish-programmer-s-manual">Blowfish programmer’s manual</h1>
 <p>Start with a temperature reading. By the end of this guide, you’ll be able to parse readings, summarize them on worker threads, publish a library and inspect what a program can do before you run it.</p>
+<h2 id="install-blowfish">Install Blowfish</h2>
+<p>Install the Cargo-free standalone Blowfish 0.2.0 toolchain (<code>bf</code>, <code>bf-analyzer</code>, bundled runtime and linker, and the matching VS Code extension) in one command. Each script detects your platform (<code>win32-x64</code>, <code>win32-arm64</code>, <code>linux-x64</code>, <code>darwin-arm64</code>, <code>darwin-x64</code>), verifies the archive against the release <code>SHA256SUMS</code>, and adds <code>bf</code> to your <code>PATH</code>.</p>
+<p><strong>Windows (PowerShell)</strong></p>
+<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="nb">irm </span><span class="n">https</span><span class="p">://</span><span class="n">dgawlik</span><span class="p">.</span><span class="n">github</span><span class="p">.</span><span class="n">io</span><span class="p">/</span><span class="n">blowfish-lang</span><span class="p">/</span><span class="n">install</span><span class="p">.</span><span class="n">ps1</span> <span class="p">|</span> <span class="nb">iex</span>
+</code></pre></figure>
+<p><strong>Linux &amp; macOS (Bash)</strong></p>
+<figure class="code bash"><figcaption><span>Bash</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>curl<span class="w"> </span>-fsSL<span class="w"> </span>https://dgawlik.github.io/blowfish-lang/install.sh<span class="w"> </span><span class="p">|</span><span class="w"> </span>bash
+</code></pre></figure>
+<p>Prefer to inspect or download the installer first? Grab <a href="install.ps1">install.ps1</a> or <a href="install.sh">install.sh</a> directly, or download an archive manually from the <a href="https://github.com/dgawlik/blowfish-lang/releases/tag/v0.2.0">GitHub releases</a>.</p>
+<p>Verify the installation:</p>
+<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">bf</span> <span class="p">-</span><span class="n">-version</span>
+</code></pre></figure>
 <h2 id="your-first-program">Your first program</h2>
 <p>Save the following as <code>hello.bf</code> in an empty directory. Each code sample with a filename is a complete file. Later chapters put several files in the same project.</p>
 <figure class="code blowfish"><figcaption><span>hello.bf</span><a download href="examples/index/hello.bf" aria-label="Download hello.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
@@ -76,17 +88,14 @@
 </code></pre></figure>
 <p><code>main</code> is the entry point. <code>describe</code> calculates a string. Its last expression supplies the return value. <code>main</code> prints the string, so it declares an <code>effect</code>. Keeping the calculation separate makes it easy to test without capturing terminal output.</p>
 <h2 id="build-and-run">Build and run</h2>
-<p>You need the Blowfish repository, a Rust toolchain with Cargo that supports this workspace, and a native linker. On Windows, install the Visual Studio C++ build tools and Windows SDK for your architecture. Start PowerShell at the repository root.</p>
-<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">cargo</span> <span class="n">build</span> <span class="p">-</span><span class="n">-release</span> <span class="p">-</span><span class="n">-locked</span> <span class="n">-p</span> <span class="n">bf-cli</span>
-<span class="nv">$env:Path</span> <span class="p">=</span> <span class="s2">&quot;</span><span class="p">$(</span><span class="nb">Resolve-Path</span> <span class="p">.\</span><span class="n">target</span><span class="p">\</span><span class="n">release</span><span class="p">)</span><span class="s2">;$env:Path&quot;</span>
-<span class="n">bf</span> <span class="p">-</span><span class="n">-help</span>
-</code></pre></figure>
-<p>Change into the directory containing <code>hello.bf</code>. The PATH change lasts for this terminal session. On Linux or macOS you can instead put the repository’s <code>target/release</code> directory on your shell’s PATH.</p>
+<p>Change into the directory containing <code>hello.bf</code>. No Rust toolchain, Cargo, or external C compiler is needed—ordinary executables, <code>--staticlib</code> exports, and <code>extern &quot;C&quot;</code> libraries build offline with the bundled runtime and linker.</p>
 <figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">bf</span> <span class="n">run</span> <span class="n">hello</span><span class="p">.</span><span class="n">bf</span>
 <span class="n">bf</span> <span class="n">build</span> <span class="n">hello</span><span class="p">.</span><span class="n">bf</span> <span class="p">-</span><span class="n">-release</span> <span class="n">-o</span> <span class="n">hello</span><span class="p">.</span><span class="n">exe</span>
 <span class="p">.\</span><span class="n">hello</span><span class="p">.</span><span class="n">exe</span>
 </code></pre></figure>
-<p><code>run</code> compiles and executes the program immediately. <code>build</code> makes a native executable you can run again. If PowerShell cannot find <code>bf</code>, run <code>Get-Command bf</code> and check the PATH in that terminal. If the compiler mentions a file and a line, fix the first reported problem before tackling the rest.</p>
+<p>On Linux or macOS, omit <code>.exe</code> and run <code>./hello</code>.</p>
+<p><code>run</code> compiles and executes the program immediately. <code>build</code> produces a standalone native executable you can run anywhere on the same platform. If your shell cannot find <code>bf</code>, restart the terminal (or on PowerShell run <code>Get-Command bf</code>) and confirm the install directory is on your <code>PATH</code>. If the compiler mentions a file and a line, fix the first reported problem before tackling the rest.</p>
+<p><em>(Building from the repository source instead? Run <code>cargo build --release --locked -p bf-cli</code> and add <code>target/release</code> to your <code>PATH</code>.)</em></p>
 <h2 id="choose-a-path">Choose a path</h2>
 <ul>
 <li><strong>New to Blowfish?</strong> Read <a href="numbers.html">values and numbers</a> through <a href="collections.html">collections</a> in order. Change one example at a time and predict the result.</li>
@@ -99,7 +108,7 @@
 </article>
     <nav class="pager" aria-label="Adjacent chapters"><a href="numbers.html"><small>Next →</small>Values and numbers</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#your-first-program">Your first program</a><a href="#build-and-run">Build and run</a><a href="#choose-a-path">Choose a path</a><a href="#try-it">Try it</a></nav>
+  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#install-blowfish">Install Blowfish</a><a href="#your-first-program">Your first program</a><a href="#build-and-run">Build and run</a><a href="#choose-a-path">Choose a path</a><a href="#try-it">Try it</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>

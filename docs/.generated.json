@@ -63,6 +63,8 @@
   "functions.html",
   "generics.html",
   "index.html",
+  "install.ps1",
+  "install.sh",
   "interfaces.html",
   "memory.html",
   "metadata.html",
