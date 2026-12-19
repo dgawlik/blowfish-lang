@@ -11,9 +11,14 @@ bf-diagnostics.workspace = true
 sha2 = "0.10"
 semver = {version = "1", features = ["serde"]}
 zip = {version = "4", default-features = false, features = ["deflate", "zstd"]}
-ureq = {version="3",default-features=false,features=["native-tls"]}
 tempfile = "3"
 bf-types.workspace = true
+
+[target.'cfg(not(any(target_env = "musl", target_os = "macos")))'.dependencies]
+ureq = {version="3",default-features=false,features=["native-tls"]}
+
+[target.'cfg(any(target_env = "musl", target_os = "macos"))'.dependencies]
+ureq = {version="3",default-features=false,features=["rustls"]}
 
 [build-dependencies]
 sha2 = "0.10"

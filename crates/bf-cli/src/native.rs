@@ -6,6 +6,111 @@ use std::process::Command;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+
+/// Ordinary programs only need the matching startup archive and linker.
+/// Use absolute paths throughout so neither PATH nor the current project
+/// selects a linker or supplies an implicit library search directory.
+fn link_standalone(runtime: &Path, dir: &Path, out: &Path) -> Result<(), String> {
+    let exe = dir.join(if cfg!(windows) { "app.exe" } else { "app" });
+    let mut ld = Command::new(runtime.join(if cfg!(windows) { "rust-lld.exe" } else { "zig" }));
+    ld.current_dir(dir);
+    if cfg!(target_os = "macos") {
+        // Zig's Mach-O linker uses its bundled libSystem stub. No SDK,
+        // compiler runtime, or host architecture detection is required.
+        let target = if cfg!(target_arch = "aarch64") {
+            "aarch64-macos.11.0"
+        } else {
+            "x86_64-macos.11.0"
+        };
+        ld.args([
+            "build-exe",
+            "-O",
+            "ReleaseFast",
+            "-target",
+            target,
+            "-lc",
+            "-fno-compiler-rt",
+            "-fno-ubsan-rt",
+            "--zig-lib-dir",
+        ])
+        .arg(runtime.join("lib"))
+        .args(["-femit-bin=app", "program.o"])
+        .arg(runtime.join("libbf_standalone.a"));
+    } else if cfg!(windows) {
+        let machine = if cfg!(target_arch = "aarch64") {
+            "arm64pe"
+        } else {
+            "i386pep"
+        };
+        ld.args([
+            "-flavor",
+            "gnu",
+            "-m",
+            machine,
+            "-Bstatic",
+            "--no-insert-timestamp",
+        ])
+        .arg(runtime.join("crt2.o"))
+        .arg(runtime.join("crtbegin.o"));
+    } else {
+        ld.args([
+            "ld.lld",
+            "-static",
+            "-pie",
+            "--no-dynamic-linker",
+            "-z",
+            "noexecstack",
+        ])
+        .arg(runtime.join("rcrt1.o"))
+        .arg(runtime.join("crti.o"))
+        .arg(runtime.join("crtbeginS.o"));
+    }
+    if !cfg!(target_os = "macos") {
+        ld.args(["--gc-sections", "-s", "-o"])
+            .arg(&exe)
+            .arg("program.o")
+            .arg(runtime.join("libbf_standalone.a"));
+        if cfg!(windows) {
+            ld.arg("-L")
+                .arg(runtime)
+                .args([
+                    "-lmingw32",
+                    "-lbuiltins",
+                    "-lunwind",
+                    "-lmoldname",
+                    "-lmingwex",
+                    "-lmsvcrt",
+                    "-ladvapi32",
+                    "-lshell32",
+                    "-luser32",
+                    "-lkernel32",
+                    "-lntdll",
+                    "-lws2_32",
+                    "-lbcrypt",
+                    "-lbcryptprimitives",
+                    "-luserenv",
+                    "-lsynchronization",
+                ])
+                .arg(runtime.join("crtend.o"));
+        } else {
+            for file in ["libunwind.a", "libc.a", "crtendS.o", "crtn.o"] {
+                ld.arg(runtime.join(file));
+            }
+        }
+    }
+    let result = ld
+        .output()
+        .map_err(|e| format!("cannot start bundled linker: {e}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "native link failed ({}): {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    fs::copy(exe, out).map_err(err)?;
+    Ok(())
+}
 pub fn object(
     db: &SourceDb,
     ir: &IrModule,
@@ -105,11 +210,34 @@ pub fn build(args: &[String]) -> Result<ExitCode, String> {
     let tmp = tempfile::tempdir().map_err(err)?;
     let dir = tmp.path();
     fs::write(dir.join("program.o"), native.object).map_err(err)?;
+    let runtime = std::env::current_exe()
+        .map_err(err)?
+        .with_file_name("runtime");
+    if !library
+        && p.ir.functions.iter().all(|f| f.foreign.is_none())
+        && runtime.join("libbf_standalone.a").is_file()
+    {
+        link_standalone(&runtime, dir, &out)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     fs::write(dir.join("metadata.json"), native.metadata).map_err(err)?;
-    let rt = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("bf-rt");
+    // Installed toolchains carry the Rust runtime and its locked dependencies
+    // beside bf. A development build can use the original workspace directly.
+    let rt = if runtime.join("Cargo.lock").is_file() {
+        fs::copy(runtime.join("Cargo.lock"), dir.join("Cargo.lock")).map_err(err)?;
+        let vendor = runtime.join("vendor");
+        fs::create_dir(dir.join(".cargo")).map_err(err)?;
+        fs::write(
+            dir.join(".cargo/config.toml"),
+            format!("[source.crates-io]\nreplace-with='bundled'\n[source.bundled]\ndirectory={vendor:?}\n"),
+        ).map_err(err)?;
+        runtime.join("crates/bf-rt")
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bf-rt")
+    };
     let target = if library {
         "[lib]\npath='program.rs'\ncrate-type=['staticlib']"
     } else {

@@ -25,6 +25,17 @@ let server,
   connection,
   version = 0;
 const open = new Set();
+const reports = [];
+async function report(name, from = 0, expected = version) {
+  for (let i = 0; i < 200; i++) {
+    const found = reports
+      .slice(from)
+      .find((r) => r.uri === uri(name) && r.version === expected);
+    if (found) return found.diagnostics;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.fail("Missing diagnostics for " + name + " version " + expected);
+}
 before(async () => {
   write("project/bundle.json", {
     name: "example/demo",
@@ -82,6 +93,9 @@ before(async () => {
   connection = rpc.createMessageConnection(
     new rpc.StreamMessageReader(server.stdout),
     new rpc.StreamMessageWriter(server.stdin),
+  );
+  connection.onNotification("textDocument/publishDiagnostics", (params) =>
+    reports.push(params),
   );
   connection.listen();
   await connection.sendRequest("initialize", {
@@ -356,3 +370,139 @@ test(
     }
   },
 );
+
+test("compiler diagnostics track unsaved versions, UTF-16 ranges, warnings, fixes and close", async () => {
+  const name = "live/edit.bf";
+  const prefix = 'fn f() { let emoji = "🐟"\r\n    let x: Int = ';
+  await update(prefix + '"🐟" }', name);
+  const errors = await report(name);
+  const mismatch = errors.find((d) => d.code === "E_TYPE_MISMATCH");
+  assert.equal(mismatch.source, "bf");
+  assert.equal(mismatch.severity, 1);
+  assert.deepEqual(mismatch.range, {
+    start: { line: 1, character: 17 },
+    end: { line: 1, character: 21 },
+  });
+  await update("fn f() { let x = ", name);
+  includes(
+    (await report(name)).map((d) => d.code),
+    "E_PARSE_EXPR",
+  );
+  await update("use std::io\nfn f(){io.println(1)}", name);
+  includes(
+    (await report(name)).map((d) => d.code),
+    "E_EFFECT_IN_PURE_FN",
+  );
+  await update("fn f() -> Int { let mut n=0\n if true { let n=1 }\n n }", name);
+  assert.ok(
+    (await report(name)).some(
+      (d) => d.code === "W_SHADOW_OUTER_MUT" && d.severity === 2,
+    ),
+  );
+  const from = reports.length;
+  for (let i = 0; i < 50; i++)
+    await update("fn f() { invalid" + i + " }", name);
+  await update("fn f() -> Int { 42 }", name);
+  assert.deepEqual(await report(name, from), []);
+  const last = version;
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(reports.filter((r) => r.uri === uri(name)).at(-1).version, last);
+  await connection.sendNotification("textDocument/didClose", {
+    textDocument: { uri: uri(name) },
+  });
+  open.delete(name);
+  await new Promise((r) => setTimeout(r, 50));
+  const closed = reports.filter((r) => r.uri === uri(name)).at(-1);
+  assert.equal(closed.version, undefined);
+  assert.deepEqual(closed.diagnostics, []);
+});
+
+test("inference powers generic calls, structural fields and hover on unsaved files", async () => {
+  const prefix = "fn id[T](x:T) -> T { x }\nfn f(){\n";
+  includes(
+    await labels(prefix + 'id(b"hello").|@|}'),
+    "compact",
+    "read_u16_be",
+    "try_to_array",
+  );
+  includes(
+    await labels(prefix + 'let v = id({station:"Riga", temp:4})\nv.|@|'),
+    "station",
+    "temp",
+  );
+  assert.match(await hover(prefix + 'let v = id(b"hi")\nv|@| }'), /v: Bytes/);
+  includes(await labels(prefix + 'let v = id(b"hi")\nv.co|@|}'), "compact");
+});
+
+test("compiler follows aliases, unsaved dependencies, closed files and watch events", async () => {
+  const main = "live/main.bf",
+    dep = "live/model.bf";
+  write(dep, "pub fn value() -> Int { 4 }");
+  await update("use model::{value as read}\nfn f() -> Int { read() }", main);
+  const mainVersion = version;
+  assert.deepEqual(await report(main), []);
+  let from = reports.length;
+  await update('pub fn value() -> Str { "abc" }', dep);
+  includes(
+    (await report(main, from, mainVersion)).map((d) => d.code),
+    "E_TYPE_MISMATCH",
+  );
+  from = reports.length;
+  await connection.sendNotification("textDocument/didClose", {
+    textDocument: { uri: uri(dep) },
+  });
+  open.delete(dep);
+  assert.deepEqual(await report(main, from, mainVersion), []);
+  from = reports.length;
+  write(dep, 'pub fn value() -> Int { "wrong" }');
+  await connection.sendNotification("workspace/didChangeWatchedFiles", {
+    changes: [{ uri: uri(dep), type: 2 }],
+  });
+  const issue = (await report(main, from, mainVersion))[0];
+  assert.equal(issue.relatedInformation[0].location.uri, uri(dep));
+  await update("use common::archived\nfn f() -> Int { archived() }");
+  assert.deepEqual(await report(src), []);
+});
+
+test("restricted and disabled analysis clears errors and retains syntax completions", async () => {
+  for (const settings of [
+    { trusted: false },
+    { trusted: true, diagnostics: false },
+  ]) {
+    await connection.sendNotification("workspace/didChangeConfiguration", {
+      settings,
+    });
+    await update("fn f(){ missing }");
+    assert.deepEqual(await report(src), []);
+    includes(await labels("fn f(a: Bytes){ a.|@| }"), "compact");
+  }
+  await connection.sendNotification("workspace/didChangeConfiguration", {
+    settings: { trusted: true },
+  });
+});
+
+test("compiler completion latency during repeated edits to the 1BRC sample", async (t) => {
+  const main = fs.readFileSync("../benchmarks/1brc/src/main.bf", "utf8");
+  await update(main);
+  assert.deepEqual(await report(src), []);
+  const timings = [];
+  for (let i = 0; i < 60; i++) {
+    const start = performance.now();
+    const result = await labels(
+      main +
+        '\nfn passthrough[T](x:T) -> T { x }\nfn probe(){passthrough(b"' +
+        i +
+        '").|@|}',
+    );
+    includes(result, "compact", "try_to_array");
+    timings.push(performance.now() - start);
+  }
+  timings.sort((a, b) => a - b);
+  t.diagnostic(
+    "edit + completion median " +
+      timings[30].toFixed(2) +
+      " ms, p95 " +
+      timings[56].toFixed(2) +
+      " ms",
+  );
+});

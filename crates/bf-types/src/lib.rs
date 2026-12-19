@@ -2001,6 +2001,7 @@ struct TypeParamScope {
 
 pub(crate) struct TypeChecker<'a> {
     audit_receivers: Option<&'a mut BTreeMap<usize, &'static str>>,
+    editor_types: Option<Vec<(Span, Ty)>>,
     interfaces: interfaces::Registry,
     sources: Vec<&'a ast::Program>,
     metadata: HashMap<meta::Descriptor, usize>,
@@ -2084,7 +2085,21 @@ pub fn check_program(program: &ast::Program, diags: &mut DiagnosticBag) -> HirPr
 /// Runs Stage 2 HM type & effect inference + Stage 3 Monomorphization across multiple modules
 /// (enforcing `pub` and `opaque type` module boundaries).
 pub fn check_modules(modules: &[ModuleInput<'_>], diags: &mut DiagnosticBag) -> HirProgram {
-    check_inputs(modules, diags, None)
+    check_inputs(modules, diags, None, None)
+}
+
+/// Types at source sites in the last (editor) module. Resolve after inference so
+/// later constraints, including generic calls and mailbox sends, are reflected.
+pub struct EditorType {
+    pub span: Span,
+    pub name: String,
+    pub fields: Vec<(String, String)>,
+}
+
+pub fn analyze_modules(modules: &[ModuleInput<'_>], diags: &mut DiagnosticBag) -> Vec<EditorType> {
+    let mut types = Vec::new();
+    check_inputs(modules, diags, None, Some(&mut types));
+    types
 }
 
 /// Resolve ambiguous member names before dead code removal. In particular,
@@ -2100,6 +2115,7 @@ pub fn audit_receivers(program: &ast::Program) -> BTreeMap<usize, &'static str> 
         }],
         &mut diags,
         Some(&mut receivers),
+        None,
     );
     receivers
 }
@@ -2108,6 +2124,7 @@ fn check_inputs(
     modules: &[ModuleInput<'_>],
     diags: &mut DiagnosticBag,
     audit_receivers: Option<&mut BTreeMap<usize, &'static str>>,
+    mut editor: Option<&mut Vec<EditorType>>,
 ) -> HirProgram {
     // A worker can use a collection before a later send constrains its
     // mailbox. Retry failed dispatch once, carrying only the collection
@@ -2119,6 +2136,7 @@ fn check_inputs(
         modules,
         &mut trial,
         receivers.as_deref_mut(),
+        editor.as_deref_mut(),
         HashMap::new(),
     );
     if !trial.has_errors() || hints.is_empty() {
@@ -2128,13 +2146,14 @@ fn check_inputs(
     if let Some(map) = receivers.as_deref_mut() {
         map.clear()
     }
-    check_pass(modules, diags, receivers, hints).0
+    check_pass(modules, diags, receivers, editor, hints).0
 }
 
 fn check_pass(
     modules: &[ModuleInput<'_>],
     diags: &mut DiagnosticBag,
     audit_receivers: Option<&mut BTreeMap<usize, &'static str>>,
+    editor: Option<&mut Vec<EditorType>>,
     collection_hints: HashMap<Span, Option<usize>>,
 ) -> (HirProgram, HashMap<Span, Option<usize>>) {
     let mod_count = modules.len();
@@ -2166,6 +2185,7 @@ fn check_pass(
         collection_hints,
         pending_collections: Vec::new(),
         audit_receivers,
+        editor_types: editor.as_ref().map(|_| Vec::new()),
         interfaces,
         sources: modules.iter().map(|m| m.program).collect(),
         metadata: HashMap::new(),
@@ -2212,6 +2232,26 @@ fn check_pass(
         outer_mut_used_after_shadow: HashSet::new(),
     };
     let program = checker.run_modules(&inputs);
+    if let Some(output) = editor {
+        output.clear(); // A second inference pass supersedes all speculative sites.
+        let display = |ty: &Ty| checker.subst.format_ty_with_defs(ty, &checker.nominal_defs);
+        for (span, ty) in checker.editor_types.take().unwrap_or_default() {
+            let name = display(&ty);
+            if name.starts_with("?T") || name == "{integer}" || name == "{float}" {
+                continue;
+            }
+            // Only structural records expose their fields here. The editor uses
+            // declaration visibility and docs for nominal and opaque types.
+            let fields = match checker.subst.resolve(&ty) {
+                Ty::Record { fields, .. } => fields
+                    .into_iter()
+                    .map(|(key, field)| (key, display(&field.ty)))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            output.push(EditorType { span, name, fields });
+        }
+    }
     let mut hints = HashMap::new();
     for (site, ty) in &checker.pending_collections {
         match checker.subst.resolve(ty) {
@@ -6267,6 +6307,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    fn record_editor_type(&mut self, span: Span, ty: &Ty) {
+        if self.cur_module_id == self.root_module_id
+            && let Some(sites) = &mut self.editor_types
+        {
+            sites.push((span, ty.clone()));
+        }
+    }
+
     pub(crate) fn alloc_local_binding(
         &mut self,
         name: String,
@@ -6275,6 +6323,7 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) -> LocalId {
         self.register_shadow_check(&name, span);
+        self.record_editor_type(span, &ty);
         let id = self.alloc_local();
         let binding = LocalBinding {
             id,
@@ -6974,6 +7023,7 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn check_expr(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> TypedExpr {
         let value = self.check_expr_inner(expr, expected);
+        self.record_editor_type(expr.span, &value.ty);
         if matches!(
             self.subst.resolve(&value.ty),
             Ty::Handle(HandleKind::Inbox, ..)

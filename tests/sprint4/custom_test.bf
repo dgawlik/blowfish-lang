@@ -10,7 +10,7 @@ type User = {
 
 alias UserLike = {
     name: Str,
-    age: Int
+    age: Int,
     job: Char
 }
 

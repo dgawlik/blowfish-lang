@@ -1,4 +1,30 @@
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+
+// Ship only the compiler frontend. Installed users need neither Cargo nor bf.
+const output = execFileSync(
+  "cargo",
+  [
+    "build",
+    "--locked",
+    "--release",
+    "-p",
+    "bf-analyzer",
+    "--message-format=json",
+  ],
+  { encoding: "utf8" },
+);
+const artifact = output
+  .trim()
+  .split("\n")
+  .map((line) => JSON.parse(line))
+  .find((item) => item.target?.name === "bf-analyzer" && item.executable);
+fs.mkdirSync("dist", { recursive: true });
+fs.copyFileSync(
+  artifact.executable,
+  path.join("dist", path.basename(artifact.executable)),
+);
 import { build } from "esbuild";
 await build({
   entryPoints: ["src/extension.ts", "src/server.ts"],

@@ -1249,7 +1249,8 @@ impl<'a> TypeChecker<'a> {
 
             // Push bindings into scope for guard & body.
             self.push_scope();
-            for (name, (id, is_mut, ty, _)) in &bindings {
+            for (name, (id, is_mut, ty, span)) in &bindings {
+                self.record_editor_type(*span, ty);
                 self.scopes.last_mut().unwrap().insert(
                     name.clone(),
                     LocalBinding {
@@ -1397,7 +1398,8 @@ impl<'a> TypeChecker<'a> {
         );
 
         self.push_scope();
-        for (name, (id, is_mut, ty, _)) in &bindings {
+        for (name, (id, is_mut, ty, span)) in &bindings {
+            self.record_editor_type(*span, ty);
             self.scopes.last_mut().unwrap().insert(
                 name.clone(),
                 LocalBinding {
@@ -1494,7 +1496,8 @@ impl<'a> TypeChecker<'a> {
             &BTreeSet::new(),
         );
         self.push_scope();
-        for (name, (id, is_mut, ty, _)) in &bindings {
+        for (name, (id, is_mut, ty, span)) in &bindings {
+            self.record_editor_type(*span, ty);
             self.scopes.last_mut().unwrap().insert(
                 name.clone(),
                 LocalBinding {
@@ -1567,6 +1570,7 @@ impl<'a> TypeChecker<'a> {
             let eff_mut = is_mut || *pat_mut;
             let id = self.alloc_local();
             self.register_shadow_check(name, pattern.span);
+            self.record_editor_type(pattern.span, &target_ty);
             self.scopes.last_mut().unwrap().insert(
                 name.clone(),
                 LocalBinding {
@@ -1618,6 +1622,7 @@ impl<'a> TypeChecker<'a> {
         }
         for (name, (id, b_mut, b_ty, b_span)) in bindings {
             self.register_shadow_check(&name, b_span);
+            self.record_editor_type(b_span, &b_ty);
             self.scopes.last_mut().unwrap().insert(
                 name.clone(),
                 LocalBinding {

@@ -907,6 +907,12 @@ fn host_isa(ir: &IrModule, aot: bool, release: bool) -> Result<Arc<dyn TargetIsa
     }
 
     let mut flag_builder = settings::builder();
+    // Internal calls return flattened composites and mut write-backs. These
+    // can exceed the ISA's return registers (even a Bytes view on x64).
+    // Let Cranelift pass a hidden return area on both sides of those calls.
+    flag_builder
+        .set("enable_multi_ret_implicit_sret", "true")
+        .map_err(|e| format!("failed to configure multi-value returns: {e}"))?;
     flag_builder
         .set("opt_level", if release { "speed" } else { "none" })
         .map_err(|e| format!("failed to set Cranelift opt_level: {e}"))?;
@@ -1008,11 +1014,26 @@ pub fn compile_object(ir: &IrModule, release: bool) -> Result<NativeObject, Stri
         true,
         Box::new(()),
     )?;
-    let object = compiled.module.finish().emit().map_err(|e| e.to_string())?;
+    let metadata = serde_json::to_vec(&(&ir.type_defs, &compiled.recipes))
+        .map_err(|e| e.to_string())?;
+    let mut module = compiled.module;
+    if ir.main_fn.is_some() {
+        // The prebuilt runtime reads this table directly, so ordinary builds
+        // need no per-program Rust wrapper or generated Rust source.
+        let id = module
+            .declare_data("bf_program_metadata", Linkage::Export, false, false)
+            .map_err(|e| e.to_string())?;
+        let mut bytes = (metadata.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&metadata);
+        let mut data = DataDescription::new();
+        data.set_align(8);
+        data.define(bytes.into_boxed_slice());
+        module.define_data(id, &data).map_err(|e| e.to_string())?;
+    }
+    let object = module.finish().emit().map_err(|e| e.to_string())?;
     Ok(NativeObject {
         object,
-        metadata: serde_json::to_vec(&(&ir.type_defs, compiled.recipes))
-            .map_err(|e| e.to_string())?,
+        metadata,
         clif: ClifDump {
             functions: compiled.clif_dumps,
         },

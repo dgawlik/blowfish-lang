@@ -2,8 +2,8 @@
   "name": "blowfish-language",
   "displayName": "Blowfish",
   "publisher": "blowfish-local",
-  "version": "0.1.0",
-  "description": "Syntax highlighting, completions, hover documentation and definitions for Blowfish.",
+  "version": "0.2.0",
+  "description": "Compiler diagnostics, inferred completions, syntax highlighting, hover documentation and definitions for Blowfish.",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -41,6 +41,18 @@
     "configuration": {
       "title": "Blowfish",
       "properties": {
+        "blowfish.diagnostics": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use the bundled compiler for diagnostics and inferred types in trusted workspaces."
+        },
+        "blowfish.diagnosticDelay": {
+          "type": "number",
+          "default": 160,
+          "minimum": 0,
+          "maximum": 2000,
+          "description": "Milliseconds to wait after editing before checking open Blowfish files."
+        },
         "blowfish.packages": {
           "type": "object",
           "default": {},

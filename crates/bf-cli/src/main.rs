@@ -51,6 +51,10 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "-V" | "--version" => {
+            println!("bf {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         cmd @ ("audit" | "lock" | "pack") => {
             bundles::dispatch(cmd, &args[1..]).unwrap_or_else(|e| {
                 eprintln!("error: {e}");

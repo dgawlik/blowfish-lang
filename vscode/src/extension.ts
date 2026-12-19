@@ -5,8 +5,18 @@ let client: LanguageClient | undefined;
 export async function activate(context: vscode.ExtensionContext) {
   const settings = () => ({
     trusted: vscode.workspace.isTrusted,
+    diagnostics: vscode.workspace
+      .getConfiguration("blowfish")
+      .get("diagnostics", true),
+    diagnosticDelay: vscode.workspace
+      .getConfiguration("blowfish")
+      .get("diagnosticDelay", 160),
     packages: vscode.workspace.getConfiguration("blowfish").get("packages", {}),
   });
+  const watcher = vscode.workspace.createFileSystemWatcher(
+    "**/{*.bf,*.bfz,bundle.json,bundle.lock}",
+  );
+  context.subscriptions.push(watcher);
   const server = new LanguageClient(
     "blowfish",
     "Blowfish",
@@ -17,6 +27,9 @@ export async function activate(context: vscode.ExtensionContext) {
     {
       documentSelector: [{ language: "blowfish" }],
       initializationOptions: settings(),
+      synchronize: {
+        fileEvents: watcher,
+      },
     },
   );
   client = server;

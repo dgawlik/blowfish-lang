@@ -1,5 +1,6 @@
 **/*
 !dist/*.js
+!dist/bf-analyzer*
 !syntaxes/*.json
 !language-configuration.json
 !package.json

@@ -8,14 +8,14 @@ pub struct Graph {
 fn fetch(url: &str) -> Result<Vec<u8>> {
     if url.starts_with("https://") {
         use ureq::tls::{TlsConfig, TlsProvider};
+        #[cfg(any(target_env = "musl", target_os = "macos"))]
+        let provider = TlsProvider::Rustls;
+        #[cfg(not(any(target_env = "musl", target_os = "macos")))]
+        let provider = TlsProvider::NativeTls;
         let agent = ureq::Agent::config_builder()
             .https_only(true)
             .timeout_global(Some(std::time::Duration::from_secs(60)))
-            .tls_config(
-                TlsConfig::builder()
-                    .provider(TlsProvider::NativeTls)
-                    .build(),
-            )
+            .tls_config(TlsConfig::builder().provider(provider).build())
             .build()
             .new_agent();
         agent

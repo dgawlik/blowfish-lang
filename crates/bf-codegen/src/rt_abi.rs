@@ -167,6 +167,22 @@ pub struct RuntimeFuncs {
 }
 
 pub fn register_runtime_symbols(builder: &mut JITBuilder) {
+    // A statically linked musl process has no dynamic symbol lookup. Bind
+    // Cranelift's bulk-memory libcalls explicitly in that configuration.
+    #[cfg(target_env = "musl")]
+    {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn memcpy(dst: *mut c_void, src: *const c_void, size: usize) -> *mut c_void;
+            fn memmove(dst: *mut c_void, src: *const c_void, size: usize) -> *mut c_void;
+            fn memset(dst: *mut c_void, byte: i32, size: usize) -> *mut c_void;
+            fn memcmp(a: *const c_void, b: *const c_void, size: usize) -> i32;
+        }
+        builder.symbol("memcpy", memcpy as *const u8);
+        builder.symbol("memmove", memmove as *const u8);
+        builder.symbol("memset", memset as *const u8);
+        builder.symbol("memcmp", memcmp as *const u8);
+    }
     macro_rules! sym {
         ($name:ident) => {
             builder.symbol(stringify!($name), bf_rt::$name as *const u8);

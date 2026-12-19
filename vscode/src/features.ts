@@ -6,6 +6,7 @@ import {
   Position,
 } from "vscode-languageserver/node";
 import { Source, Binding, identifier } from "./indexer";
+import type { Site } from "./analyzer";
 import { Workspace } from "./workspace";
 
 const access = [".", "?.", "::"];
@@ -71,12 +72,51 @@ export class Features {
   constructor(
     private ws: Workspace,
     private file: Source,
-  ) {}
+    sites: Site[] = [],
+  ) {
+    for (const site of sites) {
+      // Prefer the innermost expression ending at the receiver token.
+      const previous = this.sites.get(site[1]);
+      if (!previous || site[0] >= previous[0]) this.sites.set(site[1], site);
+    }
+  }
+  private sites = new Map<number, Site>();
+  private inferred(b: Binding, index: number): Binding {
+    if (b.file !== this.file || b.kind !== Kind.Variable) return b;
+    const site = this.sites.get(this.file.tokens[index]?.end);
+    if (!site) return b;
+    const [, , type, fields] = site;
+    return {
+      ...b,
+      type,
+      signature:
+        !b.type && b.signature ? b.signature + ": " + type : b.signature,
+      fields:
+        b.fields ??
+        (fields.length
+          ? fields.map(([name, fieldType]) => ({
+              name,
+              type: fieldType,
+              kind: Kind.Field,
+              signature: name + ": " + fieldType,
+              docs: "",
+              file: b.file,
+              at: -1,
+            }))
+          : undefined),
+    };
+  }
+  private typedLocal(b: Binding) {
+    if (b.type) return b;
+    const binding = this.inferred(b, b.at);
+    if (binding.type || b.element || b.expr === undefined) return binding;
+    return this.inferred(b, b.expr);
+  }
   private visible(file: Source, index: number) {
     const locals = file.locals
       .filter((l) => l.from! <= index && index <= l.until!)
       .reverse();
-    return [...locals, ...this.globals(file)];
+    return [...locals.map((b) => this.typedLocal(b)), ...this.globals(file)];
   }
   private lookup(file: Source, index: number, name: string) {
     return (
@@ -109,7 +149,20 @@ export class Features {
     }
     if (cache.has(i)) return cache.get(i);
     cache.set(i, undefined);
-    const item = this.evaluate(file, i, depth);
+    let item = this.evaluate(file, i, depth);
+    if (file === this.file && this.sites.has(file.tokens[i]?.end)) {
+      item = this.inferred(
+        item ?? {
+          file,
+          at: i,
+          name: "",
+          signature: "",
+          docs: "",
+          kind: Kind.Variable,
+        },
+        i,
+      );
+    }
     cache.set(i, item);
     return item;
   }
@@ -191,7 +244,7 @@ export class Features {
       args = typeArgs(ty);
     const inScope = this.globals(context);
     const origin =
-      b.expr !== undefined && !b.type
+      b.expr !== undefined
         ? this.expression(b.file, b.expr, depth + 1)?.file
         : b.file;
     const qualified = ty.split(/[\[?]/)[0].split("::");
@@ -211,7 +264,7 @@ export class Features {
         [...this.globals(origin ?? b.file), ...inScope].find(
           (g) =>
             (g.kind === Kind.Struct || g.kind === Kind.Interface) &&
-            g.name === name,
+            (g.name === name || g.file.word(g.at) === name),
         ));
     const result: Binding[] = [];
     if (!staticAccess && b.fields) result.push(...b.fields);
@@ -390,7 +443,8 @@ export class Features {
   }
   hover(pos: Position) {
     const at = this.tokenAt(pos),
-      target = at >= 0 ? this.target(at) : undefined;
+      raw = at >= 0 ? this.target(at) : undefined,
+      target = raw && this.typedLocal(raw);
     return target?.signature
       ? { contents: this.docs(target), range: range(this.file, at) }
       : null;
