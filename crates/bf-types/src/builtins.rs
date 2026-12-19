@@ -902,6 +902,23 @@ impl<'a> TypeChecker<'a> {
             if !cands.is_empty() {
                 return self.build_fn_value_expr(cands[0], None, span);
             }
+            if let Some(src_mod) = self.resolve_module_prefix(mod_name)
+                && self.module_names[src_mod.0 as usize].starts_with("std::")
+            {
+                self.diags.error(
+                    "E_UNKNOWN_STD_OP",
+                    format!(
+                        "unknown operation {}::{}",
+                        self.module_names[src_mod.0 as usize], field.node
+                    ),
+                    span,
+                );
+                return TypedExpr {
+                    kind: TypedExprKind::UnitLit,
+                    ty: self.subst.fresh_var(),
+                    span,
+                };
+            }
         }
 
         let recv_t = self.check_expr(receiver, None);

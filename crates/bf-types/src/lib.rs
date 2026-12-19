@@ -3141,29 +3141,51 @@ impl<'a> TypeChecker<'a> {
                 }
                 let parts: Vec<String> = u.path.iter().map(|s| s.node.clone()).collect();
                 if parts.first().map(|s| s.as_str()) == Some("std") {
-                    // Built-in `std::*` namespace
-                    if u.group.is_empty() {
-                        let alias = u
-                            .alias
-                            .as_ref()
-                            .map(|a| a.node.clone())
-                            .unwrap_or_else(|| parts.last().cloned().unwrap_or_default());
-                        self.imported_modules[mod_id.0 as usize].insert(alias, parts);
-                    } else {
-                        for it in &u.group {
-                            let mut full = parts.clone();
-                            full.push(it.name.node.clone());
-                            let alias = it
+                    if parts.get(1).map(|s| s.as_str()) == Some("__os")
+                        && !self.module_names[mod_id.0 as usize].starts_with("std::")
+                    {
+                        self.diags.error(
+                            "E_PRIVATE_ITEM",
+                            "`std::__os` is internal to the standard library",
+                            u.span,
+                        );
+                        done[i] = true;
+                        progress = true;
+                        continue;
+                    }
+                    // If a real Blowfish `.bf` stdlib module is loaded for this `std::*` path,
+                    // resolve it through the normal module/item export pipeline below!
+                    let is_loaded_std = self.resolve_module_path_via_exports(&parts).is_some()
+                        || (u.group.is_empty()
+                            && parts.len() >= 2
+                            && self
+                                .resolve_module_path_via_exports(&parts[..parts.len() - 1])
+                                .is_some());
+                    if !is_loaded_std {
+                        // Built-in compiler-intrinsic `std::*` namespace
+                        if u.group.is_empty() {
+                            let alias = u
                                 .alias
                                 .as_ref()
                                 .map(|a| a.node.clone())
-                                .unwrap_or_else(|| it.name.node.clone());
-                            self.imported_modules[mod_id.0 as usize].insert(alias, full);
+                                .unwrap_or_else(|| parts.last().cloned().unwrap_or_default());
+                            self.imported_modules[mod_id.0 as usize].insert(alias, parts);
+                        } else {
+                            for it in &u.group {
+                                let mut full = parts.clone();
+                                full.push(it.name.node.clone());
+                                let alias = it
+                                    .alias
+                                    .as_ref()
+                                    .map(|a| a.node.clone())
+                                    .unwrap_or_else(|| it.name.node.clone());
+                                self.imported_modules[mod_id.0 as usize].insert(alias, full);
+                            }
                         }
+                        done[i] = true;
+                        progress = true;
+                        continue;
                     }
-                    done[i] = true;
-                    progress = true;
-                    continue;
                 }
 
                 if u.group.is_empty() {
@@ -3203,30 +3225,58 @@ impl<'a> TypeChecker<'a> {
                                 );
                                 done[i] = true;
                                 progress = true;
+                            } else if parts[0] == "std"
+                                && matches!(
+                                    item_name.as_str(),
+                                    "File"
+                                        | "TcpStream"
+                                        | "TcpListener"
+                                        | "UdpSocket"
+                                        | "ChildProcess"
+                                )
+                            {
+                                // Built-in OS handle types are pre-registered in `resolve_type_expr`.
+                                done[i] = true;
+                                progress = true;
                             }
                         }
                     }
                 } else {
                     // Grouped import: `use a::b::{C, d as e}`
                     if let Some(src_mod) = self.resolve_module_path_via_exports(&parts) {
+                        let is_builtin_handle = |name: &str| {
+                            parts.first().map(|s| s.as_str()) == Some("std")
+                                && matches!(
+                                    name,
+                                    "File"
+                                        | "TcpStream"
+                                        | "TcpListener"
+                                        | "UdpSocket"
+                                        | "ChildProcess"
+                                )
+                        };
                         let mut all_resolved = true;
                         for it in &u.group {
-                            if !self.module_exports[src_mod.0 as usize].contains_key(&it.name.node) {
+                            if !self.module_exports[src_mod.0 as usize].contains_key(&it.name.node)
+                                && !is_builtin_handle(&it.name.node)
+                            {
                                 all_resolved = false;
                                 break;
                             }
                         }
                         if all_resolved {
                             for it in &u.group {
-                                let exported = self.module_exports[src_mod.0 as usize]
-                                    [&it.name.node]
-                                    .clone();
-                                let alias = it
-                                    .alias
-                                    .as_ref()
-                                    .map(|a| a.node.clone())
-                                    .unwrap_or_else(|| it.name.node.clone());
-                                self.register_imported_item(mod_id, u.is_pub, &alias, exported);
+                                if let Some(exported) = self.module_exports[src_mod.0 as usize]
+                                    .get(&it.name.node)
+                                    .cloned()
+                                {
+                                    let alias = it
+                                        .alias
+                                        .as_ref()
+                                        .map(|a| a.node.clone())
+                                        .unwrap_or_else(|| it.name.node.clone());
+                                    self.register_imported_item(mod_id, u.is_pub, &alias, exported);
+                                }
                             }
                             done[i] = true;
                             progress = true;
@@ -8826,6 +8876,7 @@ impl<'a> TypeChecker<'a> {
         };
         if let Some([std, m, n]) = std_path.as_deref()
             && std == "std"
+            && (m == "__os" || !self.mod_by_name.contains_key(&format!("std::{m}")))
         {
             if let Some(call) = self.os_call(m, n, None, args, span) {
                 if !type_args.is_empty() {
@@ -8839,7 +8890,7 @@ impl<'a> TypeChecker<'a> {
             }
             // Avoid reinterpreting an unknown standard operation as an
             // indirect call through its own first-class adapter.
-            if matches!(m.as_str(), "net" | "fs" | "proc" | "time" | "rand") {
+            if matches!(m.as_str(), "net" | "fs" | "proc" | "time" | "rand" | "__os") {
                 self.diags.error(
                     "E_UNKNOWN_STD_OP",
                     format!("unknown operation std::{m}::{n}"),
@@ -8873,6 +8924,18 @@ impl<'a> TypeChecker<'a> {
                     return self.check_overloaded_call_candidates(
                         &cands, fn_name, type_args, args, span,
                     );
+                }
+                if mod_key.starts_with("std::") && self.mod_by_name.contains_key(&mod_key) {
+                    self.diags.error(
+                        "E_UNKNOWN_STD_OP",
+                        format!("unknown operation {mod_key}::{fn_name}"),
+                        span,
+                    );
+                    return TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: self.subst.fresh_var(),
+                        span,
+                    };
                 }
             }
         }
@@ -9471,6 +9534,8 @@ impl<'a> TypeChecker<'a> {
                 }
                 if path.len() == 2
                     && path[0] == "std"
+                    && (path[1] == "__os"
+                        || !self.mod_by_name.contains_key(&format!("std::{}", path[1])))
                     && let Some(call) = self.os_call(&path[1], &method.node, None, args, span)
                 {
                     if !type_args.is_empty() {
@@ -9498,6 +9563,23 @@ impl<'a> TypeChecker<'a> {
                     args,
                     span,
                 );
+            }
+            if let Some(src_mod) = self.resolve_module_prefix(mod_name)
+                && self.module_names[src_mod.0 as usize].starts_with("std::")
+            {
+                self.diags.error(
+                    "E_UNKNOWN_STD_OP",
+                    format!(
+                        "unknown operation {}::{}",
+                        self.module_names[src_mod.0 as usize], method.node
+                    ),
+                    span,
+                );
+                return TypedExpr {
+                    kind: TypedExprKind::UnitLit,
+                    ty: self.subst.fresh_var(),
+                    span,
+                };
             }
         }
 

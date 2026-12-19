@@ -7,6 +7,7 @@ members = [
     "crates/bf-bundle",
     "crates/bf-diagnostics",
     "crates/bf-syntax",
+    "crates/bf-stdlib",
     "crates/bf-types",
     "crates/bf-hir",
     "crates/bf-ir",
@@ -31,6 +32,7 @@ cranelift-module = "0.138"
 cranelift-native = "0.138"
 bf-diagnostics = { path = "crates/bf-diagnostics" }
 bf-syntax = { path = "crates/bf-syntax" }
+bf-stdlib = { path = "crates/bf-stdlib" }
 bf-types = { path = "crates/bf-types" }
 bf-hir = { path = "crates/bf-hir" }
 bf-ir = { path = "crates/bf-ir" }

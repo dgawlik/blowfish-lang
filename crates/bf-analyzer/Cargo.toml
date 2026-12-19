@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 bf-diagnostics.workspace = true
 bf-syntax.workspace = true
+bf-stdlib.workspace = true
 bf-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

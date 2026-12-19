@@ -29,7 +29,12 @@ function snapshot(ws: Workspace, root: Source, text: string): Snapshot {
   function visit(file: Source, through: number): string {
     const known = names.get(file.path);
     if (known) return known;
-    const name = "editor_" + names.size;
+    const isStdlibFile =
+      path.basename(path.dirname(file.path)) === "stdlib" ||
+      file.path.startsWith(stdlib + path.sep);
+    const name = isStdlibFile
+      ? "std::" + path.basename(file.path, ".bf")
+      : "editor_" + names.size;
     names.set(file.path, name);
     const imports: Record<string, string> = Object.create(null);
     for (const imp of file.imports) {

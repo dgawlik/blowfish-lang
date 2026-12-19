@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 bf-diagnostics.workspace = true
 bf-syntax.workspace = true
+bf-stdlib.workspace = true
 bf-types.workspace = true
 bf-hir.workspace = true
 bf-ir.workspace = true

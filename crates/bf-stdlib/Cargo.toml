@@ -1,0 +1,8 @@
+[package]
+name = "bf-stdlib"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bf-diagnostics.workspace = true
+bf-syntax.workspace = true

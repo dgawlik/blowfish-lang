@@ -97,14 +97,26 @@ fn analyze(modules: Vec<Module>) -> Value {
     }
     let mut types = Vec::new();
     if !diags.has_errors() {
-        let inputs: Vec<_> = modules
+        let user_refs: Vec<&Program> = programs.iter().collect();
+        let std_modules =
+            bf_stdlib::load_std_modules(&user_refs, &mut db, &mut diags).unwrap_or_default();
+        let mut inputs: Vec<ModuleInput<'_>> = std_modules
             .iter()
-            .zip(&programs)
-            .map(|(m, program)| ModuleInput {
-                name: m.name.clone(),
+            .filter(|(name, _)| !modules.iter().any(|m| &m.name == name))
+            .map(|(name, program)| ModuleInput {
+                name: name.clone(),
                 program,
             })
             .collect();
+        inputs.extend(
+            modules
+                .iter()
+                .zip(&programs)
+                .map(|(m, program)| ModuleInput {
+                    name: m.name.clone(),
+                    program,
+                }),
+        );
         for t in bf_types::analyze_modules(&inputs, &mut diags) {
             if t.span.file.0 as usize == root {
                 let pos = &positions[root];
@@ -120,8 +132,9 @@ fn analyze(modules: Vec<Module>) -> Value {
     let diagnostics: Vec<_> = diags
         .items()
         .iter()
+        .filter(|d| (d.span.file.0 as usize) <= root)
         .map(|d| {
-            let file = (d.span.file.0 as usize).min(root);
+            let file = d.span.file.0 as usize;
             let pos = &positions[file];
             json!({
                 "file":file, "start":pos(d.span.start),"end":pos(d.span.end),
@@ -222,5 +235,29 @@ mod tests {
         assert_eq!(bad["types"], json!([]));
         let good = analyze(vec![module("main", "fn foo() {}", &[])]);
         assert_eq!(good["diagnostics"], json!([]));
+    }
+
+    #[test]
+    fn blowfish_written_stdlib_analyzes_cleanly() {
+        let reply = analyze(vec![module(
+            "main",
+            "use std::math\nuse std::path\nuse std::str\nuse std::fs\nfn demo() -> Str { let g = math.gcd(12, 8); let p = path.join(\"src\", \"main.bf\"); str.trim(p) }\neffect fn check() -> Bool { fs.exists(\"a.bf\") }\n",
+            &[],
+        )]);
+        assert_eq!(reply["diagnostics"], json!([]));
+        assert!(
+            reply["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t[2] == "Str")
+        );
+        // Editing stdlib/*.bf directly with module name `std::fs` must allow `std::__os::*` cleanly.
+        let std_edit = analyze(vec![module(
+            "std::fs",
+            include_str!("../../../stdlib/fs.bf"),
+            &[],
+        )]);
+        assert_eq!(std_edit["diagnostics"], json!([]));
     }
 }

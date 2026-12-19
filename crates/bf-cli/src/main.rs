@@ -275,11 +275,16 @@ fn compile_file_at_pass(
         &mut dep_modules,
     )?;
 
-    let hir = if dep_modules.is_empty() {
+    let mut all_user_progs: Vec<&Program> = dep_modules.iter().map(|(_, p)| p).collect();
+    all_user_progs.push(&ast);
+    let std_modules = bf_stdlib::load_std_modules(&all_user_progs, &mut db, &mut diags)?;
+
+    let hir = if std_modules.is_empty() && dep_modules.is_empty() {
         bf_types::check_program(&ast, &mut diags)
     } else {
-        let mut inputs: Vec<bf_types::ModuleInput<'_>> = dep_modules
+        let mut inputs: Vec<bf_types::ModuleInput<'_>> = std_modules
             .iter()
+            .chain(dep_modules.iter())
             .map(|(name, prog)| bf_types::ModuleInput {
                 name: name.clone(),
                 program: prog,

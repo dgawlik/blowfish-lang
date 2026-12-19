@@ -62,6 +62,7 @@ name = "bf-analyzer"
 version = "0.2.0"
 dependencies = [
  "bf-diagnostics",
+ "bf-stdlib",
  "bf-syntax",
  "bf-types",
  "serde",
@@ -94,6 +95,7 @@ dependencies = [
  "bf-hir",
  "bf-ir",
  "bf-rt",
+ "bf-stdlib",
  "bf-syntax",
  "bf-types",
  "libloading",
@@ -168,6 +170,14 @@ name = "bf-staticlib"
 version = "0.2.0"
 dependencies = [
  "bf-rt",
+]
+
+[[package]]
+name = "bf-stdlib"
+version = "0.2.0"
+dependencies = [
+ "bf-diagnostics",
+ "bf-syntax",
 ]
 
 [[package]]

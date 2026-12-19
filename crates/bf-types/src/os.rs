@@ -23,7 +23,27 @@ impl TypeChecker<'_> {
             Ty::Handle(k, ..) => Some(k),
             _ => None,
         });
-        let (op, params, value) = match (module, name, kind) {
+        let (eff_mod, eff_name) = if module == "__os" {
+            if !self.module_names[self.cur_module_id.0 as usize].starts_with("std::") {
+                self.diags.error(
+                    "E_PRIVATE_ITEM",
+                    "`std::__os` is internal to the standard library",
+                    span,
+                );
+                return Some(TypedExpr {
+                    kind: TypedExprKind::UnitLit,
+                    ty: self.subst.fresh_var(),
+                    span,
+                });
+            }
+            match name.split_once('_') {
+                Some((m, n)) => (m, n),
+                None => return None,
+            }
+        } else {
+            (module, name)
+        };
+        let (op, params, value) = match (eff_mod, eff_name, kind) {
             ("io", "env_get", _) => (Env, vec![s()], s()),
             ("io", "read_line" | "stdin", _) => (ReadLine, vec![], s()),
             ("io", "print" | "stdout", _) => (Print, vec![s()], u()),
@@ -80,7 +100,7 @@ impl TypeChecker<'_> {
             Some(File) => EffectTag::Fs,
             Some(ChildProcess) => EffectTag::Proc,
             Some(_) => EffectTag::Net,
-            None => EffectTag::from_name(module)?,
+            None => EffectTag::from_name(eff_mod)?,
         };
         if !self.cur_is_effectful() {
             self.diags.error(
@@ -175,6 +195,11 @@ impl TypeChecker<'_> {
             _ => return None,
         };
         if !matches!(m, "io" | "fs" | "net" | "proc" | "rand" | "time") {
+            return None;
+        }
+        // When `std::<m>` is loaded as a real Blowfish `.bf` module, first-class
+        // references resolve directly to its compiled Blowfish functions.
+        if self.mod_by_name.contains_key(&format!("std::{m}")) {
             return None;
         }
         let count = match (m, n) {
