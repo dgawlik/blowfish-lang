@@ -50,10 +50,17 @@ This repository is for Blowfish language. Closest match is Rust programming lang
 
 You are working in Windows machine with Powershell cmd. Don't format commands like bash.
 
-## Stdlib code generation
+## Blowfish code generation
 
-All the above rules apply.
-Use `CODEGEN.md` for additional preferences for generating code directly in Blowfish.
+Use [Language Reference](./LANGUAGE.md) for guidance on how to write correct Blowfish code. 
+
+When implementing use this rules:
+
+- prefer declaring Interfaces and implementing them
+- for types that have special meaning for module use Nominal types 
+- prefer UFCS over pure methods 
+- use already implemented primitives from [standard library](./stdlib/)
+- don't check grammar in sources, you have it [here](./Blowfish.ebnf)
 
 
 

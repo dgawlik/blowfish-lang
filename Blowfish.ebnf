@@ -1,0 +1,225 @@
+(* Blowfish source grammar. Entry point: program.
+   Mirrors crates/bf-syntax/src/{lexer,token,parser}.rs. Describes syntax
+   before name resolution, type checking and effect checking.
+
+   Notation: commas denote sequence, | separates alternatives,
+   [ ] means optional, { } means zero or more, ( ) groups alternatives.
+   Quoted terminals are literal, including backslashes. ? ... ? denotes
+   a character class or lexical condition. Use longest matching tokens.
+   See Layout below for comments, newlines and implicit separators. *)
+
+(* Modules and declarations *)
+
+program         = separators, { module_doc, separators }, { docs, item, separators } ;
+docs            = { doc_comment, { newline } } ;
+separators      = { newline | ';' } ;
+
+item            = [ 'pub' ], ( use_decl | constant | alias_decl | function
+                             | interface_decl | [ representation ], type_decl )
+                | representation, 'pub', type_decl
+                | implementation | foreign_decl ;
+representation  = 'repr', '(', 'C', ')' ;
+use_decl        = 'use', path, [ 'as', name
+                | '::', '{', import_item, { ',', import_item }, [ ',' ], '}' ] ;
+import_item     = name, [ 'as', name ] ;
+constant        = 'const', name, ':', type, '=', expression ;
+alias_decl      = 'alias', upper, [ generics ], '=', type ;
+type_decl       = [ 'opaque' ], 'type', upper, [ generics ], '=', type ;
+
+name            = ident | upper ;
+path            = name, { '::', name } ;
+qualified       = name, '::', path ;
+
+function        = signature, block ;
+signature       = [ effects ], 'fn', [ path, '.' ], ident, [ generics ],
+                  '(', [ parameter, { ',', parameter }, [ ',' ] ], ')', [ result ] ;
+parameter       = [ 'ref' ], binding ;
+binding         = [ 'mut' ], ident, [ ':', type ] ;
+result          = '->', type ;
+effects         = 'effect', [ effect_row ] ;
+effect_row      = '<', [ identifiers ], '>' ;
+identifiers     = ident, { ',', ident }, [ ',' ] ;
+
+interface_decl  = 'interface', upper, [ generics ], [ bounds ], '{', separators,
+                  { docs, interface_item, separators }, '}' ;
+interface_item  = 'type', upper, [ bounds ] | signature, [ block ] ;
+implementation  = 'impl', [ generics ], base_type, 'for', type, '{', separators,
+                  { docs, impl_item, separators }, '}' ;
+impl_item       = 'type', upper, '=', type | function ;
+
+foreign_decl    = 'extern', ( '"C"' | '"rust"', 'from', string ), '{', separators,
+                  { docs, signature, separators }, '}'
+                | 'pub', 'extern', '"C"', function ;
+
+(* Type, row, effect and constant parameters *)
+
+generics        = '[', [ generic, { ',', generic }, [ ',' ] ], ']' ;
+generic         = 'const', upper, ':', type
+                | upper, [ bounds ]
+                | ident, [ '\', '{', [ identifiers ], '}' ] ;
+bounds          = ':', base_type, { '+', base_type } ;
+type_args       = '[', [ type_arg, { ',', type_arg }, [ ',' ] ], ']' ;
+type_arg        = type | effect_row | const_expr ;
+
+(* A bare name in a type argument can denote a type or a constant.
+   Arithmetic and numeric arguments use the restricted constant grammar. *)
+const_expr      = const_product, { ( '+' | '-' ), const_product } ;
+const_product   = const_atom, { ( '*' | '/' | '%' ), const_atom } ;
+const_atom      = integer | path | '(', const_expr, ')' | '-', const_atom ;
+
+type            = base_type, { '?' | '??' } ;
+base_type       = named_type | dynamic_type | function_type | record_type
+                | variant_type | '(', [ types ], ')' | '[', type, ';', const_expr, ']' ;
+named_type      = path, [ type_args ] ;
+types           = type, { ',', type }, [ ',' ] ;
+dynamic_type    = 'dyn', ( named_type | '(', named_type, { '+', named_type }, ')' ) ;
+function_type   = [ effects ], 'fn', '(', [ [ 'mut' ], types ], ')', [ result ] ;
+record_type     = '{', { field_type, ',' }, [ field_type | row_tail, [ ',' ] ], '}' ;
+field_type      = docs, ident, [ '?' ], ':', type ;
+row_tail        = '..', ident ;
+variant_type    = '[', ( row_tail | variant, { '|', variant }, [ '|', row_tail ] ), ']' ;
+variant         = tag, [ '(', [ types ], ')' ] ;
+
+(* Blocks and statements. Adjacent statements require a surviving newline
+   or semicolon unless the previous statement is a while, for, or bare
+   block, if, loop or match expression. A final expression without a
+   semicolon supplies the block value, even with a trailing newline. *)
+
+block           = '{', separators, { statement, separators }, '}' ;
+statement       = 'let', [ 'mut' ], pattern, [ ':', type ], '=', expression
+                | 'while', condition, block
+                | 'for', pattern, 'in', header, block
+                | place, '=', expression
+                | expression ;
+place           = ident, { '.', ( name | integer ) | '[', expression, ']' } ;
+condition       = [ 'let', pattern, '=' ], header ;
+
+(* In if, while, for and match headers, a following brace starts the
+   body rather than a nominal record literal or an open range endpoint. *)
+header          = expression ;
+
+(* Expressions, lowest precedence first. Ranges and comparisons do not
+   chain. Parentheses are required to mix and with or. Coalescing groups
+   right to left, arithmetic left to right. *)
+
+expression      = coalesce, [ range_tail ] | range_tail ;
+range_tail      = '..', [ coalesce ] | '..=', coalesce ;
+coalesce        = logic, [ '??', coalesce ] ;
+logic           = comparison, [ 'and', comparison, { 'and', comparison }
+                              | 'or', comparison, { 'or', comparison } ] ;
+comparison      = sum, [ ( '==' | '!=' | '<' | '<=' | '>' | '>=' ), sum ] ;
+sum             = product, { ( '+' | '-' ), product } ;
+product         = unary, { ( '*' | '/' | '%' ), unary } ;
+unary           = ( '-' | 'not' ), unary | postfix ;
+postfix         = primary, { selector | [ type_args ], arguments
+                           | '[', expression, ']' | '?' } ;
+selector        = ( '.' | '?.' ), ( name | integer ) ;
+arguments       = '(', [ argument, { ',', argument }, [ ',' ] ], ')' ;
+argument        = [ 'mut' ], expression ;
+expressions     = expression, { ',', expression }, [ ',' ] ;
+
+(* A balanced bracket list followed by '(' is a generic call. A type
+   path can also take type arguments before '.' or a record body. *)
+primary         = literal | bytes | interpolation | path
+                | type_path, type_args, '.', name
+                | type_path, [ type_args ], record_body
+                | tag, [ '(', [ expressions ], ')' ]
+                | '(', [ expressions ], ')' | array | anonymous_record
+                | block | conditional | match_expr | 'loop', block
+                | 'break', [ expression ] | 'continue' | 'return', [ expression ]
+                | closure | spawn ;
+type_path       = upper, { '::', name } | ident, '::', { name, '::' }, upper ;
+literal         = integer | float | character | string | 'true' | 'false' | 'null' ;
+array           = '[', [ expressions | expression, ';', const_expr ], ']' ;
+
+(* An anonymous record starts with a field or a spread with a top-level
+   comma. Consequently {} and { ..10 } parse as blocks. *)
+anonymous_record = '{', ( fields | '..', expression, ',', [ fields ] ), '}' ;
+record_body     = '{', [ '..', expression, [ ',' ] ], [ fields ], '}' ;
+fields          = field, { ',', field }, [ ',' ] ;
+field           = ident, ':', expression ;
+
+conditional     = 'if', condition, block, [ 'else', ( conditional | block ) ] ;
+match_expr      = 'match', header, '{', separators, { arm, separators }, '}' ;
+arm             = pattern, [ 'if', expression ], '=>', expression, [ ',' ] ;
+closure         = [ effects ], 'fn', '(', [ binding, { ',', binding }, [ ',' ] ], ')',
+                  [ result ], block ;
+spawn           = ( 'spawn' | 'try_spawn' ),
+                  [ '(', ident, [ ',', 'cap', ':', expression ], ')' ], block ;
+
+(* Patterns. A single parenthesized element without a comma is grouping
+   in patterns, types and expressions. A trailing comma forms a tuple. *)
+
+pattern         = atom_pattern, { '|', atom_pattern } ;
+atom_pattern    = '_' | [ 'mut' ], ident | literal | '-', ( integer | float )
+                | pattern_args | record_pattern | array_pattern
+                | tag, [ pattern_args ]
+                | ( upper | qualified ), [ pattern_args | record_pattern ] ;
+pattern_args    = '(', [ pattern, { ',', pattern }, [ ',' ] ], ')' ;
+record_pattern  = '{', { field_pattern, ',' }, [ field_pattern | '..', [ ',' ] ], '}' ;
+field_pattern   = [ 'mut' ], ident, [ ':', pattern ] ;
+array_pattern   = '[', { pattern, ',' }, [ pattern | '..', [ ident ], [ ',' ] ], ']' ;
+
+(* Lexical rules. No implicit whitespace inside tokens. Interpolation
+   switches back to expression tokens until the matching closing brace.
+   The words repr, C, from and cap are contextual, not reserved.
+   The wildcard _ is an ordinary identifier outside pattern matching. *)
+
+ident           = ( '_' | ? non-uppercase Unicode XID_Start ? ), { continuation } ;
+upper           = ? uppercase Unicode XID_Start ?, { continuation } ;
+continuation    = ? Unicode XID_Continue ? ;
+tag             = '#', upper ;
+(* Exclude exact keyword matches from ident. *)
+keyword         = 'fn' | 'effect' | 'let' | 'mut' | 'if' | 'else' | 'while' | 'for'
+                | 'in' | 'loop' | 'break' | 'continue' | 'return' | 'match'
+                | 'and' | 'or' | 'not' | 'true' | 'false' | 'null' | 'pub' | 'use'
+                | 'as' | 'type' | 'opaque' | 'alias' | 'interface' | 'impl' | 'const'
+                | 'extern' | 'ref' | 'dyn' | 'spawn' | 'try_spawn' ;
+
+(* After . or ?. only decimal integer tokens are scanned so chained
+   tuple indices such as pair.0.1 do not produce floating-point tokens. *)
+integer         = decimal
+                | ( '0x' | '0X' ), { '_' }, hex, { hex | '_' }
+                | ( '0o' | '0O' ), { '_' }, octal, { octal | '_' }
+                | ( '0b' | '0B' ), { '_' }, bit, { bit | '_' } ;
+float           = decimal, ( '.', decimal, [ exponent ] | exponent ) ;
+exponent        = ( 'e' | 'E' ), [ '+' | '-' ], { '_' }, decimal ;
+decimal         = digit, { digit | '_' } ;
+digit           = ? ASCII digit 0-9 ? ;
+bit             = '0' | '1' ;
+octal           = ? ASCII digit 0-7 ? ;
+hex             = digit | ? ASCII letter A-F or a-f ? ;
+
+character       = "'", ( escape | ? scalar except apostrophe, backslash, CR or LF ? ), "'" ;
+bytes           = 'b"', { byte_escape | ? ASCII except double quote or backslash ? }, '"' ;
+string          = '"', text, '"' ;
+interpolation   = '"', text, hole, text, { hole, text }, '"' ;
+hole            = '{', expression, '}' ;
+text            = { escape | ? scalar except double quote, backslash or opening brace ? } ;
+escape          = byte_escape | '\u{', code_point, '}' ;
+byte_escape     = '\', ( 'n' | 'r' | 't' | '\' | '"' | "'" | '{' | '0' | 'x', hex, hex ) ;
+code_point      = ? one to six hex digits encoding a Unicode scalar value ? ;
+
+(* Layout. Discard trivia between tokens. A multiline block comment
+   contributes one newline. Line comments exclude //! and /// doc
+   prefixes, but //// is an ordinary comment. Block comments nest. *)
+
+trivia          = ' ' | ? horizontal tab ? | line_comment | block_comment
+                | '\', { ' ' | ? horizontal tab ? }, newline ;
+module_doc      = '//!', line_text ;
+doc_comment     = '///', line_text ;
+line_comment    = '//', line_text ;
+line_text       = { ? scalar except CR or LF ? } ;
+block_comment   = '/*', { block_comment | ? scalar not starting /* or */ ? }, '*/' ;
+newline         = ? CRLF, LF or CR ? ;
+
+(* Suppress newlines when the innermost delimiter is a parenthesis,
+   square bracket or interpolation hole. Nested braces restore layout.
+   Also suppress leading and repeated newlines, those before . or ?.,
+   and those immediately after any continuation token below.
+   Record lists, row constraints and grouped imports allow newlines
+   around entries. Also ignore a newline after repr(C) or between a
+   closing brace and else. These optional newlines are implicit above. *)
+line_continuation = '+' | '-' | '*' | '/' | '%' | '==' | '!=' | '<' | '<=' | '>' | '>='
+                  | 'and' | 'or' | '??' | '..=' | ',' | '=' | '->' | '=>' | ':'
+                  | '|' | '\' | '(' | '[' | '{' ;

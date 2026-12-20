@@ -1138,6 +1138,8 @@ Every Stage 4 function passes a built-in **Perceus IR Verifier** (validating SSA
 
 ## 9. Formal Core Grammar (EBNF Summary)
 
+See [Blowfish.ebnf](./Blowfish.ebnf) for the standalone grammar, including operator precedence, lexical rules and newline handling.
+
 ```ebnf
 Program        := ModuleDoc* Item*
 ModuleDoc      := "//!" Text Newline
