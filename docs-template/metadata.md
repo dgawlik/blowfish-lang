@@ -112,37 +112,72 @@ The compiler specializes the conversion for each type you use. Ordinary records 
 
 ## Write your own codec
 
-A codec converts values to and from a representation you choose. For example, a file format can use `Bytes`, a text format can use `Str`, and a document format can define its own tree type. The compiler supplies the field reads and checked construction. Your module supplies the format rules.
+Suppose a device stores two settings, `archived` and `visible`. It expects one byte per setting, using the [same Y and N rules as the single-switch example](codecs.md#build-a-custom-codec-for-one-value).
 
-This example stores a flat record of flags as one byte per field. The compiler visits `archived` first and `visible` second because structural fields are ordered by name. The encoded bytes are `00 01`. A positional format needs a stable schema because renaming a field can change its position.
+| Byte position | Setting | Value in our example | Byte to send |
+| --- | --- | --- | --- |
+| 0 | `archived` | `false` | `N` |
+| 1 | `visible` | `true` | `Y` |
+
+The whole packet is `b"NY"`. It contains no field names. How does Blowfish know which letter belongs to which setting?
+
+**The type tells the compiler which fields exist. Your codec decides how to store them.** Blowfish visits structural record fields in name order. Our format puts the bytes in that same order, so `archived` comes first even if you wrote `visible` first in the record literal.
+
+### Follow one record through the encoder
+
+Your application calls `to_value(flags)`. The compiler sees that `flags` has two Boolean fields. It generates the equivalent of these steps.
+
+1. Read `flags.archived`. Calling `encode_bool(false)` gives `#Ok(b"N")`.
+2. Read `flags.visible`. Calling `encode_bool(true)` gives `#Ok(b"Y")`.
+3. Give `encode_record` the two pairs `("archived", b"N")` and `("visible", b"Y")`. It joins the bytes and returns `#Ok(b"NY")`.
+
+Notice that `encode_record` receives **already encoded bytes**. It never has to decide what `true` means. That decision lives in just one place, `encode_bool`.
+
+### Follow the bytes back through the decoder
+
+Your application calls `from_value[Flags](b"NY")`. The `[Flags]` tells the compiler what to build.
+
+1. `check_record` receives the packet and the expected field count, `2`. This format requires exactly two bytes.
+2. `decode_field` gets the whole packet, the name `"archived"`, position `0` and `false` for “is this field nullable?” It takes the first byte, `b"N"`, and calls `from_value[Bool]` on it. That selects `decode_bool`, which returns `#Ok(false)`.
+3. For `"visible"`, position `1` gives `b"Y"`. The same Boolean decoder returns `#Ok(true)`.
+4. The compiler-generated code builds `{ archived: false, visible: true }` and returns it inside `#Ok`. If a step fails, the caller gets the error instead of a partial record.
+
+Why does `decode_field` call `from_value` again? The first call asked for a whole `Flags` record. The inner call asks for just **one Boolean**. That is why the next function is `decode_bool`, and the process stops there.
+
+### Run the complete example
+
+Save this as `flags.bf` and run `bf run flags.bf`. It includes the earlier Boolean helpers so you can run it on its own. The three new functions are `encode_record`, `check_record` and `decode_field`.
 
 ```blowfish flags.bf
 use std::{io, meta}
 
-alias Result[T] = [#Ok(T) | #FlagError(Str)]
 alias Flags = { archived: Bool, visible: Bool }
+alias Result[T] = [#Ok(T) | #FlagError(Str)]
 
-fn to_value[T](v: T) -> Result[Bytes] { meta.project[Bytes](v) }
-fn from_value[T](v: Bytes) -> Result[T] { meta.construct[T](v) }
+fn to_value[T](value: T) -> Result[Bytes] { meta.project[Bytes](value) }
+fn from_value[T](data: Bytes) -> Result[T] { meta.construct[T](data) }
 
-fn encode_bool(v: Bool) -> Result[Bytes] {
-    if v { #Ok(b"\x01") } else { #Ok(b"\x00") }
+fn encode_bool(value: Bool) -> Result[Bytes] {
+    if value { #Ok(b"Y") } else { #Ok(b"N") }
+}
+
+fn decode_bool(data: Bytes) -> Result[Bool] {
+    if data == b"Y" { return #Ok(true) }
+    if data == b"N" { return #Ok(false) }
+    #FlagError("expected Y or N")
 }
 
 fn encode_record(fields: Vec[(Str, Bytes)]) -> Result[Bytes] {
     let mut out = Bytes.with_capacity(fields.len())
-    for (_, data) in fields { out.append(data) }
+    for (_, data) in fields {
+        if data.len() != 1 { return #FlagError("expected one byte per field") }
+        out.append(data)
+    }
     #Ok(out)
 }
 
 fn check_record(data: Bytes, count: usize) -> Result[()] {
     if data.len() == count { #Ok(()) } else { #FlagError("wrong length") }
-}
-
-fn decode_bool(data: Bytes) -> Result[Bool] {
-    if data == b"\x01" { return #Ok(true) }
-    if data == b"\x00" { return #Ok(false) }
-    #FlagError("invalid flag")
 }
 
 fn decode_field[T](data: Bytes, key: Str, index: usize, optional: Bool) -> Result[T] {
@@ -153,38 +188,47 @@ fn decode_field[T](data: Bytes, key: Str, index: usize, optional: Bool) -> Resul
     }
 }
 
-fn round_trip() -> Result[Flags] {
-    let bytes = to_value({ visible: true, archived: false })?
-    from_value[Flags](bytes)
-}
-
 effect fn main() {
-    match round_trip() {
-        #Ok(flags) => io.println(flags.visible)
-        #FlagError(e) => io.println(e)
+    let flags: Flags = { visible: true, archived: false }
+    io.println(to_value(flags))
+    match from_value[Flags](b"NY") {
+        #Ok(copy) => io.println("archived={copy.archived}, visible={copy.visible}")
+        #FlagError(message) => io.println(message)
     }
+    io.println(from_value[Flags](b"N"))
+    io.println(from_value[Flags](b"N?"))
 }
 ```
 
 ```text output
-true
+#Ok(b"NY")
+archived=false, visible=true
+#FlagError(wrong length)
+#FlagError(expected Y or N)
 ```
 
-Put each codec in its own module. Make `to_value` and `from_value` public to use them from other modules. Keep the helpers private. You can implement just one direction. For a representation called `Wire`, the entry points are
+The last two lines come from different checks. The one-byte packet `b"N"` fails in `check_record`. The two-byte packet `b"N?"` passes that check, then fails in `decode_bool` when it reaches the second byte.
+
+Try changing the input to `from_value[Flags](b"YN")`. You should see `archived=true, visible=false`. Both packets are valid, so the decoder cannot detect a sender that silently swaps the field order. For a format like this, test a known packet whenever you add or rename fields.
+
+### Reuse the codec in another file
+
+Move the codec into its own module. For this example, keep `Flags` and `main` in the application and put the helpers, `use std::meta` and the following public declarations in `switches.bf`. Add `use switches` to the application and call `switches.to_value(flags)` or `switches.from_value[Flags](data)`.
 
 ```blowfish excerpt
-use std::meta
-pub alias Result[T] = [#Ok(T) | #FormatError(Str)]
+pub alias Result[T] = [#Ok(T) | #FlagError(Str)]
 
-pub fn to_value[T](v: T) -> Result[Wire] { meta.project[Wire](v) }
-pub fn from_value[T](v: Wire) -> Result[T] { meta.construct[T](v) }
+pub fn to_value[T](value: T) -> Result[Bytes] { meta.project[Bytes](value) }
+pub fn from_value[T](data: Bytes) -> Result[T] { meta.construct[T](data) }
 ```
 
-Choose your own error tag with one `Str` payload. Use it consistently throughout the codec. Pass the wrapper parameter directly to the reflection operation. The compiler generates ordinary typed calls to pure functions in the same module. It checks each required signature when a concrete type is used. Missing helpers cause a compile-time error. You can start with just the shapes your format supports.
+Keep the helpers private and pure. The compiler looks for them in the module containing the `meta` calls. Pass each wrapper parameter directly to `meta.project` or `meta.construct`. You can implement just the direction and types you need.
+
+For a new format, choose the representation first. A text format might return `Str`, a binary format might return `Bytes`, and a document format could return a tree. Choose one error tag with a single `Str` message and use it throughout. Then use the table below to find the helpers for your types.
 
 ### Codec helper reference
 
-In this table, `R[T]` means your result alias and `W` means the representation. All helpers take immutable arguments.
+Read only the rows for the types you use. For `Flags`, you needed the scalar row for `Bool` and the record row for the pair of settings. Read `R[T]` as `Result[T]` and `W` as `Bytes` in that example. All helpers take immutable arguments.
 
 | Shape | Encoding helper | Decoding helper |
 | --- | --- | --- |
@@ -204,4 +248,48 @@ In this table, `R[T]` means your result alias and `W` means the representation. 
 
 ### Custom nominal conversions
 
-For a nominal representation named `Packet`, declare `ToPacket` and `FromPacket` in the codec module to allow explicit overrides. For a built-in representation such as `Bytes`, use `ToWire` and `FromWire`. Each interface has one pure method. The encoder takes `self` and returns the representation directly. The decoder takes the representation and returns the codec result containing `Self`. The compiler selects implementations statically. An opaque type requires an explicit conversion in each direction you use.
+Sometimes you already like a format and just want to teach it **one new type**. Suppose you use the [framed codec](codecs.md#use-a-binary-codec) and your application has an opaque type called `Switch`. Only the code that owns `Switch` knows it contains a Boolean. You can give the codec permission to convert it by implementing two [interfaces](interfaces.md).
+
+- `ToWire` answers “How do I write this switch?” Its `pack` method returns bytes directly.
+- `FromWire` answers “Can I make a valid switch from these bytes?” Its `unpack` method returns a switch or a `#FrameError`. Here `Self` means `Switch`.
+
+Save [framed.bf](examples/codecs/framed.bf) beside `switch.bf` and run `bf run switch.bf`.
+
+```blowfish switch.bf
+use std::io
+use framed
+use framed::{ToWire, FromWire}
+
+opaque type Switch = Bool
+
+impl ToWire for Switch {
+    fn pack(self) -> Bytes {
+        if self.inner() { b"Y" } else { b"N" }
+    }
+}
+
+impl FromWire for Switch {
+    fn unpack(data: Bytes) -> [#Ok(Self) | #FrameError(Str)] {
+        if data == b"Y" { return #Ok(Switch(true)) }
+        if data == b"N" { return #Ok(Switch(false)) }
+        #FrameError("expected Y or N")
+    }
+}
+
+effect fn main() {
+    io.println(framed.to_value(Switch(true)))
+    match framed.from_value[Switch](b"N") {
+        #Ok(setting) => io.println(setting.inner())
+        #FrameError(message) => io.println(message)
+    }
+}
+```
+
+```text output
+#Ok(b"Y")
+false
+```
+
+The application still calls `framed.to_value` and `framed.from_value`. The compiler sees `Switch` and selects your `pack` or `unpack` method at compile time. Other types keep their existing rules. An opaque type needs an explicit conversion for each direction you use.
+
+If you design a codec that allows these overrides, declare the interfaces in the codec module. Use `ToWire` and `FromWire` for a built-in representation like `Bytes`. For a nominal representation named `Packet`, use `ToPacket` and `FromPacket`. Each interface declares one pure method.

@@ -62,6 +62,7 @@
     <div class="kicker">Working with data <span>/</span> 11 of 28</div>
     <article><h1 id="using-codecs">Using codecs</h1>
 <p>A codec converts a Blowfish value into a representation you can store or send, then reads that representation back into a typed value. <strong>Encode</strong> when sending data. <strong>Decode</strong> when receiving it. Both sides need to agree on the format and the meaning of the fields.</p>
+<p>If you just want to send JSON, start below. If you have your own file or device format, skip to <a href="#build-a-custom-codec-for-one-value">building a custom codec for one value</a>.</p>
 <h2 id="read-and-write-json">Read and write JSON</h2>
 <p>Suppose a weather station sends UTF-8 bytes containing <code>{&quot;name&quot;:&quot;Oslo&quot;,&quot;degrees&quot;:7.5}</code>. Define the fields your application needs in a <a href="records.html">record</a>. The station sometimes includes a note, so give that field the <a href="nullable.html">nullable</a> type <code>Str?</code>.</p>
 <p>Save this file and run <code>bf run receive.bf</code>.</p>
@@ -160,6 +161,97 @@ No note
 <li>Removing a required key causes a decoding error. A missing nullable key and an explicit <code>null</code> both produce <code>null</code>.</li>
 <li>Field types enforce representation limits. Your application still needs to check business rules, such as whether a sensor ID is registered.</li>
 </ul>
+<h2 id="build-a-custom-codec-for-one-value">Build a custom codec for one value</h2>
+<p>Imagine a device that sends one byte when you ask whether a light is on. It sends the letter <code>Y</code> for on and <code>N</code> for off. Your program uses a <code>Bool</code>. You need two rules to translate between them.</p>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>In your program</th>
+<th>What you send</th>
+<th>What you get back when you decode it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>true</code></td>
+<td><code>b&quot;Y&quot;</code></td>
+<td><code>true</code></td>
+</tr>
+<tr>
+<td><code>false</code></td>
+<td><code>b&quot;N&quot;</code></td>
+<td><code>false</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>The <code>b</code> prefix means <a href="text.html">bytes</a>. Here <code>b&quot;Y&quot;</code> contains one byte. If the device sends <code>b&quot;?&quot;</code>, treating it as <code>false</code> would tell you the light is off when you actually have no idea. The decoder should report an error.</p>
+<p>For a single switch, you could call <code>encode_bool</code> and <code>decode_bool</code> directly. The reason to make them part of a codec is <strong>reuse</strong>. Once Blowfish knows how your format stores a Boolean, it can use that rule for every Boolean field in a record. You only need to tell it how to combine the fields and how to separate them again.</p>
+<p>Save this as <code>yes_no.bf</code> and run <code>bf run yes_no.bf</code>. Start by reading the two functions with <code>bool</code> in their names. Those are the rules for the device.</p>
+<figure class="code blowfish"><figcaption><span>yes_no.bf</span><a download href="examples/codecs/yes_no.bf" aria-label="Download yes_no.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">meta</span>}
+
+<span class="k">alias</span> <span class="nc">Result</span>[<span class="nc">T</span>] <span class="o">=</span> [<span class="nt">#Ok</span>(<span class="nc">T</span>) | <span class="nt">#FlagError</span>(<span class="nc">Str</span>)]
+
+<span class="k">fn</span> <span class="n">to_value</span>[<span class="nc">T</span>](<span class="n">value</span>: <span class="nc">T</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bytes</span>] { <span class="n">meta</span>.<span class="n">project</span>[<span class="nc">Bytes</span>](<span class="n">value</span>) }
+<span class="k">fn</span> <span class="n">from_value</span>[<span class="nc">T</span>](<span class="n">data</span>: <span class="nc">Bytes</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">T</span>] { <span class="n">meta</span>.<span class="n">construct</span>[<span class="nc">T</span>](<span class="n">data</span>) }
+
+<span class="k">fn</span> <span class="nf">encode_bool</span>(<span class="n">value</span>: <span class="nc">Bool</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bytes</span>] {
+    <span class="k">if</span> <span class="n">value</span> { <span class="nt">#Ok</span>(<span class="s">b&quot;Y&quot;</span>) } <span class="k">else</span> { <span class="nt">#Ok</span>(<span class="s">b&quot;N&quot;</span>) }
+}
+
+<span class="k">fn</span> <span class="nf">decode_bool</span>(<span class="n">data</span>: <span class="nc">Bytes</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bool</span>] {
+    <span class="k">if</span> <span class="n">data</span> <span class="o">==</span> <span class="s">b&quot;Y&quot;</span> { <span class="k">return</span> <span class="nt">#Ok</span>(<span class="kc">true</span>) }
+    <span class="k">if</span> <span class="n">data</span> <span class="o">==</span> <span class="s">b&quot;N&quot;</span> { <span class="k">return</span> <span class="nt">#Ok</span>(<span class="kc">false</span>) }
+    <span class="nt">#FlagError</span>(<span class="s">&quot;expected Y or N&quot;</span>)
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">to_value</span>(<span class="kc">true</span>))
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">from_value</span>[<span class="nc">Bool</span>](<span class="s">b&quot;N&quot;</span>))
+    <span class="k">match</span> <span class="n">from_value</span>[<span class="nc">Bool</span>](<span class="s">b&quot;?&quot;</span>) {
+        <span class="nt">#Ok</span>(<span class="n">value</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">value</span>)
+        <span class="nt">#FlagError</span>(<span class="n">message</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;Cannot read flag: </span><span class="si">{</span><span class="n">message</span><span class="si">}</span><span class="s">&quot;</span>)
+    }
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>#Ok(b&quot;Y&quot;)
+#Ok(false)
+Cannot read flag: expected Y or N
+</code></pre></figure>
+<h3 id="who-calls-encode-bool-and-decode-bool">Who calls encode_bool and decode_bool?</h3>
+<p>You call <code>to_value</code> and <code>from_value</code>. The compiler fills in the calls to the helpers in the same module. It knows which helpers to use from the types.</p>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Call in main</th>
+<th>What the compiler knows</th>
+<th>Helper it selects</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>to_value(true)</code></td>
+<td>The input is a <code>Bool</code></td>
+<td><code>encode_bool(true)</code></td>
+</tr>
+<tr>
+<td><code>from_value[Bool](b&quot;N&quot;)</code></td>
+<td>You asked for a <code>Bool</code></td>
+<td><code>decode_bool(b&quot;N&quot;)</code></td>
+</tr>
+<tr>
+<td><code>from_value[Bool](b&quot;?&quot;)</code></td>
+<td>You still want a <code>Bool</code></td>
+<td><code>decode_bool(b&quot;?&quot;)</code>, which returns an error</td>
+</tr>
+</tbody>
+</table></div>
+<p>Read <code>T</code> as “the type my program works with.” In this example, <code>T</code> is <code>Bool</code>. The other type, <code>Bytes</code>, is what the device understands.</p>
+<ul>
+<li><code>meta.project[Bytes](value)</code> asks the compiler to generate the steps that turn a value into bytes. The input tells it what <code>T</code> is.</li>
+<li><code>meta.construct[T](data)</code> asks it to generate the steps that read bytes and build a value of type <code>T</code>. The bytes alone cannot tell it whether you want a Boolean or a whole record.</li>
+</ul>
+<p>Try changing the last input from <code>b&quot;?&quot;</code> to <code>b&quot;Y&quot;</code>. The last line becomes <code>true</code>. Now try <code>to_value(42)</code>. That fails <strong>at compile time</strong> with <code>missing codec helper 'encode_i64'</code> because the default integer type, <code>Int</code>, uses that helper. A bad byte is different. The program can decode Booleans, but that particular input fails <strong>at runtime</strong>.</p>
+<p>Next, <a href="metadata.html#write-your-own-codec">extend this codec to a record</a> and see exactly how two flags become <code>b&quot;NY&quot;</code>.</p>
 <h2 id="use-a-binary-codec">Use a binary codec</h2>
 <p>A codec module can use <code>Bytes</code> directly. Download the example <a href="examples/codecs/framed.bf">framed.bf</a> and save it beside <code>binary.bf</code>. The <code>framed</code> module is a teaching example supplied with this chapter. The compiler finds it through <code>use framed</code>.</p>
 <figure class="code blowfish"><figcaption><span>binary.bf</span><a download href="examples/codecs/binary.bf" aria-label="Download binary.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
@@ -183,7 +275,45 @@ No note
 <figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>42: Oslo
 </code></pre></figure>
 <p>Run <code>bf run binary.bf</code>. Here <code>to_value</code> produces a binary packet and <code>from_value</code> reads one. The error tag is now <code>#FrameError</code>. No JSON conversion is involved.</p>
-<p>This example stores field offsets and values in canonical field order. It supports the full <code>u64</code> range. Because the packet omits field names, both programs must agree on field order and types. Renaming a field can change its position. Test a new schema against packets written by the previous version before deploying it.</p>
+<p>The <a href="metadata.html#write-your-own-codec">flag codec</a> knew that each field took exactly one byte. Here a name can be any length. How does the reader know where it ends? The <code>framed</code> codec writes a small table of positions at the start of the packet. Each position counts bytes from the start of the packet.</p>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Byte range</th>
+<th>What the writer puts there</th>
+<th>What the reader learns</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0–3</td>
+<td>The number <code>12</code></td>
+<td>Skip 12 bytes to reach the first field</td>
+</tr>
+<tr>
+<td>4–7</td>
+<td>The number <code>20</code></td>
+<td>The code ends just before byte 20</td>
+</tr>
+<tr>
+<td>8–11</td>
+<td>The number <code>24</code></td>
+<td>The name ends just before byte 24</td>
+</tr>
+<tr>
+<td>12–19</td>
+<td>The number <code>42</code> stored as a <code>u64</code></td>
+<td>The station code is 42</td>
+</tr>
+<tr>
+<td>20–23</td>
+<td>The four UTF-8 bytes for <code>Oslo</code></td>
+<td>The station name is Oslo</td>
+</tr>
+</tbody>
+</table></div>
+<p>Try changing <code>Oslo</code> to <code>Rome</code>. The positions stay the same. Change it to <code>Paris</code> and only the last position changes, from 24 to 25.</p>
+<p>This format supports the full <code>u64</code> range. Because the packet omits field names, both programs must agree on field order and types. Renaming a field can change its position. Test a new schema against packets written by the previous version before deploying it.</p>
 <h2 id="test-a-codec">Test a codec</h2>
 <p>Start with a round trip and compare the decoded value with the original. Also check a known input from another program so that matching mistakes in the encoder and decoder cannot hide each other. Include at least one invalid input and verify that the decoder rejects it.</p>
 <p>Save this test beside <code>framed.bf</code> and run <code>bf test packet_test.bf --check-leaks</code>. The first four bytes give the header length, the next four give the end of the only field, and the final two spell <code>BF</code>.</p>
@@ -208,11 +338,11 @@ No note
     }
 }
 </code></pre></figure>
-<p>For the JSON mapping of arrays, tuples and variants, see <a href="metadata.html#how-values-are-represented">how values are represented</a>. To implement a format or customize an opaque type, see <a href="metadata.html#write-your-own-codec">write your own codec</a>.</p>
+<p>For the JSON mapping of arrays, tuples and variants, see <a href="metadata.html#how-values-are-represented">how values are represented</a>. To add support for one opaque type to an existing codec, see <a href="metadata.html#custom-nominal-conversions">the Switch example</a>.</p>
 </article>
     <nav class="pager" aria-label="Adjacent chapters"><a href="collections.html"><small>← Previous</small>Collections</a><a href="closures.html"><small>Next →</small>Closures and iteration</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#read-and-write-json">Read and write JSON</a><a href="#choose-the-right-function">Choose the right function</a><a href="#handle-invalid-input">Handle invalid input</a><a href="#use-a-binary-codec">Use a binary codec</a><a href="#test-a-codec">Test a codec</a></nav>
+  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#read-and-write-json">Read and write JSON</a><a href="#choose-the-right-function">Choose the right function</a><a href="#handle-invalid-input">Handle invalid input</a><a href="#build-a-custom-codec-for-one-value">Build a custom codec for one value</a><a href="#who-calls-encode-bool-and-decode-bool">Who calls encode_bool and decode_bool?</a><a href="#use-a-binary-codec">Use a binary codec</a><a href="#test-a-codec">Test a codec</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>

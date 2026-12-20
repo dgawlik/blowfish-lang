@@ -2,6 +2,8 @@
 
 A codec converts a Blowfish value into a representation you can store or send, then reads that representation back into a typed value. **Encode** when sending data. **Decode** when receiving it. Both sides need to agree on the format and the meaning of the fields.
 
+If you just want to send JSON, start below. If you have your own file or device format, skip to [building a custom codec for one value](#build-a-custom-codec-for-one-value).
+
 ## Read and write JSON
 
 Suppose a weather station sends UTF-8 bytes containing `{"name":"Oslo","degrees":7.5}`. Define the fields your application needs in a [record](records.md). The station sometimes includes a note, so give that field the [nullable](nullable.md) type `Str?`.
@@ -87,6 +89,74 @@ When a sender changes its schema, remember these rules for `std::json`.
 - Removing a required key causes a decoding error. A missing nullable key and an explicit `null` both produce `null`.
 - Field types enforce representation limits. Your application still needs to check business rules, such as whether a sensor ID is registered.
 
+## Build a custom codec for one value
+
+Imagine a device that sends one byte when you ask whether a light is on. It sends the letter `Y` for on and `N` for off. Your program uses a `Bool`. You need two rules to translate between them.
+
+| In your program | What you send | What you get back when you decode it |
+| --- | --- | --- |
+| `true` | `b"Y"` | `true` |
+| `false` | `b"N"` | `false` |
+
+The `b` prefix means [bytes](text.md). Here `b"Y"` contains one byte. If the device sends `b"?"`, treating it as `false` would tell you the light is off when you actually have no idea. The decoder should report an error.
+
+For a single switch, you could call `encode_bool` and `decode_bool` directly. The reason to make them part of a codec is **reuse**. Once Blowfish knows how your format stores a Boolean, it can use that rule for every Boolean field in a record. You only need to tell it how to combine the fields and how to separate them again.
+
+Save this as `yes_no.bf` and run `bf run yes_no.bf`. Start by reading the two functions with `bool` in their names. Those are the rules for the device.
+
+```blowfish yes_no.bf
+use std::{io, meta}
+
+alias Result[T] = [#Ok(T) | #FlagError(Str)]
+
+fn to_value[T](value: T) -> Result[Bytes] { meta.project[Bytes](value) }
+fn from_value[T](data: Bytes) -> Result[T] { meta.construct[T](data) }
+
+fn encode_bool(value: Bool) -> Result[Bytes] {
+    if value { #Ok(b"Y") } else { #Ok(b"N") }
+}
+
+fn decode_bool(data: Bytes) -> Result[Bool] {
+    if data == b"Y" { return #Ok(true) }
+    if data == b"N" { return #Ok(false) }
+    #FlagError("expected Y or N")
+}
+
+effect fn main() {
+    io.println(to_value(true))
+    io.println(from_value[Bool](b"N"))
+    match from_value[Bool](b"?") {
+        #Ok(value) => io.println(value)
+        #FlagError(message) => io.println("Cannot read flag: {message}")
+    }
+}
+```
+
+```text output
+#Ok(b"Y")
+#Ok(false)
+Cannot read flag: expected Y or N
+```
+
+### Who calls encode_bool and decode_bool?
+
+You call `to_value` and `from_value`. The compiler fills in the calls to the helpers in the same module. It knows which helpers to use from the types.
+
+| Call in main | What the compiler knows | Helper it selects |
+| --- | --- | --- |
+| `to_value(true)` | The input is a `Bool` | `encode_bool(true)` |
+| `from_value[Bool](b"N")` | You asked for a `Bool` | `decode_bool(b"N")` |
+| `from_value[Bool](b"?")` | You still want a `Bool` | `decode_bool(b"?")`, which returns an error |
+
+Read `T` as “the type my program works with.” In this example, `T` is `Bool`. The other type, `Bytes`, is what the device understands.
+
+- `meta.project[Bytes](value)` asks the compiler to generate the steps that turn a value into bytes. The input tells it what `T` is.
+- `meta.construct[T](data)` asks it to generate the steps that read bytes and build a value of type `T`. The bytes alone cannot tell it whether you want a Boolean or a whole record.
+
+Try changing the last input from `b"?"` to `b"Y"`. The last line becomes `true`. Now try `to_value(42)`. That fails **at compile time** with `missing codec helper 'encode_i64'` because the default integer type, `Int`, uses that helper. A bad byte is different. The program can decode Booleans, but that particular input fails **at runtime**.
+
+Next, [extend this codec to a record](metadata.md#write-your-own-codec) and see exactly how two flags become `b"NY"`.
+
 ## Use a binary codec
 
 A codec module can use `Bytes` directly. Download the example [framed.bf](examples/codecs/framed.bf) and save it beside `binary.bf`. The `framed` module is a teaching example supplied with this chapter. The compiler finds it through `use framed`.
@@ -117,7 +187,19 @@ effect fn main() {
 
 Run `bf run binary.bf`. Here `to_value` produces a binary packet and `from_value` reads one. The error tag is now `#FrameError`. No JSON conversion is involved.
 
-This example stores field offsets and values in canonical field order. It supports the full `u64` range. Because the packet omits field names, both programs must agree on field order and types. Renaming a field can change its position. Test a new schema against packets written by the previous version before deploying it.
+The [flag codec](metadata.md#write-your-own-codec) knew that each field took exactly one byte. Here a name can be any length. How does the reader know where it ends? The `framed` codec writes a small table of positions at the start of the packet. Each position counts bytes from the start of the packet.
+
+| Byte range | What the writer puts there | What the reader learns |
+| --- | --- | --- |
+| 0–3 | The number `12` | Skip 12 bytes to reach the first field |
+| 4–7 | The number `20` | The code ends just before byte 20 |
+| 8–11 | The number `24` | The name ends just before byte 24 |
+| 12–19 | The number `42` stored as a `u64` | The station code is 42 |
+| 20–23 | The four UTF-8 bytes for `Oslo` | The station name is Oslo |
+
+Try changing `Oslo` to `Rome`. The positions stay the same. Change it to `Paris` and only the last position changes, from 24 to 25.
+
+This format supports the full `u64` range. Because the packet omits field names, both programs must agree on field order and types. Renaming a field can change its position. Test a new schema against packets written by the previous version before deploying it.
 
 ## Test a codec
 
@@ -148,4 +230,4 @@ fn test_truncated_packet() {
 }
 ```
 
-For the JSON mapping of arrays, tuples and variants, see [how values are represented](metadata.md#how-values-are-represented). To implement a format or customize an opaque type, see [write your own codec](metadata.md#write-your-own-codec).
+For the JSON mapping of arrays, tuples and variants, see [how values are represented](metadata.md#how-values-are-represented). To add support for one opaque type to an existing codec, see [the Switch example](metadata.md#custom-nominal-conversions).
