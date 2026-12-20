@@ -367,8 +367,11 @@ fn http_audit_reports_endpoints_without_query_data() {
         path.join("src/main.bf"),
         r#"use std::http as web
 use std::http::{post}
+use std::net
 effect fn fetch(url: Str) { let _ = web.get(url) }
+effect fn secure(addr: Str) { let _ = net.connect_tls(addr, 5555, b"") }
 effect fn main() {
+    let _ = net.connect_tls("tls.test:8443", 5555, b"")
     let _ = web.get("http://example.test/items?key=private")
     let _ = web.request("DELETE", "http://[::1]:8099/abc", web.headers(), Bytes.new())
     let _ = post("http://localhost:9000/x", "text/plain", b"x")
@@ -397,6 +400,7 @@ effect fn main() {
         "[::1]:8099",
         "localhost:9000",
         "secure.test:443",
+        "tls.test:8443",
         "[::1]:9443",
         "head.test:80",
         "options.test:80",
@@ -413,5 +417,8 @@ effect fn main() {
         );
     }
     assert!(net["ports"].as_array().unwrap().contains(&Value::from(80)));
+    let ports = net["ports"].as_array().unwrap();
+    assert!(ports.contains(&Value::from(8443)));
+    assert!(!ports.contains(&Value::from(5555)));
     assert!(!report.to_string().contains("private"));
 }

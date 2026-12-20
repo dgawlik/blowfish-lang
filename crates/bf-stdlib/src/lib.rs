@@ -14,6 +14,7 @@ use std::path::PathBuf;
 
 /// Embedded `(canonical_module_name, relative_file_name, source)` table.
 const EMBEDDED_MODULES: &[(&str, &str, &str)] = &[
+    ("std::ascii", "ascii.bf", include_str!("../../../stdlib/ascii.bf")),
     ("std::fs", "fs.bf", include_str!("../../../stdlib/fs.bf")),
     ("std::time", "time.bf", include_str!("../../../stdlib/time.bf")),
     ("std::rand", "rand.bf", include_str!("../../../stdlib/rand.bf")),

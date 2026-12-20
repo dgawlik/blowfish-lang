@@ -68,16 +68,20 @@ fn classify(module: &str, name: &str) -> Option<(&'static str, &'static str, &'s
             "respond" => ("net", "write", ""),
             _ => return None,
         },
+        "net" if name == "accept_tls" => ("net", "accept", ""),
         "net" => (
             "net",
             match name {
                 "dns" | "resolve" => "dns",
-                "connect" | "tcp_connect" => "connect",
+                "connect" | "tcp_connect" | "connect_tls" => "connect",
                 "bind" | "tcp_bind" | "udp_bind" => "bind",
                 "send_to" => "send_to",
                 _ => return None,
             },
-            if matches!(name, "dns" | "resolve" | "connect" | "tcp_connect") {
+            if matches!(
+                name,
+                "dns" | "resolve" | "connect" | "tcp_connect" | "connect_tls"
+            ) {
                 "hosts"
             } else {
                 "addrs"
@@ -417,6 +421,7 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
                         {
                             add(cap, "ports", json!(port))
                         } else if module != "http"
+                            && name != "connect_tls"
                             && let IntLit(port) = k(arg + 2)
                         {
                             add(cap, "ports", json!(*port as u64))

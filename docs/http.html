@@ -196,8 +196,9 @@
 <ul>
 <li>The maximum body size is 8 MiB. The start line and headers share a 32 KiB limit with at most 100 header fields. Header values must be valid UTF-8.</li>
 <li>Chunk framing and trailers have a separate 64 KiB budget.</li>
-<li>The server expects a path beginning with <code>/</code>. Protocol upgrades, CONNECT tunnels and expectation handshakes are unsupported.</li>
+<li>The server accepts paths beginning with <code>/</code> and the server-wide request <code>OPTIONS *</code>. Use two hexadecimal digits after each <code>%</code> in the path or query. Protocol upgrades, CONNECT tunnels and expectation handshakes are unsupported.</li>
 </ul>
+<p>For direct access to a TLS stream, use <code>net.connect_tls(address, timeout_ms, ca)</code> or <code>net.accept_tls(listener, chain, key)</code>. Both advertise HTTP/1.1. An empty CA buffer selects the default roots. A supplied PEM bundle replaces them for that connection. The <code>http.accept_tls</code> helper delegates to <code>net.accept_tls</code>.</p>
 <p>Network calls require an <code>effect fn</code>. <a href="audit.html">Capability reports</a> list client destinations under <code>net</code>. Literal URLs contribute the host and port. Computed URLs can appear as <code>&lt;dynamic&gt;</code>.</p>
 </article>
     <nav class="pager" aria-label="Adjacent chapters"><a href="threads.html"><small>← Previous</small>Threads and mailboxes</a><a href="testing.html"><small>Next →</small>Testing and debugging</a></nav>

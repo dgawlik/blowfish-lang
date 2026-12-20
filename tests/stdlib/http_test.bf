@@ -1,4 +1,20 @@
-use std::{http, net, testing}
+use std::{http, net, str, testing}
+
+fn test_http_literal_hosts_and_escapes() {
+    for addr in ["::", "::1", "2001:db8::", "::ffff:192.0.2.1", "1:2:3:4:5:6:7:8"] {
+        testing.assert(net.is_ipv6(addr))?
+        let url = http.parse_url("http://[{addr}]:81/a%20b?v=%Af")?
+        testing.assert_eq(url.address, "[{addr}]:81")?
+    }
+    for addr in [":", ":::", "a:b", "a::b::c", "10000::", "1:2:3:4:5:6:7:8::",
+                 "::ffff:1.2.3.256", "::ffff:01.2.3.4", "::ffff:1.2.3."] {
+        if let #Ok(_) = http.parse_url("http://[{addr}]/") { return testing.fail("bad IPv6") }
+    }
+    for path in ["/%", "/%a", "/%xy", "/?x=%fg"] {
+        if let #Ok(_) = http.parse_url("http://host{path}") { return testing.fail("bad escape") }
+    }
+    #Ok(())
+}
 
 fn test_http_urls_and_headers() {
     let v = http.parse_url("http://[::1]:8080?x=3#frag")?
@@ -114,6 +130,74 @@ effect fn feed(data: Bytes) {
     #Ok(receiver)
 }
 
+effect fn test_http_status_and_target_rules() {
+    let peer = feed(b"OPTIONS * HTTP/1.1\r\nHost: test\r\n\r\n")?
+    let req = http.read_request(peer)?
+    testing.assert_eq(req.target, "*")?
+    let bad = feed(b"GET * HTTP/1.1\r\nHost: test\r\n\r\n")?
+    if let #Ok(_) = http.read_request(bad) { return testing.fail("GET * accepted") }
+    let cache = feed(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 8388609\r\n\r\n")?
+    let res = http.read_response(cache, "GET")?
+    testing.assert_eq(res.body.len(), 0)?
+    let empty = feed(b"HTTP/1.1 205 Reset\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")?
+    let valid = http.read_response(empty, "GET")?
+    testing.assert_eq(valid.body.len(), 0)?
+    // Keep the connection open. No missing payload should cause a timeout.
+    let listener = net.bind("127.0.0.1:0")?
+    let sender = net.connect(listener.local_addr()?)?
+    let reset = listener.accept()?
+    reset.set_read_timeout(500)?
+    sender.write(b"HTTP/1.1 205 Reset\r\nContent-Length: 1\r\n\r\n")?
+    if let #HttpError(_) = http.read_response(reset, "GET") { return #Ok(()) }
+    testing.fail("waited for forbidden content in 205")
+}
+
+effect fn test_http_generated_field_count() {
+    let listener = net.bind("127.0.0.1:0")?
+    let client = net.connect(listener.local_addr()?)?
+    let server = listener.accept()?
+    client.set_read_timeout(1000)?
+    client.write(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")?
+    let req = http.read_request(server)?
+    let mut fields = http.headers()
+    for i in 0..99 { fields.push(("X-Value", "{i}")) }
+    // A 200 adds both Connection and Content-Length. A 204 only adds
+    // Connection. Rejection must leave the stream untouched for the 204.
+    if let #HttpError(_) = http.respond(server, req, 200, fields, b"") {
+        http.respond(server, req, 204, fields, b"")?
+    } else { return testing.fail("sent too many headers") }
+    let res = http.read_response(client, "GET")?
+    testing.assert_eq(res.status, 204)?
+    testing.assert_eq(res.headers.len(), 100)?
+    #Ok(())
+}
+
+effect fn test_http_chunk_extensions() {
+    let prefix = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let valid = feed(Bytes.from(prefix + "1 ; a = \"x;\\\"y\";flag\r\nx\r\n0\r\n\r\n"))?
+    let res = http.read_response(valid, "GET")?
+    testing.assert_eq(res.body, b"x")?
+    for suffix in ["1;", "1;=x", "1;a=", "1;a=\"x", "1;a=\"x\"y", "1;bad name", "1;a=\\"] {
+        let bad = feed(Bytes.from(prefix + suffix + "\r\nx\r\n0\r\n\r\n"))?
+        if let #HttpError(_) = http.read_response(bad, "GET") { continue }
+        return testing.fail("accepted malformed chunk extension")
+    }
+    let trailer = feed(Bytes.from(prefix + "0\r\nConnection: close\r\n\r\n"))?
+    if let #HttpError(_) = http.read_response(trailer, "GET") { return #Ok(()) }
+    testing.fail("accepted forbidden trailer")
+}
+
+effect fn test_http_metadata_budgets() {
+    let start = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 Empty\r\nX: "
+    let exact = start + str.repeat("a", 32768 - start.len() - 4)
+    let peer = feed(Bytes.from(exact + "\r\n\r\n"))?
+    let reply = http.read_response(peer, "GET")?
+    testing.assert_eq(reply.status, 204)?
+    let over = feed(Bytes.from(exact + "x\r\n\r\n"))?
+    if let #HttpError(_) = http.read_response(over, "GET") { return #Ok(()) }
+    testing.fail("interim response reset header budget")
+}
+
 effect fn test_http_response_framing() {
     let stream = feed(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 404 Not Found\r\ntRaNsFeR-encoding: CHUNKED\r\n\r\n3;x=a\r\nabc\r\n2\r\n\x00\xFE\r\n0\r\nX-Note: hi\r\n\r\n")?
     let res = http.read_response(stream, "GET")?
@@ -203,6 +287,54 @@ effect fn test_http_split_reads_and_large_binary() {
     // A framed response must finish without waiting for TCP EOF.
     client.join()?
     peer.close()?
+    listener.close()?
+    #Ok(())
+}
+
+// A 1-byte chunk costs five framing bytes. The two-digit final zero
+// consumes the last six. A third digit exceeds the budget by one.
+effect fn test_http_chunk_budget() {
+    let prefix = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let chunks = prefix + str.repeat("1\r\nx\r\n", 13106)
+    for ending in ["00", "000"] {
+        let listener = net.bind("127.0.0.1:0")?
+        let addr = listener.local_addr()?
+        let sender = spawn {
+            let socket = net.connect(addr)?
+            socket.write(Bytes.from(chunks + ending + "\r\n\r\n"))?
+            socket.close()
+        }
+        let peer = listener.accept()?
+        peer.set_read_timeout(5000)?
+        let response = http.read_response(peer, "GET")
+        sender.join()?
+        peer.close()?
+        listener.close()?
+        match response {
+            #Ok(reply) if ending == "00" => testing.assert_eq(reply.body.len(), 13106)?
+            #HttpError(_) if ending == "000" => ()
+            _ => { return testing.fail("wrong chunk metadata limit") }
+        }
+    }
+    #Ok(())
+}
+
+effect fn test_http_max_binary_body() {
+    let listener = net.bind("127.0.0.1:0")?
+    let addr = listener.local_addr()?
+    let payload = Bytes.from(str.repeat("01234567", 1048576))
+    let client = spawn {
+        let reply = http.put("http://{addr}/", "application/octet-stream", payload)?
+        testing.assert_eq(reply.body, payload)?
+        #Ok(())
+    }
+    let peer = listener.accept()?
+    peer.set_read_timeout(5000)?
+    let req = http.read_request(peer)?
+    testing.assert_eq(req.body, payload)?
+    http.respond(peer, req, 200, http.headers(), req.body)?
+    peer.close()?
+    client.join()?
     listener.close()?
     #Ok(())
 }

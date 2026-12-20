@@ -133,6 +133,8 @@ The readers accept HTTP/1.0 and HTTP/1.1, with fixed-length bodies, HTTP/1.1 chu
 
 - The maximum body size is 8 MiB. The start line and headers share a 32 KiB limit with at most 100 header fields. Header values must be valid UTF-8.
 - Chunk framing and trailers have a separate 64 KiB budget.
-- The server expects a path beginning with `/`. Protocol upgrades, CONNECT tunnels and expectation handshakes are unsupported.
+- The server accepts paths beginning with `/` and the server-wide request `OPTIONS *`. Use two hexadecimal digits after each `%` in the path or query. Protocol upgrades, CONNECT tunnels and expectation handshakes are unsupported.
+
+For direct access to a TLS stream, use `net.connect_tls(address, timeout_ms, ca)` or `net.accept_tls(listener, chain, key)`. Both advertise HTTP/1.1. An empty CA buffer selects the default roots. A supplied PEM bundle replaces them for that connection. The `http.accept_tls` helper delegates to `net.accept_tls`.
 
 Network calls require an `effect fn`. [Capability reports](audit.md) list client destinations under `net`. Literal URLs contribute the host and port. Computed URLs can appear as `<dynamic>`.

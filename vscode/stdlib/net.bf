@@ -2,6 +2,13 @@
 pub opaque type TcpStream = {}
 pub opaque type TcpListener = {}
 pub opaque type UdpSocket = {}
+/// Validate a bare IPv6 literal, including compressed and IPv4-mapped addresses.
+pub fn is_ipv6(address: Str) -> Bool
+/// Open verified TLS to host:port with HTTP/1.1 ALPN. An empty CA bundle
+/// selects the default roots. A PEM bundle replaces them for this call.
+pub effect fn connect_tls(addr: Str, timeout_ms: u64, ca: Bytes) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout]
+/// Accept TLS with HTTP/1.1 ALPN, a leaf-first PEM chain and unencrypted PEM key.
+pub effect fn accept_tls(listener: TcpListener, chain: Bytes, key: Bytes) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout | #Closed]
 /// Resolve a host name.
 pub effect fn dns(host: Str) -> [#Ok(Vec[Str]) | #IoError(Str)]
 /// Resolve a host name.
