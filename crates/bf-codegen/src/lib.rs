@@ -907,6 +907,15 @@ fn host_isa(ir: &IrModule, aot: bool, release: bool) -> Result<Arc<dyn TargetIsa
     }
 
     let mut flag_builder = settings::builder();
+    // Unrolled field visitors can create frames spanning multiple pages.
+    // Probe each page in order so Windows can grow the stack across its guard
+    // page. Inline probes also work in standalone binaries without a helper.
+    if cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+        flag_builder
+            .set("enable_probestack", "true")
+            .and_then(|_| flag_builder.set("probestack_strategy", "inline"))
+            .map_err(|e| format!("failed to configure inline stack probes: {e}"))?;
+    }
     // Internal calls return flattened composites and mut write-backs. These
     // can exceed the ISA's return registers (even a Bytes view on x64).
     // Let Cranelift pass a hidden return area on both sides of those calls.

@@ -136,15 +136,15 @@ fn structural_json_is_opt_in_and_respects_opacity() {
         ),
         (
             "use std::json\nopaque type Secret = Int\nfn main() { let _ = json.encode({ secret: Secret(7) }) }",
-            "E_CODEC_TYPE",
+            "E_META",
         ),
         (
             "use std::json\nopaque type Secret = Int\nfn main() { let _ = json.decode[Secret](\"1\") }",
-            "E_CODEC_TYPE",
+            "E_META",
         ),
         (
             "use std::json\nfn main() { let _ = json.encode(fn(x: Int) { x }) }",
-            "E_CODEC_TYPE",
+            "E_META",
         ),
     ] {
         fs::write(&file, source).unwrap();
@@ -158,11 +158,176 @@ fn structural_json_is_opt_in_and_respects_opacity() {
 }
 
 #[test]
-fn codec_contract_is_checked_in_the_defining_module() {
+fn reflection_specializes_only_the_selected_generic_visitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.bf");
+    fs::write(
+        &file,
+        r#"use std::meta as m
+fn yes[T](x: T) -> Str { "chosen" }
+fn no[T](x: T) -> Str { "unreachable" }
+fn choose[T](x: T) -> Str {
+    m.dispatch[T](x, { bool: yes, i64: no })
+}
+fn main() { let _ = choose(false) }
+"#,
+    )
+    .unwrap();
+    let out = run_bf(&["dump", "hir", file.to_str().unwrap(), "--strip-docs"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hir = String::from_utf8_lossy(&out.stdout);
+    assert!(hir.contains("fn yes(") && hir.contains("Bool"), "{hir}");
+    assert!(
+        !hir.contains("unreachable") && !hir.contains("dispatch"),
+        "{hir}"
+    );
+}
+
+#[test]
+fn flat_records_have_a_separate_budget_from_recursion() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("arity.bf");
+    for width in [512, 1024] {
+        let fields = (0..width)
+            .map(|i| format!("k{i}: Bool"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        fs::write(&file, format!("use std::{{meta, io}}\nalias Wide = {{ {fields} }}\nfn width[T]() -> usize {{ meta.arity[T]() }}\neffect fn main() {{ io.println(width[Wide]()) }}")).unwrap();
+        let out = run_bf(&["run", file.to_str().unwrap()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        if width == 512 {
+            assert!(out.status.success(), "{err}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "512");
+        } else {
+            // The product itself consumes one node in addition to its fields.
+            assert!(
+                !out.status.success() && err.contains("type size limit"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_record_reflection_preserves_every_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("wide.bf");
+    let fields = (0..128)
+        .map(|i| format!("f{i:03}: Str"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = (0..128)
+        .rev()
+        .map(|i| format!("f{i:03}: \"v{i}-{{j}}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = r#"use std::{json, meta, testing}
+alias Row = { FIELDS }
+fn count[T](n: Int, key: Str, i: usize, v: T) -> Int { n + 1 }
+effect fn main() {
+    for j in 0..64 {
+        let row: Row = { VALUES }
+        let copy = json.decode[Row](json.try_encode(row)?)?
+        testing.assert_eq(copy, row)?
+        testing.assert_eq(meta.fold_fields[Int](copy, 0, count), 128)?
+    }
+    #Ok(())
+}
+"#
+    .replace("FIELDS", &fields)
+    .replace("VALUES", &values);
+    fs::write(&file, source).unwrap();
+    let out = run_bf(&["run", file.to_str().unwrap(), "--strip-docs"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn reflection_rejects_bad_static_inputs_and_opaque_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bad.bf");
+    for (decl, body, expected) in [
+        ("", "meta.field[Bool]({x: 1}, \"x\")", "has type"),
+        ("", "meta.field[Int]({x: 1}, \"y\")", "missing field"),
+        ("", "meta.field[Int]({x: 1}, key)", "literal field"),
+        ("", "meta.arity[Bool]()", "arity"),
+        (
+            "",
+            "meta.dispatch[Bool, Int](true, { i64: missing })",
+            "no reflection case",
+        ),
+        (
+            "",
+            "meta.dispatch[Bool, Int](true, { typo: missing })",
+            "unknown reflection case",
+        ),
+        (
+            "",
+            "meta.dispatch[Bool, Int](true, { bool: a, bool: b })",
+            "duplicate",
+        ),
+        (
+            "",
+            "meta.map_fields[Int]({ x: 1 }, missing)",
+            "missing reflection visitor",
+        ),
+        (
+            "",
+            "meta.try_map_fields[Int]({ x: 1 }, missing)",
+            "closed function result",
+        ),
+        ("", "meta.build_tuple[Int](1, missing)", "tuple"),
+        (
+            "opaque type Hidden = { x: Int }",
+            "meta.field[Int](Hidden { x: 1 }, \"x\")",
+            "transparent record",
+        ),
+        (
+            "opaque type Hidden = Int",
+            "meta.visit_inner[Int](Hidden(1), read)",
+            "opaque",
+        ),
+        (
+            "opaque type Hidden = { x: Int }",
+            "meta.build_fields[Hidden](1, read)",
+            "transparent record",
+        ),
+        (
+            "fn bad(name: Str, i: usize, n: Int) -> Bool { true }",
+            "meta.map_fields[Str]({x: 1}, bad)",
+            "invalid signature",
+        ),
+    ] {
+        fs::write(
+            &file,
+            format!("use std::meta\n{decl}\nfn main() {{ let key = \"x\"\nlet _ = {body} }}\n"),
+        )
+        .unwrap();
+        let out = run_bf(&["run", file.to_str().unwrap()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && err.contains("E_META")
+                && err.contains(expected)
+                && !err.contains("panicked"),
+            "{body}: {err}"
+        );
+    }
+}
+
+#[test]
+fn reflection_visitors_are_checked_in_the_defining_module() {
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("main.bf");
     let module = dir.path().join("wire.bf");
-    // A compatible helper in the caller must never satisfy a codec's
+    // A compatible helper in the caller must never satisfy a visitor's
     // dependency. Try a missing, mistyped, mutable and effectful definition.
     fs::write(
         &main,
@@ -179,12 +344,12 @@ fn main() { let _ = wire.to_value(true) }
         "effect fn encode_bool(b: Bool) -> R[Str] { #Ok(\"bad\") }",
         "fn encode_bool(b: Bool) -> [#Ok(Str) | #Other(Str)] { #Ok(\"bad\") }",
     ] {
-        fs::write(&module, format!("use std::meta\nalias R[T] = [#Ok(T) | #WireError(Str)]\npub fn to_value[T](v: T) -> R[Str] {{ meta.project[Str](v) }}\n{helper}\n")).unwrap();
+        fs::write(&module, format!("use std::meta\nalias R[T] = [#Ok(T) | #WireError(Str)]\npub fn to_value[T](v: T) -> R[Str] {{ meta.dispatch[T](v, {{ bool: encode_bool }}) }}\n{helper}\n")).unwrap();
         let out = run_bf(&["run", main.to_str().unwrap()]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success()
-                && err.contains("E_CODEC")
+                && err.contains("E_META")
                 && err.contains("encode_bool")
                 && err.contains("main.bf:3"),
             "{helper}: {err}"

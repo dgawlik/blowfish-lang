@@ -1,6 +1,7 @@
 //! Structural reflection is expanded after row and type substitution. Only
 //! ordinary typed HIR reaches borrow analysis, Perceus and the native backends.
 use super::*;
+use crate::Reflection as R;
 use bf_hir::{HirExprKind as E, HirType as T};
 
 fn expr(kind: E, ty: T, span: Span) -> HirExpr {
@@ -9,22 +10,36 @@ fn expr(kind: E, ty: T, span: Span) -> HirExpr {
 fn length(n: usize, span: Span) -> HirExpr {
     expr(E::UintLit(n as u128), T::Int(IntKind::Usize), span)
 }
-/// Information shared by all generated calls within one codec entry point.
-#[derive(Clone, Copy)]
-pub(super) struct Codec<'a> {
-    pub decode: bool,
-    pub error_tag: &'a str,
-    pub depth: usize,
-    pub span: Span,
+
+struct Site {
+    depth: usize,
+    span: Span,
+    // Same forwarding contract as an explicit '?' in the caller.
+    ret: T,
 }
 
-impl Codec<'_> {
-    fn result(&self, t: T) -> T {
-        T::Variant(BTreeMap::from([
-            ("Ok".into(), vec![t]),
-            (self.error_tag.into(), vec![T::Str]),
-        ]))
+impl Site {
+    fn result(&self, value: T) -> T {
+        let T::Variant(mut arms) = self.ret.clone() else {
+            return T::Unit;
+        };
+        arms.insert("Ok".into(), vec![value]);
+        T::Variant(arms)
     }
+}
+
+fn block(stmts: Vec<HirStmt>, value: HirExpr, span: Span) -> HirExpr {
+    let ty = value.ty.clone();
+    expr(
+        E::Block(HirBlock {
+            stmts,
+            tail: Some(Box::new(value)),
+            ty: ty.clone(),
+            span,
+        }),
+        ty,
+        span,
+    )
 }
 
 fn propagate(call: HirExpr, ok: T, ret: &T) -> HirExpr {
@@ -90,70 +105,56 @@ impl Monomorphizer<'_, '_> {
         )
     }
 
-    pub(super) fn record_fields(&mut self, target: T, count: bool, span: Span) -> HirExpr {
-        let fields = match target {
-            T::Record(fields) => fields,
-            _ => {
-                self.tc.diags.error(
-                    "E_META",
-                    "field reflection requires a structural record",
-                    span,
-                );
-                BTreeMap::new()
+    fn variant_arms<'a>(&'a self, ty: &'a T) -> Option<&'a BTreeMap<String, Vec<T>>> {
+        match ty {
+            T::Variant(arms) => Some(arms),
+            T::Nominal(n) => {
+                let def = &self.type_defs[n.id.0 as usize];
+                match &def.kind {
+                    HirTypeDefKind::Adt { arms } if !def.is_opaque => Some(arms),
+                    _ => None,
+                }
             }
-        };
-        if count {
-            return length(fields.len(), span);
+            _ => None,
         }
-        let names = fields
-            .into_keys()
-            .map(|name| expr(E::StrLit(name), T::Str, span))
-            .collect();
-        self.reflect_vec(T::Str, names, span)
     }
 
-    // Look up each helper in the wrapper's defining module. Validate the
-    // concrete ABI before lowering a generated call, including private helpers.
-    fn codec_call(
+    // Resolve visitors where the reflection expression was written. Row
+    // unification alone cannot establish that the generated ABI is exact.
+    fn visitor_call(
         &mut self,
         name: &str,
-        generic: Option<&T>,
+        generic: &T,
         args: Vec<HirExpr>,
         ret: T,
-        depth: usize,
-        span: Span,
+        array_len: Option<usize>,
+        site: &Site,
     ) -> HirExpr {
+        let (depth, span) = (site.depth, site.span);
         let key = (self.tc.cur_module_id, name.to_owned());
         let Some(&[id]) = self.tc.fn_by_mod_name.get(&key).map(Vec::as_slice) else {
-            self.tc
-                .diags
-                .error("E_CODEC", format!("missing codec helper '{name}'"), span);
+            self.tc.diags.error(
+                "E_META",
+                format!("missing reflection visitor '{name}'"),
+                span,
+            );
             return expr(E::UnitLit, T::Unit, span);
         };
         let idx = id.0 as usize;
         let sig = self.tc.fn_sigs[idx].clone();
         let mut sub = MonoSubst::default();
-        if let (Some(t), [var]) = (generic, sig.scheme.type_vars.as_slice()) {
-            sub.type_vars.insert(*var, t.clone());
+        if let [var] = sig.scheme.type_vars.as_slice() {
+            sub.type_vars.insert(*var, generic.clone());
         }
-        // A fixed array codec has one const parameter. Specialize a loop
-        // once per length rather than emitting N copies of the element codec.
-        if let [var] = sig.scheme.const_vars.as_slice() {
-            let array = if name == "encode_fixed" {
-                args.first().map(|arg| &arg.ty)
-            } else if let T::Variant(arms) = &ret {
-                arms.get("Ok").and_then(|v| v.first())
-            } else {
-                None
-            };
-            if let Some(T::Array(_, n)) = array {
-                sub.const_vars.insert(*var, *n);
-            }
+        if let [var] = sig.scheme.const_vars.as_slice()
+            && let Some(n) = array_len
+        {
+            sub.const_vars.insert(*var, n);
         }
         if sig.is_effectful
             || sig.is_closure
             || sig.assoc_type.is_some()
-            || generic.is_some() != (sig.scheme.type_vars.len() == 1)
+            || array_len.is_some() != (sig.scheme.const_vars.len() == 1)
             || !sig.scheme.record_rows.is_empty()
             || !sig.scheme.variant_rows.is_empty()
             || sub.const_vars.len() != sig.scheme.const_vars.len()
@@ -167,14 +168,17 @@ impl Monomorphizer<'_, '_> {
             || self.finalize_ty(&sig.ret_ty, &sub, span) != ret
         {
             self.tc.diags.error(
-                "E_CODEC",
-                format!("invalid signature for codec helper '{name}'"),
+                "E_META",
+                format!(
+                    "invalid signature for reflection visitor '{name}': expected pure fn({}) -> {ret}",
+                    args.iter().map(|arg|arg.ty.to_string()).collect::<Vec<_>>().join(", ")
+                ),
                 span,
             );
             return expr(E::UnitLit, T::Unit, span);
         }
         let callee = self.enqueue_specialization(idx, sub, depth + 1);
-        self.codec_origins.entry(callee).or_insert(span);
+        self.reflection_origins.entry(callee).or_insert(span);
         self.edges.push((self.active, callee));
         let args = args
             .into_iter()
@@ -194,95 +198,15 @@ impl Monomorphizer<'_, '_> {
         )
     }
 
-    fn codec_tuple(
+    fn interface_call(
         &mut self,
-        input: &HirExpr,
-        output: &T,
-        types: &[T],
-        codec: &Codec<'_>,
-    ) -> HirExpr {
-        let Codec {
-            decode,
-            depth,
-            span,
-            ..
-        } = *codec;
-        let ret = codec.result(output.clone());
-        let mut stmts = vec![];
-        let mut items = Vec::with_capacity(types.len());
-        let value = if decode {
-            let check = self.codec_call(
-                "check_array",
-                None,
-                vec![input.clone(), length(types.len(), span)],
-                codec.result(T::Unit),
-                depth,
-                span,
-            );
-            stmts.push(HirStmt::Expr(propagate(check, T::Unit, &ret)));
-            for (index, t) in types.iter().enumerate() {
-                let call = self.codec_call(
-                    "decode_index",
-                    Some(t),
-                    vec![input.clone(), length(index, span)],
-                    codec.result(t.clone()),
-                    depth,
-                    span,
-                );
-                items.push(propagate(call, t.clone(), &ret));
-            }
-            let kind = if matches!(output, T::Array(_, 0)) {
-                E::MakeArray(items)
-            } else {
-                E::MakeTuple(items)
-            };
-            expr(kind, output.clone(), span)
-        } else {
-            for (index, t) in types.iter().enumerate() {
-                let read = expr(
-                    E::TupleIndex {
-                        receiver: Box::new(input.clone()),
-                        index,
-                    },
-                    t.clone(),
-                    span,
-                );
-                let call = self.codec_call(
-                    "to_value",
-                    Some(t),
-                    vec![read],
-                    codec.result(output.clone()),
-                    depth,
-                    span,
-                );
-                items.push(propagate(call, output.clone(), &ret))
-            }
-            let entries = self.reflect_vec(output.clone(), items, span);
-            return self.codec_call("encode_tuple", None, vec![entries], ret, depth, span);
-        };
-        success_block(value, stmts, ret, span)
-    }
-
-    // A module may define To<Wire> and From<Wire> for nominal overrides.
-    // Bind only interfaces owned by this codec, never an unrelated import.
-    fn custom_codec(
-        &mut self,
-        codec: &Codec<'_>,
+        site: &Site,
         interface: &str,
+        shape: &T,
         input: &HirExpr,
-        output: &T,
+        lift: bool,
     ) -> Option<HirExpr> {
-        let Codec {
-            decode,
-            depth,
-            span,
-            ..
-        } = *codec;
-        let shape = if decode { output } else { &input.ty };
-        let (owner, _) = self.tc.interfaces.defs.get(interface)?;
-        if *owner != Some(self.tc.cur_module_id) {
-            return None;
-        }
+        let (span, depth) = (site.span, site.depth);
         let head = self
             .tc
             .select_impl(interface, &[self.from_hir(shape)], span)?;
@@ -295,14 +219,24 @@ impl Monomorphizer<'_, '_> {
         let (&idx, _) = methods.next()?;
         if methods.next().is_some() || self.tc.fn_sigs[idx].params.iter().any(|p| p.2) {
             self.tc.diags.error(
-                "E_CODEC",
+                "E_META",
                 format!("{interface} requires one pure conversion method"),
                 span,
             );
             return Some(expr(E::UnitLit, T::Unit, span));
         }
-        let ret = codec.result(output.clone());
-        let target = if decode { &ret } else { output };
+        let ret = &site.ret;
+        let target = if lift {
+            let Some([ok]) = (match ret {
+                T::Variant(arms) => arms.get("Ok").map(Vec::as_slice),
+                _ => None,
+            }) else {
+                return Some(self.reflect_error("lift requires a result with #Ok(value)", span));
+            };
+            ok
+        } else {
+            ret
+        };
         let (params, return_ty, inst) = self.tc.instantiate_fn_scheme(idx, &[], span);
         let source = self.from_hir(&input.ty);
         let dest = self.from_hir(target);
@@ -312,7 +246,7 @@ impl Monomorphizer<'_, '_> {
             || self.tc.unify_types(&dest, &return_ty, span).is_err()
         {
             self.tc.diags.error(
-                "E_CODEC",
+                "E_META",
                 format!("invalid {interface} implementation"),
                 span,
             );
@@ -329,7 +263,7 @@ impl Monomorphizer<'_, '_> {
             || self.finalize_ty(&sig.ret_ty, &sub, span) != *target
         {
             self.tc.diags.error(
-                "E_CODEC",
+                "E_META",
                 format!("incompatible {interface} conversion types"),
                 span,
             );
@@ -349,30 +283,34 @@ impl Monomorphizer<'_, '_> {
             target.clone(),
             span,
         );
-        Some(if decode {
+        Some(if !lift {
             call
         } else {
-            success_block(call, vec![], ret, span)
+            expr(
+                E::MakeVariant {
+                    tag: "Ok".into(),
+                    payloads: vec![call],
+                },
+                ret.clone(),
+                span,
+            )
         })
     }
 
-    // Externally tagged sums. A single bind or match handles each payload;
-    // a tuple lets ordinary array validation handle multi-argument tags.
-    fn codec_variant(
+    // A runtime match is needed only for the active arm. Payload types and
+    // projections are concrete, including the tuple for a multi-value tag.
+    fn reflect_variant(
         &mut self,
+        site: &Site,
         input: &HirExpr,
         output: &T,
         tags: &BTreeMap<String, Vec<T>>,
-        codec: &Codec<'_>,
+        visitor: &str,
+        build: Option<(HirExpr, &str, bool)>,
     ) -> HirExpr {
-        let Codec {
-            decode,
-            depth,
-            span,
-            ..
-        } = *codec;
+        let span = site.span;
         use HirPatternKind as P;
-        let ret = codec.result(output.clone());
+        let ret = output.clone();
         let sum = T::Variant(tags.clone());
         let mut arms = vec![];
         let pattern = |kind, ty| HirPattern { kind, ty, span };
@@ -382,16 +320,15 @@ impl Monomorphizer<'_, '_> {
                 [t] => t.clone(),
                 _ => T::Tuple(types.clone()),
             };
-            let (pat, body) = if decode {
-                let call = self.codec_call(
-                    "decode_payload",
-                    Some(&payload),
+            let (pat, body) = if let Some((_, _, fallible)) = &build {
+                let value = self.apply_visitor(
+                    site,
+                    visitor,
+                    &payload,
                     vec![input.clone()],
-                    codec.result(payload.clone()),
-                    depth,
-                    span,
+                    &payload,
+                    *fallible,
                 );
-                let value = propagate(call, payload.clone(), &ret);
                 let mut stmts = vec![];
                 let payloads = match types.len() {
                     0 => {
@@ -440,7 +377,7 @@ impl Monomorphizer<'_, '_> {
                 }
                 (
                     pattern(P::StrLit(tag.clone()), T::Str),
-                    success_block(value, stmts, ret.clone(), span),
+                    block(stmts, value, span),
                 )
             } else {
                 let mut args = vec![];
@@ -475,14 +412,8 @@ impl Monomorphizer<'_, '_> {
                     _ => expr(E::MakeTuple(locals), payload.clone(), span),
                 };
                 let key = expr(E::StrLit(tag.clone()), T::Str, span);
-                let call = self.codec_call(
-                    "encode_tag",
-                    Some(&payload),
-                    vec![key, value],
-                    ret.clone(),
-                    depth,
-                    span,
-                );
+                let call =
+                    self.visitor_call(visitor, &payload, vec![key, value], ret.clone(), None, site);
                 (pat, call)
             };
             arms.push(HirMatchArm {
@@ -491,30 +422,15 @@ impl Monomorphizer<'_, '_> {
                 body,
             });
         }
-        let scrutinee = if decode {
-            let msg = expr(E::StrLit("unknown variant tag".into()), T::Str, span);
-            let body = expr(
-                E::MakeVariant {
-                    tag: codec.error_tag.into(),
-                    payloads: vec![msg],
-                },
-                ret.clone(),
-                span,
-            );
+        let scrutinee = if let Some((tag, unknown, fallible)) = build {
+            let body =
+                self.apply_visitor(site, unknown, output, vec![input.clone()], output, fallible);
             arms.push(HirMatchArm {
                 pattern: pattern(P::Wildcard, T::Str),
                 guard: None,
                 body,
             });
-            let key = self.codec_call(
-                "tag_name",
-                None,
-                vec![input.clone()],
-                codec.result(T::Str),
-                depth,
-                span,
-            );
-            propagate(key, T::Str, &ret)
+            tag
         } else {
             input.clone()
         };
@@ -528,204 +444,390 @@ impl Monomorphizer<'_, '_> {
         )
     }
 
-    pub(super) fn expand_codec(&mut self, codec: &Codec<'_>, input: HirExpr, output: T) -> HirExpr {
-        let Codec {
-            decode,
-            depth,
-            span,
-            ..
-        } = *codec;
-        let ret = codec.result(output.clone());
-        let shape = if decode { &output } else { &input.ty };
-        let wire = if decode { &input.ty } else { &output };
-        let mut record = matches!(shape, T::Record(_));
-        if let T::Nominal(n) = shape
-            && shape != wire
-        {
-            let interface = match wire {
-                T::Nominal(id) => format!(
-                    "{}{}",
-                    if decode { "From" } else { "To" },
-                    self.type_defs[id.id.0 as usize].name
-                ),
-                _ => {
-                    if decode {
-                        "FromWire".into()
-                    } else {
-                        "ToWire".into()
-                    }
+    fn reflect_error(&mut self, msg: impl Into<String>, span: Span) -> HirExpr {
+        self.tc.diags.error("E_META", msg.into(), span);
+        expr(E::UnitLit, T::Unit, span)
+    }
+
+    fn shape_name(&self, ty: &T) -> String {
+        match ty {
+            T::Nominal(n) => {
+                let def = &self.type_defs[n.id.0 as usize];
+                if def.is_opaque {
+                    return "opaque".into();
                 }
-            };
-            if let Some(call) = self.custom_codec(codec, &interface, &input, &output) {
+                match def.kind {
+                    HirTypeDefKind::Record { .. } => "record",
+                    HirTypeDefKind::Adt { .. } => "variant",
+                    HirTypeDefKind::Newtype { .. } => "newtype",
+                }
+            }
+            T::Record(_) => "record",
+            T::Variant(_) => "variant",
+            T::Tuple(_) => "tuple",
+            T::Array(..) => "array",
+            T::Vec(_) => "vec",
+            T::Map(..) => "map",
+            T::Weak(_) => "weak",
+            T::Nullable(_) => "nullable",
+            T::Bytes => "bytes",
+            T::Str => "str",
+            T::Unit => "unit",
+            T::Bool => "bool",
+            T::Char => "char",
+            T::Int(k) => return k.to_string(),
+            T::Float(k) => return k.to_string(),
+            _ => "other",
+        }
+        .into()
+    }
+
+    fn dispatch(
+        &mut self,
+        site: &Site,
+        shape: &T,
+        input: HirExpr,
+        cases: &BTreeMap<String, String>,
+    ) -> HirExpr {
+        let span = site.span;
+        if let Some(interface) = cases.get("via").or_else(|| cases.get("lift")) {
+            if !matches!(self.tc.interfaces.defs.get(interface), Some((Some(owner), _)) if *owner == self.tc.cur_module_id)
+            {
+                return self
+                    .reflect_error(format!("expected a local interface '{interface}'"), span);
+            }
+            if matches!(shape, T::Nominal(_))
+                && let Some(call) =
+                    self.interface_call(site, interface, shape, &input, cases.contains_key("lift"))
+            {
                 return call;
             }
-            let def = &self.type_defs[n.id.0 as usize];
-            if def.is_opaque {
-                self.tc.diags.error(
-                    "E_CODEC_TYPE",
+        }
+        let mut kind = self.shape_name(shape);
+        if matches!(shape, T::Array(_, 0)) && cases.contains_key("empty_array") {
+            kind = "empty_array".into();
+        }
+        let (name, generic, n) = if let Some(name) = cases.get(&kind) {
+            let (generic, n) = match shape {
+                T::Vec(t) | T::Nullable(t) | T::Weak(t) => (t.as_ref(), None),
+                T::Array(t, n) if kind == "array" => (t.as_ref(), Some(*n)),
+                _ => (shape, None),
+            };
+            (name, generic, n)
+        } else if let Some(name) = cases.get("otherwise") {
+            (name, shape, None)
+        } else {
+            return self.reflect_error(format!("no reflection case for {kind} type {shape}"), span);
+        };
+        self.visitor_call(name, generic, vec![input], site.ret.clone(), n, site)
+    }
+
+    fn apply_visitor(
+        &mut self,
+        site: &Site,
+        name: &str,
+        generic: &T,
+        args: Vec<HirExpr>,
+        output: &T,
+        fallible: bool,
+    ) -> HirExpr {
+        let ret = if fallible {
+            site.result(output.clone())
+        } else {
+            output.clone()
+        };
+        let call = self.visitor_call(name, generic, args, ret, None, site);
+        if fallible {
+            propagate(call, output.clone(), &site.ret)
+        } else {
+            call
+        }
+    }
+
+    fn reflect_product(&mut self, site: &Site, op: &R, input: &HirExpr, target: &T) -> HirExpr {
+        let span = site.span;
+        let (build, tuple, fallible, visitor) = match op {
+            R::Build {
+                tuple,
+                fallible,
+                visitor,
+            } => (true, *tuple, *fallible, visitor),
+            R::Map {
+                tuple,
+                fallible,
+                visitor,
+            } => (false, *tuple, *fallible, visitor),
+            _ => unreachable!(),
+        };
+        let product = if build { target } else { &input.ty };
+        let fields = match product {
+            T::Tuple(types) if tuple => types.iter().map(|t| (String::new(), t.clone())).collect(),
+            T::Array(_, 0) if tuple && build => {
+                return expr(E::MakeArray(vec![]), target.clone(), span);
+            }
+            _ if !tuple && self.shape_name(product) == "record" => {
+                self.concrete_record_fields(product)
+            }
+            _ => {
+                return self.reflect_error(
                     format!(
-                        "opaque type {} requires an explicit {interface} implementation",
-                        def.name
+                        "expected a transparent {} type, found {product}",
+                        if tuple { "tuple" } else { "record" }
                     ),
                     span,
                 );
-                return expr(E::UnitLit, T::Unit, span);
             }
-            if let HirTypeDefKind::Adt { arms } = &def.kind {
-                return self.codec_variant(&input, &output, &arms.clone(), codec);
+        };
+        let mut items = Vec::with_capacity(fields.len());
+        let mut members = Vec::new();
+        for (index, (name, t)) in fields.into_iter().enumerate() {
+            let mut args = vec![];
+            if build {
+                args.push(input.clone());
             }
-            record = matches!(def.kind, HirTypeDefKind::Record { .. });
-            if let HirTypeDefKind::Newtype { inner } = &def.kind {
-                let inner = inner.clone();
-                if decode {
-                    let call = self.codec_call(
-                        "from_value",
-                        Some(&inner),
-                        vec![input],
-                        codec.result(inner.clone()),
-                        depth,
-                        span,
-                    );
-                    let value = expr(
-                        E::WrapNominal(Box::new(propagate(call, inner, &ret))),
-                        output,
-                        span,
-                    );
-                    return success_block(value, vec![], ret, span);
+            if !tuple {
+                args.push(expr(E::StrLit(name.clone()), T::Str, span));
+            }
+            args.push(length(index, span));
+            if build {
+                if !tuple {
+                    args.push(expr(E::BoolLit(matches!(t, T::Nullable(_))), T::Bool, span));
                 }
-                let read = expr(E::UnwrapNominal(Box::new(input)), inner.clone(), span);
-                return self.codec_call("to_value", Some(&inner), vec![read], ret, depth, span);
+                let value = self.apply_visitor(site, visitor, &t, args, &t, fallible);
+                if tuple {
+                    items.push(value);
+                } else {
+                    members.push((name, value));
+                }
+            } else {
+                let receiver = Box::new(input.clone());
+                let read = if tuple {
+                    E::TupleIndex { receiver, index }
+                } else {
+                    E::FieldAccess {
+                        receiver,
+                        field: name,
+                        field_index: index,
+                    }
+                };
+                args.push(expr(read, t.clone(), span));
+                items.push(self.apply_visitor(site, visitor, &t, args, target, fallible));
             }
         }
-        if let T::Variant(arms) = shape {
-            return self.codec_variant(&input, &output, arms, codec);
+        if !build {
+            return self.reflect_vec(target.clone(), items, span);
         }
-        if let T::Tuple(types) = shape {
-            return self.codec_tuple(&input, &output, types, codec);
+        let kind = if tuple {
+            E::MakeTuple(items)
+        } else {
+            E::MakeRecord { fields: members }
+        };
+        expr(kind, target.clone(), span)
+    }
+
+    pub(super) fn expand_reflection(
+        &mut self,
+        op: &R,
+        target: T,
+        input: Option<HirExpr>,
+        output: T,
+        subst: &MonoSubst,
+        depth: usize,
+        span: Span,
+    ) -> HirExpr {
+        if matches!(op, R::Kind) {
+            return expr(E::StrLit(self.shape_name(&target)), T::Str, span);
         }
-        if decode && matches!(shape, T::Array(_, 0)) {
-            return self.codec_tuple(&input, &output, &[], codec);
-        }
-        if !record {
-            let (suffix, inner) = match shape {
-                T::Array(t, _) => ("fixed".into(), Some(t.as_ref())),
-                T::Vec(t) => ("vec".into(), Some(t.as_ref())),
-                T::Nullable(t) => ("nullable".into(), Some(t.as_ref())),
-                T::Bytes => ("buffer".into(), None),
-                T::Unit => ("unit".into(), None),
-                T::Bool => ("bool".into(), None),
-                T::Str => ("str".into(), None),
-                T::Int(k) => (k.to_string(), None),
-                T::Char => ("char".into(), None),
-                T::Float(k) => (k.to_string(), None),
-                t if t == wire => {
-                    return expr(
-                        E::MakeVariant {
-                            tag: "Ok".into(),
-                            payloads: vec![input],
-                        },
-                        ret,
-                        span,
-                    );
+        if matches!(op, R::FieldNames | R::TagNames | R::FieldCount | R::Arity) {
+            let names: Vec<String> = match op {
+                R::FieldNames | R::FieldCount if self.shape_name(&target) == "record" => self
+                    .concrete_record_fields(&target)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect(),
+                R::TagNames if let Some(tags) = self.variant_arms(&target) => {
+                    tags.keys().cloned().collect()
+                }
+                R::Arity => {
+                    let n = match &target {
+                        T::Tuple(ts) => ts.len(),
+                        T::Array(_, n) => *n,
+                        _ if self.shape_name(&target) == "record" => {
+                            self.concrete_record_fields(&target).len()
+                        }
+                        _ if let Some(tags) = self.variant_arms(&target) => tags.len(),
+                        _ => {
+                            return self
+                                .reflect_error(format!("cannot query arity of {target}"), span);
+                        }
+                    };
+                    return length(n, span);
                 }
                 _ => {
-                    self.tc.diags.error(
-                        "E_CODEC_TYPE",
-                        format!("unsupported codec type {shape}"),
-                        span,
-                    );
-                    return expr(E::UnitLit, T::Unit, span);
+                    return self
+                        .reflect_error(format!("invalid field or tag query on {target}"), span);
                 }
             };
-            let op = if decode { "decode" } else { "encode" };
-            return self.codec_call(
-                &format!("{op}_{suffix}"),
-                inner,
-                vec![input.clone()],
-                ret,
-                depth,
-                span,
-            );
-        };
-        let fields = self.concrete_record_fields(shape);
-        let mut stmts = vec![];
-        let value = if decode {
-            let check = self.codec_call(
-                "check_record",
-                None,
-                vec![input.clone(), length(fields.len(), span)],
-                codec.result(T::Unit),
-                depth,
-                span,
-            );
-            stmts.push(HirStmt::Expr(propagate(check, T::Unit, &ret)));
-            let mut values = vec![];
-            for (index, (name, t)) in fields.iter().enumerate() {
-                let key = expr(E::StrLit(name.clone()), T::Str, span);
-                let optional = expr(E::BoolLit(matches!(t, T::Nullable(_))), T::Bool, span);
-                let field = self.codec_call(
-                    "decode_field",
-                    Some(t),
-                    vec![input.clone(), key, length(index, span), optional],
-                    codec.result(t.clone()),
-                    depth,
-                    span,
-                );
-                values.push((name.clone(), propagate(field, t.clone(), &ret)));
+            if matches!(op, R::FieldCount) {
+                return length(names.len(), span);
             }
-            expr(E::MakeRecord { fields: values }, output.clone(), span)
-        } else {
-            let pair = T::Tuple(vec![T::Str, wire.clone()]);
-            let mut items = vec![];
-            for (field_index, (field, t)) in fields.iter().enumerate() {
-                let key = expr(E::StrLit(field.clone()), T::Str, span);
-                let read = expr(
-                    E::FieldAccess {
-                        receiver: Box::new(input.clone()),
-                        field: field.clone(),
-                        field_index,
-                    },
-                    t.clone(),
-                    span,
-                );
-                let call = self.codec_call(
-                    "to_value",
-                    Some(t),
-                    vec![read],
-                    codec.result(wire.clone()),
-                    depth,
-                    span,
-                );
-                items.push(expr(
-                    E::MakeTuple(vec![key, propagate(call, wire.clone(), &ret)]),
-                    pair.clone(),
-                    span,
-                ));
-            }
-            let entries = self.reflect_vec(pair, items, span);
-            return self.codec_call("encode_record", None, vec![entries], ret, depth, span);
-        };
-        success_block(value, stmts, ret, span)
-    }
-}
-
-fn success_block(value: HirExpr, stmts: Vec<HirStmt>, ret: T, span: Span) -> HirExpr {
-    let ok = expr(
-        E::MakeVariant {
-            tag: "Ok".into(),
-            payloads: vec![value],
-        },
-        ret.clone(),
-        span,
-    );
-    expr(
-        E::Block(HirBlock {
-            stmts,
-            tail: Some(Box::new(ok)),
-            ty: ret.clone(),
+            let items = names
+                .into_iter()
+                .map(|name| expr(E::StrLit(name), T::Str, span))
+                .collect();
+            return self.reflect_vec(T::Str, items, span);
+        }
+        let ret = self.tc.fn_sigs[self.active_idx].ret_ty.clone();
+        let site = Site {
+            ret: if matches!(op, R::Dispatch(_)) {
+                output.clone()
+            } else {
+                self.finalize_ty(&ret, subst, span)
+            },
+            depth,
             span,
-        }),
-        ret,
-        span,
-    )
+        };
+        let input = input.expect("value reflection requires an operand");
+        // Even a zero-field product evaluates its operand exactly once. Bind a
+        // snapshot before user visitors so early returns have ordinary RC edges.
+        let id = self.alloc_synth_local();
+        let name = format!("reflected_{}", id.0);
+        let ty = input.ty.clone();
+        let bind = HirStmt::Let {
+            id,
+            name: name.clone(),
+            is_mut: false,
+            ty: ty.clone(),
+            value: input,
+            span,
+        };
+        let input = expr(E::Local(id, name), ty, span);
+        let value = match op {
+            R::Fold {
+                seed,
+                visitor,
+                fallible,
+            } => {
+                if self.shape_name(&input.ty) != "record" {
+                    return self.reflect_error("fold_fields requires a transparent record", span);
+                }
+                let mut accumulator = self.specialize_expr(seed, Some(&target), subst, depth);
+                let mut steps = Vec::new();
+                // Use a flat chain of locals. The accumulator is consumed once
+                // per step, avoiding a temporary vector or a deep expression tree.
+                for (index, (field, t)) in self
+                    .concrete_record_fields(&input.ty)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let id = self.alloc_synth_local();
+                    let name = format!("acc_{}", id.0);
+                    steps.push(HirStmt::Let {
+                        id,
+                        name: name.clone(),
+                        is_mut: false,
+                        ty: target.clone(),
+                        value: accumulator,
+                        span,
+                    });
+                    let read = expr(
+                        E::FieldAccess {
+                            receiver: Box::new(input.clone()),
+                            field: field.clone(),
+                            field_index: index,
+                        },
+                        t.clone(),
+                        span,
+                    );
+                    let args = vec![
+                        expr(E::Local(id, name), target.clone(), span),
+                        expr(E::StrLit(field), T::Str, span),
+                        length(index, span),
+                        read,
+                    ];
+                    accumulator = self.apply_visitor(&site, visitor, &t, args, &target, *fallible);
+                }
+                block(steps, accumulator, span)
+            }
+            R::Field(key) => {
+                if self.shape_name(&input.ty) != "record" {
+                    return self.reflect_error("field requires a transparent record", span);
+                }
+                let fields = self.concrete_record_fields(&input.ty);
+                let Some(index) = fields.iter().position(|(name, _)| name == key) else {
+                    return self.reflect_error(format!("missing field '{key}'"), span);
+                };
+                if fields[index].1 != target {
+                    return self.reflect_error(
+                        format!(
+                            "field '{key}' has type {}, expected {target}",
+                            fields[index].1
+                        ),
+                        span,
+                    );
+                }
+                expr(
+                    E::FieldAccess {
+                        receiver: Box::new(input),
+                        field: key.clone(),
+                        field_index: index,
+                    },
+                    target,
+                    span,
+                )
+            }
+            R::Dispatch(cases) => self.dispatch(&site, &target, input, cases),
+            R::Map { .. } | R::Build { .. } => self.reflect_product(&site, op, &input, &target),
+            R::VisitVariant(_) | R::BuildVariant { .. } => {
+                let (shape, visitor, build) = match op {
+                    R::VisitVariant(f) => (&input.ty, f, None),
+                    R::BuildVariant {
+                        fallible,
+                        tag,
+                        visitor,
+                        unknown,
+                    } => {
+                        let key = self.specialize_expr(tag, Some(&T::Str), subst, depth);
+                        (&target, visitor, Some((key, unknown.as_str(), *fallible)))
+                    }
+                    _ => unreachable!(),
+                };
+                let Some(arms) = self.variant_arms(shape) else {
+                    return self.reflect_error("expected a transparent variant", span);
+                };
+                self.reflect_variant(&site, &input, &output, &arms.clone(), visitor, build)
+            }
+            R::VisitInner(visitor) | R::BuildInner(visitor, _) => {
+                let build = matches!(op, R::BuildInner(..));
+                let shape = if build { &target } else { &input.ty };
+                let T::Nominal(n) = shape else {
+                    return self.reflect_error("expected a newtype", span);
+                };
+                let def = &self.type_defs[n.id.0 as usize];
+                let HirTypeDefKind::Newtype { inner } = &def.kind else {
+                    return self.reflect_error("expected a newtype", span);
+                };
+                if def.is_opaque {
+                    return self.reflect_error("cannot reflect an opaque type", span);
+                }
+                let inner = inner.clone();
+                if build {
+                    let value = self.apply_visitor(
+                        &site,
+                        visitor,
+                        &inner,
+                        vec![input],
+                        &inner,
+                        matches!(op, R::BuildInner(_, true)),
+                    );
+                    expr(E::WrapNominal(Box::new(value)), target, span)
+                } else {
+                    let read = expr(E::UnwrapNominal(Box::new(input)), inner.clone(), span);
+                    self.apply_visitor(&site, visitor, &inner, vec![read], &target, false)
+                }
+            }
+            R::Kind | R::Arity | R::FieldCount | R::FieldNames | R::TagNames => unreachable!(),
+        };
+        block(vec![bind], value, span)
+    }
 }

@@ -60,6 +60,48 @@ For a first example of sending and receiving data, start with [using codecs](cod
 
 `meta.field_count[T]()` gives you a `usize` constant. `meta.field_names[T]()` builds a `Vec[Str]` in the same canonical order the compiler uses for structural records. Both work inside generic functions once the compiler knows the concrete record type. They do not depend on documentation strings.
 
+## Typed compile-time reflection
+
+Suppose you want to print the names and types of the fields in any record. One field might hold a number, another a string. How can one function handle both?
+
+Give `meta.map_fields` a **visitor**, an ordinary function that handles one field. Blowfish generates one call per field when it compiles your program. Each call receives the name, its position starting at zero, and the actual value at its original type. Save this as `inspect.bf` and run `bf run inspect.bf`.
+
+```blowfish inspect.bf
+use std::{io, meta}
+
+fn describe[T](name: Str, index: usize, value: T) -> Str {
+    let _ = value
+    let kind = meta.kind[T]()
+    "{index}. {name} is {kind}"
+}
+
+effect fn main() {
+    let station = { name: "Oslo", active: true, id: 7 }
+    let lines = meta.map_fields[Str](station, describe)
+    for line in lines { io.println(line) }
+    io.println(meta.field[Str](station, "name"))
+}
+```
+
+```text output
+0. active is bool
+1. id is i64
+2. name is str
+Oslo
+```
+
+The `[Str]` in `map_fields[Str]` says that every call returns a string, so `lines` is a `Vec[Str]`. The input type `T` changes on each call. Imagine writing `describe[Bool]("active", 0, station.active)`, followed by similar calls for the ID and name. The compiler does that work even with `--strip-docs`.
+
+`meta.field[Str]` reads a single field by a literal name. Try replacing `"name"` with `"id"`. You get a compile error because the ID is an integer. In ordinary application code you can simply write `station.name`.
+
+### Choose a function by type
+
+Use `meta.dispatch[T, R](input, { bool: on_bool, otherwise: fallback })` to select a function at compile time. The compiler looks at `T`, passes `input` to the selected function and checks its return type against `R`. With `meta.dispatch[T]`, the return type comes from the enclosing function. A missing case is an error when you use that type.
+
+The input can have a different type from `T`. For example, when reading a Boolean from a file, the input could be bytes and `T` could be `Bool`. The [single-switch example](codecs.md#build-a-custom-codec-for-one-value) shows both directions.
+
+The dispatch table exists only at compile time. Field values, the selected function's work, and any vector you ask it to build still exist at runtime. Use `fold_fields` when you only need one accumulated result.
+
 ## Convert a record to JSON and back
 
 Use `json.encode` when you know your values fit JSON. When reading a document, supply the target type to `json.decode` and handle either `#Ok(value)` or `#JsonError(message)`.
@@ -125,19 +167,17 @@ The whole packet is `b"NY"`. It contains no field names. How does Blowfish know 
 
 ### Follow one record through the encoder
 
-Your application calls `to_value(flags)`. The compiler sees that `flags` has two Boolean fields. It generates the equivalent of these steps.
+Your application calls `to_value(flags)`. The `record` case in its table selects `encode_record`. This function starts with an empty packet and uses `try_fold_fields` to pass the growing packet from one field to the next.
 
-1. Read `flags.archived`. Calling `encode_bool(false)` gives `#Ok(b"N")`.
-2. Read `flags.visible`. Calling `encode_bool(true)` gives `#Ok(b"Y")`.
-3. Give `encode_record` the two pairs `("archived", b"N")` and `("visible", b"Y")`. It joins the bytes and returns `#Ok(b"NY")`.
-
-Notice that `encode_record` receives **already encoded bytes**. It never has to decide what `true` means. That decision lives in just one place, `encode_bool`.
+1. `append_flag` receives the empty packet and the first field, `archived`. It calls `to_value(false)`. This time the `bool` case selects `encode_bool`, which returns `#Ok(b"N")`. The packet now holds `b"N"`.
+2. The next call receives that packet and `visible`. It appends `b"Y"` for `true`.
+3. The last packet becomes the result, `#Ok(b"NY")`.
 
 ### Follow the bytes back through the decoder
 
 Your application calls `from_value[Flags](b"NY")`. The `[Flags]` tells the compiler what to build.
 
-1. `check_record` receives the packet and the expected field count, `2`. This format requires exactly two bytes.
+1. The `record` case selects `decode_record`. It checks that the packet holds exactly two bytes, then calls `try_build_fields` to fill the record.
 2. `decode_field` gets the whole packet, the name `"archived"`, position `0` and `false` for “is this field nullable?” It takes the first byte, `b"N"`, and calls `from_value[Bool]` on it. That selects `decode_bool`, which returns `#Ok(false)`.
 3. For `"visible"`, position `1` gives `b"Y"`. The same Boolean decoder returns `#Ok(true)`.
 4. The compiler-generated code builds `{ archived: false, visible: true }` and returns it inside `#Ok`. If a step fails, the caller gets the error instead of a partial record.
@@ -146,7 +186,7 @@ Why does `decode_field` call `from_value` again? The first call asked for a whol
 
 ### Run the complete example
 
-Save this as `flags.bf` and run `bf run flags.bf`. It includes the earlier Boolean helpers so you can run it on its own. The three new functions are `encode_record`, `check_record` and `decode_field`.
+Save this as `flags.bf` and run `bf run flags.bf`. It includes the earlier Boolean helpers so you can run it on its own. Follow `encode_record` and `append_flag` on the way out, then `decode_record` and `decode_field` on the way back.
 
 ```blowfish flags.bf
 use std::{io, meta}
@@ -154,8 +194,8 @@ use std::{io, meta}
 alias Flags = { archived: Bool, visible: Bool }
 alias Result[T] = [#Ok(T) | #FlagError(Str)]
 
-fn to_value[T](value: T) -> Result[Bytes] { meta.project[Bytes](value) }
-fn from_value[T](data: Bytes) -> Result[T] { meta.construct[T](data) }
+fn to_value[T](value: T) -> Result[Bytes] { meta.dispatch[T](value, { bool: encode_bool, record: encode_record }) }
+fn from_value[T](data: Bytes) -> Result[T] { meta.dispatch[T](data, { bool: decode_bool, record: decode_record }) }
 
 fn encode_bool(value: Bool) -> Result[Bytes] {
     if value { #Ok(b"Y") } else { #Ok(b"N") }
@@ -167,17 +207,23 @@ fn decode_bool(data: Bytes) -> Result[Bool] {
     #FlagError("expected Y or N")
 }
 
-fn encode_record(fields: Vec[(Str, Bytes)]) -> Result[Bytes] {
-    let mut out = Bytes.with_capacity(fields.len())
-    for (_, data) in fields {
-        if data.len() != 1 { return #FlagError("expected one byte per field") }
-        out.append(data)
-    }
+fn append_flag[T](packet: Bytes, name: Str, index: usize, value: T) -> Result[Bytes] {
+    let _ = index
+    let part = to_value(value)?
+    if part.len() != 1 { return #FlagError("expected one byte for {name}") }
+    let mut out = packet
+    out.append(part)
     #Ok(out)
 }
 
-fn check_record(data: Bytes, count: usize) -> Result[()] {
-    if data.len() == count { #Ok(()) } else { #FlagError("wrong length") }
+fn encode_record[T](value: T) -> Result[Bytes] {
+    let start = Bytes.with_capacity(meta.arity[T]())
+    #Ok(meta.try_fold_fields[Bytes](value, start, append_flag))
+}
+
+fn decode_record[T](data: Bytes) -> Result[T] {
+    if data.len() != meta.arity[T]() { return #FlagError("wrong length") }
+    #Ok(meta.try_build_fields[T](data, decode_field))
 }
 
 fn decode_field[T](data: Bytes, key: Str, index: usize, optional: Bool) -> Result[T] {
@@ -207,7 +253,7 @@ archived=false, visible=true
 #FlagError(expected Y or N)
 ```
 
-The last two lines come from different checks. The one-byte packet `b"N"` fails in `check_record`. The two-byte packet `b"N?"` passes that check, then fails in `decode_bool` when it reaches the second byte.
+The last two lines come from different checks. The one-byte packet `b"N"` fails in `decode_record`. The two-byte packet `b"N?"` passes that check, then fails in `decode_bool` when it reaches the second byte.
 
 Try changing the input to `from_value[Flags](b"YN")`. You should see `archived=true, visible=false`. Both packets are valid, so the decoder cannot detect a sender that silently swaps the field order. For a format like this, test a known packet whenever you add or rename fields.
 
@@ -218,33 +264,39 @@ Move the codec into its own module. For this example, keep `Flags` and `main` in
 ```blowfish excerpt
 pub alias Result[T] = [#Ok(T) | #FlagError(Str)]
 
-pub fn to_value[T](value: T) -> Result[Bytes] { meta.project[Bytes](value) }
-pub fn from_value[T](data: Bytes) -> Result[T] { meta.construct[T](data) }
+pub fn to_value[T](value: T) -> Result[Bytes] { meta.dispatch[T](value, { bool: encode_bool, record: encode_record }) }
+pub fn from_value[T](data: Bytes) -> Result[T] { meta.dispatch[T](data, { bool: decode_bool, record: decode_record }) }
 ```
 
-Keep the helpers private and pure. The compiler looks for them in the module containing the `meta` calls. Pass each wrapper parameter directly to `meta.project` or `meta.construct`. You can implement just the direction and types you need.
-
-For a new format, choose the representation first. A text format might return `Str`, a binary format might return `Bytes`, and a document format could return a tree. Choose one error tag with a single `Str` message and use it throughout. Then use the table below to find the helpers for your types.
+Keep the visitors pure and in the module that contains the reflection calls. You choose the names. The compiler checks the selected function's signature after it knows the concrete type.
 
 ### Codec helper reference
 
-Read only the rows for the types you use. For `Flags`, you needed the scalar row for `Bool` and the record row for the pair of settings. Read `R[T]` as `Result[T]` and `W` as `Bytes` in that example. All helpers take immutable arguments.
+The following operations work for any program. In this table, `T` is the current field, item or payload type. `R` is the common result type. A builder receives your source value first and returns the specific type the compiler needs for each position.
 
-| Shape | Encoding helper | Decoding helper |
+| Operation | Visitor arguments in order | Result |
 | --- | --- | --- |
-| Scalar `S` | `encode_suffix(S) -> R[W]` | `decode_suffix(W) -> R[S]` |
-| Record | `encode_record(Vec[(Str, W)]) -> R[W]` | `check_record(W, usize) -> R[()]` followed by `decode_field[T](W, Str, usize, Bool) -> R[T]` |
-| Tuple | `encode_tuple(Vec[W]) -> R[W]` | `check_array(W, usize) -> R[()]` followed by `decode_index[T](W, usize) -> R[T]` |
-| Nullable | `encode_nullable[T](T?) -> R[W]` | `decode_nullable[T](W) -> R[T?]` |
-| Vector | `encode_vec[T](Vec[T]) -> R[W]` | `decode_vec[T](W) -> R[Vec[T]]` |
-| Fixed array | `encode_fixed[T, const N: usize]([T; N]) -> R[W]` | `decode_fixed[T, const N: usize](W) -> R[[T; N]]` |
-| Variant | `encode_tag[T](Str, T) -> R[W]` | `tag_name(W) -> R[Str]` followed by `decode_payload[T](W) -> R[T]` |
+| `meta.field_names[T]()` | None | Field names in traversal order for a structural or transparent nominal record |
+| `meta.tag_names[T]()` | None | Names of the declared variant tags without `#` |
+| `meta.kind[T]()` | None | A string such as `"bool"` or `"record"` |
+| `meta.arity[T]()` | None | Field, tuple item, array element or variant tag count as `usize` |
+| `meta.map_fields[R](record, f)` | Name, index, value of type `T` | `Vec[R]` |
+| `meta.fold_fields[R](record, seed, f)` | Accumulator, name, index, value of type `T` | Final accumulator of type `R` |
+| `meta.build_fields[R](source, f)` | Source, name, index, nullable flag | A record of type `R` |
+| `meta.map_tuple[R](tuple, f)` | Index, item of type `T` | `Vec[R]` |
+| `meta.build_tuple[R](source, f)` | Source, index | A tuple or zero-length array of type `R` |
+| `meta.visit_variant[R](value, f)` | Tag name without `#`, payload | `R` for the active tag |
+| `meta.build_variant[R](source, tag, f, unknown)` | Source for either function | A variant built from the payload returned by `f`, or the whole value returned by `unknown` |
+| `meta.visit_inner[R](value, f)` | Inner value of a transparent newtype | `R` |
+| `meta.build_inner[R](source, f)` | Source | A newtype wrapping the visitor's result |
 
-- Replace `suffix` with the exact numeric type name, or `bool`, `char`, `str`, `buffer` for `Bytes`, or `unit`. Use `i64` for `Int` and `f64` for `Float`. Numeric range and precision policies belong to the codec.
-- Record encoding receives names paired with **already encoded** values. Record decoding first receives the expected field count. Then each field receives the input, its name, its zero-based position and whether it is nullable. Use the name for keyed formats and the position for positional formats.
-- Tuple validation receives the expected length. A zero-length fixed array uses `check_array(input, 0)` and needs no element to initialize it.
-- Variant helpers receive the declared tag name without `#`. The payload type is unit for a bare tag, the argument type for one argument, or a tuple for multiple arguments. The compiler checks the decoded name against the declared tags.
-- For nested values, call your own `to_value[T]` and `from_value[T]`. A codec can represent a sequence as a binary block, delimited text or child nodes. The compiler does not impose a JSON number range or require an intermediate JSON tree.
+Names are `Str`, positions are `usize`, and the nullable flag is a `Bool`. A tag's payload is unit for a bare tag, the argument for one argument, or a tuple for several arguments.
+
+The map, fold and build operations also have `try_` forms. Their visitors return `#Ok(value)` or one of the enclosing function's declared errors. Each step behaves like a call followed by `?`. The first error leaves the function. On success you get the unwrapped value. This explains the outer `#Ok` around `meta.try_build_fields` in the example.
+
+For dispatch, use `bool`, `char`, `str`, `bytes`, `unit`, or the numeric type name (`i64` for `Int` and `f64` for `Float`). Other cases include `record`, `tuple`, `variant`, `newtype`, `opaque`, `vec`, `array`, `nullable`, `map`, `weak` and `other`. The `otherwise` case handles unmatched types. A generic visitor receives the selected type except that `vec`, `weak` and `nullable` pass the inner type, and `array` passes the element type and a constant length. An explicit `empty_array` case takes precedence at length zero and receives the whole array type.
+
+**Migrating a custom codec from 0.3.0?** Replace `meta.project` and `meta.construct` with explicit dispatch tables like the two above. Move field traversal and validation into the record handlers. The public `std::json` calls remain the same.
 
 ### Custom nominal conversions
 
@@ -292,4 +344,4 @@ false
 
 The application still calls `framed.to_value` and `framed.from_value`. The compiler sees `Switch` and selects your `pack` or `unpack` method at compile time. Other types keep their existing rules. An opaque type needs an explicit conversion for each direction you use.
 
-If you design a codec that allows these overrides, declare the interfaces in the codec module. Use `ToWire` and `FromWire` for a built-in representation like `Bytes`. For a nominal representation named `Packet`, use `ToPacket` and `FromPacket`. Each interface declares one pure method.
+If you design a codec, declare each interface with one pure method in your module. Add `lift: ToWire` to the writing table to wrap the method's return value in `#Ok`. Add `via: FromWire` to the reading table to return the method's result directly. These names are your choice. When the nominal type implements the named interface, its method takes precedence over the shape case. Opaque types never expose their fields through reflection.

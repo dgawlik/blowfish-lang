@@ -14,11 +14,15 @@ pub interface FromWire {
 }
 
 pub fn to_value[T](value: T) -> Result[Bytes] {
-    meta.project[Bytes](value)
+    meta.dispatch[T](value, {
+        lift: ToWire, u64: encode_u64, str: encode_str, record: encode_record
+    })
 }
 
 pub fn from_value[T](value: Bytes) -> Result[T] {
-    meta.construct[T](value)
+    meta.dispatch[T](value, {
+        via: FromWire, u64: decode_u64, str: decode_str, record: decode_record
+    })
 }
 
 fn encode_u64(value: u64) -> Result[Bytes] {
@@ -44,21 +48,33 @@ fn decode_str(value: Bytes) -> Result[Str] {
     }
 }
 
-fn encode_record(fields: Vec[(Str, Bytes)]) -> Result[Bytes] {
+fn field_bytes[T](name: Str, index: usize, value: T) -> Result[Bytes] {
+    let _ = name
+    let _ = index
+    to_value(value)
+}
+
+fn decode_record[T](value: Bytes) -> Result[T] {
+    check_record(value, meta.arity[T]())?
+    #Ok(meta.try_build_fields[T](value, decode_field))
+}
+
+fn encode_record[T](value: T) -> Result[Bytes] {
+    let fields = meta.try_map_fields[Bytes](value, field_bytes)
     let mut end = (fields.len() + 1) * 4
     let mut out = Bytes.with_capacity(end)
     match end.try_to_u32() {
         #Ok(n) => out.write_u32_le(n)
         #Overflow => { return #FrameError("header too large") }
     }
-    for (_, data) in fields {
+    for data in fields {
         end = end + data.len()
         match end.try_to_u32() {
             #Ok(n) => out.write_u32_le(n)
             #Overflow => { return #FrameError("record too large") }
         }
     }
-    for (_, data) in fields { out.append(data) }
+    for data in fields { out.append(data) }
     #Ok(out)
 }
 

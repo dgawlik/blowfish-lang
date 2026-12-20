@@ -883,12 +883,32 @@ pub alias CodecResult[T] = [#Ok(T) | #JsonError(Str)]
 
 /// Project a structural value into a JSON tree in canonical field order.
 pub fn to_value[T](value: T) -> CodecResult[Json] {
-    meta.project[Json](value)
+    meta.dispatch[T](value, {
+        lift: ToJson, unit: encode_unit, bool: encode_bool,
+        str: encode_str, bytes: encode_buffer, i8: encode_i8,
+        i16: encode_i16, i32: encode_i32, i64: encode_i64,
+        i128: encode_i128, isize: encode_isize, u8: encode_u8,
+        u16: encode_u16, u32: encode_u32, u64: encode_u64,
+        u128: encode_u128, usize: encode_usize, f32: encode_f32,
+        f64: encode_f64, nullable: encode_nullable, vec: encode_vec,
+        array: encode_fixed, record: encode_record, tuple: encode_tuple,
+        variant: encode_variant, newtype: encode_newtype
+    })
 }
 
 /// Construct T from JSON. Missing nullable fields become null. Extra keys are ignored.
 pub fn from_value[T](value: Json) -> CodecResult[T] {
-    meta.construct[T](value)
+    meta.dispatch[T](value, {
+        via: FromJson, unit: decode_unit, bool: decode_bool,
+        str: decode_str, bytes: decode_buffer, i8: decode_i8,
+        i16: decode_i16, i32: decode_i32, i64: decode_i64,
+        i128: decode_i128, isize: decode_isize, u8: decode_u8,
+        u16: decode_u16, u32: decode_u32, u64: decode_u64,
+        u128: decode_u128, usize: decode_usize, f32: decode_f32,
+        f64: decode_f64, nullable: decode_nullable, vec: decode_vec,
+        array: decode_fixed, record: decode_record, tuple: decode_tuple,
+        variant: decode_variant, newtype: decode_newtype, empty_array: decode_tuple
+    })
 }
 
 /// Encode a structural value as compact JSON. Rejects non-finite numbers and integer overflow.
@@ -928,20 +948,67 @@ pub fn decode_bytes[T](src: Bytes) -> CodecResult[T] {
     from_value[T](tree)
 }
 
-// Static dispatch selects these helpers from the concrete field type. Keep
-// wire-format decisions here, independent of the runtime record layout.
-fn encode_record(fields: Vec[(Str, Json)]) -> CodecResult[Json] {
+// A Json value is already a tree. Keep it intact even when nested in a record.
+impl ToJson for Json {
+    fn to_json(self) -> Json { self }
+}
+
+impl FromJson for Json {
+    fn from_json(value: Json) -> CodecResult[Self] { #Ok(value) }
+}
+
+// Each field is visited at its concrete type. JSON chooses to retain its name.
+fn object_entry[T](name: Str, index: usize, value: T) -> CodecResult[(Str, Json)] {
+    let _ = index
+    let tree = to_value(value)?
+    #Ok((name, tree))
+}
+
+fn encode_record[T](value: T) -> CodecResult[Json] {
+    let fields = meta.try_map_fields[(Str, Json)](value, object_entry)
     #Ok(object_val(fields))
 }
 
-fn encode_tuple(items: Vec[Json]) -> CodecResult[Json] {
+fn decode_record[T](value: Json) -> CodecResult[T] {
+    if as_object(value) == null { return #JsonError("expected object") }
+    #Ok(meta.try_build_fields[T](value, decode_field))
+}
+
+fn tuple_item[T](index: usize, value: T) -> CodecResult[Json] {
+    let _ = index
+    to_value(value)
+}
+
+fn encode_tuple[T](value: T) -> CodecResult[Json] {
+    let items = meta.try_map_tuple[Json](value, tuple_item)
     #Ok(array_val(items))
 }
 
-fn check_record(value: Json, count: usize) -> CodecResult[()] {
-    // JSON accepts extra fields and missing nullable keys.
-    let _ = count
-    if as_object(value) == null { #JsonError("expected object") } else { #Ok(()) }
+fn decode_tuple[T](value: Json) -> CodecResult[T] {
+    check_array(value, meta.arity[T]())?
+    #Ok(meta.try_build_tuple[T](value, decode_index))
+}
+
+fn encode_newtype[T](value: T) -> CodecResult[Json] {
+    meta.visit_inner[CodecResult[Json]](value, to_value)
+}
+
+fn decode_newtype[T](value: Json) -> CodecResult[T] {
+    #Ok(meta.try_build_inner[T](value, from_value))
+}
+
+fn encode_variant[T](value: T) -> CodecResult[Json] {
+    meta.visit_variant[CodecResult[Json]](value, encode_tag)
+}
+
+fn unknown_tag[T](value: Json) -> CodecResult[T] {
+    let _ = value
+    #JsonError("unknown variant tag")
+}
+
+fn decode_variant[T](value: Json) -> CodecResult[T] {
+    let tag = tag_name(value)?
+    #Ok(meta.try_build_variant[T](value, tag, decode_payload, unknown_tag))
 }
 
 // Canonical input needs one comparison per field. Reordered objects and

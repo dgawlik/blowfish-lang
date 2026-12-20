@@ -3,8 +3,8 @@ use std::{io, meta}
 alias Flags = { archived: Bool, visible: Bool }
 alias Result[T] = [#Ok(T) | #FlagError(Str)]
 
-fn to_value[T](value: T) -> Result[Bytes] { meta.project[Bytes](value) }
-fn from_value[T](data: Bytes) -> Result[T] { meta.construct[T](data) }
+fn to_value[T](value: T) -> Result[Bytes] { meta.dispatch[T](value, { bool: encode_bool, record: encode_record }) }
+fn from_value[T](data: Bytes) -> Result[T] { meta.dispatch[T](data, { bool: decode_bool, record: decode_record }) }
 
 fn encode_bool(value: Bool) -> Result[Bytes] {
     if value { #Ok(b"Y") } else { #Ok(b"N") }
@@ -16,17 +16,23 @@ fn decode_bool(data: Bytes) -> Result[Bool] {
     #FlagError("expected Y or N")
 }
 
-fn encode_record(fields: Vec[(Str, Bytes)]) -> Result[Bytes] {
-    let mut out = Bytes.with_capacity(fields.len())
-    for (_, data) in fields {
-        if data.len() != 1 { return #FlagError("expected one byte per field") }
-        out.append(data)
-    }
+fn append_flag[T](packet: Bytes, name: Str, index: usize, value: T) -> Result[Bytes] {
+    let _ = index
+    let part = to_value(value)?
+    if part.len() != 1 { return #FlagError("expected one byte for {name}") }
+    let mut out = packet
+    out.append(part)
     #Ok(out)
 }
 
-fn check_record(data: Bytes, count: usize) -> Result[()] {
-    if data.len() == count { #Ok(()) } else { #FlagError("wrong length") }
+fn encode_record[T](value: T) -> Result[Bytes] {
+    let start = Bytes.with_capacity(meta.arity[T]())
+    #Ok(meta.try_fold_fields[Bytes](value, start, append_flag))
+}
+
+fn decode_record[T](data: Bytes) -> Result[T] {
+    if data.len() != meta.arity[T]() { return #FlagError("wrong length") }
+    #Ok(meta.try_build_fields[T](data, decode_field))
 }
 
 fn decode_field[T](data: Bytes, key: Str, index: usize, optional: Bool) -> Result[T] {

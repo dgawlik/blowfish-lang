@@ -109,8 +109,8 @@ use std::{io, meta}
 
 alias Result[T] = [#Ok(T) | #FlagError(Str)]
 
-fn to_value[T](value: T) -> Result[Bytes] { meta.project[Bytes](value) }
-fn from_value[T](data: Bytes) -> Result[T] { meta.construct[T](data) }
+fn to_value[T](value: T) -> Result[Bytes] { meta.dispatch[T](value, { bool: encode_bool }) }
+fn from_value[T](data: Bytes) -> Result[T] { meta.dispatch[T](data, { bool: decode_bool }) }
 
 fn encode_bool(value: Bool) -> Result[Bytes] {
     if value { #Ok(b"Y") } else { #Ok(b"N") }
@@ -140,7 +140,7 @@ Cannot read flag: expected Y or N
 
 ### Who calls encode_bool and decode_bool?
 
-You call `to_value` and `from_value`. The compiler fills in the calls to the helpers in the same module. It knows which helpers to use from the types.
+You call `to_value` and `from_value`. The table inside each `meta.dispatch` tells the compiler which function to call for each type. For example, `bool: encode_bool` means “when `T` is a Boolean, call `encode_bool`.” You choose the names. You could rename that function to `write_switch` and change the entry to `bool: write_switch`.
 
 | Call in main | What the compiler knows | Helper it selects |
 | --- | --- | --- |
@@ -150,10 +150,10 @@ You call `to_value` and `from_value`. The compiler fills in the calls to the hel
 
 Read `T` as “the type my program works with.” In this example, `T` is `Bool`. The other type, `Bytes`, is what the device understands.
 
-- `meta.project[Bytes](value)` asks the compiler to generate the steps that turn a value into bytes. The input tells it what `T` is.
-- `meta.construct[T](data)` asks it to generate the steps that read bytes and build a value of type `T`. The bytes alone cannot tell it whether you want a Boolean or a whole record.
+- When writing, the input to `to_value` tells the compiler that `T` is `Bool`. It selects the Boolean entry in the first table and passes it the switch setting.
+- When reading, the input is always bytes. You tell `from_value` the type to build with `[Bool]`. The compiler selects the Boolean entry in the second table and passes it the bytes.
 
-Try changing the last input from `b"?"` to `b"Y"`. The last line becomes `true`. Now try `to_value(42)`. That fails **at compile time** with `missing codec helper 'encode_i64'` because the default integer type, `Int`, uses that helper. A bad byte is different. The program can decode Booleans, but that particular input fails **at runtime**.
+Try changing the last input from `b"?"` to `b"Y"`. The last line becomes `true`. Now try `to_value(42)`. That fails **at compile time** because neither an `i64` case nor an `otherwise` fallback is present in the first table. A bad byte is different. The program can decode Booleans, but that particular input fails **at runtime**.
 
 Next, [extend this codec to a record](metadata.md#write-your-own-codec) and see exactly how two flags become `b"NY"`.
 

@@ -191,8 +191,8 @@ No note
 
 <span class="k">alias</span> <span class="nc">Result</span>[<span class="nc">T</span>] <span class="o">=</span> [<span class="nt">#Ok</span>(<span class="nc">T</span>) | <span class="nt">#FlagError</span>(<span class="nc">Str</span>)]
 
-<span class="k">fn</span> <span class="n">to_value</span>[<span class="nc">T</span>](<span class="n">value</span>: <span class="nc">T</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bytes</span>] { <span class="n">meta</span>.<span class="n">project</span>[<span class="nc">Bytes</span>](<span class="n">value</span>) }
-<span class="k">fn</span> <span class="n">from_value</span>[<span class="nc">T</span>](<span class="n">data</span>: <span class="nc">Bytes</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">T</span>] { <span class="n">meta</span>.<span class="n">construct</span>[<span class="nc">T</span>](<span class="n">data</span>) }
+<span class="k">fn</span> <span class="n">to_value</span>[<span class="nc">T</span>](<span class="n">value</span>: <span class="nc">T</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bytes</span>] { <span class="n">meta</span>.<span class="n">dispatch</span>[<span class="nc">T</span>](<span class="n">value</span>, { <span class="n">bool</span>: <span class="n">encode_bool</span> }) }
+<span class="k">fn</span> <span class="n">from_value</span>[<span class="nc">T</span>](<span class="n">data</span>: <span class="nc">Bytes</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">T</span>] { <span class="n">meta</span>.<span class="n">dispatch</span>[<span class="nc">T</span>](<span class="n">data</span>, { <span class="n">bool</span>: <span class="n">decode_bool</span> }) }
 
 <span class="k">fn</span> <span class="nf">encode_bool</span>(<span class="n">value</span>: <span class="nc">Bool</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bytes</span>] {
     <span class="k">if</span> <span class="n">value</span> { <span class="nt">#Ok</span>(<span class="s">b&quot;Y&quot;</span>) } <span class="k">else</span> { <span class="nt">#Ok</span>(<span class="s">b&quot;N&quot;</span>) }
@@ -218,7 +218,7 @@ No note
 Cannot read flag: expected Y or N
 </code></pre></figure>
 <h3 id="who-calls-encode-bool-and-decode-bool">Who calls encode_bool and decode_bool?</h3>
-<p>You call <code>to_value</code> and <code>from_value</code>. The compiler fills in the calls to the helpers in the same module. It knows which helpers to use from the types.</p>
+<p>You call <code>to_value</code> and <code>from_value</code>. The table inside each <code>meta.dispatch</code> tells the compiler which function to call for each type. For example, <code>bool: encode_bool</code> means “when <code>T</code> is a Boolean, call <code>encode_bool</code>.” You choose the names. You could rename that function to <code>write_switch</code> and change the entry to <code>bool: write_switch</code>.</p>
 <div class="table" tabindex="0"><table>
 <thead>
 <tr>
@@ -247,10 +247,10 @@ Cannot read flag: expected Y or N
 </table></div>
 <p>Read <code>T</code> as “the type my program works with.” In this example, <code>T</code> is <code>Bool</code>. The other type, <code>Bytes</code>, is what the device understands.</p>
 <ul>
-<li><code>meta.project[Bytes](value)</code> asks the compiler to generate the steps that turn a value into bytes. The input tells it what <code>T</code> is.</li>
-<li><code>meta.construct[T](data)</code> asks it to generate the steps that read bytes and build a value of type <code>T</code>. The bytes alone cannot tell it whether you want a Boolean or a whole record.</li>
+<li>When writing, the input to <code>to_value</code> tells the compiler that <code>T</code> is <code>Bool</code>. It selects the Boolean entry in the first table and passes it the switch setting.</li>
+<li>When reading, the input is always bytes. You tell <code>from_value</code> the type to build with <code>[Bool]</code>. The compiler selects the Boolean entry in the second table and passes it the bytes.</li>
 </ul>
-<p>Try changing the last input from <code>b&quot;?&quot;</code> to <code>b&quot;Y&quot;</code>. The last line becomes <code>true</code>. Now try <code>to_value(42)</code>. That fails <strong>at compile time</strong> with <code>missing codec helper 'encode_i64'</code> because the default integer type, <code>Int</code>, uses that helper. A bad byte is different. The program can decode Booleans, but that particular input fails <strong>at runtime</strong>.</p>
+<p>Try changing the last input from <code>b&quot;?&quot;</code> to <code>b&quot;Y&quot;</code>. The last line becomes <code>true</code>. Now try <code>to_value(42)</code>. That fails <strong>at compile time</strong> because neither an <code>i64</code> case nor an <code>otherwise</code> fallback is present in the first table. A bad byte is different. The program can decode Booleans, but that particular input fails <strong>at runtime</strong>.</p>
 <p>Next, <a href="metadata.html#write-your-own-codec">extend this codec to a record</a> and see exactly how two flags become <code>b&quot;NY&quot;</code>.</p>
 <h2 id="use-a-binary-codec">Use a binary codec</h2>
 <p>A codec module can use <code>Bytes</code> directly. Download the example <a href="examples/codecs/framed.bf">framed.bf</a> and save it beside <code>binary.bf</code>. The <code>framed</code> module is a teaching example supplied with this chapter. The compiler finds it through <code>use framed</code>.</p>

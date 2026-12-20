@@ -1635,17 +1635,49 @@ pub(crate) struct TypedExpr {
     pub span: Span,
 }
 
+/// Static operands survive inference until all generic and row variables are known.
+/// Function identifiers are resolved in the declaring module, never the caller.
+#[derive(Debug, Clone)]
+pub(crate) enum Reflection {
+    Kind,
+    Arity,
+    FieldCount,
+    FieldNames,
+    TagNames,
+    Field(String),
+    Dispatch(BTreeMap<String, String>),
+    Map {
+        tuple: bool,
+        fallible: bool,
+        visitor: String,
+    },
+    Build {
+        tuple: bool,
+        fallible: bool,
+        visitor: String,
+    },
+    Fold {
+        seed: Box<TypedExpr>,
+        visitor: String,
+        fallible: bool,
+    },
+    VisitVariant(String),
+    BuildVariant {
+        fallible: bool,
+        tag: Box<TypedExpr>,
+        visitor: String,
+        unknown: String,
+    },
+    VisitInner(String),
+    BuildInner(String, bool),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum TypedExprKind {
-    RecordFields {
+    Reflect {
+        op: Reflection,
         target: Ty,
-        count: bool,
-    },
-    Codec {
-        error_tag: String,
-        decode: bool,
-        value: Box<TypedExpr>,
-        target: Ty,
+        input: Option<Box<TypedExpr>>,
     },
     BoxDyn(Box<TypedExpr>),
     DynCall {
@@ -2015,6 +2047,7 @@ pub(crate) struct TypeChecker<'a> {
     interfaces: interfaces::Registry,
     sources: Vec<&'a ast::Program>,
     metadata: HashMap<meta::Descriptor, usize>,
+    reflection_modules: HashSet<ModuleId>,
     pub subst: TypeSubst,
     pub diags: &'a mut DiagnosticBag,
     pub module_names: Vec<String>,
@@ -2199,6 +2232,7 @@ fn check_pass(
         interfaces,
         sources: modules.iter().map(|m| m.program).collect(),
         metadata: HashMap::new(),
+        reflection_modules: HashSet::new(),
         subst: TypeSubst::default(),
         diags,
         module_names,
@@ -3602,6 +3636,11 @@ impl<'a> TypeChecker<'a> {
                 .and_then(|m| m.default_module.as_ref())
                 .unwrap_or(mod_id);
             let mut refs = CalledRefs::default();
+            for (name, path) in &self.imported_modules[mod_id.0 as usize] {
+                if path == &["std", "meta"] {
+                    refs.meta_modules.insert(name.clone());
+                }
+            }
             collect_called_refs_in_block(&f.body, &mut refs);
             let mut seen = HashSet::new();
             for cname in refs.idents {
@@ -10667,6 +10706,7 @@ impl<'a> TypeChecker<'a> {
 
 #[derive(Default)]
 struct CalledRefs {
+    meta_modules: HashSet<String>,
     idents: HashSet<String>,
     qualified: Vec<(String, String)>,
     assoc: Vec<(Vec<String>, String)>,
@@ -10700,6 +10740,29 @@ fn collect_called_refs_in_block(block: &ast::Block, out: &mut CalledRefs) {
 }
 
 fn collect_called_refs_in_expr(expr: &ast::Expr, out: &mut CalledRefs) {
+    // Static visitors are specialized after inference. Treating their identifiers
+    // as calls here creates artificial recursion and prevents generalization.
+    let operation = match &expr.kind {
+        ast::ExprKind::MethodCall { receiver, method, args, .. }
+            if matches!(&receiver.kind, ast::ExprKind::Ident(m) if out.meta_modules.contains(m)) =>
+        {
+            Some((method.node.as_str(), args))
+        }
+        ast::ExprKind::Call { callee, args, .. } => match &callee.kind {
+            ast::ExprKind::Path(path) if path.len() >= 2 && path[path.len() - 2] == "meta" => {
+                Some((path.last().unwrap().as_str(), args))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((name, args)) = operation {
+        let count = meta::reflection_arity(name).map_or(args.len(), |(values, _)| values);
+        for arg in args.iter().take(count) {
+            collect_called_refs_in_expr(&arg.expr, out);
+        }
+        return;
+    }
     match &expr.kind {
         ast::ExprKind::Ident(n) => {
             out.idents.insert(n.clone());

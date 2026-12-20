@@ -14,7 +14,7 @@
 
 use crate::const_eval::ConstDim;
 use crate::{
-    CallInst, GenericParamSpec, ModuleId, NominalBodyKind, NominalDefId, RecordRowState, Ty,
+    CallInst, GenericParamSpec, NominalBodyKind, NominalDefId, RecordRowState, Ty,
     TypeChecker, TypedBlock, TypedCallArg, TypedExpr, TypedExprKind, TypedFieldStep, TypedMatchArm,
     TypedPattern, TypedPatternKind, TypedStmt, VariantRowState,
 };
@@ -25,6 +25,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod reflect;
 
 const MAX_MONO_DEPTH: usize = 64;
+// Bound exponential type growth independently of call depth. Shallow records
+// can have hundreds of fields without making recursive type walks deeper.
+const MAX_TYPE_NODES: usize = 1024;
+const MAX_TYPE_DEPTH: usize = 256;
 
 /// Concrete instantiation of an open record row variable during Stage 3 specialization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -111,9 +115,8 @@ pub(crate) struct Monomorphizer<'a, 'b> {
     descriptors: Vec<HirConstEntry>,
     active: FnId,
     active_idx: usize,
-    // Preserve the user call site through nested codec specializations.
-    codec_modules: HashSet<ModuleId>,
-    codec_origins: HashMap<FnId, Span>,
+    // Preserve the user call site through nested reflection specializations.
+    reflection_origins: HashMap<FnId, Span>,
     edges: Vec<(FnId, FnId)>,
 }
 
@@ -125,19 +128,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         raw_thunks: Vec<(TypedBlock, Span)>,
     ) -> HirProgram {
         let fn_count = tc.fn_sigs.len();
-        let codec_modules = typed_bodies
-            .iter()
-            .zip(&tc.fn_sigs)
-            .filter(|(body, _)| {
-                matches!(
-                    body.tail.as_deref().map(|e| &e.kind),
-                    Some(TypedExprKind::Codec { .. })
-                )
-            })
-            .map(|(_, sig)| sig.module_id)
-            .collect();
         let mut mono = Self {
-            codec_modules,
             tc,
             typed_bodies,
             inferred_effects,
@@ -157,7 +148,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             descriptors: vec![],
             active: FnId(0),
             active_idx: 0,
-            codec_origins: HashMap::new(),
+            reflection_origins: HashMap::new(),
             edges: vec![],
         };
 
@@ -181,11 +172,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         let mut main_fn = None;
         for idx in 0..fn_count {
             let sig = &mono.tc.fn_sigs[idx];
-            // Private codec helpers are reachable through typed calls and
-            // codec expansion. Do not emit all codecs for a parser-only import.
+            // Private visitors are reachable through typed calls and
+            // reflection. Do not emit all visitors for a parser-only import.
             let lazy = sig.module_id != root_mod
                 && !sig.is_pub
-                && mono.codec_modules.contains(&sig.module_id);
+                && mono.tc.reflection_modules.contains(&sig.module_id);
             if !lazy && !sig.is_polymorphic && !sig.is_closure {
                 let is_root_main =
                     sig.module_id == root_mod && sig.assoc_type.is_none() && sig.name == "main";
@@ -416,21 +407,19 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         if let Some((existing_id, _)) = self.fn_cache.get(&key) {
             return *existing_id;
         }
-        let max_nodes = subst
-            .type_vars
-            .values()
-            .map(hir_type_node_count)
-            .max()
-            .unwrap_or(0);
-        if depth > MAX_MONO_DEPTH || max_nodes > 256 {
-            let name = self.tc.fn_sigs[orig_idx].name.clone();
-            let span = self.tc.fn_sigs[orig_idx].span;
+        let oversized = subst.type_vars.values().any(|ty| {
+            let mut remaining = MAX_TYPE_NODES;
+            !within_type_budget(ty, MAX_TYPE_DEPTH, &mut remaining)
+        });
+        if depth > MAX_MONO_DEPTH || oversized {
+            let sig = &self.tc.fn_sigs[orig_idx];
+            let limit = if oversized { "type size" } else { "depth" };
             self.tc.diags.error(
                 "E_POLY_RECURSION",
                 format!(
-                    "monomorphization depth limit exceeded for `{name}` (possible polymorphic recursion)"
+                    "monomorphization {limit} limit exceeded for `{}` (possible polymorphic recursion)", sig.name
                 ),
-                span,
+                sig.span,
             );
             if let Some(&first_id) = self.orig_to_out_ids[orig_idx].first() {
                 return first_id;
@@ -2161,30 +2150,17 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     span,
                 }
             }
-            TypedExprKind::RecordFields { target, count } => {
-                let t = self.finalize_ty(target, subst, span);
-                self.record_fields(t, *count, span)
-            }
-            TypedExprKind::Codec {
-                error_tag,
-                decode,
-                value,
-                target,
-            } => {
-                let input = self.specialize_expr(value, None, subst, depth);
-                let output = self.finalize_ty(target, subst, span);
+            TypedExprKind::Reflect { op, target, input } => {
                 let origin = self
-                    .codec_origins
+                    .reflection_origins
                     .get(&self.active)
                     .copied()
                     .unwrap_or(span);
-                let codec = reflect::Codec {
-                    decode: *decode,
-                    error_tag,
-                    depth,
-                    span: origin,
-                };
-                self.expand_codec(&codec, input, output)
+                let target = self.finalize_ty(target, subst, span);
+                let input = input
+                    .as_ref()
+                    .map(|v| self.specialize_expr(v, None, subst, depth));
+                self.expand_reflection(op, target, input, own_ty.clone(), subst, depth, origin)
             }
             TypedExprKind::Meta { target, value } => {
                 let t = self.finalize_ty(target, subst, span);
@@ -2921,13 +2897,17 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 };
 
                 let callee_sig = &self.tc.fn_sigs[orig_idx];
-                if callee_sig.is_polymorphic && self.codec_modules.contains(&callee_sig.module_id) {
+                if callee_sig.is_polymorphic
+                    && self.tc.reflection_modules.contains(&callee_sig.module_id)
+                {
                     let origin = self
-                        .codec_origins
+                        .reflection_origins
                         .get(&self.active)
                         .copied()
                         .unwrap_or(span);
-                    self.codec_origins.entry(target_fn_id).or_insert(origin);
+                    self.reflection_origins
+                        .entry(target_fn_id)
+                        .or_insert(origin);
                 }
                 self.edges.push((self.active, target_fn_id));
                 HirExpr {
@@ -3460,29 +3440,24 @@ fn remap_fn_ids_in_expr(expr: &mut HirExpr, map: &HashMap<FnId, FnId>) {
     }
 }
 
-fn hir_type_node_count(ty: &HirType) -> usize {
+fn within_type_budget(ty: &HirType, depth: usize, remaining: &mut usize) -> bool {
+    if depth == 0 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let mut visit = |child: &HirType| within_type_budget(child, depth - 1, remaining);
     match ty {
-        HirType::Tuple(es) => 1 + es.iter().map(hir_type_node_count).sum::<usize>(),
+        HirType::Tuple(items) => items.iter().all(visit),
         HirType::Array(e, _)
         | HirType::Vec(e)
         | HirType::Weak(e)
         | HirType::RawVal(e)
         | HirType::Nullable(e)
-        | HirType::CheckedOverflow(e) => 1 + hir_type_node_count(e),
-        HirType::Handle(_, k, v) | HirType::Map(k, v) => {
-            1 + hir_type_node_count(k) + hir_type_node_count(v)
-        }
-        HirType::Record(fs) => 1 + fs.values().map(hir_type_node_count).sum::<usize>(),
-        HirType::Variant(arms) => {
-            1 + arms
-                .values()
-                .flat_map(|ps| ps.iter())
-                .map(hir_type_node_count)
-                .sum::<usize>()
-        }
-        HirType::Fn { params, ret } => {
-            1 + params.iter().map(hir_type_node_count).sum::<usize>() + hir_type_node_count(ret)
-        }
-        _ => 1,
+        | HirType::CheckedOverflow(e) => visit(e),
+        HirType::Handle(_, k, v) | HirType::Map(k, v) => visit(k) && visit(v),
+        HirType::Record(fields) => fields.values().all(visit),
+        HirType::Variant(arms) => arms.values().flatten().all(visit),
+        HirType::Fn { params, ret } => params.iter().all(&mut visit) && visit(ret),
+        _ => true,
     }
 }

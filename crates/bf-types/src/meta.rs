@@ -2,6 +2,23 @@
 use super::*;
 use interfaces::{named, spelling};
 
+/// Only value operands participate in the inference call graph. The rest are
+/// static names, literals or a dispatch table consumed during specialization.
+pub(super) fn reflection_arity(name: &str) -> Option<(usize, usize)> {
+    match name {
+        "kind" | "arity" | "tag_names" | "field_names" | "field_count" => Some((0, 0)),
+        "field" | "dispatch" | "visit_variant" | "visit_inner" => Some((1, 1)),
+        _ => match name.strip_prefix("try_").unwrap_or(name) {
+            "build_inner" | "map_fields" | "map_tuple" | "build_fields" | "build_tuple" => {
+                Some((1, 1))
+            }
+            "fold_fields" => Some((2, 1)),
+            "build_variant" => Some((2, 2)),
+            _ => None,
+        },
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Descriptor {
     pub name: String,
@@ -164,82 +181,197 @@ impl TypeChecker<'_> {
                 span,
             }
         };
-        if matches!(op, "field_names" | "field_count") && targs.len() == 1 && args.is_empty() {
-            let count = op == "field_count";
-            return TypedExpr {
-                kind: TypedExprKind::RecordFields {
-                    target: self.resolve_type_arg_as_type(&targs[0]),
-                    count,
-                },
-                ty: if count {
-                    Ty::int(IntKind::Usize)
-                } else {
-                    Ty::Vec(Box::new(Ty::str()))
-                },
-                span,
-            };
-        }
-        // A codec entry point owns its wire type and error tag. Generated
-        // early returns must have exactly the declared wrapper result type.
-        if matches!(op, "project" | "construct") {
-            let decode = op == "construct";
-            let wrapper = if decode { "from_value" } else { "to_value" };
-            if targs.len() != 1
-                || args.len() != 1
-                || !self.closure_frames.is_empty()
-                || self.fn_sigs.get(self.cur_fn_idx).is_none_or(|sig| {
-                    sig.name != wrapper
-                        || sig.params.len() != 1
-                        || sig.params[0].2
-                        || sig.is_effectful
-                })
+        // Callback names are compile-time operands, not first-class closures.
+        // In particular, each field can instantiate the same visitor differently.
+        use Reflection as R;
+        let plain = op.strip_prefix("try_").unwrap_or(op);
+        let fallible = plain != op;
+        if let Some((values, names)) = reflection_arity(op) {
+            let explicit_result = op == "dispatch" && targs.len() == 2;
+            if args.len() != values + names || !(targs.len() == 1 || explicit_result) {
+                return fail(&format!(
+                    "meta.{op} expects one type argument and {} operands",
+                    values + names
+                ));
+            }
+            if (fallible || (op == "dispatch" && !explicit_result))
+                && !self.closure_frames.is_empty()
             {
                 return fail(
-                    "expected meta.project[Wire](value) in to_value or meta.construct[T](value) in from_value",
+                    "use dispatch[T, R] inside closures, and call fallible visitors in a named function",
                 );
             }
-            let Ty::Variant {
-                arms,
-                open_var: None,
-            } = self.subst.resolve(&self.cur_ret_ty)
-            else {
-                return fail("codec must return [#Ok(T) | #ErrorName(Str)]");
+            if fallible {
+                let ret = self.subst.resolve(&self.cur_ret_ty);
+                let valid = match ret {
+                    Ty::Variant {
+                        arms,
+                        open_var: None,
+                    } => arms.len() > 1 && matches!(arms.get("Ok").map(Vec::as_slice), Some([_])),
+                    _ => false,
+                };
+                if !valid {
+                    return fail(
+                        "try_ reflection needs a closed function result with #Ok(value) and an error arm",
+                    );
+                }
+            }
+            let ident = |i: usize| match &args[i].expr.kind {
+                ast::ExprKind::Ident(name) => Some(name.clone()),
+                _ => None,
             };
-            let Some((error_tag, _)) = arms
-                .iter()
-                .find(|(tag, fields)| tag.as_str() != "Ok" && fields.as_slice() == [Ty::str()])
-            else {
-                return fail("codec error must have a single Str payload");
+            let operation = match plain {
+                "kind" => R::Kind,
+                "arity" => R::Arity,
+                "field_names" => R::FieldNames,
+                "field_count" => R::FieldCount,
+                "tag_names" => R::TagNames,
+                "field" => {
+                    let ast::ExprKind::StrLit(key) = &args[1].expr.kind else {
+                        return fail("field requires a literal field name");
+                    };
+                    R::Field(key.clone())
+                }
+                "dispatch" => {
+                    let ast::ExprKind::RecordLit { base: None, fields } = &args[1].expr.kind else {
+                        return fail(
+                            "dispatch expects a literal table of shape names and functions",
+                        );
+                    };
+                    let mut cases = BTreeMap::new();
+                    for field in fields {
+                        let key = &field.name.node;
+                        let name = match &field.value.kind {
+                            ast::ExprKind::Ident(n) => n,
+                            ast::ExprKind::TypeRef { path, type_args }
+                                if path.len() == 1 && type_args.is_empty() =>
+                            {
+                                &path[0]
+                            }
+                            _ => {
+                                return fail(
+                                    "each dispatch case requires a local function or interface name",
+                                );
+                            }
+                        };
+                        if !matches!(
+                            key.as_str(),
+                            "via"
+                                | "lift"
+                                | "otherwise"
+                                | "record"
+                                | "variant"
+                                | "newtype"
+                                | "vec"
+                                | "array"
+                                | "empty_array"
+                                | "nullable"
+                                | "tuple"
+                                | "bool"
+                                | "char"
+                                | "str"
+                                | "bytes"
+                                | "unit"
+                                | "f32"
+                                | "f64"
+                                | "i8"
+                                | "i16"
+                                | "i32"
+                                | "i64"
+                                | "i128"
+                                | "isize"
+                                | "u8"
+                                | "u16"
+                                | "u32"
+                                | "u64"
+                                | "u128"
+                                | "usize"
+                                | "map"
+                                | "weak"
+                                | "opaque"
+                                | "other"
+                        ) {
+                            return fail(&format!("unknown reflection case '{key}'"));
+                        }
+                        if cases.insert(key.clone(), name.clone()).is_some() {
+                            return fail(&format!("duplicate reflection case '{key}'"));
+                        }
+                    }
+                    if cases.contains_key("via") && cases.contains_key("lift") {
+                        return fail("choose either via or lift for interface dispatch");
+                    }
+                    R::Dispatch(cases)
+                }
+                "fold_fields" => {
+                    let Some(visitor) = ident(2) else {
+                        return fail("expected a local fold function name");
+                    };
+                    let acc = self.resolve_type_arg_as_type(&targs[0]);
+                    let seed = self.check_expr(&args[1].expr, Some(&acc));
+                    self.coerce_or_error(&seed.ty, &acc, args[1].span);
+                    R::Fold {
+                        seed: Box::new(seed),
+                        visitor,
+                        fallible,
+                    }
+                }
+                "build_variant" => {
+                    let (Some(visitor), Some(unknown)) = (ident(2), ident(3)) else {
+                        return fail("expected payload and unknown-tag functions");
+                    };
+                    let tag = self.check_expr(&args[1].expr, Some(&Ty::str()));
+                    self.coerce_or_error(&tag.ty, &Ty::str(), args[1].span);
+                    R::BuildVariant {
+                        fallible,
+                        tag: Box::new(tag),
+                        visitor,
+                        unknown,
+                    }
+                }
+                _ => {
+                    let Some(visitor) = ident(1) else {
+                        return fail("expected a local visitor function name");
+                    };
+                    match plain {
+                        "map_fields" | "map_tuple" => R::Map {
+                            tuple: plain == "map_tuple",
+                            fallible,
+                            visitor,
+                        },
+                        "build_fields" | "build_tuple" => R::Build {
+                            tuple: plain == "build_tuple",
+                            fallible,
+                            visitor,
+                        },
+                        "visit_variant" => R::VisitVariant(visitor),
+                        "visit_inner" => R::VisitInner(visitor),
+                        "build_inner" => R::BuildInner(visitor, fallible),
+                        _ => unreachable!(),
+                    }
+                }
             };
-            if arms.len() != 2 || !matches!(arms.get("Ok").map(Vec::as_slice), Some([_])) {
-                return fail("codec must return [#Ok(T) | #ErrorName(Str)]");
+            if names > 0 && op != "field" {
+                self.reflection_modules.insert(self.cur_module_id);
             }
             self.reject_mut_args(args);
             let target = self.resolve_type_arg_as_type(&targs[0]);
-            let value = Box::new(self.check_expr(&args[0].expr, None));
-            let param = self.fn_sigs[self.cur_fn_idx].params[0].0;
-            if !matches!(&value.kind, TypedExprKind::Local(id, _) if *id == param)
-                || self.subst.resolve(&target) != arms["Ok"][0]
-            {
-                self.diags.error(
-                    "E_CODEC",
-                    "pass the wrapper parameter directly and use its declared #Ok type",
-                    span,
-                );
-            }
-            let ty = Ty::Variant {
-                arms: BTreeMap::from([
-                    ("Ok".into(), vec![target.clone()]),
-                    (error_tag.clone(), vec![Ty::str()]),
-                ]),
-                open_var: None,
+            let input = args
+                .first()
+                .map(|arg| Box::new(self.check_expr(&arg.expr, None)));
+            let ty = match &operation {
+                R::Dispatch(_) if explicit_result => self.resolve_type_arg_as_type(&targs[1]),
+                R::Dispatch(_) => self.cur_ret_ty.clone(),
+                R::Map { .. } => Ty::Vec(Box::new(target.clone())),
+                R::Kind => Ty::str(),
+                R::Arity | R::FieldCount => Ty::int(IntKind::Usize),
+                R::FieldNames | R::TagNames => Ty::Vec(Box::new(Ty::str())),
+                _ => target.clone(),
             };
             return TypedExpr {
-                kind: TypedExprKind::Codec {
-                    error_tag: error_tag.clone(),
-                    decode,
-                    value,
+                kind: TypedExprKind::Reflect {
+                    op: operation,
                     target,
+                    input,
                 },
                 ty,
                 span,
