@@ -1,11 +1,16 @@
 //! RFC 8259 JSON parser, serializer, and value helpers written in pure Blowfish.
 use std::meta
+use std::ascii::{is_digit, is_hex_digit, parse_uint}
 
 /// Dynamically typed JSON value.
 ///
 /// Objects store ordered `(key, value)` pairs in a `Vec` so serialization and
 /// `keys()` are deterministic across runs.
 pub type Json = [#Null | #Bool(Bool) | #Int(Int) | #Float(f64) | #Str(Str) | #Array(Vec[Json]) | #Object(Vec[(Str, Json)])]
+
+/// A checked JSON operation. Parser errors carry byte offsets and conversion
+/// errors identify the failing field or element when available.
+pub alias CodecResult[T] = [#Ok(T) | #JsonError(Str)]
 
 /// Result type returned by `parse` and `parse_bytes`.
 pub alias ParseResult = [#Ok(Json) | #JsonError(Str)]
@@ -46,15 +51,11 @@ const BYTE_MINUS: u8 = 0x2D
 const BYTE_DOT: u8 = 0x2E
 const BYTE_SLASH: u8 = 0x2F
 const BYTE_0: u8 = 0x30
-const BYTE_9: u8 = 0x39
 const BYTE_COLON: u8 = 0x3A
-const BYTE_UPPER_A: u8 = 0x41
 const BYTE_UPPER_E: u8 = 0x45
-const BYTE_UPPER_F: u8 = 0x46
 const BYTE_LBRACKET: u8 = 0x5B
 const BYTE_BACKSLASH: u8 = 0x5C
 const BYTE_RBRACKET: u8 = 0x5D
-const BYTE_LOWER_A: u8 = 0x61
 const BYTE_LOWER_B: u8 = 0x62
 const BYTE_LOWER_E: u8 = 0x65
 const BYTE_LOWER_F: u8 = 0x66
@@ -67,7 +68,6 @@ const BYTE_RBRACE: u8 = 0x7D
 
 // UTF-16 surrogate pair bounds for `\uXXXX` decoding (RFC 8259 Section 7).
 const SURROGATE_HIGH_MIN: u32 = 0xD800
-const SURROGATE_HIGH_MAX: u32 = 0xDBFF
 const SURROGATE_LOW_MIN: u32 = 0xDC00
 const SURROGATE_LOW_MAX: u32 = 0xDFFF
 const SUPPLEMENTARY_BASE: u32 = 0x10000
@@ -75,44 +75,28 @@ const SUPPLEMENTARY_BASE: u32 = 0x10000
 // Largest finite IEEE 754 binary64 magnitude, used to reject overflow to Infinity.
 const MAX_FINITE_F64: f64 = 1.7976931348623157e308
 
-// -----------------------------------------------------------------------------
 // Value Constructors
-// -----------------------------------------------------------------------------
 
 /// Construct a JSON `null` value.
-pub fn null_val() -> Json {
-    Json(#Null)
-}
+pub fn null_val() -> Json { Json(#Null) }
 
 /// Construct a JSON boolean value.
-pub fn bool_val(b: Bool) -> Json {
-    Json(#Bool(b))
-}
+pub fn bool_val(b: Bool) -> Json { Json(#Bool(b)) }
 
 /// Construct a JSON integer value.
-pub fn int_val(n: Int) -> Json {
-    Json(#Int(n))
-}
+pub fn int_val(n: Int) -> Json { Json(#Int(n)) }
 
 /// Construct a JSON floating-point value.
-pub fn float_val(x: f64) -> Json {
-    Json(#Float(x))
-}
+pub fn float_val(x: f64) -> Json { Json(#Float(x)) }
 
 /// Construct a JSON string value.
-pub fn str_val(s: Str) -> Json {
-    Json(#Str(s))
-}
+pub fn str_val(s: Str) -> Json { Json(#Str(s)) }
 
 /// Construct a JSON array value from a vector of elements.
-pub fn array_val(items: Vec[Json]) -> Json {
-    Json(#Array(items))
-}
+pub fn array_val(items: Vec[Json]) -> Json { Json(#Array(items)) }
 
 /// Construct a JSON object value from ordered `(key, value)` pairs.
-pub fn object_val(entries: Vec[(Str, Json)]) -> Json {
-    Json(#Object(entries))
-}
+pub fn object_val(entries: Vec[(Str, Json)]) -> Json { Json(#Object(entries)) }
 
 /// Construct an empty JSON array (`[]`).
 pub fn empty_array() -> Json {
@@ -124,15 +108,13 @@ pub fn empty_object() -> Json {
     Json(#Object(Vec.new[(Str, Json)]()))
 }
 
-// -----------------------------------------------------------------------------
 // Value Accessors & Mutators
-// -----------------------------------------------------------------------------
 
 /// Return `true` when `val` is JSON `null`.
 pub fn is_null(val: Json) -> Bool {
     match val {
         Json(#Null) => true
-        Json(#Bool(_)) | Json(#Int(_)) | Json(#Float(_)) | Json(#Str(_)) | Json(#Array(_)) | Json(#Object(_)) => false
+        _ => false
     }
 }
 
@@ -140,7 +122,7 @@ pub fn is_null(val: Json) -> Bool {
 pub fn as_bool(val: Json) -> Bool? {
     match val {
         Json(#Bool(b)) => b
-        Json(#Null) | Json(#Int(_)) | Json(#Float(_)) | Json(#Str(_)) | Json(#Array(_)) | Json(#Object(_)) => null
+        _ => null
     }
 }
 
@@ -148,7 +130,7 @@ pub fn as_bool(val: Json) -> Bool? {
 pub fn as_int(val: Json) -> Int? {
     match val {
         Json(#Int(n)) => n
-        Json(#Null) | Json(#Bool(_)) | Json(#Float(_)) | Json(#Str(_)) | Json(#Array(_)) | Json(#Object(_)) => null
+        _ => null
     }
 }
 
@@ -159,7 +141,7 @@ pub fn as_float(val: Json) -> f64? {
     match val {
         Json(#Float(x)) => x
         Json(#Int(n)) => n.trunc_to_f64()
-        Json(#Null) | Json(#Bool(_)) | Json(#Str(_)) | Json(#Array(_)) | Json(#Object(_)) => null
+        _ => null
     }
 }
 
@@ -167,7 +149,7 @@ pub fn as_float(val: Json) -> f64? {
 pub fn as_str(val: Json) -> Str? {
     match val {
         Json(#Str(s)) => s
-        Json(#Null) | Json(#Bool(_)) | Json(#Int(_)) | Json(#Float(_)) | Json(#Array(_)) | Json(#Object(_)) => null
+        _ => null
     }
 }
 
@@ -175,7 +157,7 @@ pub fn as_str(val: Json) -> Str? {
 pub fn as_array(val: Json) -> Vec[Json]? {
     match val {
         Json(#Array(items)) => items
-        Json(#Null) | Json(#Bool(_)) | Json(#Int(_)) | Json(#Float(_)) | Json(#Str(_)) | Json(#Object(_)) => null
+        _ => null
     }
 }
 
@@ -183,7 +165,7 @@ pub fn as_array(val: Json) -> Vec[Json]? {
 pub fn as_object(val: Json) -> Vec[(Str, Json)]? {
     match val {
         Json(#Object(entries)) => entries
-        Json(#Null) | Json(#Bool(_)) | Json(#Int(_)) | Json(#Float(_)) | Json(#Str(_)) | Json(#Array(_)) => null
+        _ => null
     }
 }
 
@@ -198,7 +180,7 @@ pub fn get(val: Json, key: Str) -> Json? {
             }
             null
         }
-        Json(#Null) | Json(#Bool(_)) | Json(#Int(_)) | Json(#Float(_)) | Json(#Str(_)) | Json(#Array(_)) => null
+        _ => null
     }
 }
 
@@ -206,7 +188,7 @@ pub fn get(val: Json, key: Str) -> Json? {
 pub fn get_index(val: Json, index: usize) -> Json? {
     match val {
         Json(#Array(items)) => items.get(index)
-        Json(#Null) | Json(#Bool(_)) | Json(#Int(_)) | Json(#Float(_)) | Json(#Str(_)) | Json(#Object(_)) => null
+        _ => null
     }
 }
 
@@ -215,7 +197,7 @@ pub fn len(val: Json) -> usize {
     match val {
         Json(#Array(items)) => items.len()
         Json(#Object(entries)) => entries.len()
-        Json(#Null) | Json(#Bool(_)) | Json(#Int(_)) | Json(#Float(_)) | Json(#Str(_)) => 0
+        _ => 0
     }
 }
 
@@ -229,7 +211,7 @@ pub fn keys(val: Json) -> Vec[Str] {
             }
             out
         }
-        Json(#Null) | Json(#Bool(_)) | Json(#Int(_)) | Json(#Float(_)) | Json(#Str(_)) | Json(#Array(_)) => Vec.new[Str]()
+        _ => Vec.new[Str]()
     }
 }
 
@@ -246,23 +228,18 @@ pub fn set(mut obj: Json, key: Str, value: Json) -> Bool {
             // Drop `obj`'s reference to `entries` before mutating so uniquely owned
             // objects update in place (FBIP) instead of triggering a CoW clone.
             obj = Json(#Null)
-            let n = next.len()
-            let mut updated = false
-            for i in 0..n {
-                let (k, _) = next[i]
-                if k == key {
+            for i in 0..next.len() {
+                if next[i].0 == key {
                     next[i] = (key, value)
-                    updated = true
-                    break
+                    obj = object_val(next)
+                    return true
                 }
             }
-            if not updated {
-                next.push((key, value))
-            }
-            obj = Json(#Object(next))
+            next.push((key, value))
+            obj = object_val(next)
             true
         }
-        Json(#Null) | Json(#Bool(_)) | Json(#Int(_)) | Json(#Float(_)) | Json(#Str(_)) | Json(#Array(_)) => false
+        _ => false
     }
 }
 
@@ -274,65 +251,80 @@ pub fn push(mut arr: Json, value: Json) -> Bool {
             // Release `arr`'s alias before pushing so unique arrays mutate in place (FBIP).
             arr = Json(#Null)
             next.push(value)
-            arr = Json(#Array(next))
+            arr = array_val(next)
             true
         }
-        Json(#Null) | Json(#Bool(_)) | Json(#Int(_)) | Json(#Float(_)) | Json(#Str(_)) | Json(#Object(_)) => false
-    }
-}
-
-// -----------------------------------------------------------------------------
-// RFC 8259 Parser
-// -----------------------------------------------------------------------------
-
-fn is_ws(b: u8) -> Bool {
-    match b {
-        BYTE_SPACE | BYTE_TAB | BYTE_LF | BYTE_CR => true
         _ => false
     }
 }
 
-fn is_digit(b: u8) -> Bool {
-    b >= BYTE_0 and b <= BYTE_9
+// RFC 8259 Parser
+
+// Byte positions refer to the original input, including when a string
+// contains escapes. All JSON syntax outside a quoted string is ASCII.
+type Parser = { src: Bytes, pos: usize }
+
+fn consume(mut p: Parser, expected: u8) -> Bool {
+    if p.src.get(p.pos) != expected { return false }
+    p.pos = p.pos + 1
+    true
 }
 
-fn skip_ws(src: Bytes, mut pos: usize) {
-    let n = src.len()
-    while pos < n and is_ws(src[pos]) {
-        pos = pos + 1
-    }
-}
-
-fn hex_val(b: u8) -> u32? {
-    if b >= BYTE_0 and b <= BYTE_9 {
-        let d: u32 = b - BYTE_0
-        return d
-    }
-    if b >= BYTE_UPPER_A and b <= BYTE_UPPER_F {
-        let d: u32 = b - BYTE_UPPER_A + 10
-        return d
-    }
-    if b >= BYTE_LOWER_A and b <= BYTE_LOWER_F {
-        let d: u32 = b - BYTE_LOWER_A + 10
-        return d
-    }
-    null
-}
-
-fn parse_hex4(src: Bytes, mut pos: usize) -> [#Ok(u32) | #JsonError(Str)] {
-    if pos + 4 > src.len() {
-        return #JsonError("incomplete \\uXXXX escape at byte {pos}")
-    }
-    let mut acc: u32 = 0
-    for _ in 0..4 {
-        let hv = hex_val(src[pos])
-        if hv == null {
-            return #JsonError("invalid hex digit in \\uXXXX escape at byte {pos}")
+// RFC 8259 allows only these four whitespace bytes.
+fn skip_ws(mut p: Parser) {
+    while p.pos < p.src.len() {
+        match p.src[p.pos] {
+            BYTE_SPACE | BYTE_TAB | BYTE_LF | BYTE_CR => { p.pos = p.pos + 1 }
+            _ => break
         }
-        acc = acc * 16 + hv
-        pos = pos + 1
     }
-    #Ok(acc)
+}
+
+fn section(src: Bytes, start: usize, end: usize) -> Bytes {
+    match src.slice(start..end) {
+        #Ok(view) => view
+        #OutOfBounds => panic("invalid JSON cursor")
+    }
+}
+
+fn decode_text(src: Bytes, start: usize, end: usize) -> CodecResult[Str] {
+    match Str.from_utf8(src.section(start, end)) {
+        #Ok(s) => #Ok(s)
+        #InvalidUtf8(offset) => #JsonError("invalid UTF-8 at byte {start + offset}")
+    }
+}
+
+fn hex4(mut p: Parser) -> CodecResult[u32] {
+    if p.pos + 4 > p.src.len() {
+        return #JsonError("incomplete \\uXXXX escape at byte {p.pos}")
+    }
+    let digits = p.src.section(p.pos, p.pos + 4)
+    let code = digits.parse_uint(16, 65535)
+    if code == null {
+        let mut at = p.pos
+        while at < p.pos + 4 and p.src[at].is_hex_digit() { at = at + 1 }
+        return #JsonError("invalid hex digit in \\uXXXX escape at byte {at}")
+    }
+    p.pos = p.pos + 4
+    #Ok(code.trunc_to_u32())
+}
+
+// A JSON Unicode escape encodes one UTF-16 code unit. Supplementary
+// characters require two consecutive escapes in high/low order.
+fn unicode_escape(mut p: Parser) -> CodecResult[u32] {
+    let high = p.hex4()?
+    if high < SURROGATE_HIGH_MIN or high > SURROGATE_LOW_MAX { return #Ok(high) }
+    if high >= SURROGATE_LOW_MIN {
+        return #JsonError("unexpected low surrogate at byte {p.pos - 4}")
+    }
+    if not p.consume(BYTE_BACKSLASH) or not p.consume(BYTE_LOWER_U) {
+        return #JsonError("unpaired high surrogate at byte {p.pos}")
+    }
+    let low = p.hex4()?
+    if low < SURROGATE_LOW_MIN or low > SURROGATE_LOW_MAX {
+        return #JsonError("invalid low surrogate at byte {p.pos - 4}")
+    }
+    #Ok(SUPPLEMENTARY_BASE + (high - SURROGATE_HIGH_MIN) * 1024 + (low - SURROGATE_LOW_MIN))
 }
 
 // Encode a validated Unicode scalar value (0..=0x10FFFF, non-surrogate) as UTF-8.
@@ -354,532 +346,281 @@ fn push_utf8(mut out: Bytes, cp: u32) {
     }
 }
 
-// Decode a short-lived slice without compacting (used when immediately discarded, e.g. `Int.parse`).
-fn slice_str_temp(src: Bytes, start: usize, end: usize) -> [#Ok(Str) | #JsonError(Str)] {
-    match src.slice(start..end) {
-        #Ok(view) => match Str.from_utf8(view) {
-            #Ok(s) => #Ok(s)
-            #InvalidUtf8(offset) => {
-                let abs = start + offset
-                #JsonError("invalid UTF-8 at byte {abs}")
-            }
-        }
-        #OutOfBounds => #JsonError("slice out of bounds at byte {start}")
+fn read_escape(mut p: Parser, mut out: Bytes) -> CodecResult[()] {
+    if p.pos == p.src.len() { return #JsonError("unterminated escape at byte {p.pos}") }
+    let esc = p.src[p.pos]
+    p.pos = p.pos + 1
+    match esc {
+        BYTE_QUOTE | BYTE_BACKSLASH | BYTE_SLASH => out.push(esc)
+        BYTE_LOWER_B => out.push(BYTE_BS)
+        BYTE_LOWER_F => out.push(BYTE_FF)
+        BYTE_LOWER_N => out.push(BYTE_LF)
+        BYTE_LOWER_R => out.push(BYTE_CR)
+        BYTE_LOWER_T => out.push(BYTE_TAB)
+        BYTE_LOWER_U => out.push_utf8(p.unicode_escape()?)
+        _ => { return #JsonError("invalid escape character at byte {p.pos - 1}") }
     }
+    #Ok(())
 }
 
-// Decode a retained string slice, compacting first so parsed keys/values do not
-// pin a large parent input buffer in memory.
-fn slice_str_owned(src: Bytes, start: usize, end: usize) -> [#Ok(Str) | #JsonError(Str)] {
-    match src.slice(start..end) {
-        #Ok(view) => match Str.from_utf8(view.compact()) {
-            #Ok(s) => #Ok(s)
-            #InvalidUtf8(offset) => {
-                let abs = start + offset
-                #JsonError("invalid UTF-8 at byte {abs}")
-            }
-        }
-        #OutOfBounds => #JsonError("slice out of bounds at byte {start}")
-    }
-}
-
-fn parse_string(src: Bytes, mut pos: usize) -> [#Ok(Str) | #JsonError(Str)] {
-    let n = src.len()
-    if pos >= n or src[pos] != BYTE_QUOTE {
-        return #JsonError("expected '\"' at byte {pos}")
-    }
-    pos = pos + 1
-    let start = pos
-
-    // Fast path: scan for the closing quote with zero allocations when no escape is present.
-    let mut scan = pos
-    while scan < n {
-        let b = src[scan]
+// Scan once and append whole runs between escapes. Without escapes the
+// UTF-8 decoder copies just the selected range into the returned Str.
+fn parse_string(mut p: Parser) -> CodecResult[Str] {
+    if not p.consume(BYTE_QUOTE) { return #JsonError("expected string at byte {p.pos}") }
+    let start = p.pos
+    let mut run = start
+    let mut out = Bytes.new()
+    while p.pos < p.src.len() {
+        let at = p.pos
+        let b = p.src[at]
+        p.pos = at + 1
+        if b < BYTE_SPACE { return #JsonError("unescaped control character at byte {at}") }
         if b == BYTE_QUOTE {
-            pos = scan + 1
-            return slice_str_owned(src, start, scan)
-        }
-        if b == BYTE_BACKSLASH {
-            break
-        }
-        if b < BYTE_SPACE {
-            return #JsonError("unescaped control character in string at byte {scan}")
-        }
-        scan = scan + 1
-    }
-
-    if scan >= n {
-        let open_pos = start - 1
-        return #JsonError("unterminated string starting at byte {open_pos}")
-    }
-
-    // Slow path: materialize unescaped prefix + decoded escape sequences into a fresh buffer.
-    let mut out = Bytes.with_capacity((scan - start) + 16)
-    if scan > start {
-        match src.slice(start..scan) {
-            #Ok(prefix) => out.append(prefix)
-            #OutOfBounds => return #JsonError("slice out of bounds at byte {start}")
-        }
-    }
-    pos = scan
-
-    while pos < n {
-        let b = src[pos]
-        if b == BYTE_QUOTE {
-            pos = pos + 1
+            if run == start { return p.src.decode_text(start, at) }
+            out.append(p.src.section(run, at))
             return match Str.from_utf8(out) {
                 #Ok(s) => #Ok(s)
-                #InvalidUtf8(offset) => #JsonError("invalid UTF-8 in escaped string at offset {offset}")
-            }
-        }
-        if b < BYTE_SPACE {
-            return #JsonError("unescaped control character in string at byte {pos}")
-        }
-        if b != BYTE_BACKSLASH {
-            out.push(b)
-            pos = pos + 1
-        } else {
-            pos = pos + 1
-            if pos >= n {
-                return #JsonError("unterminated escape sequence at end of input")
-            }
-            let esc = src[pos]
-            pos = pos + 1
-            match esc {
-                BYTE_QUOTE => out.push(BYTE_QUOTE)
-                BYTE_BACKSLASH => out.push(BYTE_BACKSLASH)
-                BYTE_SLASH => out.push(BYTE_SLASH)
-                BYTE_LOWER_B => out.push(BYTE_BS)
-                BYTE_LOWER_F => out.push(BYTE_FF)
-                BYTE_LOWER_N => out.push(BYTE_LF)
-                BYTE_LOWER_R => out.push(BYTE_CR)
-                BYTE_LOWER_T => out.push(BYTE_TAB)
-                BYTE_LOWER_U => {
-                    let code = parse_hex4(src, mut pos)?
-                    if code >= SURROGATE_HIGH_MIN and code <= SURROGATE_HIGH_MAX {
-                        // High UTF-16 surrogate must be paired immediately with a low surrogate.
-                        if pos + 2 > n or src[pos] != BYTE_BACKSLASH or src[pos + 1] != BYTE_LOWER_U {
-                            return #JsonError("unpaired high surrogate at byte {pos}")
-                        }
-                        pos = pos + 2
-                        let low = parse_hex4(src, mut pos)?
-                        if low < SURROGATE_LOW_MIN or low > SURROGATE_LOW_MAX {
-                            return #JsonError("invalid low surrogate at byte {pos}")
-                        }
-                        let combined: u32 = SUPPLEMENTARY_BASE + (code - SURROGATE_HIGH_MIN) * 1024 + (low - SURROGATE_LOW_MIN)
-                        push_utf8(mut out, combined)
-                    } else if code >= SURROGATE_LOW_MIN and code <= SURROGATE_LOW_MAX {
-                        return #JsonError("unexpected low surrogate at byte {pos}")
-                    } else {
-                        push_utf8(mut out, code)
-                    }
-                }
-                _ => {
-                    let esc_pos = pos - 1
-                    return #JsonError("invalid escape character at byte {esc_pos}")
+                // Escapes produce valid scalars. Recover the original byte offset
+                // only on malformed input, before escape decoding changed it.
+                #InvalidUtf8(_) => {
+                    let _ = p.src.decode_text(start, at)?
+                    #JsonError("invalid escaped string at byte {start}")
                 }
             }
+        }
+        if b == BYTE_BACKSLASH {
+            out.append(p.src.section(run, at))
+            p.read_escape(mut out)?
+            run = p.pos
         }
     }
-    let open_pos = start - 1
-    #JsonError("unterminated string starting at byte {open_pos}")
+    #JsonError("unterminated string starting at byte {start - 1}")
 }
 
-fn parse_number(src: Bytes, mut pos: usize) -> ParseResult {
-    let n = src.len()
-    let start = pos
-    if pos < n and src[pos] == BYTE_MINUS {
-        pos = pos + 1
-    }
-    if pos >= n or not is_digit(src[pos]) {
+fn digits(mut p: Parser) -> Bool {
+    let start = p.pos
+    while p.pos < p.src.len() and p.src[p.pos].is_digit() { p.pos = p.pos + 1 }
+    p.pos > start
+}
+
+fn parse_number(mut p: Parser) -> ParseResult {
+    let start = p.pos
+    let _ = p.consume(BYTE_MINUS)
+    if p.consume(BYTE_0) {
+        if p.pos < p.src.len() and p.src[p.pos].is_digit() {
+            return #JsonError("leading zero at byte {start}")
+        }
+    } else if not p.digits() {
         return #JsonError("invalid number at byte {start}")
     }
 
-    if src[pos] == BYTE_0 {
-        pos = pos + 1
-        if pos < n and is_digit(src[pos]) {
-            return #JsonError("leading zeros are not allowed in JSON numbers at byte {start}")
-        }
-    } else {
-        while pos < n and is_digit(src[pos]) {
-            pos = pos + 1
-        }
+    let fraction = p.consume(BYTE_DOT)
+    if fraction and not p.digits() {
+        return #JsonError("expected digit after decimal point at byte {p.pos}")
+    }
+    let exponent = p.consume(BYTE_LOWER_E) or p.consume(BYTE_UPPER_E)
+    if exponent {
+        let _ = p.consume(BYTE_PLUS) or p.consume(BYTE_MINUS)
+        if not p.digits() { return #JsonError("expected exponent digit at byte {p.pos}") }
     }
 
-    let mut is_float = false
-    if pos < n and src[pos] == BYTE_DOT {
-        is_float = true
-        pos = pos + 1
-        if pos >= n or not is_digit(src[pos]) {
-            return #JsonError("expected digit after decimal point at byte {pos}")
-        }
-        while pos < n and is_digit(src[pos]) {
-            pos = pos + 1
-        }
+    // Only the JSON grammar above decides which tokens are legal. Parse
+    // the original decimal once as Float if it cannot be stored as Int.
+    let token = p.src.decode_text(start, p.pos)?
+    if not fraction and not exponent {
+        if let #Ok(i) = token.parse[Int]() { return #Ok(int_val(i)) }
     }
-
-    if pos < n and (src[pos] == BYTE_LOWER_E or src[pos] == BYTE_UPPER_E) {
-        is_float = true
-        pos = pos + 1
-        if pos < n and (src[pos] == BYTE_MINUS or src[pos] == BYTE_PLUS) {
-            pos = pos + 1
-        }
-        if pos >= n or not is_digit(src[pos]) {
-            return #JsonError("expected exponent digit at byte {pos}")
-        }
-        while pos < n and is_digit(src[pos]) {
-            pos = pos + 1
-        }
-    }
-
-    // Validate syntax above, then round the original decimal exactly once.
-    let text = slice_str_temp(src, start, pos)?
-    if not is_float {
-        match Int.parse(text) {
-            #Ok(iv) => return #Ok(Json(#Int(iv)))
-            #InvalidInt(_) => {}
-        }
-    }
-
-    match Float.parse(text) {
-        #Ok(fv) => #Ok(Json(#Float(fv)))
+    match token.parse[Float]() {
+        #Ok(x) => #Ok(float_val(x))
         #InvalidFloat(_) => #JsonError("number out of f64 range at byte {start}")
     }
 }
 
-fn expect_literal(src: Bytes, mut pos: usize, lit: Bytes) -> Bool {
-    let m = lit.len()
-    if pos + m > src.len() {
-        return false
+fn literal(mut p: Parser, word: Str, value: Json) -> ParseResult {
+    let start = p.pos
+    for b in word.bytes() {
+        if not p.consume(b) { return #JsonError("invalid literal at byte {start}") }
     }
-    for i in 0..m {
-        if src[pos + i] != lit[i] {
-            return false
-        }
-    }
-    pos = pos + m
-    true
+    #Ok(value)
 }
 
-fn parse_array(src: Bytes, mut pos: usize, depth: usize) -> ParseResult {
-    if depth >= MAX_DEPTH {
-        return #JsonError("maximum JSON nesting depth exceeded at byte {pos}")
-    }
-    pos = pos + 1
-    skip_ws(src, mut pos)
+fn parse_array(mut p: Parser, depth: usize) -> ParseResult {
     let mut items = Vec.new[Json]()
-    let n = src.len()
-    if pos < n and src[pos] == BYTE_RBRACKET {
-        pos = pos + 1
-        return #Ok(Json(#Array(items)))
-    }
+    if p.consume(BYTE_RBRACKET) { return #Ok(array_val(items)) }
     loop {
-        let elem = parse_value(src, mut pos, depth + 1)?
-        items.push(elem)
-        skip_ws(src, mut pos)
-        if pos >= n {
-            return #JsonError("unterminated array at end of input")
-        }
-        if src[pos] == BYTE_RBRACKET {
-            pos = pos + 1
-            return #Ok(Json(#Array(items)))
-        }
-        if src[pos] != BYTE_COMMA {
-            return #JsonError("expected ',' or ']' in array at byte {pos}")
-        }
-        pos = pos + 1
-        skip_ws(src, mut pos)
+        items.push(p.parse_value(depth)?)
+        p.skip_ws()
+        if p.consume(BYTE_RBRACKET) { return #Ok(array_val(items)) }
+        if not p.consume(BYTE_COMMA) { return #JsonError("expected ',' or ']' at byte {p.pos}") }
     }
 }
 
-fn parse_object(src: Bytes, mut pos: usize, depth: usize) -> ParseResult {
-    if depth >= MAX_DEPTH {
-        return #JsonError("maximum JSON nesting depth exceeded at byte {pos}")
-    }
-    pos = pos + 1
-    skip_ws(src, mut pos)
+fn parse_object(mut p: Parser, depth: usize) -> ParseResult {
     let mut entries = Vec.new[(Str, Json)]()
-    let n = src.len()
-    if pos < n and src[pos] == BYTE_RBRACE {
-        pos = pos + 1
-        return #Ok(Json(#Object(entries)))
-    }
+    if p.consume(BYTE_RBRACE) { return #Ok(object_val(entries)) }
+    // Preserve insertion order and overwrite duplicate keys at their first
+    // position. The index avoids scanning every earlier key on each insert.
+    let mut positions = Map.new[Str, usize]()
     loop {
-        if pos >= n or src[pos] != BYTE_QUOTE {
-            return #JsonError("expected string key in object at byte {pos}")
+        let key = p.parse_string()?
+        p.skip_ws()
+        if not p.consume(BYTE_COLON) { return #JsonError("expected ':' at byte {p.pos}") }
+        let value = p.parse_value(depth)?
+        let index = positions.get(key)
+        if index == null {
+            positions.insert(key, entries.len())
+            entries.push((key, value))
+        } else {
+            entries[index] = (key, value)
         }
-        let key = parse_string(src, mut pos)?
-        skip_ws(src, mut pos)
-        if pos >= n or src[pos] != BYTE_COLON {
-            return #JsonError("expected ':' after object key at byte {pos}")
-        }
-        pos = pos + 1
-        let val = parse_value(src, mut pos, depth + 1)?
-        // Overwrite duplicate key in place to preserve deterministic unique keys.
-        let mut replaced = false
-        let elen = entries.len()
-        for i in 0..elen {
-            let (ek, _) = entries[i]
-            if ek == key {
-                entries[i] = (key, val)
-                replaced = true
-                break
-            }
-        }
-        if not replaced {
-            entries.push((key, val))
-        }
-        skip_ws(src, mut pos)
-        if pos >= n {
-            return #JsonError("unterminated object at end of input")
-        }
-        if src[pos] == BYTE_RBRACE {
-            pos = pos + 1
-            return #Ok(Json(#Object(entries)))
-        }
-        if src[pos] != BYTE_COMMA {
-            return #JsonError("expected ',' or '}' in object at byte {pos}")
-        }
-        pos = pos + 1
-        skip_ws(src, mut pos)
+        p.skip_ws()
+        if p.consume(BYTE_RBRACE) { return #Ok(object_val(entries)) }
+        if not p.consume(BYTE_COMMA) { return #JsonError("expected ',' or '}' at byte {p.pos}") }
+        p.skip_ws()
     }
 }
 
-fn parse_value(src: Bytes, mut pos: usize, depth: usize) -> ParseResult {
-    skip_ws(src, mut pos)
-    if pos >= src.len() {
-        return #JsonError("unexpected end of JSON input at byte {pos}")
-    }
-    match src[pos] {
-        BYTE_LOWER_N => {
-            if expect_literal(src, mut pos, b"null") {
-                #Ok(Json(#Null))
-            } else {
-                #JsonError("invalid literal at byte {pos}")
+fn parse_value(mut p: Parser, depth: usize) -> ParseResult {
+    p.skip_ws()
+    if p.pos == p.src.len() { return #JsonError("unexpected end of JSON input at byte {p.pos}") }
+    match p.src[p.pos] {
+        BYTE_LOWER_N => p.literal("null", null_val())
+        BYTE_LOWER_T => p.literal("true", bool_val(true))
+        BYTE_LOWER_F => p.literal("false", bool_val(false))
+        BYTE_QUOTE => #Ok(str_val(p.parse_string()?))
+        BYTE_LBRACKET | BYTE_LBRACE => {
+            if depth >= MAX_DEPTH {
+                return #JsonError("maximum JSON nesting depth exceeded at byte {p.pos}")
             }
+            let array = p.src[p.pos] == BYTE_LBRACKET
+            p.pos = p.pos + 1
+            p.skip_ws()
+            if array { p.parse_array(depth + 1) } else { p.parse_object(depth + 1) }
         }
-        BYTE_LOWER_T => {
-            if expect_literal(src, mut pos, b"true") {
-                #Ok(Json(#Bool(true)))
-            } else {
-                #JsonError("invalid literal at byte {pos}")
-            }
-        }
-        BYTE_LOWER_F => {
-            if expect_literal(src, mut pos, b"false") {
-                #Ok(Json(#Bool(false)))
-            } else {
-                #JsonError("invalid literal at byte {pos}")
-            }
-        }
-        BYTE_QUOTE => {
-            let s = parse_string(src, mut pos)?
-            #Ok(Json(#Str(s)))
-        }
-        BYTE_LBRACKET => parse_array(src, mut pos, depth)
-        BYTE_LBRACE => parse_object(src, mut pos, depth)
-        b => {
-            if b == BYTE_MINUS or is_digit(b) {
-                parse_number(src, mut pos)
-            } else {
-                #JsonError("unexpected character at byte {pos}")
-            }
-        }
+        b if b == BYTE_MINUS or b.is_digit() => p.parse_number()
+        _ => #JsonError("unexpected character at byte {p.pos}")
     }
 }
 
-/// Parse an RFC 8259 JSON byte buffer into a `Json` value.
+/// Parse an RFC 8259 JSON byte buffer. Errors report original UTF-8 byte positions.
 pub fn parse_bytes(src: Bytes) -> ParseResult {
-    let mut pos: usize = 0
-    let val = parse_value(src, mut pos, 0)?
-    skip_ws(src, mut pos)
-    if pos < src.len() {
-        return #JsonError("unexpected trailing content at byte {pos}")
-    }
-    #Ok(val)
+    let mut p = Parser { src: src, pos: 0 }
+    let value = p.parse_value(0)?
+    p.skip_ws()
+    if p.pos != src.len() { return #JsonError("unexpected trailing content at byte {p.pos}") }
+    #Ok(value)
 }
 
 /// Parse an RFC 8259 JSON string into a `Json` value.
-pub fn parse(input: Str) -> ParseResult {
-    parse_bytes(Bytes.from(input))
-}
+pub fn parse(input: Str) -> ParseResult { parse_bytes(Bytes.from(input)) }
 
-// -----------------------------------------------------------------------------
 // Serializer
-// -----------------------------------------------------------------------------
 
-fn hex_digit(n: u8) -> u8 {
-    if n < 10 { BYTE_0 + n } else { BYTE_LOWER_A - 10 + n }
-}
-
-// Copy contiguous unescaped byte runs directly via `slice` + `append` rather than
-// pushing every byte individually.
-fn write_escaped_str(s: Str, mut out: Bytes) {
+// char_indices gives byte offsets for copying whole UTF-8 runs. Every
+// character requiring an escape is ASCII and occupies exactly one byte.
+fn write_string(mut out: Bytes, value: Str) {
     out.push(BYTE_QUOTE)
-    let b = Bytes.from(s)
-    let n = b.len()
-    let mut run_start: usize = 0
-    for i in 0..n {
-        let c = b[i]
-        let needs_escape = c < BYTE_SPACE or c == BYTE_QUOTE or c == BYTE_BACKSLASH
-        if needs_escape {
-            if i > run_start {
-                match b.slice(run_start..i) {
-                    #Ok(chunk) => out.append(chunk)
-                    #OutOfBounds => {}
-                }
+    let data = Bytes.from(value)
+    let mut run: usize = 0
+    for (i, c) in value.char_indices() {
+        if c >= ' ' and c != '"' and c != '\\' { continue }
+        if i > run { out.append(data.section(run, i)) }
+        match c {
+            '"' => out.append(b"\\\"")
+            '\\' => out.append(b"\\\\")
+            '\u{8}' => out.append(b"\\b")
+            '\u{c}' => out.append(b"\\f")
+            '\n' => out.append(b"\\n")
+            '\r' => out.append(b"\\r")
+            '\t' => out.append(b"\\t")
+            _ => {
+                let hex = b"0123456789abcdef"
+                let byte: usize = data[i]
+                out.append(b"\\u00")
+                out.push(hex[byte / 16])
+                out.push(hex[byte % 16])
             }
-            match c {
-                BYTE_QUOTE => out.append(b"\\\"")
-                BYTE_BACKSLASH => out.append(b"\\\\")
-                BYTE_BS => out.append(b"\\b")
-                BYTE_FF => out.append(b"\\f")
-                BYTE_LF => out.append(b"\\n")
-                BYTE_CR => out.append(b"\\r")
-                BYTE_TAB => out.append(b"\\t")
-                _ => {
-                    out.append(b"\\u00")
-                    out.push(hex_digit(c / 16))
-                    out.push(hex_digit(c % 16))
-                }
-            }
-            run_start = i + 1
         }
+        run = i + 1
     }
-    if run_start < n {
-        match b.slice(run_start..n) {
-            #Ok(tail) => out.append(tail)
-            #OutOfBounds => {}
-        }
-    }
+    if run < data.len() { out.append(data.section(run, data.len())) }
     out.push(BYTE_QUOTE)
 }
 
-fn write_indent(mut out: Bytes, spaces: usize) {
-    for _ in 0..spaces {
-        out.push(BYTE_SPACE)
-    }
+fn finite(x: f64) -> Bool {
+    x >= (0.0 - MAX_FINITE_F64) and x <= MAX_FINITE_F64
 }
 
-// RFC 8259 does not allow NaN or Infinity; serialize non-finite floats as `null`
-// and ensure whole-valued floats emit a trailing `.0` so they round-trip as `#Float`.
-fn write_float(x: f64, mut out: Bytes) {
-    if x != x or x > MAX_FINITE_F64 or x < (0.0 - MAX_FINITE_F64) {
+// Keep whole-valued floats distinguishable from integers on a round trip.
+fn write_float(mut out: Bytes, x: f64) {
+    if not x.finite() {
         out.append(b"null")
         return
     }
     let text = x.to_str()
-    let tb = Bytes.from(text)
-    out.append(tb)
-    let mut has_dot_or_exp = false
-    let n = tb.len()
-    for i in 0..n {
-        let c = tb[i]
-        if c == BYTE_DOT or c == BYTE_LOWER_E or c == BYTE_UPPER_E {
-            has_dot_or_exp = true
-            break
-        }
+    out.append(Bytes.from(text))
+    for c in text {
+        if c == '.' or c == 'e' or c == 'E' { return }
     }
-    if not has_dot_or_exp {
-        out.append(b".0")
-    }
+    out.append(b".0")
 }
 
-fn write_value(val: Json, mut out: Bytes, indent: usize, level: usize) {
-    match val {
+fn newline(mut out: Bytes, indent: usize, level: usize) {
+    if indent == 0 { return }
+    out.push(BYTE_LF)
+    for _ in 0..(indent * level) { out.push(BYTE_SPACE) }
+}
+
+fn write_value(mut out: Bytes, value: Json, indent: usize, level: usize) {
+    match value {
         Json(#Null) => out.append(b"null")
         Json(#Bool(true)) => out.append(b"true")
         Json(#Bool(false)) => out.append(b"false")
         Json(#Int(n)) => out.append(Bytes.from(n.to_str()))
-        Json(#Float(x)) => write_float(x, mut out)
-        Json(#Str(s)) => write_escaped_str(s, mut out)
+        Json(#Float(x)) => out.write_float(x)
+        Json(#Str(s)) => out.write_string(s)
         Json(#Array(items)) => {
-            let n = items.len()
-            if n == 0 {
-                out.append(b"[]")
-                return
-            }
             out.push(BYTE_LBRACKET)
-            for i in 0..n {
-                if i > 0 {
-                    out.push(BYTE_COMMA)
-                }
-                if indent > 0 {
-                    out.push(BYTE_LF)
-                    write_indent(mut out, (level + 1) * indent)
-                }
-                write_value(items[i], mut out, indent, level + 1)
+            for i in 0..items.len() {
+                if i > 0 { out.push(BYTE_COMMA) }
+                out.newline(indent, level + 1)
+                out.write_value(items[i], indent, level + 1)
             }
-            if indent > 0 {
-                out.push(BYTE_LF)
-                write_indent(mut out, level * indent)
-            }
+            if not items.is_empty() { out.newline(indent, level) }
             out.push(BYTE_RBRACKET)
         }
         Json(#Object(entries)) => {
-            let n = entries.len()
-            if n == 0 {
-                out.append(b"{}")
-                return
-            }
             out.push(BYTE_LBRACE)
-            for i in 0..n {
-                if i > 0 {
-                    out.push(BYTE_COMMA)
-                }
-                if indent > 0 {
-                    out.push(BYTE_LF)
-                    write_indent(mut out, (level + 1) * indent)
-                }
-                let (k, v) = entries[i]
-                write_escaped_str(k, mut out)
-                if indent > 0 {
-                    out.append(b": ")
-                } else {
-                    out.push(BYTE_COLON)
-                }
-                write_value(v, mut out, indent, level + 1)
+            for i in 0..entries.len() {
+                if i > 0 { out.push(BYTE_COMMA) }
+                out.newline(indent, level + 1)
+                let (key, item) = entries[i]
+                out.write_string(key)
+                out.push(BYTE_COLON)
+                if indent > 0 { out.push(BYTE_SPACE) }
+                out.write_value(item, indent, level + 1)
             }
-            if indent > 0 {
-                out.push(BYTE_LF)
-                write_indent(mut out, level * indent)
-            }
+            if not entries.is_empty() { out.newline(indent, level) }
             out.push(BYTE_RBRACE)
         }
     }
 }
 
-/// Serialize a `Json` value to a compact RFC 8259 JSON string.
-///
-/// Non-finite floats (`NaN`, `Infinity`) serialize as `null`.
-pub fn stringify(val: Json) -> Str {
-    let mut out = Bytes.with_capacity(64)
-    write_value(val, mut out, 0, 0)
-    match Str.from_utf8(out) {
-        #Ok(s) => s
-        #InvalidUtf8(_) => "null"
-    }
-}
+/// Serialize compact RFC 8259 JSON. Non-finite floats serialize as `null`.
+pub fn stringify(val: Json) -> Str { stringify_pretty(val, 0) }
 
-/// Serialize a `Json` value to a formatted multi-line JSON string with `indent` spaces per level.
-///
-/// Passing `indent == 0` produces compact single-line output identical to `stringify`.
-/// Non-finite floats (`NaN`, `Infinity`) serialize as `null`.
+/// Indent each level by `indent` spaces. Zero selects compact output.
+/// Non-finite floats serialize as `null`.
 pub fn stringify_pretty(val: Json, indent: usize) -> Str {
     let mut out = Bytes.with_capacity(64)
-    write_value(val, mut out, indent, 0)
+    out.write_value(val, indent, 0)
     match Str.from_utf8(out) {
         #Ok(s) => s
-        #InvalidUtf8(_) => "null"
+        #InvalidUtf8(_) => panic("invalid JSON writer output")
     }
 }
 
-// -----------------------------------------------------------------------------
 // Typed structural codecs
-// -----------------------------------------------------------------------------
-
-/// A checked conversion. Errors identify the failing object field or vector index.
-pub alias CodecResult[T] = [#Ok(T) | #JsonError(Str)]
 
 /// Project a structural value into a JSON tree in canonical field order.
 pub fn to_value[T](value: T) -> CodecResult[Json] {
@@ -1155,9 +896,7 @@ fn encode_bool(value: Bool) -> CodecResult[Json] { #Ok(bool_val(value)) }
 fn encode_i64(value: Int) -> CodecResult[Json] { #Ok(int_val(value)) }
 
 fn encode_f64(value: f64) -> CodecResult[Json] {
-    if value != value or value > MAX_FINITE_F64 or value < (0.0 - MAX_FINITE_F64) {
-        return #JsonError("expected finite number")
-    }
+    if not value.finite() { return #JsonError("expected finite number") }
     #Ok(float_val(value))
 }
 
@@ -1179,9 +918,7 @@ fn decode_i64(value: Json) -> CodecResult[Int] {
 fn decode_f64(value: Json) -> CodecResult[f64] {
     let v = as_float(value)
     if v == null { return #JsonError("expected number") }
-    if v != v or v > MAX_FINITE_F64 or v < (0.0 - MAX_FINITE_F64) {
-        return #JsonError("expected finite number")
-    }
+    if not v.finite() { return #JsonError("expected finite number") }
     #Ok(v)
 }
 

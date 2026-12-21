@@ -162,6 +162,49 @@ fn test_json_rfc8259_rejects_invalid_inputs() {
     #Ok(())
 }
 
+fn test_json_cursor_boundaries() {
+    // Only JSON's four ASCII whitespace bytes may surround a value.
+    for invalid in ["\u{a0}null", "true\u{2003}", "[1,\u{b}2]", "[1e+-1]", "1.-1"] {
+        expect_json_err(invalid)?
+    }
+    for (wire, expected) in [
+        (b"\"\\n\xff\"", "invalid UTF-8 at byte 3"),
+        (b"\"\\u0061\xff\"", "invalid UTF-8 at byte 7"),
+        (b"\"\xc3\xa9\\u0G00\"", "invalid hex digit in \\uXXXX escape at byte 6"),
+        (b"\"\xf0\x9f\x99\x82\"x", "unexpected trailing content at byte 6")
+    ] {
+        match json.parse_bytes(wire) {
+            #JsonError(e) => testing.assert_eq(e, expected)?
+            #Ok(_) => { return testing.fail("malformed input accepted") }
+        }
+    }
+    let deep = str.repeat("[", 128) + "0" + str.repeat("]", 128)
+    testing.assert_eq(json.stringify(json.parse(deep)?), deep)?
+    expect_json_err("[" + deep + "]")?
+    #Ok(())
+}
+
+fn test_json_unicode_runs_and_duplicate_keys() {
+    let doc = json.parse("\{\"é\":1,\"b\":2,\"\\u00e9\":3}")?
+    testing.assert_eq(json.stringify(doc), "\{\"é\":3,\"b\":2}")?
+    let raw = str.repeat("é🙂\0\t\"\\日\u{1f}", 10000)
+    let encoded = json.stringify(json.str_val(raw))
+    testing.assert_eq(json.as_str(json.parse(encoded)?) ?? "", raw)?
+    let limits = json.parse("\"\\u0000\\uD7FF\\uE000\\uD800\\uDC00\\uDBFF\\uDFFF\"")?
+    testing.assert_eq(json.as_str(limits) ?? "", "\0\u{d7ff}\u{e000}\u{10000}\u{10ffff}")?
+    #Ok(())
+}
+
+fn test_json_wide_object() {
+    let mut fields = Vec.new[Str]()
+    for i in 0..4096 { fields.push("\"key{i}\":{i}") }
+    let wire = "\{" + str.join(fields, ",") + "}"
+    let value = json.parse(wire)?
+    testing.assert_eq(json.len(value), 4096)?
+    testing.assert_eq(json.stringify(value), wire)?
+    #Ok(())
+}
+
 fn test_json_number_edge_cases() {
     // Leading fractional zeros must not burn significant-digit precision.
     let tiny = json.parse("0.000000000000000000001")?

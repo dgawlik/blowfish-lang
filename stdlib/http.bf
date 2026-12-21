@@ -1,7 +1,8 @@
 //! Blocking HTTP/1.1 over std::net. One exchange per TCP connection.
 //! Headers are UTF-8. Bodies are arbitrary bytes. HTTPS verifies certificates.
 use std::net
-use std::ascii::{equal_ignore_case as same, find_byte, is_digit, is_hex_digit, is_letter, parse_uint}
+use std::str::{split_once, strip_prefix}
+use std::ascii::{equal_ignore_case as same, is_digit, is_hex_digit, is_letter, parse_uint}
 
 /// Ordered header pairs. Repeated fields such as Set-Cookie stay separate.
 pub alias Headers = Vec[(Str, Str)]
@@ -88,53 +89,61 @@ fn valid_value(b: Bytes) -> Bool {
     true
 }
 
-fn parse_field(b: Bytes) -> Check[(Str, Str)] {
-    let colon = b.token_end(0)
-    if colon == 0 or colon == b.len() or b[colon] != 58 or not b.valid_value() {
-        return #HttpError("invalid header line")
-    }
-    let start = b.skip_space(colon + 1)
+// Optional whitespace is exactly SP or HTAB. Unicode trim() would
+// silently discard characters such as a nonbreaking space in a value.
+fn field_value(value: Str) -> Check[Str] {
+    let b = Bytes.from(value)
+    let start = b.skip_space(0)
     let mut end = b.len()
     while end > start and b[end - 1].space() { end = end - 1 }
-    #Ok(((b.part(0, colon)?).text()?, (b.part(start, end)?).text()?))
+    if start == 0 and end == b.len() { return #Ok(value) }
+    text(b.part(start, end)?)
 }
 
-// URL authorities and Host fields share validation. Preserve the original
-// spelling on the wire and add a default port only to the socket address.
+fn parse_field(row: Bytes) -> Check[(Str, Str)] {
+    if not row.valid_value() { return #HttpError("invalid header line") }
+    let line = row.text()?
+    let (name, value) = line.split_once(':') ?? ("", "")
+    if not name.token() { return #HttpError("invalid header name") }
+    #Ok((name, value.field_value()?))
+}
+
+// Preserve the authority on the wire. Add the default port only to the
+// socket address. A colon within an IPv6 literal is never a port separator.
 fn address_for(host: Str, secure: Bool) -> Check[Str] {
-    let b = Bytes.from(host)
-    let n = b.len()
-    if n == 0 { return #HttpError("missing host") }
-    let end = if b[0] == 91 {
-        let close = b.find_byte(1, 93)
-        if close == n or not net.is_ipv6((b.part(1, close)?).text()?) {
-            return #HttpError("invalid IPv6 host")
+    let bracketed = host.strip_prefix('[')
+    let mut port: Str? = null
+    if bracketed != null {
+        let (ip, tail) = bracketed.split_once(']') ?? ("", "")
+        if not net.is_ipv6(ip) { return #HttpError("invalid IPv6 host") }
+        if not tail.is_empty() {
+            port = tail.strip_prefix(':')
+            if port == null { return #HttpError("invalid authority") }
         }
-        close + 1
     } else {
-        let colon = b.find_byte(0, 58)
-        if colon == 0 { return #HttpError("missing host") }
-        for i in 0..colon {
-            let c = b[i]
+        let parts = host.split_once(':')
+        let (name, suffix) = parts ?? (host, "")
+        if name.is_empty() { return #HttpError("missing host") }
+        for c in name.bytes() {
             if not (c.is_letter() or c.is_digit() or c == 45 or c == 46 or c == 95) {
                 return #HttpError("invalid host")
             }
         }
-        colon
+        if parts != null { port = suffix }
     }
-    if end == n { return #Ok(if secure { host + ":443" } else { host + ":80" }) }
-    if b[end] != 58 or (b.part(end + 1, n)?).number(10, 65535)? == 0 {
-        return #HttpError("invalid port")
-    }
+    if port == null { return #Ok(if secure { host + ":443" } else { host + ":80" }) }
+    if Bytes.from(port).number(10, 65535)? == 0 { return #HttpError("invalid port") }
     #Ok(host)
 }
 
-fn valid_target(b: Bytes) -> Bool {
-    if b.len() == 0 or b[0] != 47 { return false }
-    for i in 0..b.len() {
-        let c = b[i]
-        if c <= 32 or c >= 127 or c == 35 or c == 92 { return false }
-        if c == 37 and (i + 2 >= b.len() or not b[i + 1].is_hex_digit() or not b[i + 2].is_hex_digit()) {
+// Keep escaped delimiters intact. The two bytes following '%' must be hex.
+fn valid_target(path: Str) -> Bool {
+    if path.get(0) != '/' { return false }
+    let b = Bytes.from(path)
+    for (i, c) in path.char_indices() {
+        if c <= ' ' or c > '~' or c == '#' or c == '\\' { return false }
+        if c != '%' { continue }
+        if i + 2 >= b.len() or not b[i + 1].is_hex_digit() or not b[i + 2].is_hex_digit() {
             return false
         }
     }
@@ -144,20 +153,18 @@ fn valid_target(b: Bytes) -> Bool {
 /// Split an absolute HTTP or HTTPS URL with an ASCII path and query.
 pub fn parse_url(url: Str) -> [#Ok(Url) | #HttpError(Str)] {
     if url.byte_len() > MAX_HEAD { return #HttpError("URL too large") }
-    let b = Bytes.from(url)
-    let start = b.find_byte(0, 58) + 3
-    if start > b.len() { return #HttpError("missing URL scheme") }
-    let scheme = (b.part(0, start)?).text()?
-    let secure = scheme.same("https://")
-    if not secure and not scheme.same("http://") { return #HttpError("expected HTTP or HTTPS") }
-    let end = b.find_byte(start, 35)
-    let mut i = start
-    while i < end and b[i] != 47 and b[i] != 63 { i = i + 1 }
-    let host = (b.part(start, i)?).text()?
+    let (scheme, rest) = url.split_once("://") ?? ("", "")
+    let secure = scheme.same("https")
+    if not secure and not scheme.same("http") { return #HttpError("expected HTTP or HTTPS") }
+
+    // Split the query first so a slash inside it cannot become the path.
+    let (resource, _) = rest.split_once('#') ?? (rest, "")
+    let query = resource.split_once('?')
+    let (base, params) = query ?? (resource, "")
+    let (host, path) = base.split_once('/') ?? (base, "")
     let address = host.address_for(secure)?
-    let suffix = (b.part(i, end)?).text()?
-    let target = if i == end or b[i] == 63 { "/" + suffix } else { suffix }
-    if not Bytes.from(target).valid_target() { return #HttpError("invalid request target") }
+    let target = if query == null { "/{path}" } else { "/{path}?{params}" }
+    if not target.valid_target() { return #HttpError("invalid request target") }
     #Ok(Url { secure: secure, authority: host, address: address, target: target })
 }
 
@@ -330,10 +337,12 @@ effect fn read_body(mut input: Reader, framing: Framing, limit: usize) -> Result
     #Ok(out)
 }
 
-fn modern_version(version: Bytes) -> Check[Bool] {
-    if version == b"HTTP/1.1" { return #Ok(true) }
-    if version == b"HTTP/1.0" { return #Ok(false) }
-    #HttpError("expected HTTP/1.0 or HTTP/1.1")
+fn modern_version(version: Str) -> Check[Bool] {
+    match version {
+        "HTTP/1.1" => #Ok(true)
+        "HTTP/1.0" => #Ok(false)
+        _ => #HttpError("expected HTTP/1.0 or HTTP/1.1")
+    }
 }
 
 fn valid_method(method: Str) -> Bool {
@@ -343,28 +352,28 @@ fn valid_method(method: Str) -> Bool {
 /// Read one request. Set the stream timeout first and close after responding.
 pub effect fn read_request(sock: TcpStream) -> Result[Request] {
     let mut input = sock.reader()
-    let row = input.line()?
-    let first = row.find_byte(0, 32)
-    let second = row.find_byte(first + 1, 32)
-    if second == row.len() { return #HttpError("invalid request line") }
-    let method = (row.part(0, first)?).text()?
-    let path = row.part(first + 1, second)?
-    let star = method == "OPTIONS" and path == b"*"
+    // Request-line separators must each be one literal space.
+    let line = text(input.line()?)?
+    let (method, rest) = line.split_once(' ') ?? ("", "")
+    let (path, version) = rest.split_once(' ') ?? ("", "")
+    let star = method == "OPTIONS" and path == "*"
     if not method.valid_method() or not (star or path.valid_target()) {
         return #HttpError("invalid method or target")
     }
-    let modern = (row.part(second + 1, row.len())?).modern_version()?
+    let modern = version.modern_version()?
     let head = input.read_fields(true, modern)?
     let body = if head.framing == #Unspecified { Bytes.new() }
         else { input.read_body(head.framing, MAX_BODY)? }
-    #Ok(Request { method: method, target: path.text()?, headers: head.fields, body: body })
+    #Ok(Request { method: method, target: path, headers: head.fields, body: body })
 }
 
 fn status_line(row: Bytes) -> Check[(Bool, Int)] {
     if row.len() < 12 or row[8] != 32 or (row.len() > 12 and row[12] != 32) or not row.valid_value() {
         return #HttpError("invalid status line")
     }
-    let modern = (row.part(0, 8)?).modern_version()?
+    // Reason phrases can contain arbitrary high bytes. Decode only the version.
+    let version = text(row.part(0, 8)?)?
+    let modern = version.modern_version()?
     let code = (row.part(9, 12)?).number(10, 599)?
     if code < 100 or code == 101 { return #HttpError("unsupported status") }
     #Ok((modern, code.trunc_to_int()))
@@ -395,11 +404,12 @@ pub effect fn read_response(sock: TcpStream, method: Str) -> Result[Response] {
 // Build and validate the entire head before opening a client connection
 // or writing to a server stream. Count only fields actually emitted.
 fn outgoing(start: Str, host: Str?, fields: Headers, length: usize?) -> Check[Bytes] {
-    let mut count = fields.len() + 1
-    if count > MAX_FIELDS { return #HttpError("too many headers") }
+    let routing: usize = if host == null { 0 } else { 1 }
+    let framing: usize = if length == null { 0 } else { 1 }
+    // One Connection field is always present.
+    if fields.len() + routing + framing + 1 > MAX_FIELDS { return #HttpError("too many headers") }
     let mut out = Bytes.from(start)
     if host != null {
-        count = count + 1
         out.append(Bytes.from("Host: {host}\r\n"))
     }
     for (name, value) in fields {
@@ -411,11 +421,10 @@ fn outgoing(start: Str, host: Str?, fields: Headers, length: usize?) -> Check[By
         out.append(Bytes.from("{name}: {value}\r\n"))
     }
     if length != null {
-        count = count + 1
         out.append(Bytes.from("Content-Length: {length}\r\n"))
     }
     out.append(b"Connection: close\r\n\r\n")
-    if count > MAX_FIELDS or out.len() > MAX_HEAD { return #HttpError("headers too large") }
+    if out.len() > MAX_HEAD { return #HttpError("headers too large") }
     #Ok(out)
 }
 

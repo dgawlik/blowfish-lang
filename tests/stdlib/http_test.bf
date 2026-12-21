@@ -41,6 +41,23 @@ fn test_http_urls_and_headers() {
     #Ok(())
 }
 
+fn test_http_literal_url_delimiters() {
+    for (url, target) in [
+        ("https://[::1]:81?next=/a?b#🙂", "/?next=/a?b"),
+        ("http://host?#x", "/?"),
+        ("http://host//a/%23?x=%2F&y=:#ignored", "//a/%23?x=%2F&y=:"),
+        ("http://host#/?", "/")
+    ] {
+        let endpoint = http.parse_url(url)?
+        testing.assert_eq(endpoint.target, target)?
+    }
+    for url in ["http://[::1]x", "http://[::1]:", "http://[::1", "http://a:",
+                "http://a:1:2", "http://a:+80", "http://é/", "http://h/🙂", "http://h/%K0"] {
+        if let #Ok(_) = http.parse_url(url) { return testing.fail("accepted {url}") }
+    }
+    #Ok(())
+}
+
 effect fn test_http_post_exchange() {
     let listener = net.bind("127.0.0.1:0")?
     let addr = listener.local_addr()?
@@ -128,6 +145,28 @@ effect fn feed(data: Bytes) {
     sender.write(data)?
     sender.close()?
     #Ok(receiver)
+}
+
+effect fn test_http_text_boundaries() {
+    let value = "\u{a0}日:🙂\u{2003}"
+    let wire = "GET /%C3%A9 HTTP/1.1\r\nHost: test\r\nNote:\t {value} \t\r\nEmpty:\t \r\n\r\n"
+    let req = http.read_request(feed(Bytes.from(wire))?)?
+    testing.assert_eq(req.target, "/%C3%A9")?
+    testing.assert_eq(http.header(req.headers, "note") ?? "", value)?
+    testing.assert_eq(http.header(req.headers, "empty") ?? "absent", "")?
+    // Reason phrases and payloads need not be UTF-8. Field values must be.
+    let raw = feed(b"HTTP/1.1 200 \xff\r\nContent-Length: 1\r\n\r\n\xff")?
+    let res = http.read_response(raw, "GET")?
+    testing.assert_eq(res.body, b"\xff")?
+    for data in [b"GET  / HTTP/1.1\r\nHost: test\r\n\r\n",
+                 b"GET\t/ HTTP/1.1\r\nHost: test\r\n\r\n",
+                 b"GET / HTTP/1.1\r\nHost: test\r\nNote: \xff\r\n\r\n",
+                 b"GET / HTTP/1.1\r\nHost: test\r\nContent-Length: \xc2\xa00\r\n\r\n"] {
+        let peer = feed(data)?
+        if let #HttpError(_) = http.read_request(peer) { continue }
+        return testing.fail("accepted malformed HTTP text")
+    }
+    #Ok(())
 }
 
 effect fn test_http_status_and_target_rules() {
