@@ -866,6 +866,13 @@ pub enum CtorOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ReadMethodOp {
     StrLen,
+    StrByteLen,
+    StrIndex,
+    StrGet,
+    StrSlice,
+    // Internal iterator operations use a byte cursor, never a scalar index.
+    StrDecode,
+    CharUtf8Len,
     StrIsEmpty,
     BytesLen,
     BytesIsEmpty,

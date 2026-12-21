@@ -18,7 +18,7 @@ pub fn is_letter(c: u8) -> Bool {
 
 /// Compare UTF-8 strings ignoring only ASCII letter case.
 pub fn equal_ignore_case(left: Str, right: Str) -> Bool {
-    if left.len() != right.len() { return false }
+    if left.byte_len() != right.byte_len() { return false }
     let a = Bytes.from(left)
     let b = Bytes.from(right)
     for i in 0..a.len() {

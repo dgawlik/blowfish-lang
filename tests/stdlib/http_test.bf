@@ -189,7 +189,7 @@ effect fn test_http_chunk_extensions() {
 
 effect fn test_http_metadata_budgets() {
     let start = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 Empty\r\nX: "
-    let exact = start + str.repeat("a", 32768 - start.len() - 4)
+    let exact = start + str.repeat("a", 32768 - start.byte_len() - 4)
     let peer = feed(Bytes.from(exact + "\r\n\r\n"))?
     let reply = http.read_response(peer, "GET")?
     testing.assert_eq(reply.status, 204)?

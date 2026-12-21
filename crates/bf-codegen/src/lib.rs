@@ -3709,10 +3709,34 @@ fn lower_ir_function(
                 } => {
                     let recv = &vals[receiver];
                     let res = match op {
-                        ReadMethodOp::StrLen => {
-                            let fref = get_rt!(rt.str_len);
+                        ReadMethodOp::StrLen
+                        | ReadMethodOp::StrByteLen
+                        | ReadMethodOp::CharUtf8Len => {
+                            let func = match op {
+                                ReadMethodOp::StrLen => rt.str_char_count,
+                                ReadMethodOp::StrByteLen => rt.str_len,
+                                _ => rt.char_utf8_len,
+                            };
+                            let fref = get_rt!(func);
                             let call = fb.ins().call(fref, &[recv[0]]);
                             vec![fb.inst_results(call)[0]]
+                        }
+                        ReadMethodOp::StrIndex | ReadMethodOp::StrGet | ReadMethodOp::StrDecode => {
+                            let func = match op {
+                                ReadMethodOp::StrIndex => rt.str_index,
+                                ReadMethodOp::StrGet => rt.str_get,
+                                _ => rt.str_decode,
+                            };
+                            let fref = get_rt!(func);
+                            let call = fb.ins().call(fref, &[recv[0], vals[&args[0]][0]]);
+                            let ch = fb.inst_results(call)[0];
+                            if matches!(op, ReadMethodOp::StrGet) {
+                                let hit = fb.ins().icmp_imm_s(IntCC::NotEqual, ch, -1);
+                                let zero = fb.ins().iconst(types::I32, 0);
+                                vec![hit, fb.ins().select(hit, ch, zero)]
+                            } else {
+                                vec![ch]
+                            }
                         }
                         ReadMethodOp::StrIsEmpty => {
                             let fref = get_rt!(rt.str_len);
@@ -3735,9 +3759,9 @@ fn lower_ir_function(
                             let byte = fb.ins().load(types::I8, MemFlagsData::new(), out_ptr, 0);
                             vec![hit, byte]
                         }
-                        ReadMethodOp::BytesSlice => {
+                        ReadMethodOp::BytesSlice | ReadMethodOp::StrSlice => {
                             let IrType::Range(kind, elem_opt) = &arg_tys[0] else {
-                                unreachable!("Bytes.slice expects Range");
+                                unreachable!("slice expects Range");
                             };
                             let r_vals = &vals[&args[0]];
                             let z_p = fb.ins().iconst(ptr_ty, 0);
@@ -3750,9 +3774,16 @@ fn lower_ir_function(
                                     v
                                 }
                             };
+                            // Unbounded string slices use the runtime's final byte boundary,
+                            // avoiding a separate pass to count the characters.
+                            let default_end = if matches!(op, ReadMethodOp::StrSlice) {
+                                z_p
+                            } else {
+                                recv[2]
+                            };
                             let (lo, end) = match kind {
-                                RangeKind::Full => (z_p, recv[2]),
-                                RangeKind::From => (to_usize(r_vals[0]), recv[2]),
+                                RangeKind::Full => (z_p, default_end),
+                                RangeKind::From => (to_usize(r_vals[0]), default_end),
                                 RangeKind::To | RangeKind::ToInclusive => {
                                     (z_p, to_usize(r_vals[0]))
                                 }
@@ -3764,38 +3795,58 @@ fn lower_ir_function(
                             // must never wrap into a successful empty slice.
                             let inclusive =
                                 matches!(kind, RangeKind::ToInclusive | RangeKind::Inclusive);
-                            let cmp = if inclusive {
-                                IntCC::UnsignedLessThan
+                            if matches!(op, ReadMethodOp::StrSlice) {
+                                let bounded = !matches!(kind, RangeKind::From | RangeKind::Full);
+                                let bounded = fb.ins().iconst(types::I8, bounded as i64);
+                                let inc = fb.ins().iconst(types::I8, inclusive as i64);
+                                let fref = get_rt!(rt.str_slice);
+                                let call = fb.ins().call(fref, &[recv[0], lo, end, bounded, inc]);
+                                let text = fb.inst_results(call)[0];
+                                let ok = fb.ins().icmp(IntCC::NotEqual, text, z_p);
+                                let yes = fb.ins().iconst(
+                                    types::I8,
+                                    ret_ty.variant_tag_index("Ok").unwrap() as i64,
+                                );
+                                let no = fb.ins().iconst(
+                                    types::I8,
+                                    ret_ty.variant_tag_index("OutOfBounds").unwrap() as i64,
+                                );
+                                vec![fb.ins().select(ok, yes, no), text]
                             } else {
-                                IntCC::UnsignedLessThanOrEqual
-                            };
-                            let fits = fb.ins().icmp(cmp, end, recv[2]);
-                            let hi = if inclusive {
-                                fb.ins().iadd_imm_s(end, 1)
-                            } else {
-                                end
-                            };
-                            let ordered = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
-                            let ok = fb.ins().band(fits, ordered);
-                            // The inline result is tag + three words. Keep the error
-                            // payload zeroed and retain the buffer only on success.
-                            debug_assert!(!ret_ty.is_boxed());
-                            let yes = fb
-                                .ins()
-                                .iconst(types::I8, ret_ty.variant_tag_index("Ok").unwrap() as i64);
-                            let no = fb.ins().iconst(
-                                types::I8,
-                                ret_ty.variant_tag_index("OutOfBounds").unwrap() as i64,
-                            );
-                            let tag = fb.ins().select(ok, yes, no);
-                            let offset = fb.ins().iadd(recv[1], lo);
-                            let len = fb.ins().isub(hi, lo);
-                            let buf = fb.ins().select(ok, recv[0], z_p);
-                            let offset = fb.ins().select(ok, offset, z_p);
-                            let len = fb.ins().select(ok, len, z_p);
-                            let dup = get_rt!(rt.rc_dup);
-                            emit_rc_dup_ptr(&mut fb, buf, dup);
-                            vec![tag, buf, offset, len]
+                                let cmp = if inclusive {
+                                    IntCC::UnsignedLessThan
+                                } else {
+                                    IntCC::UnsignedLessThanOrEqual
+                                };
+                                let fits = fb.ins().icmp(cmp, end, recv[2]);
+                                let hi = if inclusive {
+                                    fb.ins().iadd_imm_s(end, 1)
+                                } else {
+                                    end
+                                };
+                                let ordered = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
+                                let ok = fb.ins().band(fits, ordered);
+                                // The inline result is tag + three words. Keep the error
+                                // payload zeroed and retain the buffer only on success.
+                                debug_assert!(!ret_ty.is_boxed());
+                                let yes = fb.ins().iconst(
+                                    types::I8,
+                                    ret_ty.variant_tag_index("Ok").unwrap() as i64,
+                                );
+                                let no = fb.ins().iconst(
+                                    types::I8,
+                                    ret_ty.variant_tag_index("OutOfBounds").unwrap() as i64,
+                                );
+                                let tag = fb.ins().select(ok, yes, no);
+                                let offset = fb.ins().iadd(recv[1], lo);
+                                let len = fb.ins().isub(hi, lo);
+                                let buf = fb.ins().select(ok, recv[0], z_p);
+                                let offset = fb.ins().select(ok, offset, z_p);
+                                let len = fb.ins().select(ok, len, z_p);
+                                let dup = get_rt!(rt.rc_dup);
+                                emit_rc_dup_ptr(&mut fb, buf, dup);
+                                vec![tag, buf, offset, len]
+                            }
                         }
                         ReadMethodOp::BytesTryToArray => {
                             let IrType::Variant(arms) = ret_ty else { unreachable!() };

@@ -90,11 +90,101 @@ pub unsafe extern "C" fn bf_rt_str_drop(s: *mut BfBufHeader) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_str_len(s: *const BfBufHeader) -> usize {
-    if s.is_null() {
-        0
-    } else {
-        unsafe { (*s).len }
+    if s.is_null() { 0 } else { unsafe { (*s).len } }
+}
+
+// The shared buffer header and bf_rt_str_len always count bytes. Language
+// operations on Str use scalar offsets without changing the FFI layout.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_str_char_count(s: *const BfBufHeader) -> usize {
+    unsafe { str_as_rust(s) }.chars().count()
+}
+
+/// u32::MAX is outside the Unicode scalar range, leaving U+0000 available.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_str_get(s: *const BfBufHeader, index: usize) -> u32 {
+    unsafe { str_as_rust(s) }
+        .chars()
+        .nth(index)
+        .map_or(u32::MAX, u32::from)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_str_index(s: *const BfBufHeader, index: usize) -> u32 {
+    let value = unsafe { bf_rt_str_get(s, index) };
+    if value == u32::MAX {
+        crate::panic_str(&format!("Str index out of bounds: index {index}"));
     }
+    value
+}
+
+/// Decode just the next scalar. Revalidating the remaining string on every
+/// step would make a sequential loop quadratic. Check the cursor as well,
+/// since an iterator record can be modified by the program.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_str_decode(s: *const BfBufHeader, offset: usize) -> u32 {
+    let len = unsafe { bf_rt_str_len(s) };
+    if offset >= len {
+        crate::panic_str("Str iterator out of bounds");
+    }
+    let ptr = unsafe { str_data_ptr(s).add(offset) };
+    let width = match unsafe { *ptr } {
+        ascii @ 0..=127 => return u32::from(ascii),
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => crate::panic_str("invalid Str iterator offset"),
+    };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, width.min(len - offset)) };
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.chars().next())
+        .map_or_else(
+            || crate::panic_str("invalid Str iterator offset"),
+            u32::from,
+        )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bf_rt_char_utf8_len(value: u32) -> usize {
+    char::from_u32(value).map_or_else(|| crate::panic_str("invalid Char"), char::len_utf8)
+}
+
+/// Translate character boundaries to byte offsets in a single forward scan.
+/// A null result denotes invalid bounds. Empty strings have a non-null sentinel.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_str_slice(
+    s: *const BfBufHeader,
+    start: usize,
+    end: usize,
+    has_end: u8,
+    inclusive: u8,
+) -> *mut BfBufHeader {
+    let text = unsafe { str_as_rust(s) };
+    let mut bounds = text.char_indices().map(|(i, _)| i).chain([text.len()]);
+    let Some(lo) = bounds.nth(start) else {
+        return ptr::null_mut();
+    };
+    let hi = if has_end == 0 {
+        text.len()
+    } else {
+        let Some(end) = end.checked_add(usize::from(inclusive != 0)) else {
+            return ptr::null_mut();
+        };
+        match end.checked_sub(start) {
+            Some(0) => lo,
+            Some(n) => match bounds.nth(n - 1) {
+                Some(i) => i,
+                None => return ptr::null_mut(),
+            },
+            None => return ptr::null_mut(),
+        }
+    };
+    if lo == 0 && hi == text.len() && !s.is_null() {
+        unsafe { bf_rt_str_dup(s.cast_mut()) };
+        return s.cast_mut();
+    }
+    alloc_str_from_rust(&text[lo..hi])
 }
 
 /// Concatenates two borrowed `Str` values into a fresh owned `Str`.

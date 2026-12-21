@@ -9,6 +9,7 @@ pub(super) enum BuiltinIterKind {
     Vec,
     Array(ConstDim),
     Bytes,
+    Str,
 }
 
 #[derive(Debug, Clone)]
@@ -100,7 +101,7 @@ impl<'a> TypeChecker<'a> {
             };
         }
 
-        // 3. Built-in iterator (`VecIter`/`ArrayIter`/`BytesIter`) or user `Iterable`/`Iterator` protocol!
+        // 3. Built-in iterator (`VecIter`/`ArrayIter`/`BytesIter`/`StrIter`) or user `Iterable`/`Iterator` protocol!
         if let Some(desugared) = self.try_desugar_protocol_for_loop(pattern, iter_t, body, span) {
             return desugared;
         }
@@ -108,7 +109,7 @@ impl<'a> TypeChecker<'a> {
         self.diags.error(
             "E_NOT_ITERABLE",
             format!(
-                "cannot iterate over `{}` in `for` loop (expected bounded range, `[T; N]`, `Vec[T]`, `Bytes`, or a type implementing `iter(self)` / `next(mut self) -> [#Next(T) | #Done]`)",
+                "cannot iterate over `{}` in `for` loop (expected bounded range, `[T; N]`, `Vec[T]`, `Bytes`, `Str`, or a type implementing `iter(self)` / `next(mut self) -> [#Next(T) | #Done]`)",
                 self.subst.format_ty_with_defs(&resolved, &self.nominal_defs)
             ),
             iter.span,
@@ -224,6 +225,8 @@ impl<'a> TypeChecker<'a> {
                     ))
                 } else if def_id == defs.bytes_iter {
                     Some((BuiltinIterKind::Bytes, Ty::int(IntKind::U8)))
+                } else if def_id == defs.str_iter {
+                    Some((BuiltinIterKind::Str, Ty::char()))
                 } else {
                     None
                 }
@@ -269,6 +272,7 @@ impl<'a> TypeChecker<'a> {
             BuiltinIterKind::Vec => Ty::Vec(Box::new(elem_ty.clone())),
             BuiltinIterKind::Array(dim) => Ty::Array(Box::new(elem_ty.clone()), dim.clone()),
             BuiltinIterKind::Bytes => Ty::bytes(),
+            BuiltinIterKind::Str => Ty::str(),
         };
         let data_expr = TypedExpr {
             kind: TypedExprKind::FieldAccess {
@@ -293,10 +297,14 @@ impl<'a> TypeChecker<'a> {
                 ty: usize_ty.clone(),
                 span,
             },
-            BuiltinIterKind::Bytes => TypedExpr {
+            BuiltinIterKind::Bytes | BuiltinIterKind::Str => TypedExpr {
                 kind: TypedExprKind::MethodCall {
                     receiver: Box::new(data_expr.clone()),
-                    op: ReadMethodOp::BytesLen,
+                    op: if matches!(kind, BuiltinIterKind::Str) {
+                        ReadMethodOp::StrByteLen
+                    } else {
+                        ReadMethodOp::BytesLen
+                    },
                     args: Vec::new(),
                 },
                 ty: usize_ty.clone(),
@@ -330,12 +338,22 @@ impl<'a> TypeChecker<'a> {
             span,
         };
 
-        // Then branch: `let v = it.data[idx]; it.idx = idx + 1; #Next(v)`
+        // The iterator holds a snapshot. Decode Str at the current byte
+        // offset rather than rescanning the prefix for each scalar index.
+        let is_str = matches!(kind, BuiltinIterKind::Str);
         let elem_expr = TypedExpr {
-            kind: TypedExprKind::Index {
-                receiver: Box::new(data_expr),
-                index: Box::new(idx_ref.clone()),
-                index_expected: usize_ty.clone(),
+            kind: if is_str {
+                TypedExprKind::MethodCall {
+                    receiver: Box::new(data_expr),
+                    op: ReadMethodOp::StrDecode,
+                    args: vec![(idx_ref.clone(), usize_ty.clone())],
+                }
+            } else {
+                TypedExprKind::Index {
+                    receiver: Box::new(data_expr),
+                    index: Box::new(idx_ref.clone()),
+                    index_expected: usize_ty.clone(),
+                }
             },
             ty: elem_ty.clone(),
             span,
@@ -355,7 +373,19 @@ impl<'a> TypeChecker<'a> {
                 op: HirBinaryOp::Add,
                 lhs: Box::new(idx_ref),
                 rhs: Box::new(TypedExpr {
-                    kind: TypedExprKind::IntLit { neg: false, raw: 1 },
+                    kind: if is_str {
+                        TypedExprKind::MethodCall {
+                            receiver: Box::new(TypedExpr {
+                                kind: TypedExprKind::Local(val_tmp_id, val_tmp_name.clone()),
+                                ty: Ty::char(),
+                                span,
+                            }),
+                            op: ReadMethodOp::CharUtf8Len,
+                            args: vec![],
+                        }
+                    } else {
+                        TypedExprKind::IntLit { neg: false, raw: 1 }
+                    },
                     ty: usize_ty.clone(),
                     span,
                 }),
@@ -431,7 +461,9 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) -> Option<(TypedExpr, ResolvedIterStep, Ty)> {
         // First, if `src` is NOT already an iterator, check for a user UFCS `iter(self)` method!
-        let it_expr = if self.builtin_iter_elem_ty(&src.ty).is_some()
+        let it_expr = if self.subst.resolve(&src.ty) == Ty::str() {
+            self.buffer_iterator(src, self.builtin_iters.unwrap().str_iter, span)
+        } else if self.builtin_iter_elem_ty(&src.ty).is_some()
             || self.find_user_next_fn(&src.ty).is_some()
         {
             src
@@ -835,7 +867,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks `receiver[index]` read on `[T; N]`, `Vec[T]`, `Bytes`, or `Map[K, V]`.
+    /// Checks `receiver[index]` read on `[T; N]`, `Vec[T]`, `Bytes`, `Str`, or `Map[K, V]`.
     pub(super) fn check_index_expr(
         &mut self,
         receiver: &ast::Expr,
@@ -843,6 +875,20 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) -> TypedExpr {
         let recv_t = self.check_expr(receiver, None);
+        if self.subst.resolve(&recv_t.ty) == Ty::str() {
+            let expected = Ty::int(IntKind::Usize);
+            let idx = self.check_expr(index, Some(&expected));
+            self.coerce_or_error(&idx.ty, &expected, index.span);
+            return TypedExpr {
+                kind: TypedExprKind::MethodCall {
+                    receiver: Box::new(recv_t),
+                    op: ReadMethodOp::StrIndex,
+                    args: vec![(idx, expected)],
+                },
+                ty: Ty::char(),
+                span,
+            };
+        }
         if let Some(call) = self.interface_call(
             receiver,
             &recv_t,
@@ -2469,61 +2515,60 @@ impl<'a> TypeChecker<'a> {
         }
 
         match resolved_recv {
-            Ty::Concrete(HirType::Str) => match m {
-                "len" => {
-                    self.reject_mut_args(args);
-                    self.check_arity("Str.len", args.len(), 0, span);
-                    Some(TypedExpr {
-                        kind: TypedExprKind::MethodCall {
-                            receiver: Box::new(recv),
-                            op: ReadMethodOp::StrLen,
-                            args: Vec::new(),
-                        },
-                        ty: Ty::int(IntKind::Usize),
-                        span,
-                    })
+            Ty::Concrete(HirType::Str) => {
+                let (op, ty) = match m {
+                    "iter" | "chars" => {
+                        self.reject_mut_args(args);
+                        self.check_arity(&format!("Str.{m}"), args.len(), 0, span);
+                        return Some(self.buffer_iterator(
+                            recv,
+                            self.builtin_iters.unwrap().str_iter,
+                            span,
+                        ));
+                    }
+                    "slice" => return Some(self.check_buffer_slice(recv, args, span, true)),
+                    "len" => (ReadMethodOp::StrLen, Ty::int(IntKind::Usize)),
+                    "byte_len" => (ReadMethodOp::StrByteLen, Ty::int(IntKind::Usize)),
+                    "is_empty" => (ReadMethodOp::StrIsEmpty, Ty::bool()),
+                    "get" => (ReadMethodOp::StrGet, Ty::nullable(Ty::char())),
+                    _ => return None,
+                };
+                self.reject_mut_args(args);
+                self.check_arity(
+                    &format!("Str.{m}"),
+                    args.len(),
+                    usize::from(m == "get"),
+                    span,
+                );
+                let mut typed = Vec::new();
+                if let Some(arg) = args.first() {
+                    let expected = Ty::int(IntKind::Usize);
+                    let idx = self.check_expr(&arg.expr, Some(&expected));
+                    self.coerce_or_error(&idx.ty, &expected, arg.span);
+                    typed.push((idx, expected));
                 }
-                "is_empty" => {
-                    self.reject_mut_args(args);
-                    self.check_arity("Str.is_empty", args.len(), 0, span);
-                    Some(TypedExpr {
-                        kind: TypedExprKind::MethodCall {
-                            receiver: Box::new(recv),
-                            op: ReadMethodOp::StrIsEmpty,
-                            args: Vec::new(),
-                        },
-                        ty: Ty::bool(),
-                        span,
-                    })
-                }
-                _ => None,
-            },
+                Some(TypedExpr {
+                    kind: TypedExprKind::MethodCall {
+                        receiver: Box::new(recv),
+                        op,
+                        args: typed,
+                    },
+                    ty,
+                    span,
+                })
+            }
             Ty::Concrete(HirType::Bytes) => {
                 if m == "iter" {
                     self.reject_mut_args(args);
                     self.check_arity("Bytes.iter", args.len(), 0, span);
-                    let def_id = self.builtin_iters.unwrap().bytes_iter;
-                    return Some(TypedExpr {
-                        kind: TypedExprKind::MakeRecord {
-                            fields: vec![
-                                ("data".to_string(), recv),
-                                (
-                                    "idx".to_string(),
-                                    TypedExpr {
-                                        kind: TypedExprKind::IntLit { neg: false, raw: 0 },
-                                        ty: Ty::int(IntKind::Usize),
-                                        span,
-                                    },
-                                ),
-                            ],
-                        },
-                        ty: Ty::Nominal {
-                            def_id,
-                            args: Vec::new(),
-                            const_args: Vec::new(),
-                        },
+                    return Some(self.buffer_iterator(
+                        recv,
+                        self.builtin_iters.unwrap().bytes_iter,
                         span,
-                    });
+                    ));
+                }
+                if m == "slice" {
+                    return Some(self.check_buffer_slice(recv, args, span, false));
                 }
                 if let Some(res) = self.check_collection_hof(
                     recv.clone(),
@@ -2749,6 +2794,77 @@ impl<'a> TypeChecker<'a> {
         (LocalId(u32::MAX), "<temp>".to_string())
     }
 
+    fn buffer_iterator(&self, recv: TypedExpr, def_id: NominalDefId, span: Span) -> TypedExpr {
+        let zero = TypedExpr {
+            kind: TypedExprKind::IntLit { neg: false, raw: 0 },
+            ty: Ty::int(IntKind::Usize),
+            span,
+        };
+        TypedExpr {
+            kind: TypedExprKind::MakeRecord {
+                fields: vec![("data".to_string(), recv), ("idx".to_string(), zero)],
+            },
+            ty: Ty::Nominal {
+                def_id,
+                args: Vec::new(),
+                const_args: Vec::new(),
+            },
+            span,
+        }
+    }
+
+    fn check_buffer_slice(
+        &mut self,
+        recv: TypedExpr,
+        args: &[ast::CallArg],
+        span: Span,
+        is_str: bool,
+    ) -> TypedExpr {
+        let (name, op, ty) = if is_str {
+            ("Str.slice", ReadMethodOp::StrSlice, Ty::str())
+        } else {
+            ("Bytes.slice", ReadMethodOp::BytesSlice, Ty::bytes())
+        };
+        self.reject_mut_args(args);
+        self.check_arity(name, args.len(), 1, span);
+        let mut targs = Vec::new();
+        if let Some(a) = args.first() {
+            let ra = self.check_expr(&a.expr, None);
+            match self.subst.resolve(&ra.ty) {
+                Ty::Range(kind, elem) => {
+                    if let Some(et) = elem {
+                        self.coerce_or_error(&et, &Ty::int(IntKind::Usize), a.span);
+                    }
+                    let target_range = if kind == RangeKind::Full {
+                        Ty::Range(RangeKind::Full, None)
+                    } else {
+                        Ty::Range(kind, Some(Box::new(Ty::int(IntKind::Usize))))
+                    };
+                    targs.push((ra, target_range));
+                }
+                other => {
+                    self.diags.error(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "`{name}` expects a range (`lo..hi`, `lo..=hi`, `lo..`, `..hi`, `..=hi`, `..`), found `{}`",
+                            self.subst.format_ty(&other)
+                        ),
+                        a.span,
+                    );
+                }
+            }
+        }
+        TypedExpr {
+            kind: TypedExprKind::MethodCall {
+                receiver: Box::new(recv),
+                op,
+                args: targs,
+            },
+            ty: Ty::ok_err(ty, "OutOfBounds", None),
+            span,
+        }
+    }
+
     fn check_bytes_method(
         &mut self,
         receiver_ast: &ast::Expr,
@@ -2835,46 +2951,6 @@ impl<'a> TypeChecker<'a> {
                     args: targs,
                 },
                 ty: ret_ty,
-                span,
-            });
-        }
-
-        if m == "slice" {
-            self.check_arity("Bytes.slice", args.len(), 1, span);
-            let mut targs = Vec::new();
-            if let Some(a) = args.first() {
-                let ra = self.check_expr(&a.expr, None);
-                match self.subst.resolve(&ra.ty) {
-                    Ty::Range(kind, elem) => {
-                        if let Some(et) = elem {
-                            self.coerce_or_error(&et, &Ty::int(IntKind::Usize), a.span);
-                        }
-                        let target_range = if kind == RangeKind::Full {
-                            Ty::Range(RangeKind::Full, None)
-                        } else {
-                            Ty::Range(kind, Some(Box::new(Ty::int(IntKind::Usize))))
-                        };
-                        targs.push((ra, target_range));
-                    }
-                    other => {
-                        self.diags.error(
-                            "E_TYPE_MISMATCH",
-                            format!(
-                                "`Bytes.slice` expects a range (`lo..hi`, `lo..=hi`, `lo..`, `..hi`, `..=hi`, `..`), found `{}`",
-                                self.subst.format_ty(&other)
-                            ),
-                            a.span,
-                        );
-                    }
-                }
-            }
-            return Some(TypedExpr {
-                kind: TypedExprKind::MethodCall {
-                    receiver: Box::new(recv),
-                    op: ReadMethodOp::BytesSlice,
-                    args: targs,
-                },
-                ty: Ty::ok_err(Ty::bytes(), "OutOfBounds", None),
                 span,
             });
         }

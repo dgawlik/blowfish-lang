@@ -16,7 +16,7 @@ effect fn test_split_records() {
     let text = "Z;-0.0\r\nÅ;9.9\nA;-99.9\nAA;0.1\nA;99.9\nÅ;10.0\nZ;-0.1"
     fs.write_text(path, text)?
     let expected = "\{A=-99.9/0.0/99.9, AA=0.1/0.1/0.1, Z=-0.1/0.0/0.0, Å=9.9/10.0/10.0}"
-    for size in 1..=text.len() {
+    for size in 1..=text.byte_len() {
         let actual = aggregate(path, size)?
         testing.assert_eq(actual, expected)?
         testing.assert_eq(parallel(path, size, 3)?, expected)?

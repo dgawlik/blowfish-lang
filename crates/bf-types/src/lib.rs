@@ -2001,13 +2001,14 @@ enum ConstEvalState {
     Done,
 }
 
-/// Built-in nominal iterator definitions (`VecIter[T]`, `ArrayIter[T, N]`, `BytesIter`, `RangeIter[T]`).
+/// Built-in nominal iterator definitions (`VecIter[T]`, `ArrayIter[T, N]`, `BytesIter`, `StrIter`, `RangeIter[T]`).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BuiltinIterDefs {
     pub vec_iter: NominalDefId,
     pub array_iter: NominalDefId,
     pub bytes_iter: NominalDefId,
+    pub str_iter: NominalDefId,
     pub range_iter: NominalDefId,
 }
 
@@ -2391,36 +2392,42 @@ impl<'a> TypeChecker<'a> {
             span: Span::dummy(SourceId(0)),
         });
 
-        // 3. `BytesIter = { data: Bytes, idx: usize }`
-        let bytes_iter = NominalDefId(self.nominal_defs.len() as u32);
-        self.nominal_defs.push(NominalDef {
-            id: bytes_iter,
-            module_id: mod0,
-            name: "BytesIter".to_string(),
-            is_pub: true,
-            is_opaque: false,
-            type_params: Vec::new(),
-            type_param_vars: Vec::new(),
-            const_param_vars: Vec::new(),
-            explicit_params: Vec::new(),
-            body: NominalBodyKind::Record(vec![
-                (
-                    "data".to_string(),
-                    RecordFieldTy {
-                        ty: Ty::bytes(),
-                        optional: false,
-                    },
-                ),
-                (
-                    "idx".to_string(),
-                    RecordFieldTy {
-                        ty: Ty::int(IntKind::Usize),
-                        optional: false,
-                    },
-                ),
-            ]),
-            span: Span::dummy(SourceId(0)),
-        });
+        // Both iterator records store a byte offset. StrIter advances by
+        // the decoded scalar width, BytesIter by a single byte.
+        let mut buffer_iter = |name: &str, data_ty: Ty| {
+            let id = NominalDefId(self.nominal_defs.len() as u32);
+            self.nominal_defs.push(NominalDef {
+                id,
+                module_id: mod0,
+                name: name.to_string(),
+                is_pub: true,
+                is_opaque: false,
+                type_params: Vec::new(),
+                type_param_vars: Vec::new(),
+                const_param_vars: Vec::new(),
+                explicit_params: Vec::new(),
+                body: NominalBodyKind::Record(vec![
+                    (
+                        "data".to_string(),
+                        RecordFieldTy {
+                            ty: data_ty,
+                            optional: false,
+                        },
+                    ),
+                    (
+                        "idx".to_string(),
+                        RecordFieldTy {
+                            ty: Ty::int(IntKind::Usize),
+                            optional: false,
+                        },
+                    ),
+                ]),
+                span: Span::dummy(SourceId(0)),
+            });
+            id
+        };
+        let bytes_iter = buffer_iter("BytesIter", Ty::bytes());
+        let str_iter = buffer_iter("StrIter", Ty::str());
 
         // 4. `RangeIter[T] = { cur: T, end: T, inclusive: Bool, exhausted: Bool }`
         let t_rng = self.subst.fresh_var_id();
@@ -2475,6 +2482,7 @@ impl<'a> TypeChecker<'a> {
             vec_iter,
             array_iter,
             bytes_iter,
+            str_iter,
             range_iter,
         });
     }

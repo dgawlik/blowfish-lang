@@ -11,20 +11,52 @@ effect fn main() {
     let city = "Zürich"
     let count = 2
     io.println("{city} has {count + 1} readings")
-    io.println("UTF-8 length: {city.len()}")
+    io.println("{city.len()} characters, {city.byte_len()} UTF-8 bytes")
     io.println("Literal braces: \{ok}")
 }
 ```
 
 ```text output
 Zürich has 3 readings
-UTF-8 length: 7
+6 characters, 7 UTF-8 bytes
 Literal braces: {ok}
 ```
 
 Braces inside quotes evaluate expressions. Escape a literal opening brace with a backslash. Leave the closing brace plain. Use `\n` for a newline, `\"` for a quote and `\\` for a backslash. Use `.to_str()` to obtain a display string separately.
 
-`Zürich` has six letters, yet `len()` returns seven. The letter `ü` takes two UTF-8 bytes. A `Char` holds one Unicode scalar. A single displayed symbol may require several scalars.
+## Work with individual characters
+
+A `Str` is an immutable sequence of `Char` values stored as UTF-8. Write a character with single quotes, as in `'ü'`. Each `Char` holds one Unicode scalar. The letter `ü` takes two UTF-8 bytes. A displayed symbol can include multiple scalars, as when a letter is followed by a combining accent.
+
+```blowfish characters.bf
+use std::io
+
+effect fn main() {
+    let word = "aé日🙂"
+    let second: Char = word[1]
+    io.println(second)
+    io.println(word.get(4) ?? '!')
+    io.println(word.slice(1..3)?)
+    for c in word { io.println(c) }
+    #Ok(())
+}
+```
+
+```text output
+é
+!
+é日
+a
+é
+日
+🙂
+```
+
+Indexes start at zero. Use `word.get(i)` when the character might be missing. It returns `null` outside the string. Direct indexing panics in that case. The range `1..3` includes positions 1 and 2. Invalid slices return `#OutOfBounds`.
+
+Use `for c in word` to scan once. The equivalent iterators `word.chars()` and `word.iter()` also work with `map`, `filter` and `fold`. Repeated indexing scans from the start for every character. A mutable binding lets you replace the whole string. For editable characters, collect them in a `Vec[Char]`.
+
+**Migrating existing code.** Older versions counted bytes with `len()`. Use `byte_len()` for file sizes, network lengths and offsets into `Bytes.from(word)`. It reads the stored byte count in constant time. The new `len()` scans the string.
 
 ## Read a binary header
 

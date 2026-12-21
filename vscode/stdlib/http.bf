@@ -70,7 +70,7 @@ fn token_end(b: Bytes, start: usize) -> usize {
 }
 
 fn token(s: Str) -> Bool {
-    s.len() > 0 and Bytes.from(s).token_end(0) == s.len()
+    not s.is_empty() and Bytes.from(s).token_end(0) == s.byte_len()
 }
 
 fn space(c: u8) -> Bool { c == 32 or c == 9 }
@@ -143,7 +143,7 @@ fn valid_target(b: Bytes) -> Bool {
 
 /// Split an absolute HTTP or HTTPS URL with an ASCII path and query.
 pub fn parse_url(url: Str) -> [#Ok(Url) | #HttpError(Str)] {
-    if url.len() > MAX_HEAD { return #HttpError("URL too large") }
+    if url.byte_len() > MAX_HEAD { return #HttpError("URL too large") }
     let b = Bytes.from(url)
     let start = b.find_byte(0, 58) + 3
     if start > b.len() { return #HttpError("missing URL scheme") }
@@ -337,7 +337,7 @@ fn modern_version(version: Bytes) -> Check[Bool] {
 }
 
 fn valid_method(method: Str) -> Bool {
-    method.len() <= MAX_HEAD and method.token() and method != "CONNECT"
+    method.byte_len() <= MAX_HEAD and method.token() and method != "CONNECT"
 }
 
 /// Read one request. Set the stream timeout first and close after responding.
@@ -403,7 +403,7 @@ fn outgoing(start: Str, host: Str?, fields: Headers, length: usize?) -> Check[By
         out.append(Bytes.from("Host: {host}\r\n"))
     }
     for (name, value) in fields {
-        if name.len() > MAX_HEAD or value.len() > MAX_HEAD or out.len() > MAX_HEAD {
+        if name.byte_len() > MAX_HEAD or value.byte_len() > MAX_HEAD or out.len() > MAX_HEAD {
             return #HttpError("headers too large")
         }
         if not name.token() or not Bytes.from(value).valid_value() { return #HttpError("invalid header") }

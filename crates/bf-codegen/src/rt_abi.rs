@@ -56,6 +56,12 @@ pub struct RuntimeFuncs {
     pub str_alloc: FuncId,
     pub str_drop: FuncId,
     pub str_len: FuncId,
+    pub str_char_count: FuncId,
+    pub str_get: FuncId,
+    pub str_index: FuncId,
+    pub str_decode: FuncId,
+    pub char_utf8_len: FuncId,
+    pub str_slice: FuncId,
     pub str_concat: FuncId,
     pub str_eq: FuncId,
     pub str_cmp: FuncId,
@@ -235,6 +241,12 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_alloc_str);
     sym!(bf_rt_str_drop);
     sym!(bf_rt_str_len);
+    sym!(bf_rt_str_char_count);
+    sym!(bf_rt_str_get);
+    sym!(bf_rt_str_index);
+    sym!(bf_rt_str_decode);
+    sym!(bf_rt_char_utf8_len);
+    sym!(bf_rt_str_slice);
     sym!(bf_rt_str_concat);
     sym!(bf_rt_str_eq);
     sym!(bf_rt_str_cmp);
@@ -486,6 +498,12 @@ where
         str_alloc: decl_ext(module, "bf_alloc_str", c_conv, &[p, p], &[p])?,
         str_drop: decl_ext(module, "bf_rt_str_drop", c_conv, &[p], &[])?,
         str_len: decl_ext(module, "bf_rt_str_len", c_conv, &[p], &[p])?,
+        str_char_count: decl_ext(module, "bf_rt_str_char_count", c_conv, &[p], &[p])?,
+        str_get: decl_ext(module, "bf_rt_str_get", c_conv, &[p, p], &[I32])?,
+        str_index: decl_ext(module, "bf_rt_str_index", c_conv, &[p, p], &[I32])?,
+        str_decode: decl_ext(module, "bf_rt_str_decode", c_conv, &[p, p], &[I32])?,
+        char_utf8_len: decl_ext(module, "bf_rt_char_utf8_len", c_conv, &[I32], &[p])?,
+        str_slice: decl_ext(module, "bf_rt_str_slice", c_conv, &[p, p, p, I8, I8], &[p])?,
         str_concat: decl_ext(module, "bf_rt_str_concat", c_conv, &[p, p], &[p])?,
         str_eq: decl_ext(module, "bf_rt_str_eq", c_conv, &[p, p], &[I8])?,
         str_cmp: decl_ext(module, "bf_rt_str_cmp", c_conv, &[p, p], &[I32])?,

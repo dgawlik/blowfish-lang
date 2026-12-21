@@ -7,8 +7,18 @@ pub fn panic(message: Str) -> Never
 
 /// Immutable UTF-8 string.
 pub opaque type Str = {}
-/// Number of UTF-8 bytes.
+/// Number of Unicode scalar values. Scans the UTF-8 string.
 pub fn Str.len(self) -> usize
+/// Number of UTF-8 bytes, available in constant time.
+pub fn Str.byte_len(self) -> usize
+/// Character at a zero-based scalar index, or null if out of bounds.
+pub fn Str.get(self, index: usize) -> Char?
+/// Select a range of Unicode scalars, returning #OutOfBounds on invalid bounds.
+pub fn Str.slice(self, range) -> [#Ok(Str) | #OutOfBounds]
+/// Visit each Unicode scalar in order.
+pub fn Str.iter(self) -> Iterator[Char]
+/// Visit each Unicode scalar in order, just like iter().
+pub fn Str.chars(self) -> Iterator[Char]
 /// True if the string contains no bytes.
 pub fn Str.is_empty(self) -> Bool
 /// Validate and decode a byte view as UTF-8.
@@ -83,6 +93,7 @@ pub fn Bytes.read_f64_be(self, offset: usize) -> [#Ok(f64) | #OutOfBounds]
 pub fn Bytes.read_f64_le(self, offset: usize) -> [#Ok(f64) | #OutOfBounds]
 
 pub opaque type Bool = {}
+/// One Unicode scalar value, written in single quotes.
 pub opaque type Char = {}
 pub opaque type Float = {}
 /// Parse a finite double-precision number, rejecting invalid input and overflow.

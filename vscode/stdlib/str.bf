@@ -161,22 +161,24 @@ pub fn lines(text: Str) -> Vec[Str] {
     out
 }
 
-/// Pad `text` on the left with `pad` until its byte length is at least `width`.
+/// Pad `text` on the left with `pad` until its character count is at least `width`.
 pub fn pad_left(text: Str, width: usize, pad: Str) -> Str {
-    if text.len() >= width or pad.is_empty() {
+    let size = text.len()
+    if size >= width or pad.is_empty() {
         return text
     }
-    let missing = width - text.len()
-    let count = (missing + pad.len() - 1) / pad.len()
+    let missing = width - size
+    let count = 1 + (missing - 1) / pad.len()
     repeat(pad, count) + text
 }
 
-/// Pad `text` on the right with `pad` until its byte length is at least `width`.
+/// Pad `text` on the right with `pad` until its character count is at least `width`.
 pub fn pad_right(text: Str, width: usize, pad: Str) -> Str {
-    if text.len() >= width or pad.is_empty() {
+    let size = text.len()
+    if size >= width or pad.is_empty() {
         return text
     }
-    let missing = width - text.len()
-    let count = (missing + pad.len() - 1) / pad.len()
+    let missing = width - size
+    let count = 1 + (missing - 1) / pad.len()
     text + repeat(pad, count)
 }

@@ -18,9 +18,11 @@ fn test_string_interpolation_nesting_and_escapes() {
 
     // Unicode escapes & multi-byte UTF-8 byte length
     let heart = "\u{2764}"
-    testing.assert_eq(heart.len(), 3)?
+    testing.assert_eq(heart.len(), 1)?
+    testing.assert_eq(heart.byte_len(), 3)?
     let greeting = "hi {heart}!"
-    testing.assert_eq(greeting.len(), 7)?
+    testing.assert_eq(greeting.len(), 5)?
+    testing.assert_eq(greeting.byte_len(), 7)?
     testing.assert(not greeting.is_empty())?
     testing.assert("".is_empty())?
     #Ok(())

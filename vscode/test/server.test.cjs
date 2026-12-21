@@ -174,6 +174,11 @@ test("std imports, grouped aliases, qualified calls, I/O results and constructor
     "get",
   );
   includes(await labels("fn f(){let mut v=Vec.new[Str]()\nv[0].|@|}"), "len");
+  includes(
+    await labels("fn f(s: Str){s.|@|}"),
+    "byte_len", "get", "slice", "iter", "chars",
+  );
+  assert.match(await hover("fn f(s: Str){let c=s[0]\nc|@|}"), /Char/);
   assert.match(await hover("fn f(v:Vec[Int]) {v.pu|@|sh(1)}"), /value: Int/);
 });
 test("lexical suggestions, incomplete blocks, UTF-16 and shadowing", async () => {

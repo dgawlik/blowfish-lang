@@ -211,10 +211,9 @@ export class Features {
       const recv = this.expression(file, pair - 1, depth + 1);
       if (!recv) return;
       const type = this.type(recv, depth + 1);
-      return value(
-        typeName(type) === "Bytes" ? "u8" : (typeArgs(type).at(-1) ?? ""),
-        recv.file,
-      );
+      if (typeName(type) === "Str") return value("Char", recv.file);
+      if (typeName(type) === "Bytes") return value("u8", recv.file);
+      return value(typeArgs(type).at(-1) ?? "", recv.file);
     }
     if (w === "}" && pair !== undefined) {
       if (/^\p{Lu}/u.test(file.word(pair - 1)))
