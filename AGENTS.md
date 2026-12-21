@@ -59,7 +59,7 @@ When implementing use this rules:
 - prefer declaring Interfaces and implementing them
 - for types that have special meaning for module use Nominal types 
 - prefer UFCS over pure methods 
-- use already implemented primitives from [standard library](./stdlib/)
+- use already implemented primitives from [standard library](./STDLIB.md)
 - don't check grammar in sources, you have it [here](./Blowfish.ebnf)
 
 
