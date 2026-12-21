@@ -342,6 +342,10 @@ let first = nums.try_get(0)        // [#Ok(Int) | #OutOfBounds]
   - `s[i]` reads a zero-based `Char` and panics on an invalid index. `s.get(i)` returns `Char?` instead. A `mut` binding permits replacing the string, while individual characters remain immutable.
   - `s.slice(range)` returns `[#Ok(Str) | #OutOfBounds]` using scalar offsets. All six range forms work as for `Bytes.slice`. Use `Bytes.from(s)` for byte offsets.
   - `for c in s`, `s.iter()` and `s.chars()` visit Unicode scalars in order. Iteration is linear and uses a UTF-8 byte cursor. Repeated random indexing can be quadratic. `s.byte_len()` and `s.is_empty()` take constant time and `s.len()` scans the string.
+  - `s.char_count()` is equivalent to `s.len()`. `s.bytes()` yields `u8`. `s.char_indices()` yields `(usize, Char)` pairs with UTF-8 byte offsets. `s.is_char_boundary(i)` tests a byte offset, including the end, in constant time.
+  - `s.to_lowercase()` and `s.to_uppercase()` apply Unicode case mapping to the whole string. `c.is_whitespace()` tests the Unicode White_Space property of a `Char`.
+  - `s.parse[Int]()` and `s.parse[Float]()` are equivalent to `Int.parse(s)` and `Float.parse(s)`, respectively.
+  - [String operations in the manual](docs-template/text.md) cover the `std::str` helpers. Search results and substring bounds use scalar indexes. Literal patterns accept `Str` and `Char` through the `Pattern` interface.
   - `Str.from_utf8(b: Bytes) -> [#Ok(Str) | #InvalidUtf8(usize)]` — validates UTF-8 explicitly (returns failing byte index on error).
   - Sending `Bytes` to another thread (`spawn` / `worker.send(b)`) is **always $O(1)$ zero-copy**: if `b.buf.rc == 1` it transfers staying thread-local non-atomic; if `b.buf.rc > 1` it promotes `b.buf` to shared-immutable (`rc < 0`) so any number of threads can read slices concurrently with zero bytes copied until mutated.
 

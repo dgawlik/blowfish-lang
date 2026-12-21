@@ -57,6 +57,9 @@ pub struct RuntimeFuncs {
     pub str_drop: FuncId,
     pub str_len: FuncId,
     pub str_char_count: FuncId,
+    pub str_is_char_boundary: FuncId,
+    pub char_is_whitespace: FuncId,
+    pub str_case: FuncId,
     pub str_get: FuncId,
     pub str_index: FuncId,
     pub str_decode: FuncId,
@@ -242,6 +245,9 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_str_drop);
     sym!(bf_rt_str_len);
     sym!(bf_rt_str_char_count);
+    sym!(bf_rt_str_is_char_boundary);
+    sym!(bf_rt_char_is_whitespace);
+    sym!(bf_rt_str_case);
     sym!(bf_rt_str_get);
     sym!(bf_rt_str_index);
     sym!(bf_rt_str_decode);
@@ -499,6 +505,15 @@ where
         str_drop: decl_ext(module, "bf_rt_str_drop", c_conv, &[p], &[])?,
         str_len: decl_ext(module, "bf_rt_str_len", c_conv, &[p], &[p])?,
         str_char_count: decl_ext(module, "bf_rt_str_char_count", c_conv, &[p], &[p])?,
+        str_is_char_boundary: decl_ext(
+            module,
+            "bf_rt_str_is_char_boundary",
+            c_conv,
+            &[p, p],
+            &[I8],
+        )?,
+        char_is_whitespace: decl_ext(module, "bf_rt_char_is_whitespace", c_conv, &[I32], &[I8])?,
+        str_case: decl_ext(module, "bf_rt_str_case", c_conv, &[p, I8], &[p])?,
         str_get: decl_ext(module, "bf_rt_str_get", c_conv, &[p, p], &[I32])?,
         str_index: decl_ext(module, "bf_rt_str_index", c_conv, &[p, p], &[I32])?,
         str_decode: decl_ext(module, "bf_rt_str_decode", c_conv, &[p, p], &[I32])?,

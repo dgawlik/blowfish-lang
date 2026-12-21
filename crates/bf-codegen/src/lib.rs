@@ -3721,6 +3721,23 @@ fn lower_ir_function(
                             let call = fb.ins().call(fref, &[recv[0]]);
                             vec![fb.inst_results(call)[0]]
                         }
+                        ReadMethodOp::StrIsCharBoundary => {
+                            let fref = get_rt!(rt.str_is_char_boundary);
+                            let call = fb.ins().call(fref, &[recv[0], vals[&args[0]][0]]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        ReadMethodOp::CharIsWhitespace => {
+                            let fref = get_rt!(rt.char_is_whitespace);
+                            let call = fb.ins().call(fref, &[recv[0]]);
+                            vec![fb.inst_results(call)[0]]
+                        }
+                        ReadMethodOp::StrLowercase | ReadMethodOp::StrUppercase => {
+                            let upper = matches!(op, ReadMethodOp::StrUppercase);
+                            let flag = fb.ins().iconst(types::I8, upper as i64);
+                            let fref = get_rt!(rt.str_case);
+                            let call = fb.ins().call(fref, &[recv[0], flag]);
+                            vec![fb.inst_results(call)[0]]
+                        }
                         ReadMethodOp::StrIndex | ReadMethodOp::StrGet | ReadMethodOp::StrDecode => {
                             let func = match op {
                                 ReadMethodOp::StrIndex => rt.str_index,

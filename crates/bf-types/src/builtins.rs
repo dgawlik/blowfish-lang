@@ -10,6 +10,7 @@ pub(super) enum BuiltinIterKind {
     Array(ConstDim),
     Bytes,
     Str,
+    CharIndices,
 }
 
 #[derive(Debug, Clone)]
@@ -101,7 +102,7 @@ impl<'a> TypeChecker<'a> {
             };
         }
 
-        // 3. Built-in iterator (`VecIter`/`ArrayIter`/`BytesIter`/`StrIter`) or user `Iterable`/`Iterator` protocol!
+        // 3. Built-in iterators and the user Iterable/Iterator protocol.
         if let Some(desugared) = self.try_desugar_protocol_for_loop(pattern, iter_t, body, span) {
             return desugared;
         }
@@ -206,8 +207,7 @@ impl<'a> TypeChecker<'a> {
         (var_id, var_name, body_block)
     }
 
-    /// Checks whether `ty` is one of the built-in nominal iterator types (`VecIter`, `ArrayIter`, `BytesIter`),
-    /// returning its element type if so.
+    /// Return the iterator kind and the element type yielded by next().
     pub(super) fn builtin_iter_elem_ty(&self, ty: &Ty) -> Option<(BuiltinIterKind, Ty)> {
         let defs = self.builtin_iters?;
         match self.subst.resolve(ty) {
@@ -227,6 +227,11 @@ impl<'a> TypeChecker<'a> {
                     Some((BuiltinIterKind::Bytes, Ty::int(IntKind::U8)))
                 } else if def_id == defs.str_iter {
                     Some((BuiltinIterKind::Str, Ty::char()))
+                } else if def_id == defs.char_indices {
+                    Some((
+                        BuiltinIterKind::CharIndices,
+                        Ty::Tuple(vec![Ty::int(IntKind::Usize), Ty::char()]),
+                    ))
                 } else {
                     None
                 }
@@ -268,11 +273,12 @@ impl<'a> TypeChecker<'a> {
             ty: usize_ty.clone(),
             span,
         };
+        let is_str = matches!(kind, BuiltinIterKind::Str | BuiltinIterKind::CharIndices);
         let data_ty = match &kind {
             BuiltinIterKind::Vec => Ty::Vec(Box::new(elem_ty.clone())),
             BuiltinIterKind::Array(dim) => Ty::Array(Box::new(elem_ty.clone()), dim.clone()),
             BuiltinIterKind::Bytes => Ty::bytes(),
-            BuiltinIterKind::Str => Ty::str(),
+            BuiltinIterKind::Str | BuiltinIterKind::CharIndices => Ty::str(),
         };
         let data_expr = TypedExpr {
             kind: TypedExprKind::FieldAccess {
@@ -297,19 +303,21 @@ impl<'a> TypeChecker<'a> {
                 ty: usize_ty.clone(),
                 span,
             },
-            BuiltinIterKind::Bytes | BuiltinIterKind::Str => TypedExpr {
-                kind: TypedExprKind::MethodCall {
-                    receiver: Box::new(data_expr.clone()),
-                    op: if matches!(kind, BuiltinIterKind::Str) {
-                        ReadMethodOp::StrByteLen
-                    } else {
-                        ReadMethodOp::BytesLen
+            BuiltinIterKind::Bytes | BuiltinIterKind::Str | BuiltinIterKind::CharIndices => {
+                TypedExpr {
+                    kind: TypedExprKind::MethodCall {
+                        receiver: Box::new(data_expr.clone()),
+                        op: if is_str {
+                            ReadMethodOp::StrByteLen
+                        } else {
+                            ReadMethodOp::BytesLen
+                        },
+                        args: Vec::new(),
                     },
-                    args: Vec::new(),
-                },
-                ty: usize_ty.clone(),
-                span,
-            },
+                    ty: usize_ty.clone(),
+                    span,
+                }
+            }
         };
 
         let idx_tmp_id = self.alloc_local();
@@ -340,7 +348,7 @@ impl<'a> TypeChecker<'a> {
 
         // The iterator holds a snapshot. Decode Str at the current byte
         // offset rather than rescanning the prefix for each scalar index.
-        let is_str = matches!(kind, BuiltinIterKind::Str);
+        let value_ty = if is_str { Ty::char() } else { elem_ty.clone() };
         let elem_expr = TypedExpr {
             kind: if is_str {
                 TypedExprKind::MethodCall {
@@ -355,7 +363,7 @@ impl<'a> TypeChecker<'a> {
                     index_expected: usize_ty.clone(),
                 }
             },
-            ty: elem_ty.clone(),
+            ty: value_ty.clone(),
             span,
         };
         let val_tmp_id = self.alloc_local();
@@ -364,14 +372,14 @@ impl<'a> TypeChecker<'a> {
             id: val_tmp_id,
             name: val_tmp_name.clone(),
             is_mut: false,
-            ty: elem_ty.clone(),
+            ty: value_ty.clone(),
             value: elem_expr,
             span,
         };
         let inc_idx = TypedExpr {
             kind: TypedExprKind::Binary {
                 op: HirBinaryOp::Add,
-                lhs: Box::new(idx_ref),
+                lhs: Box::new(idx_ref.clone()),
                 rhs: Box::new(TypedExpr {
                     kind: if is_str {
                         TypedExprKind::MethodCall {
@@ -405,14 +413,26 @@ impl<'a> TypeChecker<'a> {
             value: inc_idx,
             span,
         };
+        // The saved byte offset is the start of the scalar just decoded,
+        // even though the iterator cursor has already advanced.
+        let value = TypedExpr {
+            kind: TypedExprKind::Local(val_tmp_id, val_tmp_name),
+            ty: value_ty,
+            span,
+        };
+        let item = if matches!(kind, BuiltinIterKind::CharIndices) {
+            TypedExpr {
+                kind: TypedExprKind::MakeTuple(vec![idx_ref, value]),
+                ty: elem_ty,
+                span,
+            }
+        } else {
+            value
+        };
         let next_variant = TypedExpr {
             kind: TypedExprKind::MakeVariant {
                 tag: "Next".to_string(),
-                payloads: vec![TypedExpr {
-                    kind: TypedExprKind::Local(val_tmp_id, val_tmp_name),
-                    ty: elem_ty,
-                    span,
-                }],
+                payloads: vec![item],
             },
             ty: next_ret_ty.clone(),
             span,
@@ -2515,19 +2535,115 @@ impl<'a> TypeChecker<'a> {
         }
 
         match resolved_recv {
+            Ty::Concrete(HirType::Char) if m == "is_whitespace" => {
+                self.reject_mut_args(args);
+                if !type_args.is_empty() {
+                    self.diags.error(
+                        "E_TYPE_ARITY",
+                        "Char.is_whitespace takes no type arguments",
+                        span,
+                    );
+                }
+                self.check_arity("Char.is_whitespace", args.len(), 0, span);
+                Some(TypedExpr {
+                    kind: TypedExprKind::MethodCall {
+                        receiver: Box::new(recv),
+                        op: ReadMethodOp::CharIsWhitespace,
+                        args: vec![],
+                    },
+                    ty: Ty::bool(),
+                    span,
+                })
+            }
             Ty::Concrete(HirType::Str) => {
+                if !type_args.is_empty()
+                    && matches!(
+                        m,
+                        "iter"
+                            | "chars"
+                            | "char_indices"
+                            | "bytes"
+                            | "char_count"
+                            | "is_char_boundary"
+                            | "to_lowercase"
+                            | "to_uppercase"
+                    )
+                {
+                    self.diags.error(
+                        "E_TYPE_ARITY",
+                        format!("Str.{m} takes no type arguments"),
+                        span,
+                    );
+                }
                 let (op, ty) = match m {
-                    "iter" | "chars" => {
+                    "parse" if !type_args.is_empty() => {
+                        self.reject_mut_args(args);
+                        self.check_arity("Str.parse", args.len(), 0, span);
+                        if type_args.len() != 1 {
+                            self.diags.error(
+                                "E_TYPE_ARITY",
+                                "Str.parse needs one target type",
+                                span,
+                            );
+                        }
+                        let target = self.resolve_type_arg_as_type(&type_args[0]);
+                        // Reuse the same constructors and exact error variants as
+                        // Int.parse and Float.parse, including their overflow checks.
+                        let (op, error) = match target {
+                            Ty::Concrete(HirType::Float(FloatKind::F64)) => {
+                                (CtorOp::FloatParse, "InvalidFloat")
+                            }
+                            Ty::Concrete(HirType::Int(IntKind::I64)) => {
+                                (CtorOp::IntParse, "InvalidInt")
+                            }
+                            _ => {
+                                self.diags.error(
+                                    "E_TYPE_MISMATCH",
+                                    "Str.parse expects Int or Float",
+                                    span,
+                                );
+                                return Some(TypedExpr {
+                                    kind: TypedExprKind::UnitLit,
+                                    ty: self.subst.fresh_var(),
+                                    span,
+                                });
+                            }
+                        };
+                        return Some(TypedExpr {
+                            kind: TypedExprKind::CtorCall {
+                                op,
+                                args: vec![(recv, Ty::str())],
+                            },
+                            ty: Ty::ok_err(target, error, Some(Ty::str())),
+                            span,
+                        });
+                    }
+                    "iter" | "chars" | "char_indices" | "bytes" => {
                         self.reject_mut_args(args);
                         self.check_arity(&format!("Str.{m}"), args.len(), 0, span);
-                        return Some(self.buffer_iterator(
-                            recv,
-                            self.builtin_iters.unwrap().str_iter,
-                            span,
-                        ));
+                        let defs = self.builtin_iters.unwrap();
+                        let (data, id) = match m {
+                            "bytes" => (
+                                TypedExpr {
+                                    kind: TypedExprKind::CtorCall {
+                                        op: CtorOp::BytesFromStr,
+                                        args: vec![(recv, Ty::str())],
+                                    },
+                                    ty: Ty::bytes(),
+                                    span,
+                                },
+                                defs.bytes_iter,
+                            ),
+                            "char_indices" => (recv, defs.char_indices),
+                            _ => (recv, defs.str_iter),
+                        };
+                        return Some(self.buffer_iterator(data, id, span));
                     }
                     "slice" => return Some(self.check_buffer_slice(recv, args, span, true)),
-                    "len" => (ReadMethodOp::StrLen, Ty::int(IntKind::Usize)),
+                    "len" | "char_count" => (ReadMethodOp::StrLen, Ty::int(IntKind::Usize)),
+                    "is_char_boundary" => (ReadMethodOp::StrIsCharBoundary, Ty::bool()),
+                    "to_lowercase" => (ReadMethodOp::StrLowercase, Ty::str()),
+                    "to_uppercase" => (ReadMethodOp::StrUppercase, Ty::str()),
                     "byte_len" => (ReadMethodOp::StrByteLen, Ty::int(IntKind::Usize)),
                     "is_empty" => (ReadMethodOp::StrIsEmpty, Ty::bool()),
                     "get" => (ReadMethodOp::StrGet, Ty::nullable(Ty::char())),
@@ -2537,7 +2653,7 @@ impl<'a> TypeChecker<'a> {
                 self.check_arity(
                     &format!("Str.{m}"),
                     args.len(),
-                    usize::from(m == "get"),
+                    usize::from(matches!(m, "get" | "is_char_boundary")),
                     span,
                 );
                 let mut typed = Vec::new();

@@ -867,6 +867,10 @@ pub enum CtorOp {
 pub enum ReadMethodOp {
     StrLen,
     StrByteLen,
+    StrIsCharBoundary,
+    StrLowercase,
+    StrUppercase,
+    CharIsWhitespace,
     StrIndex,
     StrGet,
     StrSlice,

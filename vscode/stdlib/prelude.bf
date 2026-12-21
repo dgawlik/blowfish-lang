@@ -9,6 +9,16 @@ pub fn panic(message: Str) -> Never
 pub opaque type Str = {}
 /// Number of Unicode scalar values. Scans the UTF-8 string.
 pub fn Str.len(self) -> usize
+/// Number of Unicode scalar values, equivalent to len().
+pub fn Str.char_count(self) -> usize
+/// True at a UTF-8 character boundary, including the end of the string.
+pub fn Str.is_char_boundary(self, byte_offset: usize) -> Bool
+/// Return Unicode lowercase text, including context-sensitive mappings.
+pub fn Str.to_lowercase(self) -> Str
+/// Return Unicode uppercase text. A single character may expand into several.
+pub fn Str.to_uppercase(self) -> Str
+/// Parse Int or Float. Failures return #InvalidInt or #InvalidFloat with the input.
+pub fn Str.parse[T](self) -> [#Ok(T) | #InvalidInt(Str) | #InvalidFloat(Str)]
 /// Number of UTF-8 bytes, available in constant time.
 pub fn Str.byte_len(self) -> usize
 /// Character at a zero-based scalar index, or null if out of bounds.
@@ -19,6 +29,10 @@ pub fn Str.slice(self, range) -> [#Ok(Str) | #OutOfBounds]
 pub fn Str.iter(self) -> Iterator[Char]
 /// Visit each Unicode scalar in order, just like iter().
 pub fn Str.chars(self) -> Iterator[Char]
+/// Iterate over UTF-8 byte offsets paired with Unicode scalars.
+pub fn Str.char_indices(self) -> Iterator[(usize, Char)]
+/// Iterate over the UTF-8 encoding without copying it.
+pub fn Str.bytes(self) -> Iterator[u8]
 /// True if the string contains no bytes.
 pub fn Str.is_empty(self) -> Bool
 /// Validate and decode a byte view as UTF-8.
@@ -95,6 +109,8 @@ pub fn Bytes.read_f64_le(self, offset: usize) -> [#Ok(f64) | #OutOfBounds]
 pub opaque type Bool = {}
 /// One Unicode scalar value, written in single quotes.
 pub opaque type Char = {}
+/// Test the Unicode White_Space property.
+pub fn Char.is_whitespace(self) -> Bool
 pub opaque type Float = {}
 /// Parse a finite double-precision number, rejecting invalid input and overflow.
 pub fn Float.parse(text: Str) -> [#Ok(Float) | #InvalidFloat(Str)]

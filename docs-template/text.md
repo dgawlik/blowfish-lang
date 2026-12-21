@@ -58,6 +58,80 @@ Use `for c in word` to scan once. The equivalent iterators `word.chars()` and `w
 
 **Migrating existing code.** Older versions counted bytes with `len()`. Use `byte_len()` for file sizes, network lengths and offsets into `Bytes.from(word)`. It reads the stored byte count in constant time. The new `len()` scans the string.
 
+## Split, search and replace
+
+Import functions from `std::str` to call them with dot syntax. You can also import the module with `use std::str` and write `str.split(text, ",")`. A pattern can be a `Char` or a `Str`. Matching is literal and case-sensitive.
+
+```blowfish fields.bf
+use std::io
+use std::str::{split_once, split, trim, find, replace, join}
+
+effect fn main() {
+    let line = "city = Zürich, Oslo"
+    let (key, value) = line.split_once('=') ?? ("", "")
+    let cities = value.split(',').map(fn(city) { city.trim() })
+    io.println(key.trim())
+    io.println(cities.join(" / "))
+    io.println(cities[0].find('r') ?? 99)
+    io.println(cities[0].replace("ü", "ue"))
+}
+```
+
+```text output
+city
+Zürich / Oslo
+2
+Zuerich
+```
+
+| Method from `std::str` | Result |
+|---|---|
+| `s.split(p)`, `s.rsplit(p)` | A `Vec[Str]` of fields, including empty ones. The second method scans from the right and returns the rightmost field first. |
+| `s.split_once(p)` | A pair of strings before and after the first match, or `null`. |
+| `s.split_whitespace()` | A `Vec[Str]` of nonempty words separated by Unicode whitespace. |
+| `s.find(p)`, `s.rfind(p)` | The first or last zero-based character index, or `null`. |
+| `s.matches(p)` | A `Vec[Str]` of non-overlapping matches in order. |
+| `s.replace(p, text)`, `s.replacen(p, text, n)` | A new string with all matches or the first `n` matches replaced. |
+| `s.trim()`, `s.trim_start()`, `s.trim_end()` | Remove Unicode whitespace from both ends, the start or the end. |
+| `s.strip_prefix(p)`, `s.strip_suffix(p)` | Remove one matching prefix or suffix, or return `null` if absent. |
+| `s.substring(start, end)` | Same checked result as `s.slice(start..end)`, excluding the end character. |
+
+An empty pattern matches at every character boundary, including the start and end. For example, `"é🙂".replace("", "|")` returns `"|é|🙂|"`. When matches overlap, the scan direction matters. Splitting `"ababa"` on `"aba"` leaves `"ba"` on the right, while splitting from the right leaves `"ab"` on the left.
+
+## Convert and inspect strings
+
+The following methods are built in. Use `char_count()` as an explicit spelling of `len()`. Use `char_indices()` when you need the **byte offset** of each character, such as when selecting a range from `Bytes.from(s)`. The iterator from `s.bytes()` yields individual UTF-8 bytes.
+
+```blowfish offsets.bf
+use std::io
+
+effect fn main() {
+    let word = "aé日"
+    for (offset, ch) in word.char_indices() {
+        io.println("{offset} {ch}")
+    }
+    io.println(word.is_char_boundary(2))
+    io.println("Straße".to_uppercase())
+    let count = "12".parse[Int]()?
+    let rate = "1.25".parse[Float]()?
+    io.println("{count} at {rate}")
+    #Ok(())
+}
+```
+
+```text output
+0 a
+1 é
+3 日
+false
+STRASSE
+12 at 1.25
+```
+
+`is_char_boundary(i)` accepts zero and the byte length. It returns false for a byte inside a multibyte character or beyond the end. A `Char` also has `is_whitespace()`. Unicode `to_uppercase()` and `to_lowercase()` can change the number of characters.
+
+`text.parse[Int]()` and `text.parse[Float]()` use the same parsers as `Int.parse(text)` and `Float.parse(text)`. On failure the respective tags are `#InvalidInt(text)` and `#InvalidFloat(text)`. The floating-point parser accepts finite values only.
+
 ## Read a binary header
 
 This packet starts with a two-byte big-endian size. The next three bytes spell `sun`. Validate the size and encoding separately.

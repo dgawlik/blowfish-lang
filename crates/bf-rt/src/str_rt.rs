@@ -100,6 +100,32 @@ pub unsafe extern "C" fn bf_rt_str_char_count(s: *const BfBufHeader) -> usize {
     unsafe { str_as_rust(s) }.chars().count()
 }
 
+/// A valid UTF-8 string can be split anywhere except inside a continuation
+/// sequence. Inspect only the requested byte so a boundary walk stays linear.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_str_is_char_boundary(s: *const BfBufHeader, i: usize) -> u8 {
+    let len = unsafe { bf_rt_str_len(s) };
+    u8::from(i == len || (i < len && unsafe { *str_data_ptr(s).add(i) } & 0xc0 != 0x80))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bf_rt_char_is_whitespace(value: u32) -> u8 {
+    u8::from(char::from_u32(value).is_some_and(char::is_whitespace))
+}
+
+/// Whole-string casing preserves contextual mappings such as Greek final
+/// sigma and expansions such as sharp S. The result owns its UTF-8 buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_str_case(s: *const BfBufHeader, upper: u8) -> *mut BfBufHeader {
+    let text = unsafe { str_as_rust(s) };
+    let mapped = if upper != 0 {
+        text.to_uppercase()
+    } else {
+        text.to_lowercase()
+    };
+    alloc_str_from_rust(&mapped)
+}
+
 /// u32::MAX is outside the Unicode scalar range, leaving U+0000 available.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_str_get(s: *const BfBufHeader, index: usize) -> u32 {

@@ -2001,7 +2001,7 @@ enum ConstEvalState {
     Done,
 }
 
-/// Built-in nominal iterator definitions (`VecIter[T]`, `ArrayIter[T, N]`, `BytesIter`, `StrIter`, `RangeIter[T]`).
+/// Built-in iterators over collections, UTF-8 strings and ranges.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BuiltinIterDefs {
@@ -2009,6 +2009,7 @@ pub(crate) struct BuiltinIterDefs {
     pub array_iter: NominalDefId,
     pub bytes_iter: NominalDefId,
     pub str_iter: NominalDefId,
+    pub char_indices: NominalDefId,
     pub range_iter: NominalDefId,
 }
 
@@ -2083,7 +2084,7 @@ pub(crate) struct TypeChecker<'a> {
     assoc_fns: HashMap<(NominalDefId, String), FnId>,
     /// Lifted closure bodies appended during Pass 2 (`(FnId, TypedBlock)`).
     lifted_closures: Vec<(FnId, TypedBlock)>,
-    /// Built-in nominal iterator types (`VecIter`, `ArrayIter`, `BytesIter`, `RangeIter`).
+    /// Built-in nominal iterator types.
     pub builtin_iters: Option<BuiltinIterDefs>,
 
     /// Variant row vars explicitly written in annotations (`[ #A | ..r ]`), which must stay open.
@@ -2392,8 +2393,8 @@ impl<'a> TypeChecker<'a> {
             span: Span::dummy(SourceId(0)),
         });
 
-        // Both iterator records store a byte offset. StrIter advances by
-        // the decoded scalar width, BytesIter by a single byte.
+        // StrIter and CharIndices advance by the decoded scalar width.
+        // BytesIter uses the same cursor layout but advances one byte.
         let mut buffer_iter = |name: &str, data_ty: Ty| {
             let id = NominalDefId(self.nominal_defs.len() as u32);
             self.nominal_defs.push(NominalDef {
@@ -2428,6 +2429,7 @@ impl<'a> TypeChecker<'a> {
         };
         let bytes_iter = buffer_iter("BytesIter", Ty::bytes());
         let str_iter = buffer_iter("StrIter", Ty::str());
+        let char_indices = buffer_iter("CharIndices", Ty::str());
 
         // 4. `RangeIter[T] = { cur: T, end: T, inclusive: Bool, exhausted: Bool }`
         let t_rng = self.subst.fresh_var_id();
@@ -2483,6 +2485,7 @@ impl<'a> TypeChecker<'a> {
             array_iter,
             bytes_iter,
             str_iter,
+            char_indices,
             range_iter,
         });
     }

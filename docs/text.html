@@ -103,6 +103,99 @@ a
 <p>Indexes start at zero. Use <code>word.get(i)</code> when the character might be missing. It returns <code>null</code> outside the string. Direct indexing panics in that case. The range <code>1..3</code> includes positions 1 and 2. Invalid slices return <code>#OutOfBounds</code>.</p>
 <p>Use <code>for c in word</code> to scan once. The equivalent iterators <code>word.chars()</code> and <code>word.iter()</code> also work with <code>map</code>, <code>filter</code> and <code>fold</code>. Repeated indexing scans from the start for every character. A mutable binding lets you replace the whole string. For editable characters, collect them in a <code>Vec[Char]</code>.</p>
 <p><strong>Migrating existing code.</strong> Older versions counted bytes with <code>len()</code>. Use <code>byte_len()</code> for file sizes, network lengths and offsets into <code>Bytes.from(word)</code>. It reads the stored byte count in constant time. The new <code>len()</code> scans the string.</p>
+<h2 id="split-search-and-replace">Split, search and replace</h2>
+<p>Import functions from <code>std::str</code> to call them with dot syntax. You can also import the module with <code>use std::str</code> and write <code>str.split(text, &quot;,&quot;)</code>. A pattern can be a <code>Char</code> or a <code>Str</code>. Matching is literal and case-sensitive.</p>
+<figure class="code blowfish"><figcaption><span>fields.bf</span><a download href="examples/text/fields.bf" aria-label="Download fields.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+<span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">str</span><span class="o">::</span>{<span class="n">split_once</span>, <span class="n">split</span>, <span class="n">trim</span>, <span class="n">find</span>, <span class="n">replace</span>, <span class="n">join</span>}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">line</span> <span class="o">=</span> <span class="s">&quot;city = Zürich, Oslo&quot;</span>
+    <span class="k">let</span> (<span class="n">key</span>, <span class="n">value</span>) <span class="o">=</span> <span class="n">line</span>.<span class="nf">split_once</span>(<span class="sc">&#39;=&#39;</span>) <span class="o">??</span> (<span class="s">&quot;&quot;</span>, <span class="s">&quot;&quot;</span>)
+    <span class="k">let</span> <span class="n">cities</span> <span class="o">=</span> <span class="n">value</span>.<span class="nf">split</span>(<span class="sc">&#39;,&#39;</span>).<span class="nf">map</span>(<span class="k">fn</span>(<span class="n">city</span>) { <span class="n">city</span>.<span class="nf">trim</span>() })
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">key</span>.<span class="nf">trim</span>())
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">cities</span>.<span class="nf">join</span>(<span class="s">&quot; / &quot;</span>))
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">cities</span>[<span class="m">0</span>].<span class="nf">find</span>(<span class="sc">&#39;r&#39;</span>) <span class="o">??</span> <span class="m">99</span>)
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">cities</span>[<span class="m">0</span>].<span class="nf">replace</span>(<span class="s">&quot;ü&quot;</span>, <span class="s">&quot;ue&quot;</span>))
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>city
+Zürich / Oslo
+2
+Zuerich
+</code></pre></figure>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Method from <code>std::str</code></th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>s.split(p)</code>, <code>s.rsplit(p)</code></td>
+<td>A <code>Vec[Str]</code> of fields, including empty ones. The second method scans from the right and returns the rightmost field first.</td>
+</tr>
+<tr>
+<td><code>s.split_once(p)</code></td>
+<td>A pair of strings before and after the first match, or <code>null</code>.</td>
+</tr>
+<tr>
+<td><code>s.split_whitespace()</code></td>
+<td>A <code>Vec[Str]</code> of nonempty words separated by Unicode whitespace.</td>
+</tr>
+<tr>
+<td><code>s.find(p)</code>, <code>s.rfind(p)</code></td>
+<td>The first or last zero-based character index, or <code>null</code>.</td>
+</tr>
+<tr>
+<td><code>s.matches(p)</code></td>
+<td>A <code>Vec[Str]</code> of non-overlapping matches in order.</td>
+</tr>
+<tr>
+<td><code>s.replace(p, text)</code>, <code>s.replacen(p, text, n)</code></td>
+<td>A new string with all matches or the first <code>n</code> matches replaced.</td>
+</tr>
+<tr>
+<td><code>s.trim()</code>, <code>s.trim_start()</code>, <code>s.trim_end()</code></td>
+<td>Remove Unicode whitespace from both ends, the start or the end.</td>
+</tr>
+<tr>
+<td><code>s.strip_prefix(p)</code>, <code>s.strip_suffix(p)</code></td>
+<td>Remove one matching prefix or suffix, or return <code>null</code> if absent.</td>
+</tr>
+<tr>
+<td><code>s.substring(start, end)</code></td>
+<td>Same checked result as <code>s.slice(start..end)</code>, excluding the end character.</td>
+</tr>
+</tbody>
+</table></div>
+<p>An empty pattern matches at every character boundary, including the start and end. For example, <code>&quot;é🙂&quot;.replace(&quot;&quot;, &quot;|&quot;)</code> returns <code>&quot;|é|🙂|&quot;</code>. When matches overlap, the scan direction matters. Splitting <code>&quot;ababa&quot;</code> on <code>&quot;aba&quot;</code> leaves <code>&quot;ba&quot;</code> on the right, while splitting from the right leaves <code>&quot;ab&quot;</code> on the left.</p>
+<h2 id="convert-and-inspect-strings">Convert and inspect strings</h2>
+<p>The following methods are built in. Use <code>char_count()</code> as an explicit spelling of <code>len()</code>. Use <code>char_indices()</code> when you need the <strong>byte offset</strong> of each character, such as when selecting a range from <code>Bytes.from(s)</code>. The iterator from <code>s.bytes()</code> yields individual UTF-8 bytes.</p>
+<figure class="code blowfish"><figcaption><span>offsets.bf</span><a download href="examples/text/offsets.bf" aria-label="Download offsets.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">word</span> <span class="o">=</span> <span class="s">&quot;aé日&quot;</span>
+    <span class="k">for</span> (<span class="n">offset</span>, <span class="n">ch</span>) <span class="k">in</span> <span class="n">word</span>.<span class="nf">char_indices</span>() {
+        <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">offset</span><span class="si">}</span><span class="s"> </span><span class="si">{</span><span class="n">ch</span><span class="si">}</span><span class="s">&quot;</span>)
+    }
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">word</span>.<span class="nf">is_char_boundary</span>(<span class="m">2</span>))
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;Straße&quot;</span>.<span class="nf">to_uppercase</span>())
+    <span class="k">let</span> <span class="n">count</span> <span class="o">=</span> <span class="s">&quot;12&quot;</span>.<span class="n">parse</span>[<span class="nc">Int</span>]()<span class="o">?</span>
+    <span class="k">let</span> <span class="n">rate</span> <span class="o">=</span> <span class="s">&quot;1.25&quot;</span>.<span class="n">parse</span>[<span class="nc">Float</span>]()<span class="o">?</span>
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">count</span><span class="si">}</span><span class="s"> at </span><span class="si">{</span><span class="n">rate</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>0 a
+1 é
+3 日
+false
+STRASSE
+12 at 1.25
+</code></pre></figure>
+<p><code>is_char_boundary(i)</code> accepts zero and the byte length. It returns false for a byte inside a multibyte character or beyond the end. A <code>Char</code> also has <code>is_whitespace()</code>. Unicode <code>to_uppercase()</code> and <code>to_lowercase()</code> can change the number of characters.</p>
+<p><code>text.parse[Int]()</code> and <code>text.parse[Float]()</code> use the same parsers as <code>Int.parse(text)</code> and <code>Float.parse(text)</code>. On failure the respective tags are <code>#InvalidInt(text)</code> and <code>#InvalidFloat(text)</code>. The floating-point parser accepts finite values only.</p>
 <h2 id="read-a-binary-header">Read a binary header</h2>
 <p>This packet starts with a two-byte big-endian size. The next three bytes spell <code>sun</code>. Validate the size and encoding separately.</p>
 <figure class="code blowfish"><figcaption><span>packet.bf</span><a download href="examples/text/packet.bf" aria-label="Download packet.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
@@ -150,7 +243,7 @@ sun
 </article>
     <nav class="pager" aria-label="Adjacent chapters"><a href="numbers.html"><small>← Previous</small>Values and numbers</a><a href="control.html"><small>Next →</small>Control flow</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#format-a-message">Format a message</a><a href="#work-with-individual-characters">Work with individual characters</a><a href="#read-a-binary-header">Read a binary header</a><a href="#convert-a-buffer-to-a-fixed-size-array">Convert a buffer to a fixed-size array</a><a href="#decide-where-to-validate">Decide where to validate</a></nav>
+  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#format-a-message">Format a message</a><a href="#work-with-individual-characters">Work with individual characters</a><a href="#split-search-and-replace">Split, search and replace</a><a href="#convert-and-inspect-strings">Convert and inspect strings</a><a href="#read-a-binary-header">Read a binary header</a><a href="#convert-a-buffer-to-a-fixed-size-array">Convert a buffer to a fixed-size array</a><a href="#decide-where-to-validate">Decide where to validate</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>

@@ -177,7 +177,14 @@ test("std imports, grouped aliases, qualified calls, I/O results and constructor
   includes(
     await labels("fn f(s: Str){s.|@|}"),
     "byte_len", "get", "slice", "iter", "chars",
+    "char_indices", "bytes", "char_count", "is_char_boundary",
+    "parse", "to_uppercase", "to_lowercase",
   );
+  includes(
+    await labels("use std::str::{split, find, replace}\nfn f(s: Str){s.|@|}"),
+    "split", "find", "replace",
+  );
+  includes(await labels("fn f(s: Str){s[0].|@|}"), "is_whitespace");
   assert.match(await hover("fn f(s: Str){let c=s[0]\nc|@|}"), /Char/);
   assert.match(await hover("fn f(v:Vec[Int]) {v.pu|@|sh(1)}"), /value: Int/);
 });
