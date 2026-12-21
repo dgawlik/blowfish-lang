@@ -4,7 +4,7 @@
 set -euo pipefail
 
 main() {
-    local version="${BF_VERSION:-0.3.0}"
+    local version="${BF_VERSION:-0.4.0}"
     version="${version#v}"
     local repo="dgawlik/blowfish-lang"
     local base_url="https://github.com/${repo}/releases/download/v${version}"
