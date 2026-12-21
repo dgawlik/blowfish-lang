@@ -1,10 +1,10 @@
-# Calling Rust from Blowfish
+# Rust Crate Interop (`extern "rust"`)
 
-Use the generated Rust bridge when you own a Rust function working with strings, byte slices or result types. Blowfish declares the callable shape. The bridge translates values at the boundary.
+When you want to call Rust crates or exchange managed strings, byte buffers, `Option`, and `Result` values, declare an `extern "rust"` block. Blowfish generates a thin Cargo shim crate that marshals values cleanly, allocates returned buffers with fresh Perceus headers (`bf_alloc_str` / `bf_alloc_bytes`), and wraps every Rust call in `std::panic::catch_unwind` (routing Rust panics cleanly to exit `101`).
 
-## Create a bridge project
+## Create a Rust Bridge Bundle
 
-In a fresh directory create `greeting/src` and `greeting/ffi`. All paths in this manifest are relative to `greeting`.
+Declare `"rust_bridge": "ffi/bridge.rs"` (and optional `"rust_crates": { ... }`) in `bundle.json`:
 
 ```json greeting/bundle.json
 {
@@ -25,8 +25,6 @@ pub fn greet(name: &str) -> Result<String, String> {
     Ok(format!("Hello, {name}"))
 }
 ```
-
-## Declare the same contract
 
 ```blowfish greeting/src/main.bf
 use std::io
@@ -57,19 +55,14 @@ bf run greeting --locked
 bf build greeting --locked --release -o greeting.exe
 ```
 
-The Rust input borrows text for the call. The output owns the returned string. Returning `Err` makes a predictable failure available to `match`. A Rust panic is a failing execution path, so reserve it for bugs and use `Result` for expected failures.
+## Type Translations Across `extern "rust"`
 
-## Common translations
-
-| Blowfish side | Rust side in a bridge |
+| Blowfish type | Rust type |
 | --- | --- |
-| Input `Str` | `&str` |
-| Output `Str` | `String` |
-| Input `Bytes` | `&[u8]` |
-| Output `Bytes` | `Vec<u8>` |
-| `Int?` | `Option<i64>` |
-| `[#Ok(Str) \| #Err(Str)]` | `Result<String, String>` |
+| Input `Str` / Output `Str` | `&str` / `String` |
+| Input `Bytes` / Output `Bytes` | `&[u8]` / `Vec<u8>` |
+| `T?` | `Option<T>` |
+| `[#Ok(T) \| #Err(E)]` | `Result<T, E>` |
+| Scalars, `Char`, `Unit`, `repr(C)` structs, `RawPtr[T]` | Matching Rust types |
 
-`extern "rust" from "bridge"` selects the package’s bridge source. To import a supported function from a crate, declare the crate and version under `ffi.rust_crates` and use that crate name in `from`. Rerun `bf lock` and review both the package lock and the audit report. Native code can do work outside the Blowfish effect scanner’s view.
-
-**Try it.** Make the Rust function reject whitespace-only names with `name.trim().is_empty()`. Add a corresponding input and rebuild. The Blowfish signature can stay unchanged because the same two outcomes cover the new case.
+Use `from "bridge"` for `ffi.rust_bridge`, `from "std"` / `from "core"` for Rust standard functions, or `from "<crate>"` for crates pinned under `ffi.rust_crates`. Every foreign call carries the `ffi` effect in `bf audit`.

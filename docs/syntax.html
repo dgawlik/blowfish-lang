@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Syntax, Bindings and Operators · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Syntax, Bindings and Operators · Blowfish Manual</title>
+  <link rel="icon" href="fish.svg">
+  <link rel="stylesheet" href="style.css">
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <script defer src="search.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body class="syntax">
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="top">
+  <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
+  <button type="button" id="find" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
+  </button>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+  <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
+</div></header>
+<div class="layout">
+  <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html" aria-current="page"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
+  <main id="main">
+    <div class="kicker"><span class="part-badge">Getting started</span><span class="sep">/</span><span class="num">Chapter 02 of 23</span></div>
+    <article><h1 id="syntax-bindings-and-operators">Syntax, Bindings and Operators</h1>
+<p>Blowfish uses a compact, regular grammar: curly braces delimit blocks, newlines terminate statements, boolean operators are words (<code>and</code>, <code>or</code>, <code>not</code>), and every block is an expression.</p>
+<h2 id="source-encoding-comments-and-identifiers">Source Encoding, Comments and Identifiers</h2>
+<p>Source files are UTF-8 (an optional leading BOM is stripped). Identifiers follow Unicode XID rules and are lexed by leading case:</p>
+<ul>
+<li><code>snake_case</code> (leading lowercase or <code>_</code>): locals, parameters, functions, modules, record fields, row/effect variables.</li>
+<li><code>PascalCase</code> (leading uppercase): types, interfaces, type/const parameters, and <code>SCREAMING_SNAKE_CASE</code> constants.</li>
+<li><code>#PascalCase</code>: structural variant tags.</li>
+</ul>
+<p>Comments come in four forms:</p>
+<ul>
+<li><code>// ...</code> and nestable <code>/* ... */</code> are ordinary source comments discarded by the lexer.</li>
+<li><code>//! ...</code> at the top of a file attaches module documentation to <code>std::meta</code>.</li>
+<li><code>/// ...</code> immediately before a declaration, record field, or interface method attaches persistent item documentation.</li>
+</ul>
+<h2 id="bindings-mutability-shadowing-and-constants">Bindings, Mutability, Shadowing and Constants</h2>
+<p>Bindings are <strong>immutable by default</strong>. Opt in to mutation with <code>let mut</code>. A second <code>let</code> in the same or inner block <strong>shadows</strong> the earlier name and may change its type or mutability; Perceus immediately drops the old value when it becomes unreachable. Top-level <code>const</code> items require an explicit type and are evaluated at compile time into immortal <code>.rodata</code> (<code>header == 0</code>).</p>
+<figure class="code blowfish"><figcaption><span>bindings.bf</span><a download href="examples/syntax/bindings.bf" aria-label="Download bindings.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="cs">//! Demonstrates bindings, shadowing, numeric literals, and compile-time constants.</span>
+<span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">const</span> <span class="nc">MAX_RETRIES</span>: <span class="nc">Int</span> <span class="o">=</span> <span class="m">3</span>
+<span class="k">const</span> <span class="nc">MASK</span>: <span class="kt">u32</span> <span class="o">=</span> <span class="m">0xFF_00</span>
+<span class="k">const</span> <span class="nc">FLAGS</span>: <span class="kt">u8</span> <span class="o">=</span> <span class="m">0b1010_0101</span>
+<span class="k">const</span> <span class="nc">PERMS</span>: <span class="kt">u16</span> <span class="o">=</span> <span class="m">0o755</span>
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">raw</span> <span class="o">=</span> <span class="s">&quot;42&quot;</span>
+    <span class="k">let</span> <span class="n">raw</span> <span class="o">=</span> <span class="nc">Int</span>.<span class="nf">parse</span>(<span class="n">raw</span>)<span class="o">?</span>   <span class="c1">// Shadows `raw: Str` with `raw: Int`</span>
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">total</span> <span class="o">=</span> <span class="n">raw</span>
+    <span class="n">total</span> <span class="o">=</span> <span class="n">total</span> <span class="o">+</span> <span class="nc">MAX_RETRIES</span>
+
+    <span class="k">let</span> (<span class="k">mut</span> <span class="n">left</span>, <span class="n">right</span>) <span class="o">=</span> (<span class="m">10</span>, <span class="m">20</span>)
+    <span class="n">left</span> <span class="o">=</span> <span class="n">left</span> <span class="o">+</span> <span class="n">right</span>
+
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;total=</span><span class="si">{</span><span class="n">total</span><span class="si">}</span><span class="s"> left=</span><span class="si">{</span><span class="n">left</span><span class="si">}</span><span class="s"> mask=</span><span class="si">{</span><span class="nc">MASK</span><span class="si">}</span><span class="s"> flags=</span><span class="si">{</span><span class="nc">FLAGS</span><span class="si">}</span><span class="s"> perms=</span><span class="si">{</span><span class="nc">PERMS</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>total=45 left=30 mask=65280 flags=165 perms=493
+</code></pre></figure>
+<blockquote>
+<p><strong>No numeric suffixes:</strong> Blowfish does not use suffixes like <code>0u8</code> or <code>1.0f32</code>. Annotate the binding (<code>let b: u8 = 0</code>) or let surrounding constraints infer the width.</p>
+</blockquote>
+<h2 id="flat-operator-precedence-and-bitwise-functions">Flat Operator Precedence and Bitwise Functions</h2>
+<p>Blowfish intentionally keeps a flat 7-level precedence table with no infix bitwise operators, no assignment-as-expression, no <code>++</code>/<code>--</code>, and no ternary <code>?:</code>.</p>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Priority</th>
+<th>Category</th>
+<th>Operators</th>
+<th>Rule</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1 (highest)</td>
+<td>Unary &amp; Postfix</td>
+<td><code>-</code>, <code>not</code>, <code>?</code>, <code>.</code>, <code>?.</code></td>
+<td>Prefix / Postfix</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Multiplicative</td>
+<td><code>*</code>, <code>/</code>, <code>%</code></td>
+<td>Left-associative</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Additive</td>
+<td><code>+</code>, <code>-</code></td>
+<td>Left-associative (<code>+</code> also concatenates <code>Str</code>)</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Comparison</td>
+<td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code></td>
+<td><strong>Non-associative</strong> (<code>0 &lt;= x &lt; 10</code> is rejected)</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Logical</td>
+<td><code>and</code>, <code>or</code></td>
+<td>Short-circuiting; <strong>mixing requires parentheses</strong></td>
+</tr>
+<tr>
+<td>6</td>
+<td>Null-coalescing</td>
+<td><code>??</code></td>
+<td>Right-associative</td>
+</tr>
+<tr>
+<td>7 (lowest)</td>
+<td>Range</td>
+<td><code>..</code>, <code>..=</code></td>
+<td>Non-associative</td>
+</tr>
+</tbody>
+</table></div>
+<p>Bitwise operations are built-in pure functions (<code>bit_and</code>, <code>bit_or</code>, <code>bit_xor</code>, <code>bit_not</code>, <code>shl</code>, <code>shr</code>), eliminating classic C/Rust bitwise-vs-comparison precedence bugs.</p>
+<figure class="code blowfish"><figcaption><span>operators.bf</span><a download href="examples/syntax/operators.bf" aria-label="Download operators.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">fn</span> <span class="nf">in_range</span>(<span class="n">x</span>: <span class="nc">Int</span>, <span class="n">lo</span>: <span class="nc">Int</span>, <span class="n">hi</span>: <span class="nc">Int</span>) <span class="o">-&gt;</span> <span class="nc">Bool</span> {
+    <span class="n">lo</span> <span class="o">&lt;=</span> <span class="n">x</span> <span class="k">and</span> <span class="n">x</span> <span class="o">&lt;</span> <span class="n">hi</span>
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">online</span> <span class="o">=</span> <span class="kc">true</span>
+    <span class="k">let</span> <span class="n">ready</span> <span class="o">=</span> <span class="kc">false</span>
+    <span class="k">let</span> <span class="n">retry</span> <span class="o">=</span> <span class="kc">true</span>
+    <span class="k">let</span> <span class="n">proceed</span> <span class="o">=</span> (<span class="n">online</span> <span class="k">and</span> <span class="n">ready</span>) <span class="k">or</span> <span class="n">retry</span>
+
+    <span class="k">let</span> <span class="n">a</span>: <span class="kt">u16</span> <span class="o">=</span> <span class="m">0x0F0F</span>
+    <span class="k">let</span> <span class="n">b</span>: <span class="kt">u16</span> <span class="o">=</span> <span class="m">0x00FF</span>
+    <span class="k">let</span> <span class="n">masked</span> <span class="o">=</span> <span class="nf">bit_and</span>(<span class="n">a</span>, <span class="n">b</span>)
+    <span class="k">let</span> <span class="n">shifted</span> <span class="o">=</span> <span class="nf">shl</span>(<span class="n">masked</span>, <span class="m">4</span>)
+    <span class="k">let</span> <span class="n">combined</span> <span class="o">=</span> <span class="nf">bit_or</span>(<span class="n">shifted</span>, <span class="nf">bit_xor</span>(<span class="m">0x0003</span>, <span class="m">0x0001</span>))
+
+    <span class="c1">// Every block is an expression; its final expression supplies the value.</span>
+    <span class="k">let</span> <span class="n">label</span> <span class="o">=</span> {
+        <span class="k">let</span> <span class="n">ok</span> <span class="o">=</span> <span class="nf">in_range</span>(<span class="m">7</span>, <span class="m">0</span>, <span class="m">10</span>) <span class="k">and</span> <span class="n">proceed</span>
+        <span class="k">if</span> <span class="n">ok</span> { <span class="s">&quot;active&quot;</span> } <span class="k">else</span> { <span class="s">&quot;idle&quot;</span> }
+    }
+
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s"> masked=</span><span class="si">{</span><span class="n">masked</span><span class="si">}</span><span class="s"> combined=</span><span class="si">{</span><span class="n">combined</span><span class="si">}</span><span class="s">&quot;</span>)
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>active masked=15 combined=242
+</code></pre></figure>
+<h2 id="automatic-statement-termination-and-line-continuation">Automatic Statement Termination and Line Continuation</h2>
+<p>Newlines end statements automatically (semicolons <code>;</code> are optional unless placing two statements on one line). A newline is suppressed inside <code>(...)</code>, <code>[...]</code>, or string interpolation <code>{...}</code>, before a leading <code>.</code> or <code>?.</code> (enabling chained method calls), after <code>repr(C)</code>, between <code>}</code> and <code>else</code>, after a trailing <code>\</code> escape, or after a trailing binary/continuation operator (<code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>%</code>, <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>and</code>, <code>or</code>, <code>??</code>, <code>..=</code>, <code>,</code>, <code>=</code>, <code>-&gt;</code>, <code>=&gt;</code>, <code>:</code>, <code>|</code>).</p>
+<blockquote>
+<p><strong>Watch leading <code>(</code> and <code>[</code>:</strong> Outside grouping parentheses, a newline <strong>always terminates</strong> the previous statement before a leading <code>(</code>, <code>[</code>, <code>|</code>, or <code>+</code> on the next line. Place continuation operators at the end of the previous line, or wrap multi-line expressions in parentheses.</p>
+</blockquote>
+<h2 id="reserved-keywords">Reserved Keywords</h2>
+<p>Blowfish has <strong>34 reserved keywords</strong>: <code>fn</code>, <code>effect</code>, <code>let</code>, <code>mut</code>, <code>if</code>, <code>else</code>, <code>while</code>, <code>for</code>, <code>in</code>, <code>loop</code>, <code>break</code>, <code>continue</code>, <code>return</code>, <code>match</code>, <code>and</code>, <code>or</code>, <code>not</code>, <code>true</code>, <code>false</code>, <code>null</code>, <code>pub</code>, <code>use</code>, <code>as</code>, <code>type</code>, <code>opaque</code>, <code>alias</code>, <code>interface</code>, <code>impl</code>, <code>const</code>, <code>extern</code>, <code>ref</code>, <code>dyn</code>, <code>spawn</code>, <code>try_spawn</code>.</p>
+<p>The words <code>repr</code>, <code>C</code>, <code>from</code>, and <code>cap</code> are contextual, not reserved. Immediately after <code>.</code> or <code>::</code>, <code>spawn</code> is lexed as an ordinary identifier (for <code>proc.spawn</code>).</p>
+</article>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="index.html"><small>← Previous</small>Overview & install</a><a href="types.html"><small>Next →</small>Numbers, strings & bytes</a></nav>
+  </main>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#source-encoding-comments-and-identifiers">Source Encoding, Comments and Identifiers</a><a href="#bindings-mutability-shadowing-and-constants">Bindings, Mutability, Shadowing and Constants</a><a href="#flat-operator-precedence-and-bitwise-functions">Flat Operator Precedence and Bitwise Functions</a><a href="#automatic-statement-termination-and-line-continuation">Automatic Statement Termination and Line Continuation</a><a href="#reserved-keywords">Reserved Keywords</a></nav>
+    <a class="up" href="#main">Back to top ↑</a>
+  </aside>
+</div>
+<dialog id="search" aria-label="Search the manual">
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
+  <div id="results"></div>
+</dialog>
+</body>
+</html>

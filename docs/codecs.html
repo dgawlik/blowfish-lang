@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Using codecs · Learn Blowfish with practical programs and checked examples.">
-  <title>Using codecs · Blowfish</title>
+  <meta name="description" content="JSON and Custom Codecs · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>JSON and Custom Codecs · Blowfish Manual</title>
   <link rel="icon" href="fish.svg">
   <link rel="stylesheet" href="style.css">
-  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
   <script defer src="search.js"></script>
   <script defer src="site.js"></script>
 </head>
@@ -15,339 +15,218 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="top">
   <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
-  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
   <button type="button" id="find" hidden>
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
-    <span>Search manual</span><kbd>Ctrl K</kbd>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
   </button>
-  <a class="reference-link" href="reference.html">Quick reference</a>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
   <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
 </div></header>
 <div class="layout">
   <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
-<a href="index.html"><small>01</small>Your first program</a>
-<a href="numbers.html"><small>02</small>Values and numbers</a>
-<a href="text.html"><small>03</small>Strings and bytes</a>
-<a href="control.html"><small>04</small>Control flow</a>
-<a href="functions.html"><small>05</small>Functions and inference</a>
-<h2>Working with data</h2>
-<a href="records.html"><small>06</small>Records and rows</a>
-<a href="variants.html"><small>07</small>Tagged variants</a>
-<a href="nullable.html"><small>08</small>Nullability</a>
-<a href="errors.html"><small>09</small>Effects and errors</a>
-<a href="collections.html"><small>10</small>Collections</a>
-<a href="codecs.html" aria-current="page"><small>11</small>Using codecs</a>
-<h2>Abstraction</h2>
-<a href="closures.html"><small>12</small>Closures and iteration</a>
-<a href="generics.html"><small>13</small>Generics</a>
-<a href="interfaces.html"><small>14</small>Methods and interfaces</a>
-<h2>Runtime</h2>
-<a href="memory.html"><small>15</small>Memory and Perceus</a>
-<a href="reuse.html"><small>16</small>FBIP and weak references</a>
-<a href="threads.html"><small>17</small>Threads and mailboxes</a>
-<a href="http.html"><small>18</small>HTTP clients and servers</a>
-<a href="testing.html"><small>19</small>Testing and debugging</a>
-<h2>Projects</h2>
-<a href="modules.html"><small>20</small>Modules and visibility</a>
-<a href="metadata.html"><small>21</small>Documentation and meta</a>
-<a href="packages.html"><small>22</small>Packages and lockfiles</a>
-<a href="registry.html"><small>23</small>Sparse repositories</a>
-<a href="audit.html"><small>24</small>Capability reports</a>
-<h2>Native code</h2>
-<a href="c-abi.html"><small>25</small>The C ABI</a>
-<a href="rust.html"><small>26</small>Rust interop</a>
-<a href="performance.html"><small>27</small>Performance</a>
-<a href="reference.html"><small>28</small>Quick reference</a></nav>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html" aria-current="page"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
   <main id="main">
-    <div class="kicker">Working with data <span>/</span> 11 of 28</div>
-    <article><h1 id="using-codecs">Using codecs</h1>
-<p>A codec converts a Blowfish value into a representation you can store or send, then reads that representation back into a typed value. <strong>Encode</strong> when sending data. <strong>Decode</strong> when receiving it. Both sides need to agree on the format and the meaning of the fields.</p>
-<p>If you just want to send JSON, start below. If you have your own file or device format, skip to <a href="#build-a-custom-codec-for-one-value">building a custom codec for one value</a>.</p>
-<h2 id="read-and-write-json">Read and write JSON</h2>
-<p>Suppose a weather station sends UTF-8 bytes containing <code>{&quot;name&quot;:&quot;Oslo&quot;,&quot;degrees&quot;:7.5}</code>. Define the fields your application needs in a <a href="records.html">record</a>. The station sometimes includes a note, so give that field the <a href="nullable.html">nullable</a> type <code>Str?</code>.</p>
-<p>Save this file and run <code>bf run receive.bf</code>.</p>
-<figure class="code blowfish"><figcaption><span>receive.bf</span><a download href="examples/codecs/receive.bf" aria-label="Download receive.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">json</span>}
-
-<span class="k">alias</span> <span class="nc">Reading</span> <span class="o">=</span> { <span class="n">name</span>: <span class="nc">Str</span>, <span class="n">degrees</span>: <span class="kt">f64</span>, <span class="n">note</span>: <span class="nc">Str</span><span class="o">?</span> }
-
-<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
-    <span class="k">let</span> <span class="n">packet</span> <span class="o">=</span> <span class="s">b&quot;{</span><span class="se">\&quot;</span><span class="s">name</span><span class="se">\&quot;</span><span class="s">:</span><span class="se">\&quot;</span><span class="s">Oslo</span><span class="se">\&quot;</span><span class="s">,</span><span class="se">\&quot;</span><span class="s">degrees</span><span class="se">\&quot;</span><span class="s">:7.5}&quot;</span>
-    <span class="k">match</span> <span class="n">json</span>.<span class="n">decode_bytes</span>[<span class="nc">Reading</span>](<span class="n">packet</span>) {
-        <span class="nt">#Ok</span>(<span class="n">r</span>) <span class="o">=&gt;</span> {
-            <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">r</span>.<span class="n">name</span><span class="si">}</span><span class="s">: </span><span class="si">{</span><span class="n">r</span>.<span class="n">degrees</span><span class="si">}</span><span class="s"> degrees&quot;</span>)
-            <span class="n">io</span>.<span class="nf">println</span>(<span class="n">r</span>.<span class="n">note</span> <span class="o">??</span> <span class="s">&quot;No note&quot;</span>)
-            <span class="n">io</span>.<span class="nf">println</span>(<span class="n">json</span>.<span class="nf">encode</span>(<span class="n">r</span>))
-        }
-        <span class="nt">#JsonError</span>(<span class="n">message</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">message</span>)
-    }
-}
-</code></pre></figure>
-<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Oslo: 7.5 degrees
-No note
-{&quot;degrees&quot;:7.5,&quot;name&quot;:&quot;Oslo&quot;,&quot;note&quot;:null}
-</code></pre></figure>
-<p><code>[Reading]</code> tells the decoder what to construct. On success, <code>r.degrees</code> is already an <code>f64</code>, so you can calculate with it immediately. On encoding, the compiler infers the type from <code>r</code>.</p>
-<p>Notice that the output has a different key order and includes <code>&quot;note&quot;:null</code>. Decoding and encoding preserve the typed data, but the original text may change. Keep the original bytes if you need an exact copy.</p>
-<h2 id="choose-the-right-function">Choose the right function</h2>
+    <div class="kicker"><span class="part-badge">Functions & abstraction</span><span class="sep">/</span><span class="num">Chapter 13 of 23</span></div>
+    <article><h1 id="json-and-custom-codecs">JSON and Custom Codecs</h1>
+<p>Blowfish's <code>std::json</code> module is written in pure Blowfish on top of <code>std::meta</code> reflection. You can parse/serialize dynamic <code>Json</code> trees, encode/decode typed structural and nominal records directly, override encoding on nominal or <code>opaque</code> types via <code>ToJson</code>/<code>FromJson</code>, or build your own binary wire codec using the exact same reflection primitives.</p>
+<h2 id="typed-json-encoding-and-decoding">Typed JSON Encoding and Decoding</h2>
 <div class="table" tabindex="0"><table>
 <thead>
 <tr>
-<th>What you have</th>
-<th>What you need</th>
 <th>Call</th>
+<th>Return type</th>
+<th>Use when</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>JSON text in a <code>Str</code></td>
-<td>A typed reading</td>
-<td><code>json.decode[Reading](text)</code></td>
+<td><code>json.decode[T](text)</code> / <code>json.decode_bytes[T](buf)</code></td>
+<td><code>CodecResult[T]</code></td>
+<td>Parsing JSON text or UTF-8 <code>Bytes</code> straight into <code>T</code></td>
 </tr>
 <tr>
-<td>UTF-8 JSON in <code>Bytes</code></td>
-<td>A typed reading</td>
-<td><code>json.decode_bytes[Reading](packet)</code></td>
+<td><code>json.from_value[T](tree)</code> / <code>json.to_value(val)</code></td>
+<td><code>CodecResult[...]</code></td>
+<td>Converting to/from an existing <code>Json</code> tree with recoverable errors</td>
 </tr>
 <tr>
-<td>An existing <code>Json</code> tree</td>
-<td>A typed reading</td>
-<td><code>json.from_value[Reading](tree)</code></td>
+<td><code>json.try_encode(val)</code></td>
+<td><code>CodecResult[Str]</code></td>
+<td>Compact JSON encoding when floats could be non-finite or integers exceed <code>i64</code></td>
 </tr>
 <tr>
-<td>A reading</td>
-<td>A <code>Json</code> tree</td>
-<td><code>json.to_value(reading)</code></td>
-</tr>
-<tr>
-<td>A reading</td>
-<td>Compact text with error handling</td>
-<td><code>json.try_encode(reading)</code></td>
-</tr>
-<tr>
-<td>A reading known to fit JSON</td>
-<td>Compact or indented text</td>
-<td><code>json.encode(reading)</code> or <code>json.encode_pretty(reading, 2)</code></td>
+<td><code>json.encode(val)</code> / <code>json.encode_pretty(val, 2)</code></td>
+<td><code>Str</code></td>
+<td>Convenient encoding when values are guaranteed JSON-representable (panics on error)</td>
 </tr>
 </tbody>
 </table></div>
-<p>The first five calls return either <code>#Ok(value)</code> or <code>#JsonError(message)</code>. The last two return a string directly and panic if conversion fails. Use <code>try_encode</code> when a calculation could produce infinity or an unsigned integer could exceed the signed 64-bit JSON integer range.</p>
-<p>If you already have a tree from <code>json.parse</code>, pass it to <code>from_value</code> directly. This saves writing the tree to text and parsing it again.</p>
-<h2 id="handle-invalid-input">Handle invalid input</h2>
-<p>A document can be valid JSON and still contain a value your program cannot use. In this example the sender quoted a number. The helper uses <a href="errors.html">the question mark operator</a> to return a decoding error to its caller. The caller decides what to display.</p>
-<figure class="code blowfish"><figcaption><span>sensor.bf</span><a download href="examples/codecs/sensor.bf" aria-label="Download sensor.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">json</span>}
-<span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">json</span><span class="o">::</span>{<span class="nc">CodecResult</span>}
-
-<span class="k">alias</span> <span class="nc">Sensor</span> <span class="o">=</span> { <span class="n">id</span>: <span class="kt">u8</span>, <span class="n">name</span>: <span class="nc">Str</span> }
-
-<span class="k">fn</span> <span class="nf">normalize</span>(<span class="n">text</span>: <span class="nc">Str</span>) <span class="o">-&gt;</span> <span class="nc">CodecResult</span>[<span class="nc">Str</span>] {
-    <span class="k">let</span> <span class="n">sensor</span> <span class="o">=</span> <span class="n">json</span>.<span class="n">decode</span>[<span class="nc">Sensor</span>](<span class="n">text</span>)<span class="o">?</span>
-    <span class="n">json</span>.<span class="nf">try_encode</span>(<span class="n">sensor</span>)
-}
-
-<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
-    <span class="k">let</span> <span class="n">text</span> <span class="o">=</span> <span class="s">&quot;</span><span class="se">\{\&quot;</span><span class="s">id</span><span class="se">\&quot;</span><span class="s">:</span><span class="se">\&quot;</span><span class="s">42</span><span class="se">\&quot;</span><span class="s">,</span><span class="se">\&quot;</span><span class="s">name</span><span class="se">\&quot;</span><span class="s">:</span><span class="se">\&quot;</span><span class="s">Oslo</span><span class="se">\&quot;</span><span class="s">}&quot;</span>
-    <span class="k">match</span> <span class="nf">normalize</span>(<span class="n">text</span>) {
-        <span class="nt">#Ok</span>(<span class="n">clean</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">clean</span>)
-        <span class="nt">#JsonError</span>(<span class="n">message</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;Cannot read sensor: </span><span class="si">{</span><span class="n">message</span><span class="si">}</span><span class="s">&quot;</span>)
-    }
-}
-</code></pre></figure>
-<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Cannot read sensor: id: expected integer
-</code></pre></figure>
-<p>Try replacing the quoted <code>&quot;42&quot;</code> in the input with the number <code>42</code>. Then try <code>256</code>. The latter is an integer, but it does not fit in a <code>u8</code>.</p>
-<p>When a sender changes its schema, remember these rules for <code>std::json</code>.</p>
+<p>Decoding rules for <code>std::json</code>:</p>
 <ul>
-<li>Adding a key is safe for readers that ignore it. Unknown keys disappear when you encode the decoded record again.</li>
-<li>Removing a required key causes a decoding error. A missing nullable key and an explicit <code>null</code> both produce <code>null</code>.</li>
-<li>Field types enforce representation limits. Your application still needs to check business rules, such as whether a sensor ID is registered.</li>
+<li>Missing nullable record fields (<code>T?</code> or <code>field?: T</code>) default to <code>null</code>.</li>
+<li>Extra unknown JSON object keys are ignored.</li>
+<li>Integer fields check exact width bounds (<code>u8</code> rejects <code>256</code> or <code>-1</code>).</li>
+<li>Variants use single-key externally tagged objects (<code>{&quot;Calm&quot;:null}</code>, <code>{&quot;Frost&quot;:-4}</code>).</li>
 </ul>
-<h2 id="build-a-custom-codec-for-one-value">Build a custom codec for one value</h2>
-<p>Imagine a device that sends one byte when you ask whether a light is on. It sends the letter <code>Y</code> for on and <code>N</code> for off. Your program uses a <code>Bool</code>. You need two rules to translate between them.</p>
-<div class="table" tabindex="0"><table>
-<thead>
-<tr>
-<th>In your program</th>
-<th>What you send</th>
-<th>What you get back when you decode it</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>true</code></td>
-<td><code>b&quot;Y&quot;</code></td>
-<td><code>true</code></td>
-</tr>
-<tr>
-<td><code>false</code></td>
-<td><code>b&quot;N&quot;</code></td>
-<td><code>false</code></td>
-</tr>
-</tbody>
-</table></div>
-<p>The <code>b</code> prefix means <a href="text.html">bytes</a>. Here <code>b&quot;Y&quot;</code> contains one byte. If the device sends <code>b&quot;?&quot;</code>, treating it as <code>false</code> would tell you the light is off when you actually have no idea. The decoder should report an error.</p>
-<p>For a single switch, you could call <code>encode_bool</code> and <code>decode_bool</code> directly. The reason to make them part of a codec is <strong>reuse</strong>. Once Blowfish knows how your format stores a Boolean, it can use that rule for every Boolean field in a record. You only need to tell it how to combine the fields and how to separate them again.</p>
-<p>Save this as <code>yes_no.bf</code> and run <code>bf run yes_no.bf</code>. Start by reading the two functions with <code>bool</code> in their names. Those are the rules for the device.</p>
-<figure class="code blowfish"><figcaption><span>yes_no.bf</span><a download href="examples/codecs/yes_no.bf" aria-label="Download yes_no.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">meta</span>}
+<figure class="code blowfish"><figcaption><span>json_typed.bf</span><a download href="examples/codecs/json_typed.bf" aria-label="Download json_typed.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">json</span>}
 
-<span class="k">alias</span> <span class="nc">Result</span>[<span class="nc">T</span>] <span class="o">=</span> [<span class="nt">#Ok</span>(<span class="nc">T</span>) | <span class="nt">#FlagError</span>(<span class="nc">Str</span>)]
-
-<span class="k">fn</span> <span class="n">to_value</span>[<span class="nc">T</span>](<span class="n">value</span>: <span class="nc">T</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bytes</span>] { <span class="n">meta</span>.<span class="n">dispatch</span>[<span class="nc">T</span>](<span class="n">value</span>, { <span class="n">bool</span>: <span class="n">encode_bool</span> }) }
-<span class="k">fn</span> <span class="n">from_value</span>[<span class="nc">T</span>](<span class="n">data</span>: <span class="nc">Bytes</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">T</span>] { <span class="n">meta</span>.<span class="n">dispatch</span>[<span class="nc">T</span>](<span class="n">data</span>, { <span class="n">bool</span>: <span class="n">decode_bool</span> }) }
-
-<span class="k">fn</span> <span class="nf">encode_bool</span>(<span class="n">value</span>: <span class="nc">Bool</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bytes</span>] {
-    <span class="k">if</span> <span class="n">value</span> { <span class="nt">#Ok</span>(<span class="s">b&quot;Y&quot;</span>) } <span class="k">else</span> { <span class="nt">#Ok</span>(<span class="s">b&quot;N&quot;</span>) }
-}
-
-<span class="k">fn</span> <span class="nf">decode_bool</span>(<span class="n">data</span>: <span class="nc">Bytes</span>) <span class="o">-&gt;</span> <span class="nc">Result</span>[<span class="nc">Bool</span>] {
-    <span class="k">if</span> <span class="n">data</span> <span class="o">==</span> <span class="s">b&quot;Y&quot;</span> { <span class="k">return</span> <span class="nt">#Ok</span>(<span class="kc">true</span>) }
-    <span class="k">if</span> <span class="n">data</span> <span class="o">==</span> <span class="s">b&quot;N&quot;</span> { <span class="k">return</span> <span class="nt">#Ok</span>(<span class="kc">false</span>) }
-    <span class="nt">#FlagError</span>(<span class="s">&quot;expected Y or N&quot;</span>)
-}
+<span class="k">type</span> <span class="nc">Station</span> <span class="o">=</span> { <span class="n">name</span>: <span class="nc">Str</span>, <span class="n">degrees</span>: <span class="kt">f64</span>, <span class="n">note</span><span class="o">?</span>: <span class="nc">Str</span> }
+<span class="k">type</span> <span class="nc">Status</span> <span class="o">=</span> [<span class="nt">#Calm</span> | <span class="nt">#Frost</span>(<span class="nc">Int</span>)]
+<span class="k">type</span> <span class="nc">Report</span> <span class="o">=</span> { <span class="n">station</span>: <span class="nc">Station</span>, <span class="n">status</span>: <span class="nc">Status</span>, <span class="n">samples</span>: <span class="nc">Vec</span>[<span class="kt">u8</span>] }
 
 <span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">to_value</span>(<span class="kc">true</span>))
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">from_value</span>[<span class="nc">Bool</span>](<span class="s">b&quot;N&quot;</span>))
-    <span class="k">match</span> <span class="n">from_value</span>[<span class="nc">Bool</span>](<span class="s">b&quot;?&quot;</span>) {
-        <span class="nt">#Ok</span>(<span class="n">value</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">value</span>)
-        <span class="nt">#FlagError</span>(<span class="n">message</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;Cannot read flag: </span><span class="si">{</span><span class="n">message</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="k">let</span> <span class="n">raw</span> <span class="o">=</span> <span class="s">b&quot;{</span><span class="se">\&quot;</span><span class="s">station</span><span class="se">\&quot;</span><span class="s">:{</span><span class="se">\&quot;</span><span class="s">name</span><span class="se">\&quot;</span><span class="s">:</span><span class="se">\&quot;</span><span class="s">Oslo</span><span class="se">\&quot;</span><span class="s">,</span><span class="se">\&quot;</span><span class="s">degrees</span><span class="se">\&quot;</span><span class="s">:7.5,</span><span class="se">\&quot;</span><span class="s">extra</span><span class="se">\&quot;</span><span class="s">:1},</span><span class="se">\&quot;</span><span class="s">status</span><span class="se">\&quot;</span><span class="s">:{</span><span class="se">\&quot;</span><span class="s">Frost</span><span class="se">\&quot;</span><span class="s">:-3},</span><span class="se">\&quot;</span><span class="s">samples</span><span class="se">\&quot;</span><span class="s">:[10,20]}&quot;</span>
+    <span class="k">let</span> <span class="n">report</span> <span class="o">=</span> <span class="n">json</span>.<span class="n">decode_bytes</span>[<span class="nc">Report</span>](<span class="n">raw</span>)<span class="o">?</span>
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">report</span>.<span class="n">station</span>.<span class="n">name</span><span class="si">}</span><span class="s">: </span><span class="si">{</span><span class="n">report</span>.<span class="n">station</span>.<span class="n">degrees</span><span class="si">}</span><span class="s"> note=</span><span class="si">{</span><span class="n">report</span>.<span class="n">station</span>.<span class="n">note</span> <span class="o">??</span> <span class="s">&quot;none&quot;</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">json</span>.<span class="nf">try_encode</span>(<span class="n">report</span>)<span class="o">?</span>)
+
+    <span class="c1">// Invalid width is caught with a field-scoped error message:</span>
+    <span class="k">let</span> <span class="n">bad</span> <span class="o">=</span> <span class="n">json</span>.<span class="n">decode_bytes</span>[{ <span class="n">id</span>: <span class="kt">u8</span> }](<span class="s">b&quot;{</span><span class="se">\&quot;</span><span class="s">id</span><span class="se">\&quot;</span><span class="s">:300}&quot;</span>)
+    <span class="k">match</span> <span class="n">bad</span> {
+        <span class="nt">#Ok</span>(<span class="n">_</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;unexpected&quot;</span>)
+        <span class="nt">#JsonError</span>(<span class="n">msg</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;error: </span><span class="si">{</span><span class="n">msg</span><span class="si">}</span><span class="s">&quot;</span>)
     }
-}
-</code></pre></figure>
-<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>#Ok(b&quot;Y&quot;)
-#Ok(false)
-Cannot read flag: expected Y or N
-</code></pre></figure>
-<h3 id="who-calls-encode-bool-and-decode-bool">Who calls encode_bool and decode_bool?</h3>
-<p>You call <code>to_value</code> and <code>from_value</code>. The table inside each <code>meta.dispatch</code> tells the compiler which function to call for each type. For example, <code>bool: encode_bool</code> means “when <code>T</code> is a Boolean, call <code>encode_bool</code>.” You choose the names. You could rename that function to <code>write_switch</code> and change the entry to <code>bool: write_switch</code>.</p>
-<div class="table" tabindex="0"><table>
-<thead>
-<tr>
-<th>Call in main</th>
-<th>What the compiler knows</th>
-<th>Helper it selects</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>to_value(true)</code></td>
-<td>The input is a <code>Bool</code></td>
-<td><code>encode_bool(true)</code></td>
-</tr>
-<tr>
-<td><code>from_value[Bool](b&quot;N&quot;)</code></td>
-<td>You asked for a <code>Bool</code></td>
-<td><code>decode_bool(b&quot;N&quot;)</code></td>
-</tr>
-<tr>
-<td><code>from_value[Bool](b&quot;?&quot;)</code></td>
-<td>You still want a <code>Bool</code></td>
-<td><code>decode_bool(b&quot;?&quot;)</code>, which returns an error</td>
-</tr>
-</tbody>
-</table></div>
-<p>Read <code>T</code> as “the type my program works with.” In this example, <code>T</code> is <code>Bool</code>. The other type, <code>Bytes</code>, is what the device understands.</p>
-<ul>
-<li>When writing, the input to <code>to_value</code> tells the compiler that <code>T</code> is <code>Bool</code>. It selects the Boolean entry in the first table and passes it the switch setting.</li>
-<li>When reading, the input is always bytes. You tell <code>from_value</code> the type to build with <code>[Bool]</code>. The compiler selects the Boolean entry in the second table and passes it the bytes.</li>
-</ul>
-<p>Try changing the last input from <code>b&quot;?&quot;</code> to <code>b&quot;Y&quot;</code>. The last line becomes <code>true</code>. Now try <code>to_value(42)</code>. That fails <strong>at compile time</strong> because neither an <code>i64</code> case nor an <code>otherwise</code> fallback is present in the first table. A bad byte is different. The program can decode Booleans, but that particular input fails <strong>at runtime</strong>.</p>
-<p>Next, <a href="metadata.html#write-your-own-codec">extend this codec to a record</a> and see exactly how two flags become <code>b&quot;NY&quot;</code>.</p>
-<h2 id="use-a-binary-codec">Use a binary codec</h2>
-<p>A codec module can use <code>Bytes</code> directly. Download the example <a href="examples/codecs/framed.bf">framed.bf</a> and save it beside <code>binary.bf</code>. The <code>framed</code> module is a teaching example supplied with this chapter. The compiler finds it through <code>use framed</code>.</p>
-<figure class="code blowfish"><figcaption><span>binary.bf</span><a download href="examples/codecs/binary.bf" aria-label="Download binary.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
-<span class="k">use</span> <span class="n">framed</span>
-
-<span class="k">alias</span> <span class="nc">Station</span> <span class="o">=</span> { <span class="n">code</span>: <span class="kt">u64</span>, <span class="n">name</span>: <span class="nc">Str</span> }
-
-<span class="k">fn</span> <span class="nf">round_trip</span>(<span class="n">station</span>: <span class="nc">Station</span>) <span class="o">-&gt;</span> [<span class="nt">#Ok</span>(<span class="nc">Station</span>) | <span class="nt">#FrameError</span>(<span class="nc">Str</span>)] {
-    <span class="k">let</span> <span class="n">packet</span> <span class="o">=</span> <span class="n">framed</span>.<span class="nf">to_value</span>(<span class="n">station</span>)<span class="o">?</span>
-    <span class="n">framed</span>.<span class="n">from_value</span>[<span class="nc">Station</span>](<span class="n">packet</span>)
-}
-
-<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
-    <span class="k">let</span> <span class="n">station</span>: <span class="nc">Station</span> <span class="o">=</span> { <span class="n">code</span>: <span class="m">42</span>, <span class="n">name</span>: <span class="s">&quot;Oslo&quot;</span> }
-    <span class="k">match</span> <span class="nf">round_trip</span>(<span class="n">station</span>) {
-        <span class="nt">#Ok</span>(<span class="n">copy</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">copy</span>.<span class="n">code</span><span class="si">}</span><span class="s">: </span><span class="si">{</span><span class="n">copy</span>.<span class="n">name</span><span class="si">}</span><span class="s">&quot;</span>)
-        <span class="nt">#FrameError</span>(<span class="n">message</span>) <span class="o">=&gt;</span> <span class="n">io</span>.<span class="nf">println</span>(<span class="n">message</span>)
-    }
-}
-</code></pre></figure>
-<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>42: Oslo
-</code></pre></figure>
-<p>Run <code>bf run binary.bf</code>. Here <code>to_value</code> produces a binary packet and <code>from_value</code> reads one. The error tag is now <code>#FrameError</code>. No JSON conversion is involved.</p>
-<p>The <a href="metadata.html#write-your-own-codec">flag codec</a> knew that each field took exactly one byte. Here a name can be any length. How does the reader know where it ends? The <code>framed</code> codec writes a small table of positions at the start of the packet. Each position counts bytes from the start of the packet.</p>
-<div class="table" tabindex="0"><table>
-<thead>
-<tr>
-<th>Byte range</th>
-<th>What the writer puts there</th>
-<th>What the reader learns</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>0–3</td>
-<td>The number <code>12</code></td>
-<td>Skip 12 bytes to reach the first field</td>
-</tr>
-<tr>
-<td>4–7</td>
-<td>The number <code>20</code></td>
-<td>The code ends just before byte 20</td>
-</tr>
-<tr>
-<td>8–11</td>
-<td>The number <code>24</code></td>
-<td>The name ends just before byte 24</td>
-</tr>
-<tr>
-<td>12–19</td>
-<td>The number <code>42</code> stored as a <code>u64</code></td>
-<td>The station code is 42</td>
-</tr>
-<tr>
-<td>20–23</td>
-<td>The four UTF-8 bytes for <code>Oslo</code></td>
-<td>The station name is Oslo</td>
-</tr>
-</tbody>
-</table></div>
-<p>Try changing <code>Oslo</code> to <code>Rome</code>. The positions stay the same. Change it to <code>Paris</code> and only the last position changes, from 24 to 25.</p>
-<p>This format supports the full <code>u64</code> range. Because the packet omits field names, both programs must agree on field order and types. Renaming a field can change its position. Test a new schema against packets written by the previous version before deploying it.</p>
-<h2 id="test-a-codec">Test a codec</h2>
-<p>Start with a round trip and compare the decoded value with the original. Also check a known input from another program so that matching mistakes in the encoder and decoder cannot hide each other. Include at least one invalid input and verify that the decoder rejects it.</p>
-<p>Save this test beside <code>framed.bf</code> and run <code>bf test packet_test.bf --check-leaks</code>. The first four bytes give the header length, the next four give the end of the only field, and the final two spell <code>BF</code>.</p>
-<figure class="code blowfish"><figcaption><span>packet_test.bf</span><a download href="examples/codecs/packet_test.bf" aria-label="Download packet_test.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">testing</span>
-<span class="k">use</span> <span class="n">framed</span>
-
-<span class="k">alias</span> <span class="nc">Label</span> <span class="o">=</span> { <span class="n">name</span>: <span class="nc">Str</span> }
-
-<span class="k">fn</span> <span class="nf">test_known_packet</span>() {
-    <span class="k">let</span> <span class="n">packet</span> <span class="o">=</span> <span class="s">b&quot;</span><span class="se">\x</span><span class="s">08</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">0A</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00BF&quot;</span>
-    <span class="k">let</span> <span class="n">label</span>: <span class="nc">Label</span> <span class="o">=</span> { <span class="n">name</span>: <span class="s">&quot;BF&quot;</span> }
-    <span class="n">testing</span>.<span class="nf">assert_eq</span>(<span class="n">framed</span>.<span class="nf">to_value</span>(<span class="n">label</span>)<span class="o">?</span>, <span class="n">packet</span>)<span class="o">?</span>
-    <span class="n">testing</span>.<span class="nf">assert_eq</span>(<span class="n">framed</span>.<span class="n">from_value</span>[<span class="nc">Label</span>](<span class="n">packet</span>)<span class="o">?</span>, <span class="n">label</span>)<span class="o">?</span>
     <span class="nt">#Ok</span>(())
 }
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Oslo: 7.5 note=none
+{&quot;station&quot;:{&quot;name&quot;:&quot;Oslo&quot;,&quot;degrees&quot;:7.5,&quot;note&quot;:null},&quot;status&quot;:{&quot;Frost&quot;:-3},&quot;samples&quot;:[10,20]}
+error: id: number out of range
+</code></pre></figure>
+<h2 id="custom-overrides-tojson-and-fromjson-and-dynamic-json">Custom Overrides (<code>ToJson</code> and <code>FromJson</code>) and Dynamic <code>Json</code></h2>
+<p>Nominal types can customize their JSON representation — and <code>opaque type</code>s <strong>must</strong> implement <code>ToJson</code> / <code>FromJson</code> to participate in typed JSON codecs, preserving encapsulation.</p>
+<figure class="code blowfish"><figcaption><span>json_custom.bf</span><a download href="examples/codecs/json_custom.bf" aria-label="Download json_custom.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">json</span>}
+<span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">json</span><span class="o">::</span>{<span class="nc">Json</span>, <span class="nc">ToJson</span>, <span class="nc">FromJson</span>}
 
-<span class="k">fn</span> <span class="nf">test_truncated_packet</span>() {
-    <span class="k">let</span> <span class="n">short</span> <span class="o">=</span> <span class="s">b&quot;</span><span class="se">\x</span><span class="s">08</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">0A</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00</span><span class="se">\x</span><span class="s">00B&quot;</span>
-    <span class="k">match</span> <span class="n">framed</span>.<span class="n">from_value</span>[<span class="nc">Label</span>](<span class="n">short</span>) {
-        <span class="nt">#FrameError</span>(<span class="n">_</span>) <span class="o">=&gt;</span> <span class="nt">#Ok</span>(())
-        <span class="nt">#Ok</span>(<span class="n">_</span>) <span class="o">=&gt;</span> <span class="n">testing</span>.<span class="nf">fail</span>(<span class="s">&quot;accepted a truncated packet&quot;</span>)
+<span class="k">opaque</span> <span class="k">type</span> <span class="nc">Celsius</span> <span class="o">=</span> <span class="nc">Int</span>
+
+<span class="k">impl</span> <span class="nc">ToJson</span> <span class="k">for</span> <span class="nc">Celsius</span> {
+    <span class="k">fn</span> <span class="nf">to_json</span>(<span class="kc">self</span>) <span class="o">-&gt;</span> <span class="nc">Json</span> { <span class="n">json</span>.<span class="nf">str_val</span>(<span class="s">&quot;</span><span class="si">{</span><span class="kc">self</span>.<span class="nf">inner</span>()<span class="si">}</span><span class="s">C&quot;</span>) }
+}
+
+<span class="k">impl</span> <span class="nc">FromJson</span> <span class="k">for</span> <span class="nc">Celsius</span> {
+    <span class="k">fn</span> <span class="nf">from_json</span>(<span class="n">val</span>: <span class="nc">Json</span>) <span class="o">-&gt;</span> [<span class="nt">#Ok</span>(<span class="nc">Celsius</span>) | <span class="nt">#JsonError</span>(<span class="nc">Str</span>)] {
+        <span class="k">let</span> <span class="n">s</span> <span class="o">=</span> <span class="n">json</span>.<span class="nf">as_str</span>(<span class="n">val</span>)
+        <span class="k">if</span> <span class="n">s</span> <span class="o">==</span> <span class="kc">null</span> <span class="k">or</span> <span class="n">s</span>.<span class="nf">len</span>() <span class="o">&lt;</span> <span class="m">2</span> { <span class="k">return</span> <span class="nt">#JsonError</span>(<span class="s">&quot;expected temperature string&quot;</span>) }
+        <span class="k">let</span> <span class="n">digits</span> <span class="o">=</span> <span class="k">match</span> <span class="n">s</span>.<span class="nf">slice</span>(<span class="m">0</span><span class="o">..</span>(<span class="n">s</span>.<span class="nf">len</span>() <span class="o">-</span> <span class="m">1</span>)) {
+            <span class="nt">#Ok</span>(<span class="n">d</span>) <span class="o">=&gt;</span> <span class="n">d</span>
+            <span class="nt">#OutOfBounds</span> <span class="o">=&gt;</span> <span class="k">return</span> <span class="nt">#JsonError</span>(<span class="s">&quot;invalid Celsius slice&quot;</span>)
+        }
+        <span class="k">match</span> <span class="nc">Int</span>.<span class="nf">parse</span>(<span class="n">digits</span>) {
+            <span class="nt">#Ok</span>(<span class="n">deg</span>) <span class="o">=&gt;</span> <span class="nt">#Ok</span>(<span class="nc">Celsius</span>(<span class="n">deg</span>))
+            <span class="nt">#InvalidInt</span>(<span class="n">_</span>) <span class="o">=&gt;</span> <span class="nt">#JsonError</span>(<span class="s">&quot;invalid Celsius value&quot;</span>)
+        }
     }
 }
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">payload</span> <span class="o">=</span> { <span class="n">label</span>: <span class="s">&quot;roof&quot;</span>, <span class="n">temp</span>: <span class="nc">Celsius</span>(<span class="m">22</span>) }
+    <span class="k">let</span> <span class="n">encoded</span> <span class="o">=</span> <span class="n">json</span>.<span class="nf">try_encode</span>(<span class="n">payload</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">decoded</span> <span class="o">=</span> <span class="n">json</span>.<span class="n">decode</span>[{ <span class="n">label</span>: <span class="nc">Str</span>, <span class="n">temp</span>: <span class="nc">Celsius</span> }](<span class="n">encoded</span>)<span class="o">?</span>
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;encoded=</span><span class="si">{</span><span class="n">encoded</span><span class="si">}</span><span class="s"> temp=</span><span class="si">{</span><span class="n">decoded</span>.<span class="n">temp</span>.<span class="nf">inner</span>()<span class="si">}</span><span class="s">&quot;</span>)
+    <span class="nt">#Ok</span>(())
+}
 </code></pre></figure>
-<p>For the JSON mapping of arrays, tuples and variants, see <a href="metadata.html#how-values-are-represented">how values are represented</a>. To add support for one opaque type to an existing codec, see <a href="metadata.html#custom-nominal-conversions">the Switch example</a>.</p>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>encoded={&quot;label&quot;:&quot;roof&quot;,&quot;temp&quot;:&quot;22C&quot;} temp=22
+</code></pre></figure>
+<h2 id="building-a-custom-binary-codec-with-std-meta">Building a Custom Binary Codec with <code>std::meta</code></h2>
+<p>Any module can define its own wire format using <code>meta.dispatch</code>, <code>meta.try_map_fields</code>, and <code>meta.try_build_fields</code> — completely independent of JSON. Here is a compact self-contained binary record codec (see also <a href="examples/codecs/framed.bf">framed.bf</a> for an offset-table binary format):</p>
+<figure class="code blowfish"><figcaption><span>custom_codec.bf</span><a download href="examples/codecs/custom_codec.bf" aria-label="Download custom_codec.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">meta</span>}
+
+<span class="k">alias</span> <span class="nc">WireResult</span>[<span class="nc">T</span>] <span class="o">=</span> [<span class="nt">#Ok</span>(<span class="nc">T</span>) | <span class="nt">#WireError</span>(<span class="nc">Str</span>)]
+
+<span class="k">fn</span> <span class="n">pack</span>[<span class="nc">T</span>](<span class="n">value</span>: <span class="nc">T</span>) <span class="o">-&gt;</span> <span class="nc">WireResult</span>[<span class="nc">Bytes</span>] {
+    <span class="n">meta</span>.<span class="n">dispatch</span>[<span class="nc">T</span>](<span class="n">value</span>, {
+        <span class="n">bool</span>: <span class="n">pack_bool</span>,
+        <span class="kt">u32</span>: <span class="n">pack_u32</span>,
+        <span class="n">record</span>: <span class="n">pack_record</span>,
+        <span class="n">otherwise</span>: <span class="n">pack_unsupported</span>,
+    })
+}
+
+<span class="k">fn</span> <span class="nf">pack_bool</span>(<span class="n">b</span>: <span class="nc">Bool</span>) <span class="o">-&gt;</span> <span class="nc">WireResult</span>[<span class="nc">Bytes</span>] {
+    <span class="nt">#Ok</span>(<span class="k">if</span> <span class="n">b</span> { <span class="s">b&quot;</span><span class="se">\x</span><span class="s">01&quot;</span> } <span class="k">else</span> { <span class="s">b&quot;</span><span class="se">\x</span><span class="s">00&quot;</span> })
+}
+
+<span class="k">fn</span> <span class="nf">pack_u32</span>(<span class="n">n</span>: <span class="kt">u32</span>) <span class="o">-&gt;</span> <span class="nc">WireResult</span>[<span class="nc">Bytes</span>] {
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">buf</span> <span class="o">=</span> <span class="nc">Bytes</span>.<span class="nf">with_capacity</span>(<span class="m">4</span>)
+    <span class="n">buf</span>.<span class="nf">write_u32_be</span>(<span class="n">n</span>)
+    <span class="nt">#Ok</span>(<span class="n">buf</span>)
+}
+
+<span class="k">fn</span> <span class="n">pack_field</span>[<span class="nc">F</span>](<span class="n">name</span>: <span class="nc">Str</span>, <span class="n">index</span>: <span class="kt">usize</span>, <span class="n">value</span>: <span class="nc">F</span>) <span class="o">-&gt;</span> <span class="nc">WireResult</span>[<span class="nc">Bytes</span>] {
+    <span class="k">let</span> <span class="n">_</span> <span class="o">=</span> <span class="n">name</span>
+    <span class="k">let</span> <span class="n">_</span> <span class="o">=</span> <span class="n">index</span>
+    <span class="n">pack</span>[<span class="nc">F</span>](<span class="n">value</span>)
+}
+
+<span class="k">fn</span> <span class="n">pack_record</span>[<span class="nc">T</span>](<span class="n">rec</span>: <span class="nc">T</span>) <span class="o">-&gt;</span> <span class="nc">WireResult</span>[<span class="nc">Bytes</span>] {
+    <span class="k">let</span> <span class="n">parts</span> <span class="o">=</span> <span class="n">meta</span>.<span class="n">try_map_fields</span>[<span class="nc">Bytes</span>](<span class="n">rec</span>, <span class="n">pack_field</span>)
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">out</span> <span class="o">=</span> <span class="nc">Bytes</span>.<span class="nf">with_capacity</span>(<span class="m">16</span>)
+    <span class="k">for</span> <span class="n">part</span> <span class="k">in</span> <span class="n">parts</span> { <span class="n">out</span>.<span class="nf">append</span>(<span class="n">part</span>) }
+    <span class="nt">#Ok</span>(<span class="n">out</span>)
+}
+
+<span class="k">fn</span> <span class="n">pack_unsupported</span>[<span class="nc">T</span>](<span class="n">_</span>: <span class="nc">T</span>) <span class="o">-&gt;</span> <span class="nc">WireResult</span>[<span class="nc">Bytes</span>] {
+    <span class="nt">#WireError</span>(<span class="s">&quot;unsupported wire type&quot;</span>)
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">id</span>: <span class="kt">u32</span> <span class="o">=</span> <span class="m">513</span>
+    <span class="k">let</span> <span class="n">ok</span> <span class="o">=</span> <span class="nf">pack</span>({ <span class="n">active</span>: <span class="kc">true</span>, <span class="n">id</span>: <span class="n">id</span> })<span class="o">?</span>
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;len=</span><span class="si">{</span><span class="n">ok</span>.<span class="nf">len</span>()<span class="si">}</span><span class="s"> flag=</span><span class="si">{</span><span class="n">ok</span>[<span class="m">0</span>]<span class="si">}</span><span class="s"> id=</span><span class="si">{</span><span class="n">ok</span>.<span class="nf">read_u32_be</span>(<span class="m">1</span>)<span class="o">?</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>len=5 flag=1 id=513
+</code></pre></figure>
 </article>
-    <nav class="pager" aria-label="Adjacent chapters"><a href="collections.html"><small>← Previous</small>Collections</a><a href="closures.html"><small>Next →</small>Closures and iteration</a></nav>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="metadata.html"><small>← Previous</small>Metadata & reflection</a><a href="memory.html"><small>Next →</small>Perceus RC, FBIP & Weak</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#read-and-write-json">Read and write JSON</a><a href="#choose-the-right-function">Choose the right function</a><a href="#handle-invalid-input">Handle invalid input</a><a href="#build-a-custom-codec-for-one-value">Build a custom codec for one value</a><a href="#who-calls-encode-bool-and-decode-bool">Who calls encode_bool and decode_bool?</a><a href="#use-a-binary-codec">Use a binary codec</a><a href="#test-a-codec">Test a codec</a></nav>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#typed-json-encoding-and-decoding">Typed JSON Encoding and Decoding</a><a href="#custom-overrides-tojson-and-fromjson-and-dynamic-json">Custom Overrides (`ToJson` and `FromJson`) and Dynamic `Json`</a><a href="#building-a-custom-binary-codec-with-std-meta">Building a Custom Binary Codec with `std::meta`</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>
 <dialog id="search" aria-label="Search the manual">
-  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
   <div id="results"></div>
 </dialog>
 </body>

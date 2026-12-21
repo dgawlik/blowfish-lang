@@ -1,9 +1,13 @@
-use std::io
+use std::{io, json}
 
-fn describe(city: Str, degrees: Int) -> Str {
-    "{city} reports {degrees} degrees"
+type Station = { city: Str, degrees: Int, note?: Str }
+
+fn summarize(s: { city: Str, degrees: Int, ..r }) -> Str {
+    "{s.city} reports {s.degrees} degrees"
 }
 
 effect fn main() {
-    io.println(describe("Oslo", 7))
+    let reading = Station { city: "Oslo", degrees: 7 }
+    io.println(summarize(reading))
+    io.println(json.encode(reading))
 }

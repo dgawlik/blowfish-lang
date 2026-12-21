@@ -1,13 +1,13 @@
 use std::io
 
-fn sum(values: Vec[Int]) -> Int {
+fn sum(limit: Int) -> Int {
     let mut total = 0
-    for value in values { total = total + value }
+    for n in 1..=limit {
+        total = total + n
+    }
     total
 }
 
 effect fn main() {
-    let mut values = Vec.with_capacity[Int](1000)
-    for n in 1..=1000 { values.push(n) }
-    io.println(sum(values))
+    io.println(sum(100))
 }

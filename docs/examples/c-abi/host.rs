@@ -1,8 +1,5 @@
 #[repr(C)]
-struct Point {
-    x: f64,
-    y: f64,
-}
+struct Point { x: f64, y: f64 }
 
 #[cfg(windows)]
 #[link(name = "advapi32")]
@@ -18,7 +15,6 @@ unsafe extern "C" {
 
 fn main() {
     let mut p = Point { x: 2.0, y: 1.0 };
-    // Both calls use a live, aligned Point and retain no pointer.
     unsafe {
         bf_rt_init();
         translate(&mut p, 3.0, 0.0);

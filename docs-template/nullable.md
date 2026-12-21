@@ -1,51 +1,67 @@
-# Nullability and type narrowing
+# Nullability and Type Narrowing
 
-A nickname may be absent without anything having gone wrong. Write `Str?` to allow either a string or `null`. An empty string is still a present string.
+Every Blowfish type `T` is non-null by default. Writing `T?` forms the flat nullable supertype (`T <: T?`, `Null <: T?`, and `T?? == T?`), replacing `Option[T]` with zero-overhead pointer niches for heap types and flow-sensitive smart-casts.
 
-## Supply a fallback
+## Fallbacks, Optional Chaining and Smart-Casts
 
-```blowfish nickname.bf
+| Expression | Behavior when value is `null` |
+| --- | --- |
+| `x ?? fallback` | Evaluates and returns `fallback` (right-associative: `a ?? b ?? c`) |
+| `x?.field` / `x?.method()` / `x?.0` | Short-circuits and produces `null` without calling the method |
+| `if x != null { ... }` | Skips branch; inside the true branch `x` is narrowed to `T` |
+| `if x == null { return ... }` | Narrows `x` to `T` for the rest of the enclosing block |
+
+Assigning `x = null` drops `x`'s previous Perceus reference immediately and writes the `0x0` null sentinel.
+
+```blowfish nullability.bf
 use std::io
 
-type Station = { name: Str, nickname: Str? }
+type Station = { name: Str, nickname: Str?, coords: (Int, Int)? }
 
-fn label(station: Station) -> Str {
-    station.nickname ?? station.name
+fn display_name(s: Station) -> Str {
+    s.nickname ?? s.name
 }
 
-fn length(text: Str?) -> usize {
-    if text != null { text.len() } else { 0 }
+fn nick_length(text: Str?) -> usize {
+    if text == null { return 0 }
+    text.len() // Narrowed to `Str` after early return
 }
 
 effect fn main() {
-    let a = Station { name: "North Ridge", nickname: null }
-    let b = Station { ..a, nickname: "NR" }
-    io.println(label(a))
-    io.println(length(b.nickname))
-    io.println(a.nickname?.len() ?? 0)
+    let a = Station { name: "North Ridge", nickname: null, coords: null }
+    let b = Station { ..a, nickname: "NR", coords: (59, 10) }
+
+    io.println(display_name(a))
+    io.println("len(a)={nick_length(a.nickname)} len(b)={nick_length(b.nickname)}")
+    io.println("chain(a)={a.nickname?.len() ?? 0} lat(b)={b.coords?.0 ?? -1}")
 }
 ```
 
 ```text output
 North Ridge
-2
-0
+len(a)=0 len(b)=2
+chain(a)=0 lat(b)=59
 ```
 
-| Expression | What happens when the value is absent? |
-| --- | --- |
-| `name ?? fallback` | Evaluate and return the fallback |
-| `name?.len()` | Skip the method call and produce `null` |
-| `if name != null { ... }` | Skip the block |
+## Smart-Cast Invalidation on `mut` Places
 
-Inside the true branch of `length`, the compiler knows `text` is a `Str`. This is **flow-sensitive narrowing**. No cast is needed. A reassignment or mutable call that could change the tested location can invalidate the proof. If you need a stable value across an update, bind it to a new immutable local first.
+If a `mut` variable has been narrowed to `T`, any subsequent write to that variable (or passing it to a `mut` call) immediately **invalidates** the smart-cast back to `T?`. Bind an immutable local (`let stable = x`) when you need the narrowed value to stay valid across mutations.
 
-## Missing field or missing value?
+```blowfish smart_cast.bf
+use std::io
 
-`nickname: Str?` requires a field in the record and permits a null value. A field declared `nickname?: Str` can be omitted from construction. Keeping the two spellings distinct helps when designing an API where callers often omit optional data.
+effect fn main() {
+    let mut cached: Str? = "ready"
+    if cached != null {
+        let snapshot = cached        // Immutable `Str`
+        cached = null                // Drops old RC and invalidates smart-cast on `cached`
+        io.println("snapshot={snapshot} now={cached ?? "cleared"}")
+    }
+}
+```
 
-## Pick the right kind of absence
+```text output
+snapshot=ready now=cleared
+```
 
-Use `T?` when every absence has the same meaning. Use [tagged variants](variants.md) when a caller must distinguish a missing key, invalid text or a failed read. The postfix `?` on a result expression has a different job, explained in [the next chapter](errors.md).
-
-**Try it.** Set `nickname` to `""` and print `label` between brackets. The fallback runs only for `null`.
+> **`T?` vs `#Tag` variants:** Use `T?` when absence has one uniform meaning. Use tagged variants when callers must distinguish error causes or when `null` is itself a valid element (for example, `vec.try_get(i)` returns `[#Ok(T) | #OutOfBounds]` so `Vec[Int?]` never confuses a stored `null` with an out-of-bounds index). Never apply postfix `?` to `T?` — postfix `?` is strictly for `[#Ok(T) | ..r]` variants.

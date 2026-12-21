@@ -3,7 +3,7 @@
 /// A weather station with a private display name.
 pub opaque type Station = { name: Str }
 
-/// Construct a station. Supply a human-readable name.
+/// Construct a station.
 pub fn station(name: Str) -> Station {
     Station { name: name }
 }

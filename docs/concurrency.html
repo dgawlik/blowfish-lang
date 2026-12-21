@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Threads, Bounded Mailboxes and CoW Transfer · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Threads, Bounded Mailboxes and CoW Transfer · Blowfish Manual</title>
+  <link rel="icon" href="fish.svg">
+  <link rel="stylesheet" href="style.css">
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <script defer src="search.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body class="concurrency">
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="top">
+  <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
+  <button type="button" id="find" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
+  </button>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+  <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
+</div></header>
+<div class="layout">
+  <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html" aria-current="page"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
+  <main id="main">
+    <div class="kicker"><span class="part-badge">Runtime & standard library</span><span class="sep">/</span><span class="num">Chapter 15 of 23</span></div>
+    <article><h1 id="threads-bounded-mailboxes-and-cow-transfer">Threads, Bounded Mailboxes and CoW Transfer</h1>
+<p>Blowfish provides OS threads with <strong>typed bounded mailboxes</strong> (<code>spawn(inbox, cap: N)</code>) and <strong>fork-join workers</strong> (<code>spawn { ... }</code>) — no locks, mutexes, channels, or <code>move</code>/<code>copy</code> keywords.</p>
+<h2 id="bounded-mailboxes-send-close-and-join">Bounded Mailboxes: Send, Close and Join</h2>
+<p>The message type <code>Msg</code> of <code>Thread[Msg, Ret]</code> is inferred automatically from the <code>match</code> arms on <code>inbox.recv()</code>. Default mailbox capacity is <code>64</code>; <code>try_spawn</code> returns <code>[#Ok(Thread[Msg, Ret]) | #SpawnFailed(Str)]</code> on failure (including <code>cap: 0</code>).</p>
+<ul>
+<li><strong>Always <code>close()</code> before <code>join()</code></strong> for workers that loop until <code>#Closed</code>; joining before closing deadlocks.</li>
+<li><code>Inbox[Msg]</code> is strictly thread-confined — it cannot be captured by closures or nested workers.</li>
+<li>Join at most once (<code>try_join</code> returns <code>#AlreadyJoined</code>; a second <code>join()</code> traps with exit <code>101</code>).</li>
+</ul>
+<figure class="code blowfish"><figcaption><span>worker.bf</span><a download href="examples/concurrency/worker.bf" aria-label="Download worker.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">worker</span> <span class="o">=</span> <span class="k">spawn</span>(<span class="n">inbox</span>, <span class="n">cap</span>: <span class="m">2</span>) {
+        <span class="k">let</span> <span class="k">mut</span> <span class="n">total</span> <span class="o">=</span> <span class="m">0</span>
+        <span class="k">loop</span> {
+            <span class="k">match</span> <span class="n">inbox</span>.<span class="nf">recv</span>() {
+                <span class="nt">#Msg</span>(<span class="nt">#Add</span>(<span class="n">n</span>)) <span class="o">=&gt;</span> { <span class="n">total</span> <span class="o">=</span> <span class="n">total</span> <span class="o">+</span> <span class="n">n</span> }
+                <span class="nt">#Closed</span> <span class="o">=&gt;</span> <span class="k">break</span> <span class="n">total</span>
+            }
+        }
+    }
+
+    <span class="n">worker</span>.<span class="nf">send</span>(<span class="nt">#Add</span>(<span class="m">15</span>))<span class="o">?</span>
+    <span class="n">worker</span>.<span class="nf">send</span>(<span class="nt">#Add</span>(<span class="m">27</span>))<span class="o">?</span>
+    <span class="n">worker</span>.<span class="nf">close</span>()
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">worker</span>.<span class="nf">join</span>())
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>42
+</code></pre></figure>
+<h2 id="one-shot-request-reply-ask-and-ask-timeout">One-Shot Request-Reply (<code>ask</code> and <code>ask_timeout</code>)</h2>
+<p><code>worker.ask(fn(reply) { ... })</code> and <code>worker.ask_timeout(ms, fn(reply) { ... })</code> construct a message carrying a one-shot <code>Reply[R]</code> handle. Retain the result, close and join the worker, and only then propagate <code>res?</code> so shutdown always runs cleanly.</p>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Situation</th>
+<th>Outcome</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mailbox full</td>
+<td><code>send</code> blocks; <code>try_send</code> returns <code>#Full</code></td>
+</tr>
+<tr>
+<td>No message ready</td>
+<td><code>try_recv</code> returns <code>#Empty</code></td>
+</tr>
+<tr>
+<td>Worker drops <code>reply</code> without replying</td>
+<td>Caller receives <code>#NoReply</code></td>
+</tr>
+<tr>
+<td>Deadline expires</td>
+<td><code>ask_timeout</code> / <code>recv_timeout</code> returns <code>#Timeout</code></td>
+</tr>
+<tr>
+<td>Caller already timed out / left</td>
+<td><code>reply.send(v)</code> returns <code>#CallerGone</code></td>
+</tr>
+<tr>
+<td>Second reply on same <code>Reply[R]</code></td>
+<td><code>reply.send(v)</code> returns <code>#AlreadyReplied</code></td>
+</tr>
+</tbody>
+</table></div>
+<figure class="code blowfish"><figcaption><span>request.bf</span><a download href="examples/concurrency/request.bf" aria-label="Download request.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">server</span> <span class="o">=</span> <span class="k">spawn</span>(<span class="n">q</span>, <span class="n">cap</span>: <span class="m">4</span>) {
+        <span class="k">loop</span> {
+            <span class="k">match</span> <span class="n">q</span>.<span class="nf">recv</span>() {
+                <span class="nt">#Msg</span>(<span class="nt">#Double</span>(<span class="n">n</span>, <span class="n">reply</span>)) <span class="o">=&gt;</span> {
+                    <span class="k">let</span> <span class="n">_</span> <span class="o">=</span> <span class="n">reply</span>.<span class="nf">send</span>(<span class="n">n</span> <span class="o">*</span> <span class="m">2</span>)
+                }
+                <span class="nt">#Closed</span> <span class="o">=&gt;</span> <span class="k">break</span> ()
+            }
+        }
+    }
+
+    <span class="k">let</span> <span class="n">result</span> <span class="o">=</span> <span class="n">server</span>.<span class="nf">ask_timeout</span>(<span class="m">5000</span>, <span class="k">fn</span>(<span class="n">r</span>) { <span class="nt">#Double</span>(<span class="m">21</span>, <span class="n">r</span>) })
+    <span class="n">server</span>.<span class="nf">close</span>()
+    <span class="n">server</span>.<span class="nf">join</span>()
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">result</span><span class="o">?</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>42
+</code></pre></figure>
+<h2 id="lazy-zero-copy-cow-transfer-mark-shared">Lazy Zero-Copy CoW Transfer (<code>mark_shared</code>)</h2>
+<p>When pure data crosses a thread boundary (<code>spawn</code>, <code>send</code>, <code>ask</code>, <code>reply.send</code>, or thread return):</p>
+<ul>
+<li><strong>Unique (<code>header == 1</code>):</strong> transfers zero-copy staying thread-local non-atomic.</li>
+<li><strong>Aliased (<code>header &gt; 1</code>):</strong> promotes once to shared-immutable atomic (<code>header &lt; 0</code>). Broadcasting a large <code>Bytes</code> or <code>Vec</code> to many workers copies <strong>0 bytes</strong>; if a worker mutates a <code>mut</code> copy, Perceus CoW-clones lazily on write.</li>
+<li><strong>OS handles (<code>File</code>, <code>TcpStream</code>, <code>TcpListener</code>, <code>UdpSocket</code>, <code>ChildProcess</code>) and <code>RawPtr[T]</code>:</strong> require exclusive unique ownership on transfer — passing an aliased handle across threads traps fail-fast with <code>AliasedHandleError</code> (exit <code>101</code>).</li>
+</ul>
+</article>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="memory.html"><small>← Previous</small>Perceus RC, FBIP & Weak</a><a href="io-and-os.html"><small>Next →</small>Files, paths, proc & time</a></nav>
+  </main>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#bounded-mailboxes-send-close-and-join">Bounded Mailboxes: Send, Close and Join</a><a href="#one-shot-request-reply-ask-and-ask-timeout">One-Shot Request-Reply (`ask` and `ask_timeout`)</a><a href="#lazy-zero-copy-cow-transfer-mark-shared">Lazy Zero-Copy CoW Transfer (`mark_shared`)</a></nav>
+    <a class="up" href="#main">Back to top ↑</a>
+  </aside>
+</div>
+<dialog id="search" aria-label="Search the manual">
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
+  <div id="results"></div>
+</dialog>
+</body>
+</html>

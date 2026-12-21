@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="The C ABI · Learn Blowfish with practical programs and checked examples.">
-  <title>The C ABI · Blowfish</title>
+  <meta name="description" content="Direct C ABI (`extern &quot;C&quot;` and `--staticlib`) · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Direct C ABI (`extern &quot;C&quot;` and `--staticlib`) · Blowfish Manual</title>
   <link rel="icon" href="fish.svg">
   <link rel="stylesheet" href="style.css">
-  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
   <script defer src="search.js"></script>
   <script defer src="site.js"></script>
 </head>
@@ -15,89 +15,69 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="top">
   <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
-  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
   <button type="button" id="find" hidden>
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
-    <span>Search manual</span><kbd>Ctrl K</kbd>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
   </button>
-  <a class="reference-link" href="reference.html">Quick reference</a>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
   <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
 </div></header>
 <div class="layout">
   <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
-<a href="index.html"><small>01</small>Your first program</a>
-<a href="numbers.html"><small>02</small>Values and numbers</a>
-<a href="text.html"><small>03</small>Strings and bytes</a>
-<a href="control.html"><small>04</small>Control flow</a>
-<a href="functions.html"><small>05</small>Functions and inference</a>
-<h2>Working with data</h2>
-<a href="records.html"><small>06</small>Records and rows</a>
-<a href="variants.html"><small>07</small>Tagged variants</a>
-<a href="nullable.html"><small>08</small>Nullability</a>
-<a href="errors.html"><small>09</small>Effects and errors</a>
-<a href="collections.html"><small>10</small>Collections</a>
-<a href="codecs.html"><small>11</small>Using codecs</a>
-<h2>Abstraction</h2>
-<a href="closures.html"><small>12</small>Closures and iteration</a>
-<a href="generics.html"><small>13</small>Generics</a>
-<a href="interfaces.html"><small>14</small>Methods and interfaces</a>
-<h2>Runtime</h2>
-<a href="memory.html"><small>15</small>Memory and Perceus</a>
-<a href="reuse.html"><small>16</small>FBIP and weak references</a>
-<a href="threads.html"><small>17</small>Threads and mailboxes</a>
-<a href="http.html"><small>18</small>HTTP clients and servers</a>
-<a href="testing.html"><small>19</small>Testing and debugging</a>
-<h2>Projects</h2>
-<a href="modules.html"><small>20</small>Modules and visibility</a>
-<a href="metadata.html"><small>21</small>Documentation and meta</a>
-<a href="packages.html"><small>22</small>Packages and lockfiles</a>
-<a href="registry.html"><small>23</small>Sparse repositories</a>
-<a href="audit.html"><small>24</small>Capability reports</a>
-<h2>Native code</h2>
-<a href="c-abi.html" aria-current="page"><small>25</small>The C ABI</a>
-<a href="rust.html"><small>26</small>Rust interop</a>
-<a href="performance.html"><small>27</small>Performance</a>
-<a href="reference.html"><small>28</small>Quick reference</a></nav>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html" aria-current="page"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
   <main id="main">
-    <div class="kicker">Native code <span>/</span> 25 of 28</div>
-    <article><h1 id="the-c-abi">The C ABI</h1>
-<p>An application binary interface (ABI) is the agreement about how two pieces of compiled code pass arguments and results. Blowfish lowers <code>extern &quot;C&quot;</code> imports and <code>pub extern &quot;C&quot; fn</code> exports directly to the target platform's native C calling convention (System V AMD64, Windows x64, and AAPCS64 on ARM64).</p>
-<p>In standalone releases (<code>v0.2.0</code>+), both <strong>exporting a static library (<code>bf build --staticlib</code>)</strong> and <strong>importing C libraries (<code>extern &quot;C&quot;</code> + <code>ffi.c_libs</code>)</strong> work <strong>Cargo-free</strong>—no Rust toolchain or Cargo installation is required.</p>
-<h2 id="type-mapping">Type mapping</h2>
-<p>Use the C ABI for fixed-layout scalars, pointers, and <code>repr(C)</code> records. Reference-counted Blowfish types (<code>Str</code>, <code>Bytes</code>, <code>Vec</code>, <code>Map</code>, closures, open variants) cannot cross <code>extern &quot;C&quot;</code> directly; use the <a href="rust.html">Rust bridge</a> or pass raw pointers and lengths instead.</p>
+    <div class="kicker"><span class="part-badge">Native interop & reference</span><span class="sep">/</span><span class="num">Chapter 20 of 23</span></div>
+    <article><h1 id="direct-c-abi-extern-c-and-staticlib">Direct C ABI (<code>extern &quot;C&quot;</code> and <code>--staticlib</code>)</h1>
+<p>Blowfish lowers <code>extern &quot;C&quot;</code> imports and <code>pub extern &quot;C&quot; fn</code> exports <strong>directly in Cranelift</strong> to the target platform's native C calling convention (System V AMD64, Windows x64, and AAPCS64). In standalone releases, both exporting <code>--staticlib</code> archives and importing <code>ffi.c_libs</code> libraries work <strong>100% Cargo-free</strong>.</p>
+<h2 id="type-mapping-and-parameter-modes">Type Mapping and Parameter Modes</h2>
 <div class="table" tabindex="0"><table>
 <thead>
 <tr>
 <th>Blowfish type</th>
-<th>C type (<code>stdint.h</code> / <code>stdbool.h</code>)</th>
+<th>C type</th>
 <th>Rust type</th>
 <th>Notes</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>Int</code> / <code>i64</code></td>
-<td><code>int64_t</code></td>
-<td><code>i64</code></td>
-<td>64-bit signed integer</td>
-</tr>
-<tr>
-<td><code>i8</code>, <code>i16</code>, <code>i32</code>, <code>i128</code></td>
-<td><code>int8_t</code>, <code>int16_t</code>, <code>int32_t</code>, <code>__int128</code></td>
-<td><code>i8</code>, <code>i16</code>, <code>i32</code>, <code>i128</code></td>
+<td><code>Int</code> / <code>i64</code>, <code>i8..i128</code>, <code>u8..u128</code>, <code>isize</code>, <code>usize</code></td>
+<td><code>int64_t</code> … <code>size_t</code></td>
+<td><code>i64</code> … <code>usize</code></td>
 <td>Exact fixed width</td>
-</tr>
-<tr>
-<td><code>u8</code>, <code>u16</code>, <code>u32</code>, <code>u64</code>, <code>u128</code></td>
-<td><code>uint8_t</code>, <code>uint16_t</code>, <code>uint32_t</code>, <code>uint64_t</code>, <code>unsigned __int128</code></td>
-<td><code>u8</code>, <code>u16</code>, <code>u32</code>, <code>u64</code>, <code>u128</code></td>
-<td>Exact fixed width</td>
-</tr>
-<tr>
-<td><code>isize</code> / <code>usize</code></td>
-<td><code>intptr_t</code> / <code>uintptr_t</code> / <code>size_t</code></td>
-<td><code>isize</code> / <code>usize</code></td>
-<td>Pointer-sized integer</td>
 </tr>
 <tr>
 <td><code>f32</code> / <code>f64</code></td>
@@ -109,69 +89,39 @@
 <td><code>Bool</code></td>
 <td><code>uint8_t</code> / <code>bool</code></td>
 <td><code>u8</code> / <code>bool</code></td>
-<td>1 byte; non-zero inputs normalize to <code>1</code> (<code>true</code>)</td>
+<td>1 byte; non-zero normalizes to <code>true</code></td>
 </tr>
 <tr>
 <td><code>Unit</code> (return only)</td>
 <td><code>void</code></td>
 <td><code>()</code></td>
-<td>Allowed only as the return type</td>
+<td>Return type only</td>
 </tr>
 <tr>
-<td><code>RawPtr[T]</code></td>
-<td><code>T *</code> (non-null)</td>
+<td><code>RawPtr[T]</code> / <code>RawPtr[T]?</code></td>
+<td><code>T *</code></td>
 <td><code>*mut c_void</code></td>
-<td>Traps with exit <code>101</code> if a foreign call returns <code>NULL</code></td>
-</tr>
-<tr>
-<td><code>RawPtr[T]?</code></td>
-<td><code>T *</code> (nullable)</td>
-<td><code>*mut c_void</code></td>
-<td><code>NULL</code> maps to <code>null</code></td>
+<td>Non-null traps (exit <code>101</code>) on <code>NULL</code>; <code>?</code> maps <code>NULL</code> to <code>null</code></td>
 </tr>
 <tr>
 <td><code>repr(C) type S = { ... }</code></td>
 <td><code>struct S { ... };</code></td>
 <td><code>#[repr(C)] struct S</code></td>
-<td>Concrete, non-recursive, C-compatible fields only</td>
+<td>Concrete, non-empty, non-recursive, non-optional C-compatible fields only</td>
 </tr>
 <tr>
-<td><code>[T; N]</code> (fixed array, <code>N &gt; 0</code>)</td>
-<td><code>T[N]</code> (inside <code>repr(C)</code> struct)</td>
+<td><code>[T; N]</code> (<code>N &gt; 0</code>, inside <code>repr(C)</code>)</td>
+<td><code>T[N]</code></td>
 <td><code>[T; N]</code></td>
-<td>Inline C layout inside <code>repr(C)</code> records even when <code>&gt; 32</code> bytes</td>
+<td>Inline C layout even when <code>&gt; 32</code> bytes</td>
 </tr>
 </tbody>
 </table></div>
-<h3 id="parameter-modes">Parameter modes</h3>
-<div class="table" tabindex="0"><table>
-<thead>
-<tr>
-<th>Blowfish parameter</th>
-<th>C signature</th>
-<th>Semantics</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>p: T</code></td>
-<td><code>T p</code></td>
-<td>Passed by value using the platform C ABI (registers, HFA, or hidden stack/pointer copy)</td>
-</tr>
-<tr>
-<td><code>ref p: T</code></td>
-<td><code>const T *p</code></td>
-<td>Read-only pointer; zero-copy for flat <code>repr(C)</code> values</td>
-</tr>
-<tr>
-<td><code>mut p: T</code></td>
-<td><code>T *p</code></td>
-<td>Writable pointer; Blowfish preserves copy-on-write isolation for any aliased values</td>
-</tr>
-</tbody>
-</table></div>
-<h2 id="export-a-library-bf-build-staticlib">Export a library (<code>bf build --staticlib</code>)</h2>
-<p>Save the following files together in a fresh directory. <code>repr(C)</code> guarantees C-compatible field order and alignment, and <code>pub extern &quot;C&quot; fn</code> exports the exact C symbol name.</p>
+<ul>
+<li><code>p: T</code> passes by value per platform C ABI; <code>ref p: T</code> passes <code>const T *</code> zero-copy; <code>mut p: T</code> passes <code>T *</code> with CoW isolation for aliases.</li>
+<li>Reference-counted types (<code>Str</code>, <code>Bytes</code>, <code>Vec</code>, <code>Map</code>, <code>Weak</code>, closures) cannot cross <code>extern &quot;C&quot;</code> directly — use <a href="rust.html">Rust crate interop</a> for managed buffers.</li>
+</ul>
+<h2 id="exporting-a-static-library-bf-build-staticlib">Exporting a Static Library (<code>bf build --staticlib</code>)</h2>
 <figure class="code blowfish"><figcaption><span>geometry.bf</span><a download href="examples/c-abi/geometry.bf" aria-label="Download geometry.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="nf">repr</span>(<span class="nc">C</span>) <span class="k">type</span> <span class="nc">Point</span> <span class="o">=</span> { <span class="n">x</span>: <span class="kt">f64</span>, <span class="n">y</span>: <span class="kt">f64</span> }
 
 <span class="k">pub</span> <span class="k">extern</span> <span class="s">&quot;C&quot;</span> <span class="k">fn</span> <span class="nf">midpoint</span>(<span class="n">a</span>: <span class="nc">Point</span>, <span class="n">b</span>: <span class="nc">Point</span>) <span class="o">-&gt;</span> <span class="nc">Point</span> {
@@ -187,7 +137,6 @@
     <span class="n">p</span>.<span class="n">x</span>
 }
 </code></pre></figure>
-<p>Write the matching C header describing the exported structs and functions. <code>bf_rt_init()</code> initializes the Blowfish runtime (allocator and hash seed) and is idempotent; exported functions also call it automatically.</p>
 <figure class="code c"><figcaption><span>geometry.h</span><a download href="examples/c-abi/geometry.h" aria-label="Download geometry.h" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="cp">#ifndef GEOMETRY_H</span>
 <span class="cp">#define GEOMETRY_H</span>
 
@@ -203,55 +152,21 @@
 
 <span class="cp">#endif</span>
 </code></pre></figure>
-<p>Build the static library with <code>bf build --staticlib</code> (Cargo-free in standalone releases):</p>
-<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="c"># Windows</span>
-<span class="n">bf</span> <span class="n">build</span> <span class="n">geometry</span><span class="p">.</span><span class="n">bf</span> <span class="p">-</span><span class="n">-staticlib</span> <span class="n">-o</span> <span class="n">geometry</span><span class="p">.</span><span class="n">lib</span>
-
-<span class="c"># Linux / macOS</span>
-<span class="n">bf</span> <span class="n">build</span> <span class="n">geometry</span><span class="p">.</span><span class="n">bf</span> <span class="p">-</span><span class="n">-staticlib</span> <span class="n">-o</span> <span class="n">libgeometry</span><span class="p">.</span><span class="n">a</span>
-</code></pre></figure>
-<h2 id="call-it-from-a-c-host">Call it from a C host</h2>
-<p>A C program includes <code>geometry.h</code> and links the static archive produced by <code>bf build --staticlib</code>:</p>
 <figure class="code c"><figcaption><span>host.c</span><a download href="examples/c-abi/host.c" aria-label="Download host.c" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="cp">#include</span><span class="w"> </span><span class="cpf">&lt;stdio.h&gt;</span>
 <span class="cp">#include</span><span class="w"> </span><span class="cpf">&quot;geometry.h&quot;</span>
 
 <span class="kt">int</span><span class="w"> </span><span class="nf">main</span><span class="p">(</span><span class="kt">void</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="n">bf_rt_init</span><span class="p">();</span>
-
 <span class="w">    </span><span class="n">Point</span><span class="w"> </span><span class="n">p</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="mf">2.0</span><span class="p">,</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="p">};</span>
 <span class="w">    </span><span class="n">Point</span><span class="w"> </span><span class="n">old</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">p</span><span class="p">;</span>
 <span class="w">    </span><span class="n">translate</span><span class="p">(</span><span class="o">&amp;</span><span class="n">p</span><span class="p">,</span><span class="w"> </span><span class="mf">3.0</span><span class="p">,</span><span class="w"> </span><span class="mf">0.0</span><span class="p">);</span>
 <span class="w">    </span><span class="n">Point</span><span class="w"> </span><span class="n">mid</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">midpoint</span><span class="p">(</span><span class="n">old</span><span class="p">,</span><span class="w"> </span><span class="n">p</span><span class="p">);</span>
-
 <span class="w">    </span><span class="n">printf</span><span class="p">(</span><span class="s">&quot;x = %.0f, mid = %.1f</span><span class="se">\n</span><span class="s">&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">read_x</span><span class="p">(</span><span class="o">&amp;</span><span class="n">p</span><span class="p">),</span><span class="w"> </span><span class="n">mid</span><span class="p">.</span><span class="n">x</span><span class="p">);</span>
 <span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span>
 <span class="p">}</span>
 </code></pre></figure>
-<p>Compile and link the C host against the static library:</p>
-<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="c"># Windows (Visual Studio Developer Prompt / MSVC)</span>
-<span class="n">cl</span> <span class="p">/</span><span class="nb">MD </span><span class="n">host</span><span class="p">.</span><span class="n">c</span> <span class="n">geometry</span><span class="p">.</span><span class="n">lib</span> <span class="n">advapi32</span><span class="p">.</span><span class="n">lib</span> <span class="n">ws2_32</span><span class="p">.</span><span class="n">lib</span> <span class="n">bcrypt</span><span class="p">.</span><span class="n">lib</span> <span class="n">userenv</span><span class="p">.</span><span class="n">lib</span> <span class="n">ntdll</span><span class="p">.</span><span class="n">lib</span> <span class="n">synchronization</span><span class="p">.</span><span class="n">lib</span> <span class="p">/</span><span class="n">Fe</span><span class="p">:</span><span class="n">host_c</span><span class="p">.</span><span class="n">exe</span>
-<span class="p">.\</span><span class="n">host_c</span><span class="p">.</span><span class="n">exe</span>
-
-<span class="c"># Windows (Clang targeting MSVC, inside a VS Developer Prompt)</span>
-<span class="n">clang</span> <span class="n">host</span><span class="p">.</span><span class="n">c</span> <span class="n">geometry</span><span class="p">.</span><span class="n">lib</span> <span class="n">-ladvapi32</span> <span class="n">-lws2_32</span> <span class="n">-lbcrypt</span> <span class="n">-luserenv</span> <span class="n">-lntdll</span> <span class="n">-lsynchronization</span> <span class="n">-lkernel32</span> <span class="n">-o</span> <span class="n">host_c</span><span class="p">.</span><span class="n">exe</span>
-<span class="p">.\</span><span class="n">host_c</span><span class="p">.</span><span class="n">exe</span>
-
-<span class="c"># Linux</span>
-<span class="n">cc</span> <span class="n">host</span><span class="p">.</span><span class="n">c</span> <span class="n">libgeometry</span><span class="p">.</span><span class="n">a</span> <span class="n">-lpthread</span> <span class="n">-ldl</span> <span class="n">-lm</span> <span class="n">-o</span> <span class="n">host_c</span>
-<span class="p">./</span><span class="n">host_c</span>
-
-<span class="c"># macOS</span>
-<span class="n">cc</span> <span class="n">host</span><span class="p">.</span><span class="n">c</span> <span class="n">libgeometry</span><span class="p">.</span><span class="n">a</span> <span class="n">-o</span> <span class="n">host_c</span>
-<span class="p">./</span><span class="n">host_c</span>
-</code></pre></figure>
-<p>The C host prints <code>x = 5, mid = 3.5</code>.</p>
-<h2 id="call-it-from-a-rust-host">Call it from a Rust host</h2>
-<p>Rust can call the same C ABI archive with zero Blowfish-specific crates:</p>
 <figure class="code rust"><figcaption><span>host.rs</span><a download href="examples/c-abi/host.rs" aria-label="Download host.rs" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="cp">#[repr(C)]</span>
-<span class="k">struct</span><span class="w"> </span><span class="nc">Point</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="n">x</span><span class="p">:</span><span class="w"> </span><span class="kt">f64</span><span class="p">,</span>
-<span class="w">    </span><span class="n">y</span><span class="p">:</span><span class="w"> </span><span class="kt">f64</span><span class="p">,</span>
-<span class="p">}</span>
+<span class="k">struct</span><span class="w"> </span><span class="nc">Point</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">x</span><span class="p">:</span><span class="w"> </span><span class="kt">f64</span><span class="p">,</span><span class="w"> </span><span class="n">y</span><span class="p">:</span><span class="w"> </span><span class="kt">f64</span><span class="w"> </span><span class="p">}</span>
 
 <span class="cp">#[cfg(windows)]</span>
 <span class="cp">#[link(name = </span><span class="s">&quot;advapi32&quot;</span><span class="cp">)]</span>
@@ -267,7 +182,6 @@
 
 <span class="k">fn</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="k">mut</span><span class="w"> </span><span class="n">p</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Point</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">x</span><span class="p">:</span><span class="w"> </span><span class="mf">2.0</span><span class="p">,</span><span class="w"> </span><span class="n">y</span><span class="p">:</span><span class="w"> </span><span class="mf">1.0</span><span class="w"> </span><span class="p">};</span>
-<span class="w">    </span><span class="c1">// Both calls use a live, aligned Point and retain no pointer.</span>
 <span class="w">    </span><span class="k">unsafe</span><span class="w"> </span><span class="p">{</span>
 <span class="w">        </span><span class="n">bf_rt_init</span><span class="p">();</span>
 <span class="w">        </span><span class="n">translate</span><span class="p">(</span><span class="o">&amp;</span><span class="k">mut</span><span class="w"> </span><span class="n">p</span><span class="p">,</span><span class="w"> </span><span class="mf">3.0</span><span class="p">,</span><span class="w"> </span><span class="mf">0.0</span><span class="p">);</span>
@@ -276,14 +190,19 @@
 <span class="w">    </span><span class="fm">println!</span><span class="p">(</span><span class="s">&quot;x = {}&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">p</span><span class="p">.</span><span class="n">x</span><span class="p">);</span>
 <span class="p">}</span>
 </code></pre></figure>
-<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">bf</span> <span class="n">build</span> <span class="n">geometry</span><span class="p">.</span><span class="n">bf</span> <span class="p">-</span><span class="n">-staticlib</span> <span class="n">-o</span> <span class="n">geometry</span><span class="p">.</span><span class="n">lib</span>
+<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="c"># Build static library (Cargo-free in standalone releases)</span>
+<span class="n">bf</span> <span class="n">build</span> <span class="n">geometry</span><span class="p">.</span><span class="n">bf</span> <span class="p">-</span><span class="n">-staticlib</span> <span class="n">-o</span> <span class="n">geometry</span><span class="p">.</span><span class="n">lib</span>
+
+<span class="c"># Link from Rust (Windows)</span>
 <span class="n">rustc</span> <span class="p">-</span><span class="n">-edition</span> <span class="n">2024</span> <span class="n">host</span><span class="p">.</span><span class="n">rs</span> <span class="n">-L</span> <span class="n">native</span><span class="p">=.</span> <span class="n">-o</span> <span class="n">host</span><span class="p">.</span><span class="n">exe</span>
 <span class="p">.\</span><span class="n">host</span><span class="p">.</span><span class="n">exe</span>
+
+<span class="c"># Link from C (Windows MSVC Developer Prompt)</span>
+<span class="n">cl</span> <span class="p">/</span><span class="nb">MD </span><span class="n">host</span><span class="p">.</span><span class="n">c</span> <span class="n">geometry</span><span class="p">.</span><span class="n">lib</span> <span class="n">advapi32</span><span class="p">.</span><span class="n">lib</span> <span class="n">ws2_32</span><span class="p">.</span><span class="n">lib</span> <span class="n">bcrypt</span><span class="p">.</span><span class="n">lib</span> <span class="n">userenv</span><span class="p">.</span><span class="n">lib</span> <span class="n">ntdll</span><span class="p">.</span><span class="n">lib</span> <span class="n">synchronization</span><span class="p">.</span><span class="n">lib</span> <span class="p">/</span><span class="n">Fe</span><span class="p">:</span><span class="n">host_c</span><span class="p">.</span><span class="n">exe</span>
+<span class="p">.\</span><span class="n">host_c</span><span class="p">.</span><span class="n">exe</span>
 </code></pre></figure>
-<p>The host prints <code>x = 5</code>. On Unix-like targets use <code>libgeometry.a</code> and adjust the executable name. The Rust <code>unsafe</code> block places responsibility for ABI agreement, pointer validity, and aliasing on the caller.</p>
-<h2 id="import-a-c-library-extern-c-and-ffi-c-libs">Import a C library (<code>extern &quot;C&quot;</code> and <code>ffi.c_libs</code>)</h2>
-<p>For the opposite direction, declare foreign symbols inside an <code>extern &quot;C&quot;</code> block. All imported foreign functions must be declared <code>effect fn</code> because the compiler cannot prove purity across a native boundary.</p>
-<p>Create <code>reader/src</code> and <code>reader/ffi</code> alongside <code>geometry.h</code>. A small C provider implements <code>read_x</code>:</p>
+<h2 id="importing-a-c-library-extern-c-and-ffi-c-libs">Importing a C Library (<code>extern &quot;C&quot;</code> and <code>ffi.c_libs</code>)</h2>
+<p>All imported foreign functions carry effect <code>ffi</code> and cannot be generic or <code>pub</code> inside the <code>extern</code> block.</p>
 <figure class="code c"><figcaption><span>provider.c</span><a download href="examples/c-abi/provider.c" aria-label="Download provider.c" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="cp">#include</span><span class="w"> </span><span class="cpf">&quot;geometry.h&quot;</span>
 
 <span class="kt">double</span><span class="w"> </span><span class="nf">read_x</span><span class="p">(</span><span class="k">const</span><span class="w"> </span><span class="n">Point</span><span class="w"> </span><span class="o">*</span><span class="n">p</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
@@ -297,16 +216,11 @@
     <span class="k">effect</span> <span class="k">fn</span> <span class="nf">read_x</span>(<span class="k">ref</span> <span class="n">p</span>: <span class="nc">Point</span>) <span class="o">-&gt;</span> <span class="kt">f64</span>
 }
 
-<span class="k">effect</span> <span class="k">fn</span> <span class="nf">sample</span>() <span class="o">-&gt;</span> <span class="kt">f64</span> {
-    <span class="k">let</span> <span class="n">point</span> <span class="o">=</span> <span class="nc">Point</span> { <span class="n">x</span>: <span class="m">2.0</span>, <span class="n">y</span>: <span class="m">1.0</span> }
-    <span class="nf">read_x</span>(<span class="n">point</span>)
-}
-
 <span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">sample</span>() <span class="o">==</span> <span class="m">2.0</span>)
+    <span class="k">let</span> <span class="n">p</span> <span class="o">=</span> <span class="nc">Point</span> { <span class="n">x</span>: <span class="m">2.0</span>, <span class="n">y</span>: <span class="m">1.0</span> }
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">read_x</span>(<span class="n">p</span>) <span class="o">==</span> <span class="m">2.0</span>)
 }
 </code></pre></figure>
-<p>The call passes <code>point</code> directly because the declaration specifies <code>ref</code>. Declare the compiled archive (or a dynamic/system library) in <code>bundle.json</code> under <code>ffi.c_libs</code>:</p>
 <figure class="code json"><figcaption><span>reader/bundle.json</span><a download href="examples/c-abi/reader/bundle.json" aria-label="Download reader/bundle.json" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="p">{</span>
 <span class="w">  </span><span class="nt">&quot;schema_version&quot;</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
 <span class="w">  </span><span class="nt">&quot;kind&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;app&quot;</span><span class="p">,</span>
@@ -316,32 +230,17 @@
 <span class="w">  </span><span class="nt">&quot;ffi&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">&quot;c_libs&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;ffi/provider.lib&quot;</span><span class="p">]</span><span class="w"> </span><span class="p">}</span>
 <span class="p">}</span>
 </code></pre></figure>
-<p>Compile <code>provider.c</code> into a static archive, lock, and build (Cargo-free in standalone releases):</p>
-<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="c"># Windows</span>
-<span class="n">clang</span> <span class="n">-c</span> <span class="n">provider</span><span class="p">.</span><span class="n">c</span> <span class="n">-o</span> <span class="n">provider</span><span class="p">.</span><span class="n">obj</span>
+<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">clang</span> <span class="n">-c</span> <span class="n">provider</span><span class="p">.</span><span class="n">c</span> <span class="n">-o</span> <span class="n">provider</span><span class="p">.</span><span class="n">obj</span>
 <span class="n">llvm-ar</span> <span class="n">rcs</span> <span class="n">reader</span><span class="p">/</span><span class="n">ffi</span><span class="p">/</span><span class="n">provider</span><span class="p">.</span><span class="n">lib</span> <span class="n">provider</span><span class="p">.</span><span class="n">obj</span>
 <span class="n">bf</span> <span class="n">lock</span> <span class="n">reader</span>
 <span class="n">bf</span> <span class="n">build</span> <span class="n">reader</span> <span class="p">-</span><span class="n">-locked</span> <span class="n">-o</span> <span class="n">reader</span><span class="p">.</span><span class="n">exe</span>
 <span class="p">.\</span><span class="n">reader</span><span class="p">.</span><span class="n">exe</span>
-
-<span class="c"># Linux / macOS (change bundle.json to &quot;ffi/libprovider.a&quot;)</span>
-<span class="n">cc</span> <span class="n">-c</span> <span class="n">provider</span><span class="p">.</span><span class="n">c</span> <span class="n">-o</span> <span class="n">provider</span><span class="p">.</span><span class="n">o</span>
-<span class="n">ar</span> <span class="n">rcs</span> <span class="n">reader</span><span class="p">/</span><span class="n">ffi</span><span class="p">/</span><span class="n">libprovider</span><span class="p">.</span><span class="n">a</span> <span class="n">provider</span><span class="p">.</span><span class="n">o</span>
-<span class="n">bf</span> <span class="n">lock</span> <span class="n">reader</span>
-<span class="n">bf</span> <span class="n">build</span> <span class="n">reader</span> <span class="p">-</span><span class="n">-locked</span> <span class="n">-o</span> <span class="n">reader</span>
-<span class="p">./</span><span class="n">reader</span>
 </code></pre></figure>
-<p>The program prints <code>true</code>.</p>
-<h3 id="static-vs-dynamic-libraries-and-bf-run">Static vs dynamic libraries and <code>bf run</code></h3>
-<p><code>ffi.c_libs</code> accepts:</p>
-<ul>
-<li><strong>Bundle-relative static archives</strong> (<code>&quot;ffi/provider.lib&quot;</code> on Windows, <code>&quot;ffi/libprovider.a&quot;</code> on Linux/macOS): linked directly into the executable by <code>bf build</code> using the bundled linker (no Cargo required). On Windows and macOS, <code>bf run</code> also links static archives into a temporary shared library for JIT execution.</li>
-<li><strong>Bundle-relative shared libraries</strong> (<code>&quot;ffi/provider.dll&quot;</code>, <code>&quot;ffi/libprovider.dylib&quot;</code>, <code>&quot;ffi/libprovider.so&quot;</code>): loaded directly via <code>dlopen</code>/<code>LoadLibrary</code> during <code>bf run</code> (Windows/macOS) and linked during <code>bf build</code>. Keep shared libraries next to the final executable or on the system loader path.</li>
-<li><strong>System library names</strong> (e.g. <code>&quot;kernel32&quot;</code>, <code>&quot;m&quot;</code>, <code>&quot;z&quot;</code>): passed to the linker as <code>-l&lt;name&gt;</code> and searched dynamically during <code>bf run</code>.</li>
-<li><strong>Linux note:</strong> Standalone Linux <code>bf</code> binaries are statically linked with musl and cannot <code>dlopen</code> foreign shared libraries during <code>bf run</code>. Use <code>bf build</code> for C ABI projects on Linux.</li>
-</ul>
-<h2 id="opaque-handles-with-rawptr-t">Opaque handles with <code>RawPtr[T]</code></h2>
-<p>When a C API returns an opaque handle (<code>struct DbHandle *</code>), wrap a marker type in <code>std::ffi::RawPtr[T]</code> or nullable <code>RawPtr[T]?</code>:</p>
+<blockquote>
+<p><strong>Linux note:</strong> Standalone Linux <code>bf</code> binaries are statically linked with musl and cannot <code>dlopen</code> foreign shared libraries during <code>bf run</code>; use <code>bf build</code> for C ABI projects on Linux.</p>
+</blockquote>
+<h2 id="opaque-c-handles-std-ffi-rawptr-t">Opaque C Handles (<code>std::ffi::RawPtr[T]</code>)</h2>
+<p>Wrap opaque C pointers in <code>RawPtr[T]</code> or nullable <code>RawPtr[T]?</code> (<code>NULL</code> maps cleanly to <code>null</code>; narrow with <code>if db != null</code> before passing to non-null C calls):</p>
 <figure class="code blowfish"><figcaption><span>handle_example.bf</span><a download href="examples/c-abi/handle_example.bf" aria-label="Download handle_example.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">ffi</span><span class="o">::</span><span class="nc">RawPtr</span>
 
 <span class="k">opaque</span> <span class="k">type</span> <span class="nc">DbHandle</span> <span class="o">=</span> <span class="nc">Unit</span>
@@ -352,29 +251,20 @@
     <span class="k">effect</span> <span class="k">fn</span> <span class="nf">db_close</span>(<span class="n">db</span>: <span class="nc">RawPtr</span>[<span class="nc">DbHandle</span>])
 }
 </code></pre></figure>
-<ul>
-<li><code>RawPtr[DbHandle]?</code> accepts <code>NULL</code> cleanly and maps it to Blowfish <code>null</code>. Narrow it with <code>if db != null { ... }</code> before passing it to functions expecting non-null <code>RawPtr[DbHandle]</code>.</li>
-<li>Returning <code>NULL</code> for a non-nullable <code>RawPtr[T]</code> traps immediately with exit code <code>101</code>.</li>
-<li><code>RawPtr[T]</code> is not reference-counted; always follow the C library's close/free protocol.</li>
-</ul>
-<h2 id="boundary-checklist">Boundary checklist</h2>
-<ul>
-<li><strong>Match layout and target architecture:</strong> Verify symbol names, integer widths, field order, alignment, and CPU architecture (<code>x86_64</code> vs <code>aarch64</code>) on both sides.</li>
-<li><strong>No RC fields in <code>repr(C)</code>:</strong> Keep <code>Str</code>, <code>Bytes</code>, <code>Vec</code>, <code>Map</code>, <code>Weak</code>, and closures out of <code>repr(C)</code> records. Use the <a href="rust.html">Rust bridge</a> when you need managed strings, byte buffers, or <code>Result</code> translation.</li>
-<li><strong>No unwinding across C frames:</strong> Never let C++ exceptions or Rust panics unwind across an <code>extern &quot;C&quot;</code> boundary.</li>
-<li><strong>Pointer validity and aliasing:</strong> Keep pointers passed to <code>ref</code> and <code>mut</code> live and properly aligned for the entire duration of the call, and do not retain borrowed pointers past return unless documented by the library.</li>
-<li><strong>Initialize the runtime:</strong> Call <code>bf_rt_init()</code> once at startup in hosts linking <code>--staticlib</code> (safe to call multiple times).</li>
-<li><strong>Platform link libraries for <code>--staticlib</code> hosts:</strong> On Windows, link <code>advapi32</code> and <code>bcrypt</code> (plus <code>ws2_32</code>, <code>userenv</code>, <code>ntdll</code>, and <code>synchronization</code> when linking with a C compiler directly); on Linux, link <code>-lpthread -ldl -lm</code>.</li>
-</ul>
 </article>
-    <nav class="pager" aria-label="Adjacent chapters"><a href="audit.html"><small>← Previous</small>Capability reports</a><a href="rust.html"><small>Next →</small>Rust interop</a></nav>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="testing.html"><small>← Previous</small>Testing, leaks & auditing</a><a href="rust.html"><small>Next →</small>Rust crate interop</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#type-mapping">Type mapping</a><a href="#parameter-modes">Parameter modes</a><a href="#export-a-library-bf-build-staticlib">Export a library (`bf build --staticlib`)</a><a href="#call-it-from-a-c-host">Call it from a C host</a><a href="#call-it-from-a-rust-host">Call it from a Rust host</a><a href="#import-a-c-library-extern-c-and-ffi-c-libs">Import a C library (`extern &quot;C&quot;` and `ffi.c_libs`)</a><a href="#static-vs-dynamic-libraries-and-bf-run">Static vs dynamic libraries and `bf run`</a><a href="#opaque-handles-with-rawptr-t">Opaque handles with `RawPtr[T]`</a><a href="#boundary-checklist">Boundary checklist</a></nav>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#type-mapping-and-parameter-modes">Type Mapping and Parameter Modes</a><a href="#exporting-a-static-library-bf-build-staticlib">Exporting a Static Library (`bf build --staticlib`)</a><a href="#importing-a-c-library-extern-c-and-ffi-c-libs">Importing a C Library (`extern &quot;C&quot;` and `ffi.c_libs`)</a><a href="#opaque-c-handles-std-ffi-rawptr-t">Opaque C Handles (`std::ffi::RawPtr[T]`)</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>
 <dialog id="search" aria-label="Search the manual">
-  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
   <div id="results"></div>
 </dialog>
 </body>

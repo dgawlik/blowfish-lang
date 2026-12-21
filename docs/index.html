@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Blowfish programmer’s manual · Learn Blowfish with practical programs and checked examples.">
-  <title>Blowfish programmer’s manual · Blowfish</title>
+  <meta name="description" content="Overview &amp; install · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Overview &amp; install · Blowfish Manual</title>
   <link rel="icon" href="fish.svg">
   <link rel="stylesheet" href="style.css">
-  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
   <script defer src="search.js"></script>
   <script defer src="site.js"></script>
 </head>
@@ -15,107 +15,202 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="top">
   <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
-  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
   <button type="button" id="find" hidden>
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
-    <span>Search manual</span><kbd>Ctrl K</kbd>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
   </button>
-  <a class="reference-link" href="reference.html">Quick reference</a>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
   <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
 </div></header>
 <div class="layout">
   <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
-<a href="index.html" aria-current="page"><small>01</small>Your first program</a>
-<a href="numbers.html"><small>02</small>Values and numbers</a>
-<a href="text.html"><small>03</small>Strings and bytes</a>
-<a href="control.html"><small>04</small>Control flow</a>
-<a href="functions.html"><small>05</small>Functions and inference</a>
-<h2>Working with data</h2>
-<a href="records.html"><small>06</small>Records and rows</a>
-<a href="variants.html"><small>07</small>Tagged variants</a>
-<a href="nullable.html"><small>08</small>Nullability</a>
-<a href="errors.html"><small>09</small>Effects and errors</a>
-<a href="collections.html"><small>10</small>Collections</a>
-<a href="codecs.html"><small>11</small>Using codecs</a>
-<h2>Abstraction</h2>
-<a href="closures.html"><small>12</small>Closures and iteration</a>
-<a href="generics.html"><small>13</small>Generics</a>
-<a href="interfaces.html"><small>14</small>Methods and interfaces</a>
-<h2>Runtime</h2>
-<a href="memory.html"><small>15</small>Memory and Perceus</a>
-<a href="reuse.html"><small>16</small>FBIP and weak references</a>
-<a href="threads.html"><small>17</small>Threads and mailboxes</a>
-<a href="http.html"><small>18</small>HTTP clients and servers</a>
-<a href="testing.html"><small>19</small>Testing and debugging</a>
-<h2>Projects</h2>
-<a href="modules.html"><small>20</small>Modules and visibility</a>
-<a href="metadata.html"><small>21</small>Documentation and meta</a>
-<a href="packages.html"><small>22</small>Packages and lockfiles</a>
-<a href="registry.html"><small>23</small>Sparse repositories</a>
-<a href="audit.html"><small>24</small>Capability reports</a>
-<h2>Native code</h2>
-<a href="c-abi.html"><small>25</small>The C ABI</a>
-<a href="rust.html"><small>26</small>Rust interop</a>
-<a href="performance.html"><small>27</small>Performance</a>
-<a href="reference.html"><small>28</small>Quick reference</a></nav>
+<a href="index.html" aria-current="page"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
   <main id="main">
-    <div class="kicker">Getting started <span>/</span> 01 of 28</div>
-    <article><h1 id="blowfish-programmer-s-manual">Blowfish programmer’s manual</h1>
-<p>Start with a temperature reading. By the end of this guide, you’ll be able to parse readings, summarize them on worker threads, publish a library and inspect what a program can do before you run it.</p>
+    <div class="kicker"><span class="part-badge">Getting started</span><span class="sep">/</span><span class="num">Chapter 01 of 23</span></div>
+    <article><section class="hero">
+  <div class="hero-top">
+    <div class="hero-copy">
+      <div class="hero-eyebrow"><span class="dot"></span>v0.4.0 · Cargo-free · Perceus RC · Cranelift</div>
+      <h1>Blowfish Programming Language</h1>
+      <p class="lead">A statically typed, compiled systems-to-application language with deterministic <strong>Perceus reference counting</strong>, <strong>inferred side effects</strong>, <strong>row polymorphism</strong>, and <strong>lock-free CoW concurrency</strong> — zero borrow checker, zero tracing GC.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#install-blowfish">Install v0.4.0</a>
+        <a class="btn btn-ghost" href="syntax.html">Start the manual →</a>
+        <a class="btn btn-ghost" href="reference.html">Quick reference</a>
+      </div>
+    </div>
+    <img class="hero-mascot" src="fish.svg" alt="Blowfish mascot">
+  </div>
+</section>
+<h2 id="why-blowfish">Why Blowfish?</h2>
+<p>Modern compiled languages often force an awkward choice: wrestle with explicit lifetimes and borrow rules, or accept tracing garbage-collector pauses and unpredictable memory footprints. Blowfish takes a third path inspired by <strong>Rust</strong> and <strong>Koka</strong>: deterministic memory management via compile-time reference counting, pure-by-default functions with inferred effect rows, and a small, flat grammar that reads cleanly for both humans and LLMs.</p>
+<div class="feature-grid">
+  <div class="feature-card">
+    <div class="feature-badge">RC</div>
+    <h3>Biased Perceus RC &amp; FBIP</h3>
+    <p>Single-thread values use plain non-atomic counts (<code>header &gt; 0</code>) and mutate in place when unique (<strong>Functional But In-Place</strong>). Aliased mutations copy on write automatically — no GC pauses, no lifetimes, no reference cycles.</p>
+  </div>
+  <div class="feature-card amber">
+    <div class="feature-badge">fx</div>
+    <h3>Pure by Default, Inferred Effects</h3>
+    <p>Every plain <code>fn</code> is guaranteed pure. Mark I/O, network, filesystem, or concurrency boundaries with <code>effect fn</code> and let the compiler infer all 8 capability tags (<code>io</code>, <code>fs</code>, <code>net</code>, <code>proc</code>, <code>time</code>, <code>rand</code>, <code>conc</code>, <code>ffi</code>).</p>
+  </div>
+  <div class="feature-card coral">
+    <div class="feature-badge">{ }</div>
+    <h3>Nominal Safety + Row Polymorphism</h3>
+    <p>Hindley–Milner inference pairs distinct nominal <code>type</code> and encapsulated <code>opaque type</code> definitions with structural record rows (<code>{ name: Str, ..r }</code>) and open <code>#Tag</code> error variants composed with <code>?</code>.</p>
+  </div>
+  <div class="feature-card">
+    <div class="feature-badge">⇄</div>
+    <h3>CoW Mailbox Concurrency</h3>
+    <p>Spawn OS threads with typed bounded mailboxes (<code>spawn(inbox, cap: 64)</code>) and one-shot <code>ask</code> request-reply. Pure graphs transfer zero-copy via shared-immutable atomic promotion; OS handles require unique transfer.</p>
+  </div>
+  <div class="feature-card amber">
+    <div class="feature-badge">{}</div>
+    <h3>Zero-RTTI Structural Reflection</h3>
+    <p><code>std::meta</code> expands typed reflection (<code>dispatch</code>, <code>map_fields</code>, <code>build_fields</code>, <code>visit_variant</code>) at monomorphization time — powering <code>std::json</code> and custom binary codecs with zero runtime reflection overhead.</p>
+  </div>
+  <div class="feature-card coral">
+    <div class="feature-badge">C</div>
+    <h3>Direct C ABI &amp; Cargo-Free Builds</h3>
+    <p>Cranelift compiles both fast JIT runs and standalone native binaries. Export <code>--staticlib</code> archives and call <code>extern "C"</code> libraries completely offline with the bundled linker, or bridge Rust crates via <code>extern "rust"</code>.</p>
+  </div>
+</div>
+<h3 id="technical-brief-at-a-glance">Technical Brief at a Glance</h3>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Dimension</th>
+<th>Blowfish Design</th>
+<th>Practical Benefit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Memory</strong></td>
+<td>Biased signed Perceus RC (<code>mimalloc</code>), <code>&lt;= 32</code>B inline, lazy sidecar <code>Weak[T]</code></td>
+<td>Deterministic drops, zero GC pauses, O(1) in-place updates when unique</td>
+</tr>
+<tr>
+<td><strong>Mutability</strong></td>
+<td>Immutable by default, value-semantic <code>mut</code>, call-site <code>mut</code> for in-out args</td>
+<td>Mutations are visually explicit; reference cycles are impossible in safe code</td>
+</tr>
+<tr>
+<td><strong>Errors</strong></td>
+<td>Pure structural <code>[#Ok(T) | #ErrTag(...)]</code> + postfix <code>?</code>; <code>T?</code> with <code>??</code> and <code>?.</code></td>
+<td>Zero error-enum boilerplate; separate absence (<code>T?</code>) from typed failure</td>
+</tr>
+<tr>
+<td><strong>Effects</strong></td>
+<td>Pure <code>fn</code> vs signature-marked <code>effect fn</code> + <code>bf audit</code> capability reports</td>
+<td>Inspect every <code>io</code>/<code>fs</code>/<code>net</code>/<code>proc</code>/<code>ffi</code> touchpoint across dependencies</td>
+</tr>
+<tr>
+<td><strong>Generics</strong></td>
+<td>Unified <code>[T]</code>, <code>[T: A + B]</code>, <code>[const N: usize]</code>, monomorphized + opt-in <code>dyn</code></td>
+<td>Zero turbofish ambiguity; fixed-size array math checked at compile time</td>
+</tr>
+<tr>
+<td><strong>Distribution</strong></td>
+<td>Single standalone archive with <code>bf</code>, <code>bf-analyzer</code>, runtime, linker, and VSIX</td>
+<td>Works offline with zero Cargo, GCC, or Xcode requirement for native builds</td>
+</tr>
+</tbody>
+</table></div>
 <h2 id="install-blowfish">Install Blowfish</h2>
-<p>Install the Cargo-free standalone Blowfish 0.4.0 toolchain (<code>bf</code>, <code>bf-analyzer</code>, bundled runtime and linker, and the matching VS Code extension) in one command. Each script detects your platform (<code>win32-x64</code>, <code>win32-arm64</code>, <code>linux-x64</code>, <code>darwin-arm64</code>, <code>darwin-x64</code>), verifies the archive against the release <code>SHA256SUMS</code>, and adds <code>bf</code> to your <code>PATH</code>.</p>
-<p><strong>Windows (PowerShell)</strong></p>
+<p>Install the Cargo-free standalone Blowfish <strong>0.4.0</strong> toolchain (<code>bf</code>, <code>bf-analyzer</code>, bundled runtime and linker, and the matching VS Code extension) in one command. Each installer detects your platform (<code>win32-x64</code>, <code>win32-arm64</code>, <code>linux-x64</code>, <code>darwin-arm64</code>, <code>darwin-x64</code>), verifies the download against <code>SHA256SUMS</code>, and adds <code>bf</code> to your <code>PATH</code>.</p>
+<div class="install-grid">
 <figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="nb">irm </span><span class="n">https</span><span class="p">://</span><span class="n">dgawlik</span><span class="p">.</span><span class="n">github</span><span class="p">.</span><span class="n">io</span><span class="p">/</span><span class="n">blowfish-lang</span><span class="p">/</span><span class="n">install</span><span class="p">.</span><span class="n">ps1</span> <span class="p">|</span> <span class="nb">iex</span>
 </code></pre></figure>
-<p><strong>Linux &amp; macOS (Bash)</strong></p>
 <figure class="code bash"><figcaption><span>Bash</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>curl<span class="w"> </span>-fsSL<span class="w"> </span>https://dgawlik.github.io/blowfish-lang/install.sh<span class="w"> </span><span class="p">|</span><span class="w"> </span>bash
 </code></pre></figure>
-<p>Prefer to inspect or download the installer first? Grab <a href="install.ps1">install.ps1</a> or <a href="install.sh">install.sh</a> directly, or download an archive manually from the <a href="https://github.com/dgawlik/blowfish-lang/releases/tag/v0.4.0">GitHub releases</a>.</p>
-<p>Verify the installation:</p>
+</div>
+<p>Prefer to inspect the scripts first? Download <a href="install.ps1">install.ps1</a> or <a href="install.sh">install.sh</a> directly, or grab platform archives manually from <a href="https://github.com/dgawlik/blowfish-lang/releases/tag/v0.4.0">GitHub releases v0.4.0</a>. Verify your installation:</p>
 <figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">bf</span> <span class="p">-</span><span class="n">-version</span>
 </code></pre></figure>
-<h2 id="your-first-program">Your first program</h2>
-<p>Save the following as <code>hello.bf</code> in an empty directory. Each code sample with a filename is a complete file. Later chapters put several files in the same project.</p>
-<figure class="code blowfish"><figcaption><span>hello.bf</span><a download href="examples/index/hello.bf" aria-label="Download hello.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+<h2 id="your-first-program">Your First Program</h2>
+<p>Every Blowfish example in this manual is a <strong>complete, self-contained file</strong> compiled and verified against <code>bf 0.4.0</code>. Save <code>hello.bf</code> and run <code>bf run hello.bf</code> (or compile a standalone native binary with <code>bf build hello.bf --release -o hello.exe</code>):</p>
+<figure class="code blowfish"><figcaption><span>hello.bf</span><a download href="examples/index/hello.bf" aria-label="Download hello.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">json</span>}
 
-<span class="k">fn</span> <span class="nf">describe</span>(<span class="n">city</span>: <span class="nc">Str</span>, <span class="n">degrees</span>: <span class="nc">Int</span>) <span class="o">-&gt;</span> <span class="nc">Str</span> {
-    <span class="s">&quot;</span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s"> reports </span><span class="si">{</span><span class="n">degrees</span><span class="si">}</span><span class="s"> degrees&quot;</span>
+<span class="k">type</span> <span class="nc">Station</span> <span class="o">=</span> { <span class="n">city</span>: <span class="nc">Str</span>, <span class="n">degrees</span>: <span class="nc">Int</span>, <span class="n">note</span><span class="o">?</span>: <span class="nc">Str</span> }
+
+<span class="k">fn</span> <span class="nf">summarize</span>(<span class="n">s</span>: { <span class="n">city</span>: <span class="nc">Str</span>, <span class="n">degrees</span>: <span class="nc">Int</span>, <span class="o">..</span><span class="n">r</span> }) <span class="o">-&gt;</span> <span class="nc">Str</span> {
+    <span class="s">&quot;</span><span class="si">{</span><span class="n">s</span>.<span class="n">city</span><span class="si">}</span><span class="s"> reports </span><span class="si">{</span><span class="n">s</span>.<span class="n">degrees</span><span class="si">}</span><span class="s"> degrees&quot;</span>
 }
 
 <span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">describe</span>(<span class="s">&quot;Oslo&quot;</span>, <span class="m">7</span>))
+    <span class="k">let</span> <span class="n">reading</span> <span class="o">=</span> <span class="nc">Station</span> { <span class="n">city</span>: <span class="s">&quot;Oslo&quot;</span>, <span class="n">degrees</span>: <span class="m">7</span> }
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">summarize</span>(<span class="n">reading</span>))
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">json</span>.<span class="nf">encode</span>(<span class="n">reading</span>))
 }
 </code></pre></figure>
 <figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Oslo reports 7 degrees
+{&quot;city&quot;:&quot;Oslo&quot;,&quot;degrees&quot;:7,&quot;note&quot;:null}
 </code></pre></figure>
-<p><code>main</code> is the entry point. <code>describe</code> calculates a string. Its last expression supplies the return value. <code>main</code> prints the string, so it declares an <code>effect</code>. Keeping the calculation separate makes it easy to test without capturing terminal output.</p>
-<h2 id="build-and-run">Build and run</h2>
-<p>Change into the directory containing <code>hello.bf</code>. No Rust toolchain, Cargo, or external C compiler is needed—ordinary executables, <code>--staticlib</code> exports, and <code>extern &quot;C&quot;</code> libraries build offline with the bundled runtime and linker.</p>
-<figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">bf</span> <span class="n">run</span> <span class="n">hello</span><span class="p">.</span><span class="n">bf</span>
-<span class="n">bf</span> <span class="n">build</span> <span class="n">hello</span><span class="p">.</span><span class="n">bf</span> <span class="p">-</span><span class="n">-release</span> <span class="n">-o</span> <span class="n">hello</span><span class="p">.</span><span class="n">exe</span>
-<span class="p">.\</span><span class="n">hello</span><span class="p">.</span><span class="n">exe</span>
-</code></pre></figure>
-<p>On Linux or macOS, omit <code>.exe</code> and run <code>./hello</code>.</p>
-<p><code>run</code> compiles and executes the program immediately. <code>build</code> produces a standalone native executable you can run anywhere on the same platform. If your shell cannot find <code>bf</code>, restart the terminal (or on PowerShell run <code>Get-Command bf</code>) and confirm the install directory is on your <code>PATH</code>. If the compiler mentions a file and a line, fix the first reported problem before tackling the rest.</p>
-<p><em>(Building from the repository source instead? Run <code>cargo build --release --locked -p bf-cli</code> and add <code>target/release</code> to your <code>PATH</code>.)</em></p>
-<h2 id="choose-a-path">Choose a path</h2>
+<p>Notice five core ideas working together in 13 lines:</p>
 <ul>
-<li><strong>New to Blowfish?</strong> Read <a href="numbers.html">values and numbers</a> through <a href="collections.html">collections</a> in order. Change one example at a time and predict the result.</li>
-<li><strong>Designing a library?</strong> Start with <a href="records.html">records and rows</a>, then read <a href="interfaces.html">interfaces</a>, <a href="modules.html">modules</a> and <a href="metadata.html">documentation metadata</a>.</li>
-<li><strong>Working on a service?</strong> Study <a href="errors.html">effects and errors</a>, <a href="codecs.html">using codecs</a>, <a href="threads.html">threads</a>, <a href="http.html">HTTP</a>, <a href="testing.html">testing</a> and <a href="audit.html">capability reports</a>.</li>
-<li><strong>Connecting native code?</strong> Compare the <a href="c-abi.html">C ABI</a> with the <a href="rust.html">Rust bridge</a>. Use the <a href="performance.html">performance chapter</a> to check where time goes.</li>
+<li><code>type Station = { ... }</code> declares a nominal record with an optional <code>note?: Str</code> field (defaulting to <code>null</code>).</li>
+<li><code>summarize</code> is a <strong>pure</strong> row-polymorphic <code>fn</code> that accepts any record containing <code>city: Str</code> and <code>degrees: Int</code>.</li>
+<li><code>effect fn main()</code> marks the I/O boundary; <code>io.println</code> infers the <code>&lt;io&gt;</code> effect automatically.</li>
+<li>String interpolation <code>&quot;{s.city} ...&quot;</code> formats any type with zero format-specifier boilerplate.</li>
+<li><code>json.encode(reading)</code> uses compile-time structural reflection (<code>std::meta</code>) to serialize the record with zero macros or runtime RTTI.</li>
 </ul>
-<h2 id="try-it">Try it</h2>
-<p>Run <code>describe(&quot;Lima&quot;, 21)</code> instead. Next, remove <code>effect</code> from <code>main</code> and read the diagnostic. Restore it before continuing. You have just seen the compiler check a property that a return type alone cannot describe.</p>
+<h2 id="manual-roadmap">Manual Roadmap</h2>
+<ol>
+<li><strong>Getting started:</strong> <a href="syntax.html">Syntax, bindings &amp; operators</a> · <a href="types.html">Numbers, strings &amp; bytes</a> · <a href="control.html">Control flow &amp; matching</a></li>
+<li><strong>Data modeling:</strong> <a href="records.html">Records, nominals &amp; rows</a> · <a href="variants.html">Tagged variants &amp; ADTs</a> · <a href="nullable.html">Nullability &amp; narrowing</a> · <a href="collections.html">Arrays, vectors &amp; maps</a></li>
+<li><strong>Functions &amp; abstraction:</strong> <a href="functions.html">Functions, mut &amp; closures</a> · <a href="effects.html">Effects &amp; error handling</a> · <a href="generics.html">Generics &amp; interfaces</a> · <a href="metadata.html">Metadata &amp; reflection</a> · <a href="codecs.html">JSON &amp; custom codecs</a></li>
+<li><strong>Runtime &amp; stdlib:</strong> <a href="memory.html">Perceus RC, FBIP &amp; Weak</a> · <a href="concurrency.html">Threads &amp; mailboxes</a> · <a href="io-and-os.html">Files, paths, proc &amp; time</a> · <a href="http.html">Networking, TLS &amp; HTTP</a></li>
+<li><strong>Projects &amp; interop:</strong> <a href="modules.html">Modules, packages &amp; registries</a> · <a href="testing.html">Testing, leaks &amp; auditing</a> · <a href="c-abi.html">Direct C ABI</a> · <a href="rust.html">Rust crate interop</a> · <a href="performance.html">Performance &amp; IR dumps</a> · <a href="reference.html">Quick reference</a></li>
+</ol>
 </article>
-    <nav class="pager" aria-label="Adjacent chapters"><a href="numbers.html"><small>Next →</small>Values and numbers</a></nav>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="syntax.html"><small>Next →</small>Syntax, bindings & operators</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#install-blowfish">Install Blowfish</a><a href="#your-first-program">Your first program</a><a href="#build-and-run">Build and run</a><a href="#choose-a-path">Choose a path</a><a href="#try-it">Try it</a></nav>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#why-blowfish">Why Blowfish?</a><a href="#install-blowfish">Install Blowfish</a><a href="#your-first-program">Your First Program</a><a href="#manual-roadmap">Manual Roadmap</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>
 <dialog id="search" aria-label="Search the manual">
-  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
   <div id="results"></div>
 </dialog>
 </body>

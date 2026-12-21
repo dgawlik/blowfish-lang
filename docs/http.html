@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="HTTP clients and servers · Learn Blowfish with practical programs and checked examples.">
-  <title>HTTP clients and servers · Blowfish</title>
+  <meta name="description" content="Networking, TLS and HTTP · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Networking, TLS and HTTP · Blowfish Manual</title>
   <link rel="icon" href="fish.svg">
   <link rel="stylesheet" href="style.css">
-  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
   <script defer src="search.js"></script>
   <script defer src="site.js"></script>
 </head>
@@ -15,56 +15,55 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="top">
   <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
-  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
   <button type="button" id="find" hidden>
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
-    <span>Search manual</span><kbd>Ctrl K</kbd>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
   </button>
-  <a class="reference-link" href="reference.html">Quick reference</a>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
   <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
 </div></header>
 <div class="layout">
   <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
-<a href="index.html"><small>01</small>Your first program</a>
-<a href="numbers.html"><small>02</small>Values and numbers</a>
-<a href="text.html"><small>03</small>Strings and bytes</a>
-<a href="control.html"><small>04</small>Control flow</a>
-<a href="functions.html"><small>05</small>Functions and inference</a>
-<h2>Working with data</h2>
-<a href="records.html"><small>06</small>Records and rows</a>
-<a href="variants.html"><small>07</small>Tagged variants</a>
-<a href="nullable.html"><small>08</small>Nullability</a>
-<a href="errors.html"><small>09</small>Effects and errors</a>
-<a href="collections.html"><small>10</small>Collections</a>
-<a href="codecs.html"><small>11</small>Using codecs</a>
-<h2>Abstraction</h2>
-<a href="closures.html"><small>12</small>Closures and iteration</a>
-<a href="generics.html"><small>13</small>Generics</a>
-<a href="interfaces.html"><small>14</small>Methods and interfaces</a>
-<h2>Runtime</h2>
-<a href="memory.html"><small>15</small>Memory and Perceus</a>
-<a href="reuse.html"><small>16</small>FBIP and weak references</a>
-<a href="threads.html"><small>17</small>Threads and mailboxes</a>
-<a href="http.html" aria-current="page"><small>18</small>HTTP clients and servers</a>
-<a href="testing.html"><small>19</small>Testing and debugging</a>
-<h2>Projects</h2>
-<a href="modules.html"><small>20</small>Modules and visibility</a>
-<a href="metadata.html"><small>21</small>Documentation and meta</a>
-<a href="packages.html"><small>22</small>Packages and lockfiles</a>
-<a href="registry.html"><small>23</small>Sparse repositories</a>
-<a href="audit.html"><small>24</small>Capability reports</a>
-<h2>Native code</h2>
-<a href="c-abi.html"><small>25</small>The C ABI</a>
-<a href="rust.html"><small>26</small>Rust interop</a>
-<a href="performance.html"><small>27</small>Performance</a>
-<a href="reference.html"><small>28</small>Quick reference</a></nav>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html" aria-current="page"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
   <main id="main">
-    <div class="kicker">Runtime <span>/</span> 18 of 28</div>
-    <article><h1 id="http-clients-and-servers">HTTP clients and servers</h1>
-<p>Use <code>std::http</code> to exchange HTTP/1.1 messages over a TCP connection. The library uses blocking I/O and handles one request per connection. It ships with the compiler and needs no additional packages.</p>
-<p>Prefer <code>https://</code> for network requests. Every client operation chooses TLS from the URL scheme, including when you specify a custom port. The client never retries a failed TLS exchange over plaintext. It does not follow redirects or decompress content.</p>
-<h2 id="run-a-local-weather-service">Run a local weather service</h2>
-<p>Save this as <code>weather-http.bf</code> and run <code>bf run weather-http.bf</code>. The operating system chooses an available port on the loopback interface. A worker sends the request while the main thread handles it. The program exits after one exchange.</p>
+    <div class="kicker"><span class="part-badge">Runtime & standard library</span><span class="sep">/</span><span class="num">Chapter 17 of 23</span></div>
+    <article><h1 id="networking-tls-and-http">Networking, TLS and HTTP</h1>
+<p><code>std::net</code> provides TCP, UDP, DNS, and TLS 1.2/1.3 streams, and <code>std::http</code> builds a pure-Blowfish HTTP/1.1 &amp; HTTPS client and server directly on top — shipping inside the compiler with zero external packages.</p>
+<h2 id="local-http-service-and-client-std-http-std-net">Local HTTP Service and Client (<code>std::http</code> + <code>std::net</code>)</h2>
+<p>The server binds <code>127.0.0.1:0</code> so the OS chooses an ephemeral port. A worker thread performs <code>http.get</code> while the main thread accepts, decodes the request, encodes a typed JSON payload, and responds.</p>
 <figure class="code blowfish"><figcaption><span>weather-http.bf</span><a download href="examples/http/weather-http.bf" aria-label="Download weather-http.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">http</span>, <span class="n">io</span>, <span class="n">json</span>, <span class="n">net</span>}
 
 <span class="k">alias</span> <span class="nc">Reading</span> <span class="o">=</span> { <span class="n">degrees</span>: <span class="nc">Int</span>, <span class="n">name</span>: <span class="nc">Str</span> }
@@ -103,19 +102,7 @@
 </code></pre></figure>
 <figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Oslo: 7 degrees
 </code></pre></figure>
-<p>Try changing the client's path to <code>/missing</code>. The server replies with <code>404</code>. A valid HTTP response is a successful exchange even if its status indicates a problem. Check <code>reply.status</code> before decoding the body.</p>
-<h2 id="make-a-verified-https-request">Make a verified HTTPS request</h2>
-<figure class="code blowfish"><figcaption><span>Report excerpt</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">let</span> <span class="n">reply</span> <span class="o">=</span> <span class="n">http</span>.<span class="nf">get</span>(<span class="s">&quot;https://example.org/&quot;</span>)<span class="o">?</span>
-<span class="n">io</span>.<span class="nf">println</span>(<span class="n">reply</span>.<span class="n">status</span>)
-</code></pre></figure>
-<p>The client offers HTTP/1.1 over TLS 1.2 or 1.3. It checks the certificate chain, validity period and DNS name or IP address against the URL. The runtime includes public CA roots from <code>webpki-roots</code>. Updating the operating system trust store does not update a compiled program. Rebuild with an updated runtime to refresh those roots.</p>
-<p>For a private service, load a trusted PEM certificate bundle from a file you control. The supplied roots replace the public roots for just this request. The host still has to match the certificate. Plain HTTP and empty bundles are rejected.</p>
-<figure class="code blowfish"><figcaption><span>Report excerpt</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">fs</span>, <span class="n">http</span>}
-
-<span class="k">let</span> <span class="n">ca</span> <span class="o">=</span> <span class="n">fs</span>.<span class="nf">read_bytes</span>(<span class="s">&quot;internal-ca.pem&quot;</span>)<span class="o">?</span>
-<span class="k">let</span> <span class="n">reply</span> <span class="o">=</span> <span class="n">http</span>.<span class="nf">request_with_ca</span>(<span class="s">&quot;GET&quot;</span>, <span class="s">&quot;https://service.internal/status&quot;</span>, <span class="n">http</span>.<span class="nf">headers</span>(), <span class="nc">Bytes</span>.<span class="nf">new</span>(), <span class="n">ca</span>)<span class="o">?</span>
-</code></pre></figure>
-<h2 id="choose-a-client-operation">Choose a client operation</h2>
+<h2 id="client-verbs-headers-url-parsing-and-timeouts">Client Verbs, Headers, URL Parsing and Timeouts</h2>
 <div class="table" tabindex="0"><table>
 <thead>
 <tr>
@@ -125,90 +112,73 @@
 </thead>
 <tbody>
 <tr>
-<td><code>http.get(url)</code></td>
-<td>Retrieve a resource</td>
+<td><code>http.get(url)</code> / <code>head</code> / <code>options</code> / <code>delete</code></td>
+<td>Bodyless HTTP/HTTPS requests</td>
 </tr>
 <tr>
-<td><code>http.head(url)</code></td>
-<td>Read the status and headers without downloading a body</td>
-</tr>
-<tr>
-<td><code>http.options(url)</code></td>
-<td>Ask which operations the resource supports</td>
-</tr>
-<tr>
-<td><code>http.post(url, content_type, body)</code></td>
-<td>Send a <code>Bytes</code> body with a media type</td>
-</tr>
-<tr>
-<td><code>http.put(url, content_type, body)</code></td>
-<td>Create or replace the resource with a complete representation</td>
-</tr>
-<tr>
-<td><code>http.patch(url, content_type, body)</code></td>
-<td>Send a partial update in a format the server accepts</td>
-</tr>
-<tr>
-<td><code>http.delete(url)</code></td>
-<td>Request deletion of a resource</td>
+<td><code>http.post(url, content_type, body)</code> / <code>put</code> / <code>patch</code></td>
+<td>Requests carrying a <code>Bytes</code> body and <code>Content-Type</code></td>
 </tr>
 <tr>
 <td><code>http.request(method, url, fields, body)</code></td>
-<td>Set a method and headers</td>
-</tr>
-<tr>
-<td><code>http.request_with_ca(method, url, fields, body, ca)</code></td>
-<td>Use private PEM trust anchors for HTTPS</td>
+<td>Custom method and ordered <code>Headers</code> (<code>Vec[(Str, Str)]</code>)</td>
 </tr>
 <tr>
 <td><code>http.request_timeout(method, url, fields, body, ms)</code></td>
-<td>Set a positive timeout in milliseconds for each read</td>
+<td>Explicit per-read timeout in milliseconds (default <code>5000</code> ms)</td>
+</tr>
+<tr>
+<td><code>http.request_with_ca(method, url, fields, body, ca_pem)</code></td>
+<td>HTTPS with a private PEM trust bundle replacing bundled public roots</td>
+</tr>
+<tr>
+<td><code>http.parse_url(url)</code> / <code>http.header(fields, name)</code> / <code>http.text(body)</code></td>
+<td>Pure helpers for URL decomposition, case-insensitive header lookup, and UTF-8 body decoding</td>
 </tr>
 </tbody>
 </table></div>
-<p>Pass an absolute URL such as <code>http://localhost:8080/weather?city=Oslo</code>. HTTP defaults to port 80 and HTTPS to port 443. The parsed URL has a <code>secure</code> flag indicating HTTPS. Use brackets around an IPv6 address and percent-encode spaces and non-ASCII characters in the path or query. <code>http.parse_url(url)</code> returns the authority, connection address and request target without opening a socket. Fragments stay local.</p>
-<p>The client returns <code>#Ok(response)</code>, <code>#HttpError(message)</code>, <code>#IoError(message)</code>, <code>#Closed</code> or <code>#Timeout</code>. The first error describes an invalid message or unsupported feature. The others come from the network. The default read timeout is five seconds. It applies separately to each read. For HTTPS the timeout also covers each handshake read and each socket write. DNS, TCP connection setup and plaintext writes use the underlying system behavior. TLS verification failures return <code>#IoError</code>. A close-delimited HTTPS response needs a clean TLS shutdown.</p>
-<p>HEAD always returns empty body bytes. Its <code>Content-Length</code> can describe what a GET would return. For OPTIONS, use <code>http.header(reply.headers, &quot;Allow&quot;)</code> to check the advertised methods when the server supplies them.</p>
-<p>POST, PUT and PATCH accept a media type and a <code>Bytes</code> body. For a JSON POST, encode the value first and convert the resulting string to bytes.</p>
-<figure class="code blowfish"><figcaption><span>Report excerpt</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">let</span> <span class="n">text</span> <span class="o">=</span> <span class="n">json</span>.<span class="nf">try_encode</span>(<span class="n">reading</span>)<span class="o">?</span>
-<span class="k">let</span> <span class="n">reply</span> <span class="o">=</span> <span class="n">http</span>.<span class="nf">post</span>(<span class="n">url</span>, <span class="s">&quot;application/json&quot;</span>, <span class="nc">Bytes</span>.<span class="nf">from</span>(<span class="n">text</span>))<span class="o">?</span>
-</code></pre></figure>
-<h2 id="read-headers-and-bodies">Read headers and bodies</h2>
-<p><code>http.headers()</code> creates an ordered list of string pairs. Add fields with <code>fields.push((&quot;Accept&quot;, &quot;application/json&quot;))</code>. Use <code>http.header(reply.headers, &quot;Content-Type&quot;)</code> to get the first match as a nullable string. Names are case-insensitive. Iterate over all pairs to access repeated fields.</p>
-<p>The library supplies <code>Host</code>, <code>Content-Length</code> and <code>Connection</code> as appropriate. It rejects attempts to set them or to add <code>Transfer-Encoding</code>, <code>Trailer</code>, <code>Expect</code> or <code>Upgrade</code>. Keep binary bodies as <code>Bytes</code>. For UTF-8 use <code>http.text(reply.body)?</code>. For JSON use <a href="codecs.html">typed decoding</a> on the bytes directly.</p>
-<h2 id="serve-one-request">Serve one request</h2>
-<p>The caller owns the listener and accepted stream. Set a read timeout on the stream, call <code>http.read_request(peer)</code>, and inspect the method and target. The target includes the query, so <code>/weather?city=Oslo</code> differs from <code>/weather</code>. Reply with <code>http.respond(peer, req, status, fields, body)</code> and close the stream. For HEAD supply the ordinary response body so the library can compute its length while omitting the bytes. For 204, 205 and 304 supply an empty body.</p>
-<p>If you already own a client stream, <code>http.read_response(peer, method)</code> reads a final response. Pass the original method so a HEAD response finishes immediately. Both readers can buffer beyond the end of one message. Do not reuse the stream for another exchange.</p>
-<h2 id="serve-https">Serve HTTPS</h2>
-<p>Use <code>http.accept_tls</code> in place of <code>listener.accept()</code>. Load the leaf certificate followed by any intermediate certificates in PEM format and a matching unencrypted PEM private key. Keep the key outside source control. The helper validates the identity configuration before accepting one connection. It performs the handshake and returns a stream for the same HTTP readers and writers.</p>
-<figure class="code blowfish"><figcaption><span>Report excerpt</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">let</span> <span class="n">chain</span> <span class="o">=</span> <span class="n">fs</span>.<span class="nf">read_bytes</span>(<span class="s">&quot;chain.pem&quot;</span>)<span class="o">?</span>
-<span class="k">let</span> <span class="n">key</span> <span class="o">=</span> <span class="n">fs</span>.<span class="nf">read_bytes</span>(<span class="s">&quot;key.pem&quot;</span>)<span class="o">?</span>
-<span class="k">let</span> <span class="n">listener</span> <span class="o">=</span> <span class="n">net</span>.<span class="nf">bind</span>(<span class="s">&quot;127.0.0.1:8443&quot;</span>)<span class="o">?</span>
-<span class="k">let</span> <span class="n">peer</span> <span class="o">=</span> <span class="n">http</span>.<span class="nf">accept_tls</span>(<span class="n">listener</span>, <span class="n">chain</span>, <span class="n">key</span>)<span class="o">?</span>
-<span class="k">let</span> <span class="n">req</span> <span class="o">=</span> <span class="n">http</span>.<span class="nf">read_request</span>(<span class="n">peer</span>)<span class="o">?</span>
-<span class="n">http</span>.<span class="nf">respond</span>(<span class="n">peer</span>, <span class="n">req</span>, <span class="m">200</span>, <span class="n">http</span>.<span class="nf">headers</span>(), <span class="s">b&quot;hello&quot;</span>)<span class="o">?</span>
-<span class="n">peer</span>.<span class="nf">close</span>()<span class="o">?</span>
-<span class="n">listener</span>.<span class="nf">close</span>()<span class="o">?</span>
-</code></pre></figure>
-<p>Accept waits for a connection. After TCP accept, each read and write has a five-second timeout by default. Call <code>peer.set_read_timeout(ms)</code> to change the read timeout after the handshake. Close the stream explicitly to send the TLS shutdown notification. The server does not request client certificates. HTTP/2 and mutual TLS are outside this API.</p>
-<h2 id="limits-and-capability-reports">Limits and capability reports</h2>
-<p>The readers accept HTTP/1.0 and HTTP/1.1, with fixed-length bodies, HTTP/1.1 chunked transfer coding, and responses delimited by connection close. The library buffers the entire body. It rejects ambiguous lengths and unsupported transfer codings. Chunk trailers are checked and discarded.</p>
 <ul>
-<li>The maximum body size is 8 MiB. The start line and headers share a 32 KiB limit with at most 100 header fields. Header values must be valid UTF-8.</li>
-<li>Chunk framing and trailers have a separate 64 KiB budget.</li>
-<li>The server accepts paths beginning with <code>/</code> and the server-wide request <code>OPTIONS *</code>. Use two hexadecimal digits after each <code>%</code> in the path or query. Protocol upgrades, CONNECT tunnels and expectation handshakes are unsupported.</li>
+<li><strong>HTTPS verification:</strong> <code>https://</code> URLs negotiate HTTP/1.1 over TLS 1.2 or 1.3 using bundled <code>webpki-roots</code> (or your custom PEM bundle via <code>request_with_ca</code>) and verify the certificate chain, expiry, and hostname/IP. Clients never downgrade to plaintext and do not follow redirects automatically.</li>
+<li><strong>Serving HTTPS:</strong> Replace <code>listener.accept()</code> with <code>http.accept_tls(listener, chain_pem, key_pem)</code> (or <code>net.accept_tls</code> / <code>net.connect_tls</code> for raw TLS streams).</li>
+<li><strong>Limits &amp; auditing:</strong> Maximum buffered body is 8 MiB; start line + headers share a 32 KiB limit (max 100 headers); chunk framing/trailers have a 64 KiB budget. All network calls carry effect <code>net</code>, and <code>bf audit</code> lists literal client destinations under <code>net</code> capabilities.</li>
 </ul>
-<p>For direct access to a TLS stream, use <code>net.connect_tls(address, timeout_ms, ca)</code> or <code>net.accept_tls(listener, chain, key)</code>. Both advertise HTTP/1.1. An empty CA buffer selects the default roots. A supplied PEM bundle replaces them for that connection. The <code>http.accept_tls</code> helper delegates to <code>net.accept_tls</code>.</p>
-<p>Network calls require an <code>effect fn</code>. <a href="audit.html">Capability reports</a> list client destinations under <code>net</code>. Literal URLs contribute the host and port. Computed URLs can appear as <code>&lt;dynamic&gt;</code>.</p>
+<h2 id="url-parsing-and-udp-loopback-example">URL Parsing and UDP Loopback Example</h2>
+<figure class="code blowfish"><figcaption><span>net_udp.bf</span><a download href="examples/http/net_udp.bf" aria-label="Download net_udp.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">http</span>, <span class="n">io</span>, <span class="n">net</span>}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">url</span> <span class="o">=</span> <span class="n">http</span>.<span class="nf">parse_url</span>(<span class="s">&quot;https://api.example.org:8443/v1/readings?city=Oslo&quot;</span>)<span class="o">?</span>
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;secure=</span><span class="si">{</span><span class="n">url</span>.<span class="n">secure</span><span class="si">}</span><span class="s"> addr=</span><span class="si">{</span><span class="n">url</span>.<span class="n">address</span><span class="si">}</span><span class="s"> target=</span><span class="si">{</span><span class="n">url</span>.<span class="n">target</span><span class="si">}</span><span class="s"> ipv6=</span><span class="si">{</span><span class="n">net</span>.<span class="nf">is_ipv6</span>(<span class="s">&quot;::1&quot;</span>)<span class="si">}</span><span class="s">&quot;</span>)
+
+    <span class="k">let</span> <span class="n">rx</span> <span class="o">=</span> <span class="n">net</span>.<span class="nf">udp_bind</span>(<span class="s">&quot;127.0.0.1:0&quot;</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">tx</span> <span class="o">=</span> <span class="n">net</span>.<span class="nf">udp_bind</span>(<span class="s">&quot;127.0.0.1:0&quot;</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">dest</span> <span class="o">=</span> <span class="n">rx</span>.<span class="nf">local_addr</span>()<span class="o">?</span>
+    <span class="n">rx</span>.<span class="nf">set_read_timeout</span>(<span class="m">2000</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">sent</span> <span class="o">=</span> <span class="n">tx</span>.<span class="nf">send_to</span>(<span class="n">dest</span>, <span class="s">b&quot;ping&quot;</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">got</span> <span class="o">=</span> <span class="n">rx</span>.<span class="nf">recv_from</span>(<span class="m">64</span>)<span class="o">?</span>
+    <span class="n">tx</span>.<span class="nf">close</span>()<span class="o">?</span>
+    <span class="n">rx</span>.<span class="nf">close</span>()<span class="o">?</span>
+
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;udp sent=</span><span class="si">{</span><span class="n">sent</span><span class="si">}</span><span class="s"> got=</span><span class="si">{</span><span class="nc">Str</span>.<span class="nf">from_utf8</span>(<span class="n">got</span>)<span class="o">?</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>secure=true addr=api.example.org:8443 target=/v1/readings?city=Oslo ipv6=true
+udp sent=4 got=ping
+</code></pre></figure>
 </article>
-    <nav class="pager" aria-label="Adjacent chapters"><a href="threads.html"><small>← Previous</small>Threads and mailboxes</a><a href="testing.html"><small>Next →</small>Testing and debugging</a></nav>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="io-and-os.html"><small>← Previous</small>Files, paths, proc & time</a><a href="modules.html"><small>Next →</small>Modules, packages & registries</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#run-a-local-weather-service">Run a local weather service</a><a href="#make-a-verified-https-request">Make a verified HTTPS request</a><a href="#choose-a-client-operation">Choose a client operation</a><a href="#read-headers-and-bodies">Read headers and bodies</a><a href="#serve-one-request">Serve one request</a><a href="#serve-https">Serve HTTPS</a><a href="#limits-and-capability-reports">Limits and capability reports</a></nav>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#local-http-service-and-client-std-http-std-net">Local HTTP Service and Client (`std::http` + `std::net`)</a><a href="#client-verbs-headers-url-parsing-and-timeouts">Client Verbs, Headers, URL Parsing and Timeouts</a><a href="#url-parsing-and-udp-loopback-example">URL Parsing and UDP Loopback Example</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>
 <dialog id="search" aria-label="Search the manual">
-  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
   <div id="results"></div>
 </dialog>
 </body>

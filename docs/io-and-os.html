@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Files, Paths, Processes, Time and Randomness · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Files, Paths, Processes, Time and Randomness · Blowfish Manual</title>
+  <link rel="icon" href="fish.svg">
+  <link rel="stylesheet" href="style.css">
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <script defer src="search.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body class="io-and-os">
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="top">
+  <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
+  <button type="button" id="find" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
+  </button>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+  <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
+</div></header>
+<div class="layout">
+  <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html" aria-current="page"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
+  <main id="main">
+    <div class="kicker"><span class="part-badge">Runtime & standard library</span><span class="sep">/</span><span class="num">Chapter 16 of 23</span></div>
+    <article><h1 id="files-paths-processes-time-and-randomness">Files, Paths, Processes, Time and Randomness</h1>
+<p>The Blowfish standard library provides pure path utilities alongside clearly effect-tagged OS modules (<code>fs</code>, <code>proc</code>, <code>time</code>, <code>rand</code>, <code>io</code>). Every OS handle (<code>File</code>, <code>ChildProcess</code>) is Perceus-refcounted and closes deterministically when its last reference drops — or early via <code>.close()</code>.</p>
+<h2 id="pure-path-manipulation-std-path">Pure Path Manipulation (<code>std::path</code>)</h2>
+<p><code>std::path</code> works purely (zero effects) on both <code>/</code> and <code>\</code> separators: <code>join</code>, <code>is_absolute</code>, <code>file_name</code>, <code>parent</code>, <code>extension</code>, <code>stem</code>, and <code>has_extension</code>.</p>
+<figure class="code blowfish"><figcaption><span>paths_demo.bf</span><a download href="examples/io-and-os/paths_demo.bf" aria-label="Download paths_demo.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">path</span>}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">full</span> <span class="o">=</span> <span class="n">path</span>.<span class="nf">join</span>(<span class="s">&quot;data/logs&quot;</span>, <span class="s">&quot;station.json&quot;</span>)
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;full=</span><span class="si">{</span><span class="n">full</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;name=</span><span class="si">{</span><span class="n">path</span>.<span class="nf">file_name</span>(<span class="n">full</span>) <span class="o">??</span> <span class="s">&quot;&quot;</span><span class="si">}</span><span class="s"> stem=</span><span class="si">{</span><span class="n">path</span>.<span class="nf">stem</span>(<span class="n">full</span>) <span class="o">??</span> <span class="s">&quot;&quot;</span><span class="si">}</span><span class="s"> ext=</span><span class="si">{</span><span class="n">path</span>.<span class="nf">extension</span>(<span class="n">full</span>) <span class="o">??</span> <span class="s">&quot;&quot;</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;parent=</span><span class="si">{</span><span class="n">path</span>.<span class="nf">parent</span>(<span class="n">full</span>) <span class="o">??</span> <span class="s">&quot;&quot;</span><span class="si">}</span><span class="s"> is_json=</span><span class="si">{</span><span class="n">path</span>.<span class="nf">has_extension</span>(<span class="n">full</span>, <span class="s">&quot;json&quot;</span>)<span class="si">}</span><span class="s">&quot;</span>)
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>full=data/logs/station.json
+name=station.json stem=station ext=json
+parent=data/logs is_json=true
+</code></pre></figure>
+<h2 id="filesystem-std-fs-time-std-time-and-randomness-std-rand">Filesystem (<code>std::fs</code>), Time (<code>std::time</code>) and Randomness (<code>std::rand</code>)</h2>
+<ul>
+<li><strong><code>std::fs</code> (effect <code>fs</code>):</strong> <code>read_text</code>, <code>write_text</code>, <code>append</code>, <code>read</code>/<code>read_bytes</code>, <code>write</code>/<code>write_bytes</code>, <code>open</code>, <code>create</code>, <code>rename</code>, <code>delete</code>/<code>remove</code>, <code>list</code>/<code>read_dir</code>, <code>mkdir</code>/<code>create_dir</code>, <code>stat</code>, <code>exists</code>, plus <code>File</code> methods <code>read(n)</code>, <code>write(bytes)</code>, <code>close()</code>.</li>
+<li><strong><code>std::time</code> (effect <code>time</code>):</strong> <code>now()</code>/<code>now_ms()</code> (Unix epoch ms), <code>monotonic()</code>/<code>monotonic_ms()</code>, <code>sleep(ms)</code>/<code>sleep_ms(ms)</code>, and pure <code>elapsed_ms(start, end)</code>.</li>
+<li><strong><code>std::rand</code> (effect <code>rand</code>):</strong> <code>u64()</code>, <code>bool()</code>, <code>range(lo, hi)</code> (uniform in <code>[lo, hi)</code>), and <code>fill(count)</code>/<code>bytes(count)</code>.</li>
+<li><strong><code>std::proc</code> (effect <code>proc</code>):</strong> <code>proc.spawn(cmd)</code> / <code>proc.spawn(cmd, args)</code> returning <code>ChildProcess</code> with <code>wait()</code>, <code>kill()</code>, and <code>close()</code>.</li>
+<li><strong><code>std::io</code> (effect <code>io</code>):</strong> <code>println</code>, <code>eprintln</code>, <code>print</code>, <code>eprint</code>, <code>read_line</code>, <code>env_get(name)</code>, and <code>exit(code)</code>.</li>
+</ul>
+<figure class="code blowfish"><figcaption><span>fs_time_rand.bf</span><a download href="examples/io-and-os/fs_time_rand.bf" aria-label="Download fs_time_rand.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">fs</span>, <span class="n">io</span>, <span class="n">rand</span>, <span class="n">time</span>}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">start</span> <span class="o">=</span> <span class="n">time</span>.<span class="nf">monotonic</span>()
+    <span class="k">let</span> <span class="n">token</span> <span class="o">=</span> <span class="n">rand</span>.<span class="nf">range</span>(<span class="m">1000</span>, <span class="m">9999</span>)
+    <span class="k">let</span> <span class="n">file</span> <span class="o">=</span> <span class="s">&quot;bf_manual_demo_</span><span class="si">{</span><span class="n">token</span><span class="si">}</span><span class="s">.txt&quot;</span>
+
+    <span class="n">fs</span>.<span class="nf">write_text</span>(<span class="n">file</span>, <span class="s">&quot;hello &quot;</span>)<span class="o">?</span>
+    <span class="n">fs</span>.<span class="nf">append</span>(<span class="n">file</span>, <span class="s">&quot;blowfish&quot;</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">content</span> <span class="o">=</span> <span class="n">fs</span>.<span class="nf">read_text</span>(<span class="n">file</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">size</span> <span class="o">=</span> <span class="n">fs</span>.<span class="nf">stat</span>(<span class="n">file</span>)<span class="o">?</span>
+    <span class="n">fs</span>.<span class="nf">delete</span>(<span class="n">file</span>)<span class="o">?</span>
+
+    <span class="k">let</span> <span class="n">elapsed</span> <span class="o">=</span> <span class="n">time</span>.<span class="nf">elapsed_ms</span>(<span class="n">start</span>, <span class="n">time</span>.<span class="nf">monotonic</span>())
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;content=</span><span class="si">{</span><span class="n">content</span><span class="si">}</span><span class="s"> size=</span><span class="si">{</span><span class="n">size</span><span class="si">}</span><span class="s"> exists=</span><span class="si">{</span><span class="n">fs</span>.<span class="nf">exists</span>(<span class="n">file</span>)<span class="si">}</span><span class="s"> elapsed_ok=</span><span class="si">{</span><span class="n">elapsed</span> <span class="o">&lt;</span> <span class="m">60000</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>content=hello blowfish size=14 exists=false elapsed_ok=true
+</code></pre></figure>
+</article>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="concurrency.html"><small>← Previous</small>Threads & mailboxes</a><a href="http.html"><small>Next →</small>Networking, TLS & HTTP</a></nav>
+  </main>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#pure-path-manipulation-std-path">Pure Path Manipulation (`std::path`)</a><a href="#filesystem-std-fs-time-std-time-and-randomness-std-rand">Filesystem (`std::fs`), Time (`std::time`) and Randomness (`std::rand`)</a></nav>
+    <a class="up" href="#main">Back to top ↑</a>
+  </aside>
+</div>
+<dialog id="search" aria-label="Search the manual">
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
+  <div id="results"></div>
+</dialog>
+</body>
+</html>

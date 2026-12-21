@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Quick reference · Learn Blowfish with practical programs and checked examples.">
-  <title>Quick reference · Blowfish</title>
+  <meta name="description" content="Quick Reference · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Quick Reference · Blowfish Manual</title>
   <link rel="icon" href="fish.svg">
   <link rel="stylesheet" href="style.css">
-  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
   <script defer src="search.js"></script>
   <script defer src="site.js"></script>
 </head>
@@ -15,181 +15,221 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="top">
   <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
-  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
   <button type="button" id="find" hidden>
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
-    <span>Search manual</span><kbd>Ctrl K</kbd>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
   </button>
-  <a class="reference-link" href="reference.html">Quick reference</a>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
   <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
 </div></header>
 <div class="layout">
   <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
-<a href="index.html"><small>01</small>Your first program</a>
-<a href="numbers.html"><small>02</small>Values and numbers</a>
-<a href="text.html"><small>03</small>Strings and bytes</a>
-<a href="control.html"><small>04</small>Control flow</a>
-<a href="functions.html"><small>05</small>Functions and inference</a>
-<h2>Working with data</h2>
-<a href="records.html"><small>06</small>Records and rows</a>
-<a href="variants.html"><small>07</small>Tagged variants</a>
-<a href="nullable.html"><small>08</small>Nullability</a>
-<a href="errors.html"><small>09</small>Effects and errors</a>
-<a href="collections.html"><small>10</small>Collections</a>
-<a href="codecs.html"><small>11</small>Using codecs</a>
-<h2>Abstraction</h2>
-<a href="closures.html"><small>12</small>Closures and iteration</a>
-<a href="generics.html"><small>13</small>Generics</a>
-<a href="interfaces.html"><small>14</small>Methods and interfaces</a>
-<h2>Runtime</h2>
-<a href="memory.html"><small>15</small>Memory and Perceus</a>
-<a href="reuse.html"><small>16</small>FBIP and weak references</a>
-<a href="threads.html"><small>17</small>Threads and mailboxes</a>
-<a href="http.html"><small>18</small>HTTP clients and servers</a>
-<a href="testing.html"><small>19</small>Testing and debugging</a>
-<h2>Projects</h2>
-<a href="modules.html"><small>20</small>Modules and visibility</a>
-<a href="metadata.html"><small>21</small>Documentation and meta</a>
-<a href="packages.html"><small>22</small>Packages and lockfiles</a>
-<a href="registry.html"><small>23</small>Sparse repositories</a>
-<a href="audit.html"><small>24</small>Capability reports</a>
-<h2>Native code</h2>
-<a href="c-abi.html"><small>25</small>The C ABI</a>
-<a href="rust.html"><small>26</small>Rust interop</a>
-<a href="performance.html"><small>27</small>Performance</a>
-<a href="reference.html" aria-current="page"><small>28</small>Quick reference</a></nav>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html" aria-current="page"><small>23</small>Quick reference</a></nav>
   <main id="main">
-    <div class="kicker">Native code <span>/</span> 28 of 28</div>
-    <article><h1 id="quick-reference">Quick reference</h1>
-<p>Use this page when you remember the idea but have forgotten the spelling. Follow the links for complete programs.</p>
-<h2 id="read-the-punctuation">Read the punctuation</h2>
+    <div class="kicker"><span class="part-badge">Native interop & reference</span><span class="sep">/</span><span class="num">Chapter 23 of 23</span></div>
+    <article><h1 id="quick-reference">Quick Reference</h1>
+<p>A single-page lookup for Blowfish <strong>0.4.0</strong> syntax, CLI commands, standard library modules, and common diagnostics. For exhaustive formal specifications, see <code>LANGUAGE.md</code>, <code>STDLIB.md</code>, and <code>Blowfish.ebnf</code> in the repository.</p>
+<h2 id="syntax-and-abstractions">Syntax and Abstractions</h2>
 <div class="table" tabindex="0"><table>
 <thead>
 <tr>
 <th>Form</th>
-<th>Meaning</th>
+<th>Purpose</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>let x = value</code></td>
-<td>Immutable binding</td>
+<td><code>let x = v</code> / <code>let mut x = v</code></td>
+<td>Immutable (default) or opt-in mutable local binding</td>
 </tr>
 <tr>
-<td><code>let mut x = value</code></td>
-<td>Writable binding</td>
+<td><code>const NAME: T = expr</code></td>
+<td>Compile-time constant in immortal <code>.rodata</code> (<code>header == 0</code>)</td>
 </tr>
 <tr>
-<td><code>update(mut x)</code></td>
-<td>Pass a location for write-back</td>
+<td><code>fn f(x) -&gt; T</code> / <code>effect fn f(x)</code> / <code>effect&lt;io&gt; fn</code></td>
+<td>Pure function, inferred effectful function, or capped effect function</td>
 </tr>
 <tr>
-<td><code>T?</code></td>
-<td>A value of type T or null</td>
+<td><code>alias Name = T</code></td>
+<td>Transparent synonym carrying its own <code>///</code> doc metadata</td>
 </tr>
 <tr>
-<td><code>x?.field</code></td>
-<td>Read a field if x is present</td>
+<td><code>type Name = { ... }</code> / <code>type Id = Int</code></td>
+<td>Distinct nominal record, newtype, or closed ADT (<code>Name { ... }</code> / <code>Name(v)</code>)</td>
 </tr>
 <tr>
-<td><code>x ?? fallback</code></td>
-<td>Use the fallback for null</td>
+<td><code>opaque type Name = ...</code></td>
+<td>Nominal type whose representation is private outside its module</td>
 </tr>
 <tr>
-<td><code>operation()?</code></td>
-<td>Unwrap success or return another tag early</td>
+<td><code>{ field: T, ..r }</code> / <code>[r \ {field}]</code></td>
+<td>Row-polymorphic record access and row-lacks extension constraint</td>
 </tr>
 <tr>
-<td><code>#Ok(x)</code></td>
-<td>Construct or match a tag with a payload</td>
+<td><code>[#Ok(T) | #Err(Str)]</code> / <code>expr?</code></td>
+<td>Open structural variants and <code>#Ok</code> error propagation</td>
 </tr>
 <tr>
-<td><code>T[A]</code></td>
-<td>Supply a generic argument</td>
+<td><code>T?</code>, <code>null</code>, <code>??</code>, <code>?.</code></td>
+<td>Flat nullable supertype (<code>T?? == T?</code>), fallback, and optional chaining</td>
 </tr>
 <tr>
-<td><code>[T; N]</code></td>
-<td>Array with compile-time length</td>
+<td><code>interface I</code> / <code>impl I for T</code> / <code>dyn (A + B)</code></td>
+<td>Static monomorphized interfaces and opt-in dynamic dispatch</td>
 </tr>
 <tr>
-<td><code>a..b</code> and <code>a..=b</code></td>
-<td>Exclude or include the upper bound</td>
+<td><code>spawn { ... }</code> / <code>spawn(inbox, cap: N) { ... }</code></td>
+<td>Fork-join OS thread or typed bounded-mailbox worker (<code>try_spawn</code> for fallible)</td>
 </tr>
 <tr>
-<td><code>{ name: Str, ..r }</code></td>
-<td>Require a field and allow others</td>
-</tr>
-<tr>
-<td><code>use a::b</code></td>
-<td>Bring a module or public item into scope</td>
+<td><code>repr(C) type S = { ... }</code> / <code>extern &quot;C&quot;</code> / <code>extern &quot;rust&quot;</code></td>
+<td>Direct native C ABI and automated Rust crate bridge</td>
 </tr>
 </tbody>
 </table></div>
-<h2 id="choose-an-abstraction">Choose an abstraction</h2>
+<h2 id="standard-library-modules-std">Standard Library Modules (<code>std::*</code>)</h2>
 <div class="table" tabindex="0"><table>
 <thead>
 <tr>
-<th>If you need…</th>
-<th>Start here</th>
+<th>Module</th>
+<th>Purity</th>
+<th>Highlights</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>A second name for the same type</td>
-<td><a href="records.html">Transparent alias</a></td>
+<td><strong>Prelude</strong></td>
+<td>Pure</td>
+<td><code>Int</code>/<code>Float</code>/<code>i8..u128</code>/<code>f32</code>/<code>f64</code>/<code>Bool</code>/<code>Char</code>/<code>Str</code>/<code>Bytes</code>/<code>[T; N]</code>/<code>Range</code>, <code>From</code>/<code>Eq</code>/<code>Ord</code>/<code>Display</code>/<code>Hashable</code>/<code>Index</code>/<code>IndexMut</code>, <code>panic</code>, <code>to_str</code>, <code>hash</code>, <code>bit_*</code>/<code>shl</code>/<code>shr</code></td>
 </tr>
 <tr>
-<td>Different types with the same representation</td>
-<td><a href="records.html">Nominal type</a></td>
+<td><code>std::io</code> <em>(pre-imported)</em></td>
+<td><code>io</code></td>
+<td><code>println</code>, <code>eprintln</code>, <code>print</code>, <code>eprint</code>, <code>read_line</code>, <code>env_get</code>, <code>exit</code></td>
 </tr>
 <tr>
-<td>Private representation</td>
-<td><a href="modules.html">Opaque type</a></td>
+<td><code>std::collections</code></td>
+<td>Pure</td>
+<td><code>Vec[T]</code>, <code>Map[K, V]</code></td>
 </tr>
 <tr>
-<td>A set of alternative outcomes</td>
-<td><a href="variants.html">Tagged variants</a></td>
+<td><code>std::mem</code></td>
+<td>Pure</td>
+<td><code>RawVal[T]</code>, <code>Weak[T]</code></td>
 </tr>
 <tr>
-<td>One operation shared by unrelated types</td>
-<td><a href="interfaces.html">Interfaces</a></td>
+<td><code>std::ffi</code></td>
+<td>Pure</td>
+<td><code>RawPtr[T]</code> / <code>RawPtr[T]?</code></td>
 </tr>
 <tr>
-<td>A reference that can expire</td>
-<td><a href="reuse.html">Weak references</a></td>
+<td><code>std::meta</code></td>
+<td>Pure</td>
+<td><code>info</code>/<code>name</code>/<code>type_name</code>/<code>doc</code>/<code>module_info</code>/<code>field_info</code>, plus structural reflection (<code>kind</code>, <code>arity</code>, <code>field_names</code>, <code>tag_names</code>, <code>field</code>, <code>dispatch</code>, <code>map_fields</code>/<code>fold_fields</code>/<code>build_fields</code>, <code>map_tuple</code>/<code>build_tuple</code>, <code>visit_variant</code>/<code>build_variant</code>, <code>visit_inner</code>/<code>build_inner</code> + <code>try_*</code>)</td>
 </tr>
 <tr>
-<td>A private state machine with several callers</td>
-<td><a href="threads.html">Mailboxes</a></td>
+<td><code>std::testing</code> <em>(pre-imported)</em></td>
+<td>Pure / test</td>
+<td><code>assert</code>, <code>assert_eq</code>, <code>assert_ne</code>, <code>fail</code>, <code>rc_stats</code>, <code>assert_no_leaks</code>, <code>expect_exit</code>, <code>RcStats</code></td>
+</tr>
+<tr>
+<td><code>std::proc</code></td>
+<td><code>proc</code></td>
+<td><code>proc.spawn</code>, <code>ChildProcess</code> (<code>wait</code>, <code>kill</code>, <code>close</code>)</td>
+</tr>
+<tr>
+<td><code>std::fs</code></td>
+<td><code>fs</code></td>
+<td><code>open</code>, <code>create</code>, <code>read_text</code>, <code>read</code>, <code>write_text</code>, <code>write</code>, <code>append</code>, <code>rename</code>, <code>delete</code>, <code>list</code>, <code>mkdir</code>, <code>stat</code>, <code>exists</code>, <code>File</code></td>
+</tr>
+<tr>
+<td><code>std::net</code></td>
+<td><code>net</code></td>
+<td><code>dns</code>, <code>connect</code>, <code>connect_tls</code>, <code>accept_tls</code>, <code>bind</code>, <code>udp_bind</code>, <code>send_to</code>, <code>is_ipv6</code>, <code>TcpStream</code>, <code>TcpListener</code>, <code>UdpSocket</code></td>
+</tr>
+<tr>
+<td><code>std::http</code></td>
+<td><code>net</code> / Pure</td>
+<td><code>get</code>, <code>head</code>, <code>options</code>, <code>delete</code>, <code>post</code>, <code>put</code>, <code>patch</code>, <code>request</code>, <code>request_timeout</code>, <code>request_with_ca</code>, <code>read_request</code>, <code>read_response</code>, <code>respond</code>, <code>accept_tls</code>, <code>headers</code>, <code>header</code>, <code>text</code>, <code>parse_url</code></td>
+</tr>
+<tr>
+<td><code>std::time</code></td>
+<td><code>time</code> / Pure</td>
+<td><code>now</code>, <code>monotonic</code>, <code>sleep</code>, pure <code>elapsed_ms</code></td>
+</tr>
+<tr>
+<td><code>std::rand</code></td>
+<td><code>rand</code></td>
+<td><code>u64</code>, <code>bool</code>, <code>range</code>, <code>fill</code>/<code>bytes</code></td>
+</tr>
+<tr>
+<td><code>std::math</code></td>
+<td>Pure</td>
+<td><code>PI</code>, <code>TAU</code>, <code>E</code>, <code>SQRT2</code>, <code>LN2</code>, <code>abs*</code>, <code>min*</code>, <code>max*</code>, <code>clamp*</code>, <code>sign</code>, <code>gcd</code>, <code>lcm</code>, <code>pow</code>, <code>is_even</code>, <code>is_odd</code></td>
+</tr>
+<tr>
+<td><code>std::ascii</code></td>
+<td>Pure</td>
+<td><code>lower</code>, <code>is_digit</code>, <code>is_hex_digit</code>, <code>is_letter</code>, <code>equal_ignore_case</code>, <code>find_byte</code>, <code>parse_uint</code></td>
+</tr>
+<tr>
+<td><code>std::str</code></td>
+<td>Pure</td>
+<td><code>Pattern</code> (<code>Str</code>/<code>Char</code>), <code>repeat</code>, <code>join</code>, <code>starts_with</code>, <code>ends_with</code>, <code>find</code>, <code>rfind</code>, <code>contains</code>, <code>matches</code>, <code>split</code>, <code>rsplit</code>, <code>split_once</code>, <code>replace</code>, <code>replacen</code>, <code>strip_prefix</code>, <code>strip_suffix</code>, <code>substring</code>, <code>split_whitespace</code>, <code>trim*</code>, <code>is_blank</code>, <code>lines</code>, <code>pad_left</code>, <code>pad_right</code></td>
+</tr>
+<tr>
+<td><code>std::path</code></td>
+<td>Pure</td>
+<td><code>is_absolute</code>, <code>join</code>, <code>file_name</code>, <code>parent</code>, <code>extension</code>, <code>stem</code>, <code>has_extension</code></td>
+</tr>
+<tr>
+<td><code>std::iter</code></td>
+<td>Pure</td>
+<td><code>sum</code>, <code>product</code>, <code>any</code>, <code>all</code>, <code>count</code>, <code>find</code>, <code>contains</code>, <code>reverse</code></td>
+</tr>
+<tr>
+<td><code>std::json</code></td>
+<td>Pure</td>
+<td><code>Json</code>, <code>ToJson</code>, <code>FromJson</code>, <code>parse</code>/<code>parse_bytes</code>, <code>stringify</code>/<code>stringify_pretty</code>, <code>to_value</code>/<code>from_value</code>, <code>try_encode</code>/<code>encode</code>/<code>encode_pretty</code>, <code>decode</code>/<code>decode_bytes</code>, value accessors &amp; FBIP <code>set</code>/<code>push</code></td>
 </tr>
 </tbody>
 </table></div>
-<h2 id="convert-data">Convert data</h2>
-<p>See <a href="codecs.html">using codecs</a> for complete examples and error handling.</p>
-<div class="table" tabindex="0"><table>
-<thead>
-<tr>
-<th>Task</th>
-<th>Call</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>Decode JSON text or UTF-8 bytes</td>
-<td><code>json.decode[T](text)</code> or <code>json.decode_bytes[T](bytes)</code></td>
-</tr>
-<tr>
-<td>Encode JSON with error handling</td>
-<td><code>json.try_encode(value)</code></td>
-</tr>
-<tr>
-<td>Convert to or from a codec’s representation</td>
-<td><code>codec.to_value(value)</code> or <code>codec.from_value[T](data)</code></td>
-</tr>
-</tbody>
-</table></div>
-<h2 id="find-a-command">Find a command</h2>
-<p>Run <code>bf --help</code> for the compiler’s complete option list. Replace the sample path with your file or project directory.</p>
+<h2 id="cli-commands-bf">CLI Commands (<code>bf</code>)</h2>
+<p>Global flag (before <code>--</code>): <code>--strip-docs</code>. Version/help: <code>bf --version</code>, <code>bf --help</code>.</p>
 <div class="table" tabindex="0"><table>
 <thead>
 <tr>
@@ -199,56 +239,84 @@
 </thead>
 <tbody>
 <tr>
-<td><code>bf run hello.bf</code></td>
-<td>Run a source file</td>
+<td><code>bf run [path|file.bf|.bfz] [--locked] [--emit=...] [--checked-overflow|--no-checked-overflow] [-- args...]</code></td>
+<td>JIT-compile and run a file or bundle</td>
 </tr>
 <tr>
-<td><code>bf run console --locked</code></td>
-<td>Run a resolved application</td>
+<td><code>bf build [path|file.bf|.bfz] [--locked] [--release] [--staticlib] [--emit=...] [-o out]</code></td>
+<td>Build standalone native binary or static C ABI library</td>
 </tr>
 <tr>
-<td><code>bf build console --release -o app.exe</code></td>
-<td>Produce an optimized executable</td>
+<td><code>bf test [path] [--filter pat] [--check-leaks] [--json] [--nocapture] [--locked]</code></td>
+<td>Run <code>test_*</code> functions in isolated subprocesses</td>
 </tr>
 <tr>
-<td><code>bf test console --check-leaks</code></td>
-<td>Check tests and allocation accounting</td>
+<td><code>bf dump &lt;ast|hir|perceus|clif|asm&gt; [path] [--fn glob] [--pass P] [--json] [-o out]</code></td>
+<td>Inspect compiler IR, Perceus passes, or assembly</td>
 </tr>
 <tr>
-<td><code>bf lock console</code></td>
-<td>Resolve dependencies and update pins</td>
+<td><code>bf lock [path] [--locked]</code></td>
+<td>Resolve dependencies and write <code>bundle.lock</code></td>
 </tr>
 <tr>
-<td><code>bf pack catalog -o catalog.bfz</code></td>
-<td>Create a source archive</td>
+<td><code>bf pack [path] [--locked] [-o archive.bfz]</code></td>
+<td>Pack bundle into a SHA-256-verified <code>.bfz</code> archive</td>
 </tr>
 <tr>
-<td><code>bf audit console --locked -o report.json</code></td>
-<td>Save a capability report</td>
-</tr>
-<tr>
-<td><code>bf dump perceus sum.bf --fn sum</code></td>
-<td>Inspect a function’s ownership operations</td>
+<td><code>bf audit [path] [--check baseline.json] [--locked] [-o report.json]</code></td>
+<td>Generate or diff a static JSON capability report</td>
 </tr>
 </tbody>
 </table></div>
-<h2 id="troubleshooting">Troubleshooting</h2>
-<ul>
-<li><strong>An operation needs an effect.</strong> Check the call chain. Keep pure calculations separate from <a href="errors.html">I/O</a>.</li>
-<li><strong>Two integer types disagree.</strong> Check signedness and size. Use a <a href="numbers.html">checked conversion</a> at the boundary.</li>
-<li><strong>A field is inaccessible.</strong> Check for an opaque type. Import the public operation or interface provided by the module.</li>
-<li><strong>A worker never finishes.</strong> Check which side is blocked and whether the caller closed the mailbox before joining.</li>
-<li><strong>A locked command fails.</strong> Compare the manifest and lock, check archive availability, then review any required update before committing it.</li>
-</ul>
+<h2 id="common-diagnostics">Common Diagnostics</h2>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause &amp; Fix</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>E_EFFECT_IN_PURE_FN</code></td>
+<td>Pure <code>fn</code> called an <code>effect fn</code>; mark signature <code>effect fn</code> or move I/O to the boundary</td>
+</tr>
+<tr>
+<td><code>E_MUT_CLOSURE_CAPTURE</code></td>
+<td>Closure tried to mutate an outer <code>let mut</code>; use a loop or pass/return updated values</td>
+</tr>
+<tr>
+<td><code>E_MUT_ALIAS</code></td>
+<td>Two <code>mut</code> arguments (or sibling mutation) share the same root local variable</td>
+</tr>
+<tr>
+<td><code>E_PRIVATE_ITEM</code> on <code>std::__os</code></td>
+<td><code>std::__os</code> is internal to <code>std::*</code>; use <code>std::fs</code>, <code>std::net</code>, <code>std::time</code>, or <code>std::rand</code></td>
+</tr>
+<tr>
+<td><code>AliasedHandleError</code> (exit <code>101</code>)</td>
+<td>OS handle (<code>File</code>, socket, <code>ChildProcess</code>) had extra aliases when sent across threads</td>
+</tr>
+<tr>
+<td>Parse error on <code>&amp;&amp;</code>, <code>||</code>, <code>!</code>, <code>0u8</code>, <code>|x|</code></td>
+<td>Use <code>and</code>, <code>or</code>, <code>not</code>, typed bindings <code>let b: u8 = 0</code>, and <code>fn(x) { ... }</code></td>
+</tr>
+</tbody>
+</table></div>
 </article>
-    <nav class="pager" aria-label="Adjacent chapters"><a href="performance.html"><small>← Previous</small>Performance</a></nav>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="performance.html"><small>← Previous</small>Performance & IR dumps</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#read-the-punctuation">Read the punctuation</a><a href="#choose-an-abstraction">Choose an abstraction</a><a href="#convert-data">Convert data</a><a href="#find-a-command">Find a command</a><a href="#troubleshooting">Troubleshooting</a></nav>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#syntax-and-abstractions">Syntax and Abstractions</a><a href="#standard-library-modules-std">Standard Library Modules (`std::*`)</a><a href="#cli-commands-bf">CLI Commands (`bf`)</a><a href="#common-diagnostics">Common Diagnostics</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>
 <dialog id="search" aria-label="Search the manual">
-  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
   <div id="results"></div>
 </dialog>
 </body>

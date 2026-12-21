@@ -1,52 +1,66 @@
-# Local values, heap storage and Perceus
+# Memory Model, Perceus RC, FBIP and Weak References
 
-A local binding tells you where a name is visible. It does not tell you where every byte lives. For example, a local vector has a small handle and a separate buffer holding the elements.
+Blowfish manages memory deterministically without a tracing garbage collector or lifetime annotations. The compiler inserts **biased signed Perceus reference counting** (`dup`/`drop`), infers borrowed parameters to skip redundant counts, and reuses unique allocations in place (**FBIP**).
 
-## What is copied?
+## Hybrid Layout and Biased Signed RC (`header: i64`)
 
-| Value | Typical representation in this compiler |
-| --- | --- |
-| `Int`, `Bool`, `Char` | Scalar held in a register or a local slot |
-| Small records, tuples and fixed arrays | Inline data when the layout fits the 32-byte threshold |
-| Large composites and recursive values | A handle to a heap allocation |
-| `Str`, `Vec[T]`, `Map[K, V]` | Handles to reference-counted storage |
-| `Bytes` | A buffer handle, byte offset and length |
-| `RawVal[T]` | Explicit heap box for one value |
+- **32-byte inline threshold:** Scalars, small records, small tuples, small non-recursive variants, and fixed arrays up to **32 bytes** live inline in registers or on the stack. Larger aggregates (`> 32` bytes), recursive ADTs/records, `Str`, `Vec`, `Map`, `RawVal`, and OS/thread handles are Perceus-boxed on the heap (`mimalloc`).
+- **Zero-overhead `0x0` null niche:** Every heap-boxed type, `Bytes`, `Weak[T]`, `RawPtr[T]`, `dyn Interface`, and `Fn` represents `T?` with zero extra tag bytes.
+- **Biased signed header:**
+  - `header > 0`: thread-local inline non-atomic RC (`+1`/`-1`, `is_unique` is `header == 1`).
+  - `header == 0`: immortal `.rodata` constant (string/bytes literals, `const` composites, metadata).
+  - `header < 0 && (header & 1) == 0`: cross-thread shared-immutable atomic RC (`-2, -4, ...`).
+  - `header < 0 && (header & 1) == 1`: lazily attached 24-byte `SideTableEntry` for `Weak[T]` observers.
 
-These are implementation details for reasoning about costs. An inline record can contain a handle to heap data. Taking a reference-counted value out of a function is safe even after that function’s local slots are gone.
+## Copy-on-Write (CoW) and FBIP Reuse
 
-## Trace a copy-on-write update
+When you mutate a `mut` collection, `Bytes` buffer, or `RawVal` whose `header == 1`, Perceus updates it **in place** with zero allocation. If another snapshot/alias still exists (`header != 1`), Blowfish automatically CoW-clones only the mutated buffer or node so the snapshot stays intact. Because safe Blowfish has value-semantic `mut` and immutable closure captures, **reference cycles are impossible**.
 
-```blowfish snapshot.bf
+```blowfish memory_cow.bf
 use std::io
-use std::collections::Vec
 
 effect fn main() {
-    let mut current = Vec.new[Int]()
-    current.push(10)
-    let previous = current
-    current[0] = 15
-    io.println(previous[0])
-    io.println(current[0])
+    let mut items = Vec.with_capacity[Int](4)
+    items.push(10)
+    items.push(20)
+
+    let snapshot = items         // O(1) dup (no copy)
+    items.push(30)               // CoW-clones `items`; `snapshot` stays [10, 20]
+
+    io.println("snapshot={snapshot} items={items}")
 }
 ```
 
 ```text output
-10
-15
+snapshot=[10, 20] items=[10, 20, 30]
 ```
 
-1. `current` initially owns the vector buffer.
-2. `previous` must keep the original value. The two handles can share a buffer while they only read it.
-3. At the write, the old contents are still needed. Copy-on-write (CoW) gives the changed vector separate storage.
-4. When a buffer has no remaining strong owners, the runtime can release it.
+## Explicit Heap Boxes (`RawVal[T]`), `Weak[T]` and `testing.rc_stats`
 
-The same code can update a unique buffer directly. Reserving extra capacity can avoid growth, but a live snapshot may still force a copy.
+- `std::mem::RawVal[T]` allocates an explicit single-value Perceus heap cell (`RawVal.alloc`, `read`, `write`, `into_inner`, `clone`). On a single thread, `write` mutates in place even when `Weak[RawVal[T]]` observers are attached (`strong_rc == +1`), while CoW-cloning if aliased or shared across threads.
+- `std::mem::Weak[T]` creates a non-owning weak reference to any non-null heap-boxed type (`RawVal`, `Str`, `Bytes`, `Vec`, `Map`, `Thread`, `dyn`). Always bind `let s = w.upgrade()` once and check `if s != null` — Perceus drops an object right after its last strong use, so keep the strong owner live across `upgrade()` whenever it must succeed.
 
-## What Perceus does
+```blowfish fbip_weak_test.bf
+use std::mem::{RawVal, Weak}
+use std::testing
 
-Reference counting (RC) tracks how many strong references keep an allocation alive. The compiler’s Perceus pass uses the last use of a value to place ownership operations. It can borrow a value for a read, transfer a final use to a callee, or insert `dup` and `drop` operations when two independent owners are needed.
+fn test_fbip_and_weak_lifecycle() {
+    let mut cell = RawVal.alloc(0)
+    let stats = testing.rc_stats(fn() {
+        for n in 1..=4 {
+            cell.write(cell.read() + n)
+        }
+    })
+    testing.assert_eq(cell.read(), 10)?
+    testing.assert_eq(stats.allocs, 0)?
+    testing.assert(stats.fbip_reuses >= 4)?
 
-The last use can occur before the closing brace. Static literals may live for the entire program. Most thread-local reference counts use ordinary updates. Values published to other threads use synchronized counting where sharing requires it. You do not manually balance `dup` and `drop` in Blowfish source.
-
-**Try it.** Move the last read of `previous` before the write. Both observations are still valid, but the compiler now has a chance to avoid a copy. [Measure reuse](reuse.md) before relying on an optimization.
+    // Weak observer expires immediately after the strong owner's last use.
+    let expired = {
+        let tmp = RawVal.alloc(99)
+        Weak.new(tmp)
+    }
+    testing.assert(expired.upgrade() == null)?
+    #Ok(())
+}
+```

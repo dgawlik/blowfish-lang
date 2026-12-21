@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Decisions, loops and mutation · Learn Blowfish with practical programs and checked examples.">
-  <title>Decisions, loops and mutation · Blowfish</title>
+  <meta name="description" content="Control Flow and Pattern Matching · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Control Flow and Pattern Matching · Blowfish Manual</title>
   <link rel="icon" href="fish.svg">
   <link rel="stylesheet" href="style.css">
-  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
   <script defer src="search.js"></script>
   <script defer src="site.js"></script>
 </head>
@@ -15,107 +15,167 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="top">
   <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
-  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
   <button type="button" id="find" hidden>
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
-    <span>Search manual</span><kbd>Ctrl K</kbd>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
   </button>
-  <a class="reference-link" href="reference.html">Quick reference</a>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
   <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
 </div></header>
 <div class="layout">
   <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
-<a href="index.html"><small>01</small>Your first program</a>
-<a href="numbers.html"><small>02</small>Values and numbers</a>
-<a href="text.html"><small>03</small>Strings and bytes</a>
-<a href="control.html" aria-current="page"><small>04</small>Control flow</a>
-<a href="functions.html"><small>05</small>Functions and inference</a>
-<h2>Working with data</h2>
-<a href="records.html"><small>06</small>Records and rows</a>
-<a href="variants.html"><small>07</small>Tagged variants</a>
-<a href="nullable.html"><small>08</small>Nullability</a>
-<a href="errors.html"><small>09</small>Effects and errors</a>
-<a href="collections.html"><small>10</small>Collections</a>
-<a href="codecs.html"><small>11</small>Using codecs</a>
-<h2>Abstraction</h2>
-<a href="closures.html"><small>12</small>Closures and iteration</a>
-<a href="generics.html"><small>13</small>Generics</a>
-<a href="interfaces.html"><small>14</small>Methods and interfaces</a>
-<h2>Runtime</h2>
-<a href="memory.html"><small>15</small>Memory and Perceus</a>
-<a href="reuse.html"><small>16</small>FBIP and weak references</a>
-<a href="threads.html"><small>17</small>Threads and mailboxes</a>
-<a href="http.html"><small>18</small>HTTP clients and servers</a>
-<a href="testing.html"><small>19</small>Testing and debugging</a>
-<h2>Projects</h2>
-<a href="modules.html"><small>20</small>Modules and visibility</a>
-<a href="metadata.html"><small>21</small>Documentation and meta</a>
-<a href="packages.html"><small>22</small>Packages and lockfiles</a>
-<a href="registry.html"><small>23</small>Sparse repositories</a>
-<a href="audit.html"><small>24</small>Capability reports</a>
-<h2>Native code</h2>
-<a href="c-abi.html"><small>25</small>The C ABI</a>
-<a href="rust.html"><small>26</small>Rust interop</a>
-<a href="performance.html"><small>27</small>Performance</a>
-<a href="reference.html"><small>28</small>Quick reference</a></nav>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html" aria-current="page"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
   <main id="main">
-    <div class="kicker">Getting started <span>/</span> 04 of 28</div>
-    <article><h1 id="decisions-loops-and-mutation">Decisions, loops and mutation</h1>
-<p>Suppose a station sends five readings. We want the number below freezing and a short description of the result. Variables that change are marked <code>mut</code>, so you can find the state of the algorithm by scanning its declarations.</p>
-<h2 id="branches-return-values">Branches return values</h2>
-<figure class="code blowfish"><figcaption><span>frost.bf</span><a download href="examples/control/frost.bf" aria-label="Download frost.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+    <div class="kicker"><span class="part-badge">Getting started</span><span class="sep">/</span><span class="num">Chapter 04 of 23</span></div>
+    <article><h1 id="control-flow-and-pattern-matching">Control Flow and Pattern Matching</h1>
+<p>Conditionals, loops, and <code>match</code> are all expressions in Blowfish. Diverging keywords (<code>return</code>, <code>break</code>, <code>continue</code>) carry type <code>Never</code>, so they fit naturally inside any branch or <code>??</code> fallback.</p>
+<h2 id="if-if-let-while-while-let-loop-and-for"><code>if</code>, <code>if let</code>, <code>while</code>, <code>while let</code>, <code>loop</code> and <code>for</code></h2>
+<ul>
+<li><code>if cond { a } else { b }</code> yields a value when both arms have compatible types; an <code>if</code> without <code>else</code> performs a side effect or mutation and yields <code>Unit</code>.</li>
+<li><code>if let pat = expr { ... }</code> and <code>while let pat = expr { ... }</code> match a single refutable pattern without writing a full <code>match</code>.</li>
+<li><code>loop { ... break value }</code> repeats until <code>break</code> delivers a result.</li>
+<li><code>for pat in source { ... }</code> iterates half-open (<code>0..n</code>) and inclusive (<code>1..=n</code>) ranges, fixed arrays <code>[T; N]</code>, <code>Vec[T]</code>, <code>Bytes</code>, <code>Str</code> (<code>Char</code>), built-in iterators, and user-defined UFCS iterators.</li>
+</ul>
+<figure class="code blowfish"><figcaption><span>loops.bf</span><a download href="examples/control/loops.bf" aria-label="Download loops.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
 
 <span class="k">fn</span> <span class="nf">classify</span>(<span class="n">cold</span>: <span class="nc">Int</span>) <span class="o">-&gt;</span> <span class="nc">Str</span> {
     <span class="k">if</span> <span class="n">cold</span> <span class="o">==</span> <span class="m">0</span> { <span class="s">&quot;clear&quot;</span> }
-    <span class="k">else</span> <span class="k">if</span> <span class="n">cold</span> <span class="o">==</span> <span class="m">1</span> { <span class="s">&quot;one frost reading&quot;</span> }
+    <span class="k">else</span> <span class="k">if</span> <span class="n">cold</span> <span class="o">==</span> <span class="m">1</span> { <span class="s">&quot;one frost&quot;</span> }
     <span class="k">else</span> { <span class="s">&quot;repeated frost&quot;</span> }
 }
 
 <span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
-    <span class="k">let</span> <span class="n">readings</span> <span class="o">=</span> [<span class="m">1</span>, <span class="o">-</span><span class="m">3</span>, <span class="m">0</span>, <span class="o">-</span><span class="m">1</span>, <span class="m">4</span>]
     <span class="k">let</span> <span class="k">mut</span> <span class="n">cold</span> <span class="o">=</span> <span class="m">0</span>
-    <span class="k">for</span> <span class="n">value</span> <span class="k">in</span> <span class="n">readings</span> {
-        <span class="k">if</span> <span class="n">value</span> <span class="o">&lt;</span> <span class="m">0</span> { <span class="n">cold</span> <span class="o">=</span> <span class="n">cold</span> <span class="o">+</span> <span class="m">1</span> }
+    <span class="k">for</span> <span class="n">temp</span> <span class="k">in</span> [<span class="m">2</span>, <span class="o">-</span><span class="m">1</span>, <span class="m">0</span>, <span class="o">-</span><span class="m">4</span>, <span class="m">3</span>] {
+        <span class="k">if</span> <span class="n">temp</span> <span class="o">&lt;</span> <span class="m">0</span> { <span class="n">cold</span> <span class="o">=</span> <span class="n">cold</span> <span class="o">+</span> <span class="m">1</span> }
     }
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">cold</span><span class="si">}</span><span class="s">: </span><span class="si">{</span><span class="nf">classify</span>(<span class="n">cold</span>)<span class="si">}</span><span class="s">&quot;</span>)
-}
-</code></pre></figure>
-<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>2: repeated frost
-</code></pre></figure>
-<p>Each branch of <code>classify</code> produces a string. When you need a value, cover both outcomes and use compatible types. The shorter <code>if</code> in the loop performs an update and needs no <code>else</code>.</p>
-<p>A second <code>let cold = ...</code> would create a new binding. An assignment <code>cold = ...</code> updates the existing mutable binding. A new binding in an inner block disappears at its closing brace.</p>
-<h2 id="choose-the-loop">Choose the loop</h2>
-<figure class="code blowfish"><figcaption><span>ranges.bf</span><a download href="examples/control/ranges.bf" aria-label="Download ranges.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
 
-<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
     <span class="k">let</span> <span class="k">mut</span> <span class="n">sum</span> <span class="o">=</span> <span class="m">0</span>
-    <span class="k">for</span> <span class="n">n</span> <span class="k">in</span> <span class="m">1</span>..<span class="o">=</span><span class="m">4</span> {
+    <span class="k">for</span> <span class="n">n</span> <span class="k">in</span> <span class="m">1</span><span class="o">..=</span><span class="m">5</span> {
         <span class="k">if</span> <span class="n">n</span> <span class="o">==</span> <span class="m">3</span> { <span class="k">continue</span> }
         <span class="n">sum</span> <span class="o">=</span> <span class="n">sum</span> <span class="o">+</span> <span class="n">n</span>
     }
-    <span class="k">while</span> <span class="n">sum</span> <span class="o">&gt;</span> <span class="m">5</span> { <span class="n">sum</span> <span class="o">=</span> <span class="n">sum</span> <span class="o">-</span> <span class="m">1</span> }
-    <span class="k">let</span> <span class="n">result</span> <span class="o">=</span> <span class="k">loop</span> {
-        <span class="k">if</span> <span class="n">sum</span> <span class="o">==</span> <span class="m">5</span> { <span class="k">break</span> <span class="s">&quot;ready&quot;</span> }
-        <span class="n">sum</span> <span class="o">=</span> <span class="n">sum</span> <span class="o">+</span> <span class="m">1</span>
+
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">hits</span> <span class="o">=</span> <span class="nc">Vec</span>.<span class="n">new</span>[<span class="nc">Int</span>]()
+    <span class="n">hits</span>.<span class="nf">push</span>(<span class="m">10</span>)
+    <span class="n">hits</span>.<span class="nf">push</span>(<span class="m">20</span>)
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">popped</span> <span class="o">=</span> <span class="m">0</span>
+    <span class="k">while</span> <span class="k">let</span> <span class="nt">#Ok</span>(<span class="n">v</span>) <span class="o">=</span> <span class="n">hits</span>.<span class="nf">pop</span>() {
+        <span class="n">popped</span> <span class="o">=</span> <span class="n">popped</span> <span class="o">+</span> <span class="n">v</span>
     }
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">result</span>)
+
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">step</span> <span class="o">=</span> <span class="m">0</span>
+    <span class="k">let</span> <span class="n">label</span> <span class="o">=</span> <span class="k">loop</span> {
+        <span class="n">step</span> <span class="o">=</span> <span class="n">step</span> <span class="o">+</span> <span class="m">1</span>
+        <span class="k">if</span> <span class="n">step</span> <span class="o">==</span> <span class="m">4</span> { <span class="k">break</span> <span class="s">&quot;done at </span><span class="si">{</span><span class="n">step</span><span class="si">}</span><span class="s">&quot;</span> }
+    }
+
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">cold</span><span class="si">}</span><span class="s">: </span><span class="si">{</span><span class="nf">classify</span>(<span class="n">cold</span>)<span class="si">}</span><span class="s"> | sum=</span><span class="si">{</span><span class="n">sum</span><span class="si">}</span><span class="s"> | popped=</span><span class="si">{</span><span class="n">popped</span><span class="si">}</span><span class="s"> | </span><span class="si">{</span><span class="n">label</span><span class="si">}</span><span class="s">&quot;</span>)
 }
 </code></pre></figure>
-<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>ready
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>2: repeated frost | sum=12 | popped=30 | done at 4
 </code></pre></figure>
-<p>The inclusive range visits 1 through 4. <code>continue</code> skips 3, giving a sum of 7. The <code>while</code> loop stops at 5. The final <code>loop</code> illustrates how <code>break</code> can deliver a result. In real code, remove the last loop here because the answer is already known.</p>
-<h2 id="make-the-grouping-visible">Make the grouping visible</h2>
-<p>Multiplication, division and remainder bind more tightly than addition and subtraction. Write <code>low &lt;= x and x &lt; high</code> for a bounded comparison. Comparisons cannot be chained as <code>low &lt;= x &lt; high</code>. When mixing <code>and</code> and <code>or</code>, add parentheses, for example <code>(online and ready) or retry</code>. Both logical operators short-circuit.</p>
-<p><strong>Try it.</strong> Count exactly-zero readings separately. Which bindings need <code>mut</code>? A reading of zero must contribute to only one count.</p>
+<h2 id="exhaustive-pattern-matching-match">Exhaustive Pattern Matching (<code>match</code>)</h2>
+<p><code>match</code> checks exhaustiveness at compile time and supports:</p>
+<ul>
+<li>Literals (<code>-1</code>, <code>0</code>, <code>true</code>, <code>'a'</code>, <code>&quot;hi&quot;</code>, <code>null</code>) and in-scope <code>const</code> paths.</li>
+<li>Wildcard <code>_</code>, immutable bindings <code>x</code>, and mutable bindings <code>mut x</code>.</li>
+<li>Tagged variants <code>#Tag(p1, p2)</code>, nominal records <code>Point { x, y }</code>, structural records <code>{ name, .. }</code>, tuples <code>(a, b)</code>, and fixed-size arrays with optional rest bindings <code>[head, ..tail]</code>.</li>
+<li>Or-patterns <code>p1 | p2</code> (keep alternatives on one line or wrap after <code>|</code>).</li>
+<li>Guards <code>if cond</code> (guarded arms do not count toward exhaustiveness on their own).</li>
+<li><strong>Variant row narrowing:</strong> a catch-all binding <code>other =&gt; ...</code> narrows <code>other</code>'s static type to only the remaining unmatched tags.</li>
+</ul>
+<figure class="code blowfish"><figcaption><span>matching.bf</span><a download href="examples/control/matching.bf" aria-label="Download matching.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">const</span> <span class="nc">ZERO</span>: <span class="nc">Int</span> <span class="o">=</span> <span class="m">0</span>
+
+<span class="k">type</span> <span class="nc">Point</span> <span class="o">=</span> { <span class="n">x</span>: <span class="nc">Int</span>, <span class="n">y</span>: <span class="nc">Int</span> }
+
+<span class="k">fn</span> <span class="nf">describe_point</span>(<span class="n">p</span>: <span class="nc">Point</span>) <span class="o">-&gt;</span> <span class="nc">Str</span> {
+    <span class="k">match</span> <span class="n">p</span> {
+        <span class="nc">Point</span> { <span class="n">x</span>: <span class="nc">ZERO</span>, <span class="n">y</span>: <span class="nc">ZERO</span> } <span class="o">=&gt;</span> <span class="s">&quot;origin&quot;</span>
+        <span class="nc">Point</span> { <span class="n">x</span>, <span class="n">y</span> } <span class="k">if</span> <span class="n">x</span> <span class="o">==</span> <span class="n">y</span> <span class="o">=&gt;</span> <span class="s">&quot;diagonal (</span><span class="si">{</span><span class="n">x</span><span class="si">}</span><span class="s">)&quot;</span>
+        <span class="nc">Point</span> { <span class="n">x</span>: <span class="m">0</span>, <span class="n">y</span> } <span class="o">=&gt;</span> <span class="s">&quot;y-axis (</span><span class="si">{</span><span class="n">y</span><span class="si">}</span><span class="s">)&quot;</span>
+        <span class="nc">Point</span> { <span class="n">x</span>, <span class="o">..</span> } <span class="o">=&gt;</span> <span class="s">&quot;x=</span><span class="si">{</span><span class="n">x</span><span class="si">}</span><span class="s">&quot;</span>
+    }
+}
+
+<span class="k">fn</span> <span class="nf">describe_triple</span>(<span class="n">arr</span>: [<span class="nc">Int</span>; <span class="m">3</span>]) <span class="o">-&gt;</span> <span class="nc">Str</span> {
+    <span class="k">match</span> <span class="n">arr</span> {
+        [<span class="m">0</span>, <span class="m">0</span>, <span class="m">0</span>] <span class="o">=&gt;</span> <span class="s">&quot;all zero&quot;</span>
+        [<span class="n">first</span>, <span class="o">..</span><span class="n">rest</span>] <span class="k">if</span> <span class="n">first</span> <span class="o">&lt;</span> <span class="m">0</span> <span class="o">=&gt;</span> <span class="s">&quot;neg </span><span class="si">{</span><span class="n">first</span><span class="si">}</span><span class="s"> + </span><span class="si">{</span><span class="n">rest</span>.<span class="nf">len</span>()<span class="si">}</span><span class="s"> more&quot;</span>
+        [<span class="n">a</span>, <span class="n">b</span>, <span class="n">c</span>] <span class="o">=&gt;</span> <span class="s">&quot;</span><span class="si">{</span><span class="n">a</span><span class="si">}</span><span class="s">+</span><span class="si">{</span><span class="n">b</span><span class="si">}</span><span class="s">+</span><span class="si">{</span><span class="n">c</span><span class="si">}</span><span class="s">=</span><span class="si">{</span><span class="n">a</span> <span class="o">+</span> <span class="n">b</span> <span class="o">+</span> <span class="n">c</span><span class="si">}</span><span class="s">&quot;</span>
+    }
+}
+
+<span class="k">fn</span> <span class="nf">narrow_error</span>(<span class="n">res</span>: [<span class="nt">#Ok</span>(<span class="nc">Int</span>) | <span class="nt">#Empty</span> | <span class="nt">#Bad</span>(<span class="nc">Str</span>)]) <span class="o">-&gt;</span> [<span class="nt">#Ok</span>(<span class="nc">Int</span>) | <span class="nt">#Bad</span>(<span class="nc">Str</span>)] {
+    <span class="k">match</span> <span class="n">res</span> {
+        <span class="nt">#Empty</span> <span class="o">=&gt;</span> <span class="nt">#Ok</span>(<span class="m">0</span>)
+        <span class="n">other</span> <span class="o">=&gt;</span> <span class="n">other</span>
+    }
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">describe_point</span>(<span class="nc">Point</span> { <span class="n">x</span>: <span class="m">0</span>, <span class="n">y</span>: <span class="m">0</span> }))
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">describe_point</span>(<span class="nc">Point</span> { <span class="n">x</span>: <span class="m">5</span>, <span class="n">y</span>: <span class="m">5</span> }))
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">describe_triple</span>([<span class="o">-</span><span class="m">2</span>, <span class="m">3</span>, <span class="m">4</span>]))
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">describe_triple</span>([<span class="m">1</span>, <span class="m">2</span>, <span class="m">3</span>]))
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">narrow_error</span>(<span class="nt">#Empty</span>))
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>origin
+diagonal (5)
+neg -2 + 2 more
+1+2+3=6
+#Ok(0)
+</code></pre></figure>
 </article>
-    <nav class="pager" aria-label="Adjacent chapters"><a href="text.html"><small>← Previous</small>Strings and bytes</a><a href="functions.html"><small>Next →</small>Functions and inference</a></nav>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="types.html"><small>← Previous</small>Numbers, strings & bytes</a><a href="records.html"><small>Next →</small>Records, nominals & rows</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#branches-return-values">Branches return values</a><a href="#choose-the-loop">Choose the loop</a><a href="#make-the-grouping-visible">Make the grouping visible</a></nav>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#if-if-let-while-while-let-loop-and-for">`if`, `if let`, `while`, `while let`, `loop` and `for`</a><a href="#exhaustive-pattern-matching-match">Exhaustive Pattern Matching (`match`)</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>
 <dialog id="search" aria-label="Search the manual">
-  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
   <div id="results"></div>
 </dialog>
 </body>

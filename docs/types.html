@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Numbers, Strings and Bytes · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Numbers, Strings and Bytes · Blowfish Manual</title>
+  <link rel="icon" href="fish.svg">
+  <link rel="stylesheet" href="style.css">
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <script defer src="search.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body class="types">
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="top">
+  <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
+  <button type="button" id="find" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
+  </button>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+  <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
+</div></header>
+<div class="layout">
+  <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html" aria-current="page"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
+  <main id="main">
+    <div class="kicker"><span class="part-badge">Getting started</span><span class="sep">/</span><span class="num">Chapter 03 of 23</span></div>
+    <article><h1 id="numbers-strings-and-bytes">Numbers, Strings and Bytes</h1>
+<p>Blowfish's primitive types match Rust's scalar widths 1:1 while separating validated UTF-8 text (<code>Str</code>) from raw sliceable binary buffers (<code>Bytes</code>).</p>
+<h2 id="numeric-widths-lossless-widening-and-explicit-casts">Numeric Widths, Lossless Widening and Explicit Casts</h2>
+<p>Unannotated integer literals default to <code>Int</code> (<code>i64</code>) and float literals default to <code>Float</code> (<code>f64</code>). Full fixed-width types are <code>i8</code>, <code>i16</code>, <code>i32</code>, <code>i64</code>, <code>i128</code>, <code>isize</code>, <code>u8</code>, <code>u16</code>, <code>u32</code>, <code>u64</code>, <code>u128</code>, <code>usize</code>, <code>f32</code>, and <code>f64</code>. Lengths, capacities, and indexes use <code>usize</code>.</p>
+<p>Blowfish implicitly widens <strong>only when no precision or sign can be lost</strong>:</p>
+<ul>
+<li>Signed: <code>i8 -&gt; i16 -&gt; i32 -&gt; i64 -&gt; i128</code>, and <code>i8</code>/<code>i16</code>/<code>i32 -&gt; isize</code>.</li>
+<li>Unsigned: <code>u8 -&gt; u16 -&gt; u32 -&gt; u64 -&gt; u128</code>, and <code>u8</code>/<code>u16</code>/<code>u32 -&gt; usize</code>.</li>
+<li>Unsigned to strictly wider signed: <code>u8 -&gt; i16</code>, <code>u16 -&gt; i32</code>, <code>u32 -&gt; i64</code>, <code>u64 -&gt; i128</code>.</li>
+<li>Float and exact integer-to-float: <code>f32 -&gt; f64</code>; <code>i8</code>/<code>u8</code>/<code>i16</code>/<code>u16 -&gt; f32</code>/<code>f64</code>; <code>i32</code>/<code>u32 -&gt; f64</code>.</li>
+</ul>
+<p>Narrowing or lossy conversions (such as <code>Int -&gt; f64</code> or <code>Int -&gt; u8</code>) are always explicit:</p>
+<ul>
+<li><strong>Checked integer casts (<code>try_to_&lt;int&gt;</code>):</strong> return <code>[#Ok(Target) | #Overflow]</code> on any numeric source.</li>
+<li><strong>Truncating / lossy casts (<code>trunc_to_&lt;num&gt;</code>):</strong> accept any integer or float target when precision loss or wraparound is deliberate.</li>
+</ul>
+<figure class="code blowfish"><figcaption><span>numbers.bf</span><a download href="examples/types/numbers.bf" aria-label="Download numbers.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">fn</span> <span class="nf">clamp_byte</span>(<span class="n">n</span>: <span class="nc">Int</span>) <span class="o">-&gt;</span> <span class="nc">Str</span> {
+    <span class="k">match</span> <span class="n">n</span>.<span class="nf">try_to_u8</span>() {
+        <span class="nt">#Ok</span>(<span class="n">b</span>) <span class="o">=&gt;</span> <span class="s">&quot;byte </span><span class="si">{</span><span class="n">b</span><span class="si">}</span><span class="s">&quot;</span>
+        <span class="nt">#Overflow</span> <span class="o">=&gt;</span> <span class="s">&quot;overflow (</span><span class="si">{</span><span class="n">n</span><span class="si">}</span><span class="s">)&quot;</span>
+    }
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">a</span>: <span class="kt">u16</span> <span class="o">=</span> <span class="m">40</span>
+    <span class="k">let</span> <span class="n">b</span>: <span class="kt">i16</span> <span class="o">=</span> <span class="o">-</span><span class="m">5</span>
+    <span class="k">let</span> <span class="n">sum</span> <span class="o">=</span> <span class="n">a</span> <span class="o">+</span> <span class="n">b</span>                  <span class="c1">// Lossless join: i32</span>
+    <span class="k">let</span> <span class="n">f</span>: <span class="kt">f32</span> <span class="o">=</span> <span class="m">1.5</span>
+    <span class="k">let</span> <span class="n">wide</span>: <span class="kt">f64</span> <span class="o">=</span> <span class="n">f</span> <span class="o">+</span> <span class="m">2.25</span>         <span class="c1">// Lossless widening: f32 -&gt; f64</span>
+
+    <span class="k">let</span> <span class="n">parsed_int</span> <span class="o">=</span> <span class="nc">Int</span>.<span class="nf">parse</span>(<span class="s">&quot;120&quot;</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">parsed_flt</span> <span class="o">=</span> <span class="nc">Float</span>.<span class="nf">parse</span>(<span class="s">&quot;3.5&quot;</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">approx</span> <span class="o">=</span> <span class="n">parsed_int</span>.<span class="nf">trunc_to_f64</span>() <span class="o">+</span> <span class="n">parsed_flt</span>
+
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;sum=</span><span class="si">{</span><span class="n">sum</span><span class="si">}</span><span class="s"> wide=</span><span class="si">{</span><span class="n">wide</span><span class="si">}</span><span class="s"> approx=</span><span class="si">{</span><span class="n">approx</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">clamp_byte</span>(<span class="m">200</span>))
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="nf">clamp_byte</span>(<span class="m">300</span>))
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>sum=35 wide=3.75 approx=123.5
+byte 200
+overflow (300)
+</code></pre></figure>
+<blockquote>
+<p><strong>Overflow policy:</strong> Integer arithmetic is checked (trapping with exit <code>101</code> on overflow) in <code>bf run</code> and debug <code>bf build</code>, and wrapping in <code>bf build --release</code>. Pass <code>--checked-overflow</code> or <code>--no-checked-overflow</code> to override either default.</p>
+</blockquote>
+<h2 id="strings-unicode-scalars-and-std-str">Strings, Unicode Scalars and <code>std::str</code></h2>
+<p><code>Str</code> is an immutable, Perceus-managed UTF-8 string. Double-quoted strings interpolate <code>{expr}</code> directly (escape a literal opening brace as <code>\{</code>) and support multiline text with <code>\r\n</code> normalized to <code>\n</code>.</p>
+<ul>
+<li><code>s.len()</code> and <code>s.char_count()</code> count <strong>Unicode scalar values</strong> (<code>Char</code>).</li>
+<li><code>s.byte_len()</code> returns the UTF-8 byte length in O(1).</li>
+<li><code>s[i]</code> / <code>s.get(i)</code> index by zero-based scalar offset; <code>s.slice(lo..hi)</code> slices by scalar offsets.</li>
+<li><code>for c in s</code>, <code>s.chars()</code>, <code>s.char_indices()</code>, and <code>s.bytes()</code> iterate linearly without quadratic indexing.</li>
+<li><code>s.to_lowercase()</code>, <code>s.to_uppercase()</code>, <code>s.is_char_boundary(byte_off)</code>, <code>s.parse[Int]()</code>, <code>s.parse[Float]()</code>, and <code>c.is_whitespace()</code> are built in.</li>
+<li><code>std::str</code> adds Unicode-aware search, splitting, trimming, replacement, and padding using the <code>Pattern</code> interface (implemented for both <code>Str</code> and <code>Char</code>).</li>
+</ul>
+<figure class="code blowfish"><figcaption><span>text.bf</span><a download href="examples/types/text.bf" aria-label="Download text.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">str</span>}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="n">city</span> <span class="o">=</span> <span class="s">&quot;Zürich&quot;</span>
+    <span class="k">let</span> <span class="n">first</span> <span class="o">=</span> <span class="n">city</span>.<span class="nf">get</span>(<span class="m">1</span>) <span class="o">??</span> <span class="sc">&#39;?&#39;</span>
+    <span class="k">let</span> <span class="n">mid</span> <span class="o">=</span> <span class="n">city</span>.<span class="nf">slice</span>(<span class="m">1</span><span class="o">..</span><span class="m">4</span>)<span class="o">?</span>
+
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s">: scalars=</span><span class="si">{</span><span class="n">city</span>.<span class="nf">len</span>()<span class="si">}</span><span class="s"> bytes=</span><span class="si">{</span><span class="n">city</span>.<span class="nf">byte_len</span>()<span class="si">}</span><span class="s"> second=</span><span class="si">{</span><span class="n">first</span><span class="si">}</span><span class="s"> slice=</span><span class="si">{</span><span class="n">mid</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;upper=</span><span class="si">{</span><span class="n">city</span>.<span class="nf">to_uppercase</span>()<span class="si">}</span><span class="s"> literal=</span><span class="se">\{</span><span class="s">ok}&quot;</span>)
+
+    <span class="k">let</span> <span class="n">parts</span> <span class="o">=</span> <span class="n">str</span>.<span class="nf">split</span>(<span class="s">&quot;a, b, c&quot;</span>, <span class="s">&quot;,&quot;</span>)
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">cleaned</span> <span class="o">=</span> <span class="nc">Vec</span>.<span class="n">with_capacity</span>[<span class="nc">Str</span>](<span class="n">parts</span>.<span class="nf">len</span>())
+    <span class="k">for</span> <span class="n">p</span> <span class="k">in</span> <span class="n">parts</span> {
+        <span class="n">cleaned</span>.<span class="nf">push</span>(<span class="n">str</span>.<span class="nf">trim</span>(<span class="n">p</span>))
+    }
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">str</span>.<span class="nf">join</span>(<span class="n">cleaned</span>, <span class="s">&quot; | &quot;</span>))
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;found_c=</span><span class="si">{</span><span class="n">str</span>.<span class="nf">find</span>(<span class="n">city</span>, <span class="sc">&#39;c&#39;</span>) <span class="o">??</span> <span class="m">999</span><span class="si">}</span><span class="s"> parsed=</span><span class="si">{</span><span class="s">&quot;42&quot;</span>.<span class="n">parse</span>[<span class="nc">Int</span>]()<span class="o">?</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Zürich: scalars=6 bytes=7 second=ü slice=üri
+upper=ZÜRICH literal={ok}
+a | b | c
+found_c=4 parsed=42
+</code></pre></figure>
+<h2 id="bytes-zero-copy-views-endianness-and-fixed-arrays">Bytes: Zero-Copy Views, Endianness and Fixed Arrays</h2>
+<p>Use <code>Bytes</code> for binary protocols, files, and sockets. A <code>Bytes</code> value is a 24-byte view (<code>{ buf, offset, len }</code>) over a Perceus-managed byte buffer:</p>
+<ul>
+<li><code>b&quot;...&quot;</code> creates an immortal <code>.rodata</code> byte buffer with no interpolation and supports <code>\x00</code>–<code>\xFF</code>.</li>
+<li><code>Bytes.new()</code> returns a zero-allocation empty buffer; <code>Bytes.with_capacity(n)</code> preallocates a unique writable buffer.</li>
+<li><code>b.slice(range)</code> is O(1) zero-copy across all six range forms (<code>lo..hi</code>, <code>lo..=hi</code>, <code>lo..</code>, <code>..hi</code>, <code>..=hi</code>, <code>..</code>). Call <code>b.compact()</code> before storing a small slice long-term so it does not pin a large parent buffer.</li>
+<li>Big- and little-endian readers (<code>read_u16_be/le</code> .. <code>read_f64_be/le</code>) return <code>[#Ok(T) | #OutOfBounds]</code>; writers (<code>write_u16_be/le</code> .. <code>write_u64_be/le</code>) append in place when unique or copy-on-write when shared.</li>
+<li><code>b.try_to_array[N]()</code> copies into a fixed <code>[u8; N]</code> array when <code>b.len() == N</code> (or returns <code>#LengthMismatch</code>), and <code>Bytes.from(arr)</code> / <code>arr.to[Bytes]()</code> converts back.</li>
+<li><code>std::ascii</code> provides pure ASCII byte helpers (<code>lower</code>, <code>is_digit</code>, <code>is_hex_digit</code>, <code>is_letter</code>, <code>equal_ignore_case</code>, <code>find_byte</code>, <code>parse_uint</code>).</li>
+</ul>
+<figure class="code blowfish"><figcaption><span>bytes_demo.bf</span><a download href="examples/types/bytes_demo.bf" aria-label="Download bytes_demo.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">ascii</span>, <span class="n">io</span>}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">frame</span> <span class="o">=</span> <span class="nc">Bytes</span>.<span class="nf">with_capacity</span>(<span class="m">16</span>)
+    <span class="n">frame</span>.<span class="nf">write_u16_be</span>(<span class="m">3</span>)
+    <span class="n">frame</span>.<span class="nf">append</span>(<span class="s">b&quot;sun&quot;</span>)
+    <span class="n">frame</span>.<span class="nf">write_u32_le</span>(<span class="m">0x01020304</span>)
+
+    <span class="k">let</span> <span class="n">size</span>: <span class="kt">usize</span> <span class="o">=</span> <span class="n">frame</span>.<span class="nf">read_u16_be</span>(<span class="m">0</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">view</span> <span class="o">=</span> <span class="n">frame</span>.<span class="nf">slice</span>(<span class="m">2</span><span class="o">..</span>(<span class="m">2</span> <span class="o">+</span> <span class="n">size</span>))<span class="o">?</span>
+    <span class="k">let</span> <span class="n">payload</span> <span class="o">=</span> <span class="n">view</span>.<span class="nf">compact</span>()
+    <span class="k">let</span> <span class="n">tag</span> <span class="o">=</span> <span class="n">frame</span>.<span class="nf">read_u32_le</span>(<span class="m">5</span>)<span class="o">?</span>
+    <span class="k">let</span> <span class="n">text</span> <span class="o">=</span> <span class="nc">Str</span>.<span class="nf">from_utf8</span>(<span class="n">payload</span>)<span class="o">?</span>
+
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">arr</span>: [<span class="kt">u8</span>; <span class="m">3</span>] <span class="o">=</span> <span class="n">payload</span>.<span class="n">try_to_array</span>[<span class="m">3</span>]()<span class="o">?</span>
+    <span class="n">arr</span>[<span class="m">0</span>] <span class="o">=</span> <span class="m">83</span> <span class="c1">// &#39;S&#39;</span>
+    <span class="k">let</span> <span class="n">upper</span> <span class="o">=</span> <span class="nc">Str</span>.<span class="nf">from_utf8</span>(<span class="n">arr</span>.<span class="n">to</span>[<span class="nc">Bytes</span>]())<span class="o">?</span>
+    <span class="k">let</span> <span class="n">num</span> <span class="o">=</span> <span class="n">ascii</span>.<span class="nf">parse_uint</span>(<span class="s">b&quot;ff&quot;</span>, <span class="m">16</span>, <span class="m">1000</span>) <span class="o">??</span> <span class="m">0</span>
+
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;text=</span><span class="si">{</span><span class="n">text</span><span class="si">}</span><span class="s"> upper=</span><span class="si">{</span><span class="n">upper</span><span class="si">}</span><span class="s"> tag=</span><span class="si">{</span><span class="n">tag</span><span class="si">}</span><span class="s"> hex=</span><span class="si">{</span><span class="n">num</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>text=sun upper=Sun tag=16909060 hex=255
+</code></pre></figure>
+</article>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="syntax.html"><small>← Previous</small>Syntax, bindings & operators</a><a href="control.html"><small>Next →</small>Control flow & matching</a></nav>
+  </main>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#numeric-widths-lossless-widening-and-explicit-casts">Numeric Widths, Lossless Widening and Explicit Casts</a><a href="#strings-unicode-scalars-and-std-str">Strings, Unicode Scalars and `std::str`</a><a href="#bytes-zero-copy-views-endianness-and-fixed-arrays">Bytes: Zero-Copy Views, Endianness and Fixed Arrays</a></nav>
+    <a class="up" href="#main">Back to top ↑</a>
+  </aside>
+</div>
+<dialog id="search" aria-label="Search the manual">
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
+  <div id="results"></div>
+</dialog>
+</body>
+</html>

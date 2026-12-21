@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Arrays, vectors and maps · Learn Blowfish with practical programs and checked examples.">
-  <title>Arrays, vectors and maps · Blowfish</title>
+  <meta name="description" content="Arrays, Vectors, Maps and Iteration · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Arrays, Vectors, Maps and Iteration · Blowfish Manual</title>
   <link rel="icon" href="fish.svg">
   <link rel="stylesheet" href="style.css">
-  <noscript><style>@media(max-width:820px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
   <script defer src="search.js"></script>
   <script defer src="site.js"></script>
 </head>
@@ -15,131 +15,180 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="top">
   <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
-  <a class="brand" href="index.html"><img src="fish.svg" alt="" width="47" height="42">Blowfish</a>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
   <button type="button" id="find" hidden>
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15L21 21"/></svg>
-    <span>Search manual</span><kbd>Ctrl K</kbd>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
   </button>
-  <a class="reference-link" href="reference.html">Quick reference</a>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
   <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
 </div></header>
 <div class="layout">
   <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
-<a href="index.html"><small>01</small>Your first program</a>
-<a href="numbers.html"><small>02</small>Values and numbers</a>
-<a href="text.html"><small>03</small>Strings and bytes</a>
-<a href="control.html"><small>04</small>Control flow</a>
-<a href="functions.html"><small>05</small>Functions and inference</a>
-<h2>Working with data</h2>
-<a href="records.html"><small>06</small>Records and rows</a>
-<a href="variants.html"><small>07</small>Tagged variants</a>
-<a href="nullable.html"><small>08</small>Nullability</a>
-<a href="errors.html"><small>09</small>Effects and errors</a>
-<a href="collections.html" aria-current="page"><small>10</small>Collections</a>
-<a href="codecs.html"><small>11</small>Using codecs</a>
-<h2>Abstraction</h2>
-<a href="closures.html"><small>12</small>Closures and iteration</a>
-<a href="generics.html"><small>13</small>Generics</a>
-<a href="interfaces.html"><small>14</small>Methods and interfaces</a>
-<h2>Runtime</h2>
-<a href="memory.html"><small>15</small>Memory and Perceus</a>
-<a href="reuse.html"><small>16</small>FBIP and weak references</a>
-<a href="threads.html"><small>17</small>Threads and mailboxes</a>
-<a href="http.html"><small>18</small>HTTP clients and servers</a>
-<a href="testing.html"><small>19</small>Testing and debugging</a>
-<h2>Projects</h2>
-<a href="modules.html"><small>20</small>Modules and visibility</a>
-<a href="metadata.html"><small>21</small>Documentation and meta</a>
-<a href="packages.html"><small>22</small>Packages and lockfiles</a>
-<a href="registry.html"><small>23</small>Sparse repositories</a>
-<a href="audit.html"><small>24</small>Capability reports</a>
-<h2>Native code</h2>
-<a href="c-abi.html"><small>25</small>The C ABI</a>
-<a href="rust.html"><small>26</small>Rust interop</a>
-<a href="performance.html"><small>27</small>Performance</a>
-<a href="reference.html"><small>28</small>Quick reference</a></nav>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html" aria-current="page"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
   <main id="main">
-    <div class="kicker">Working with data <span>/</span> 10 of 28</div>
-    <article><h1 id="arrays-vectors-and-maps">Arrays, vectors and maps</h1>
-<p>Pick the shape that matches the question. An array answers “what are the three calibration values?” A vector answers “which readings have arrived so far?” A map answers “how many readings came from this station?”</p>
-<h2 id="fixed-length-and-growing-sequences">Fixed length and growing sequences</h2>
-<figure class="code blowfish"><figcaption><span>series.bf</span><a download href="examples/collections/series.bf" aria-label="Download series.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+    <div class="kicker"><span class="part-badge">Data modeling</span><span class="sep">/</span><span class="num">Chapter 08 of 23</span></div>
+    <article><h1 id="arrays-vectors-maps-and-iteration">Arrays, Vectors, Maps and Iteration</h1>
+<p>Blowfish ships three core collection shapes — fixed-size arrays <code>[T; N]</code>, growable CoW vectors <code>Vec[T]</code>, and CoW hash maps <code>Map[K, V]</code> — alongside first-class ranges, effect-polymorphic combinators, and a lightweight UFCS iterator protocol.</p>
+<h2 id="fixed-size-arrays-t-n-and-vec-t">Fixed-Size Arrays <code>[T; N]</code> and <code>Vec[T]</code></h2>
+<ul>
+<li><strong>Arrays (<code>[T; N]</code>):</strong> Length <code>N</code> is part of the type (<code>[0; 4]</code> repeats <code>0</code> four times). Arrays up to <strong>32 bytes</strong> live inline on the stack; larger arrays are Perceus-boxed on the heap with O(1) passing and CoW updates.</li>
+<li><strong>Vectors (<code>Vec[T]</code>):</strong> Contiguous Perceus CoW buffer (<code>std::collections::Vec</code>, also in prelude) with 1.5x growth. Preallocate with <code>Vec.with_capacity[T](n)</code> when the size is known.</li>
+<li><strong>Safe access:</strong> <code>items[i]</code> traps out of bounds, <code>.get(i)</code> returns <code>T?</code>, and <code>.try_get(i)</code> returns <code>[#Ok(T) | #OutOfBounds]</code>. <code>pop()</code> returns <code>[#Ok(T) | #Empty]</code>, and <code>swap_remove(i)</code> removes in O(1) without preserving order.</li>
+<li><strong>CoW snapshot iteration:</strong> <code>for item in v</code> snapshots <code>v</code>'s handle, so mutating <code>v</code> inside the loop safely CoW-clones <code>v</code> while the loop finishes over the original snapshot.</li>
+</ul>
+<figure class="code blowfish"><figcaption><span>sequences.bf</span><a download href="examples/collections/sequences.bf" aria-label="Download sequences.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">iter</span>, <span class="n">math</span>}
 <span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">collections</span><span class="o">::</span><span class="nc">Vec</span>
 
 <span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
     <span class="k">let</span> <span class="n">offsets</span>: [<span class="nc">Int</span>; <span class="m">3</span>] <span class="o">=</span> [<span class="o">-</span><span class="m">1</span>, <span class="m">0</span>, <span class="m">1</span>]
-    <span class="k">let</span> <span class="k">mut</span> <span class="n">readings</span> <span class="o">=</span> <span class="nc">Vec</span>.<span class="n">with_capacity</span>[<span class="nc">Int</span>](<span class="m">3</span>)
-    <span class="k">for</span> <span class="n">offset</span> <span class="k">in</span> <span class="n">offsets</span> { <span class="n">readings</span>.<span class="nf">push</span>(<span class="m">20</span> <span class="o">+</span> <span class="n">offset</span>) }
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">readings</span>[<span class="m">0</span>])
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">readings</span>.<span class="nf">get</span>(<span class="m">3</span>) <span class="o">??</span> <span class="o">-</span><span class="m">1</span>)
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">readings</span>.<span class="nf">pop</span>()<span class="o">?</span>)
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">readings</span>.<span class="nf">len</span>())
+    <span class="k">let</span> <span class="n">scaled</span> <span class="o">=</span> <span class="n">offsets</span>.<span class="nf">map</span>(<span class="k">fn</span>(<span class="n">x</span>) { <span class="n">x</span> <span class="o">*</span> <span class="m">10</span> })
+
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">readings</span> <span class="o">=</span> <span class="nc">Vec</span>.<span class="n">with_capacity</span>[<span class="nc">Int</span>](<span class="m">4</span>)
+    <span class="k">for</span> <span class="n">d</span> <span class="k">in</span> <span class="n">scaled</span> { <span class="n">readings</span>.<span class="nf">push</span>(<span class="m">20</span> <span class="o">+</span> <span class="n">d</span>) }
+    <span class="n">readings</span>.<span class="nf">push</span>(<span class="n">math</span>.<span class="nf">clamp</span>(<span class="m">99</span>, <span class="m">0</span>, <span class="m">50</span>))
+
+    <span class="k">let</span> <span class="n">last</span> <span class="o">=</span> <span class="n">readings</span>.<span class="nf">pop</span>()<span class="o">?</span>
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;sum=</span><span class="si">{</span><span class="n">iter</span>.<span class="nf">sum</span>(<span class="n">readings</span>)<span class="si">}</span><span class="s"> popped=</span><span class="si">{</span><span class="n">last</span><span class="si">}</span><span class="s"> first=</span><span class="si">{</span><span class="n">readings</span>.<span class="nf">try_get</span>(<span class="m">0</span>)<span class="o">?</span><span class="si">}</span><span class="s">&quot;</span>)
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;missing=</span><span class="si">{</span><span class="n">readings</span>.<span class="nf">get</span>(<span class="m">9</span>) <span class="o">??</span> <span class="o">-</span><span class="m">1</span><span class="si">}</span><span class="s"> rev0=</span><span class="si">{</span><span class="n">iter</span>.<span class="nf">reverse</span>(<span class="n">readings</span>)[<span class="m">0</span>]<span class="si">}</span><span class="s">&quot;</span>)
     <span class="nt">#Ok</span>(())
 }
 </code></pre></figure>
-<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>19
--1
-21
-2
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>sum=60 popped=50 first=10
+missing=-1 rev0=30
 </code></pre></figure>
-<p>An array’s length belongs to its type. <code>[0; 3]</code> means three zeros. Vector capacity is reserved space. A vector created with capacity three still starts with length zero. Indexes start at zero, so a sequence of length three ends at index two.</p>
-<p><code>pop</code> removes the last element and returns <code>#Empty</code> on an empty vector. <code>swap_remove(i)</code> fills the hole with the last element, which changes order. Choose it only if order is unimportant.</p>
-<h2 id="count-by-key">Count by key</h2>
-<figure class="code blowfish"><figcaption><span>counts.bf</span><a download href="examples/collections/counts.bf" aria-label="Download counts.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
-<span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">collections</span><span class="o">::</span><span class="nc">Map</span>
-
-<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
-    <span class="k">let</span> <span class="k">mut</span> <span class="n">counts</span> <span class="o">=</span> <span class="nc">Map</span>.<span class="n">new</span>[<span class="nc">Str</span>, <span class="nc">Int</span>]()
-    <span class="k">for</span> <span class="n">name</span> <span class="k">in</span> [<span class="s">&quot;Oslo&quot;</span>, <span class="s">&quot;Riga&quot;</span>, <span class="s">&quot;Oslo&quot;</span>] {
-        <span class="k">let</span> <span class="n">old</span> <span class="o">=</span> <span class="n">counts</span>.<span class="nf">get</span>(<span class="n">name</span>) <span class="o">??</span> <span class="m">0</span>
-        <span class="n">counts</span>.<span class="nf">insert</span>(<span class="n">name</span>, <span class="n">old</span> <span class="o">+</span> <span class="m">1</span>)
-    }
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">counts</span>.<span class="nf">get</span>(<span class="s">&quot;Oslo&quot;</span>) <span class="o">??</span> <span class="m">0</span>)
-    <span class="n">io</span>.<span class="nf">println</span>(<span class="n">counts</span>.<span class="nf">contains_key</span>(<span class="s">&quot;Lima&quot;</span>))
-}
-</code></pre></figure>
-<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>2
-false
-</code></pre></figure>
-<p>A map stores one value per key. A second insertion replaces the first. Equal keys must have equal hashes. Keep printed reports deterministic by tracking and sorting the keys you want to display. The runtime’s hash seed varies between processes.</p>
-<h2 id="handle-missing-elements">Handle missing elements</h2>
+<h2 id="hash-maps-map-k-v-and-deterministic-ordering">Hash Maps (<code>Map[K, V]</code>) and Deterministic Ordering</h2>
+<p><code>Map[K, V]</code> uses Blowfish's intra-process SipHash-1-3 (<code>hash</code>) and structural <code>==</code> (<code>Eq</code>). Keys use a per-process random hash seed and <code>Map</code> does not expose <code>.iter()</code> — track keys in a companion <code>Vec[K]</code> (or store ordered <code>Vec[(K, V)]</code> pairs) whenever you need deterministic iteration order.</p>
 <div class="table" tabindex="0"><table>
 <thead>
 <tr>
 <th>Operation</th>
-<th>Vector outside bounds</th>
-<th>Map without key</th>
+<th><code>Vec[T]</code> out of bounds</th>
+<th><code>Map[K, V]</code> missing key</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>items[index]</code></td>
-<td>Trap</td>
-<td>Trap</td>
+<td><code>c[key]</code></td>
+<td>Trap (exit <code>101</code>)</td>
+<td>Trap (exit <code>101</code>)</td>
 </tr>
 <tr>
-<td><code>items.get(index)</code></td>
+<td><code>c.get(key)</code></td>
 <td><code>null</code></td>
 <td><code>null</code></td>
 </tr>
 <tr>
-<td><code>items.try_get(index)</code></td>
+<td><code>c.try_get(key)</code></td>
 <td><code>#OutOfBounds</code></td>
 <td><code>#Missing</code></td>
 </tr>
 </tbody>
 </table></div>
-<p>For <code>Vec[Int?]</code>, <code>get</code> can return <code>null</code> for a present element. Use <code>try_get</code> to distinguish <code>#Ok(null)</code> from <code>#OutOfBounds</code>. An explicit tag saves you from inventing a sentinel such as -1 that may later become valid data.</p>
-<p><strong>Try it.</strong> Keep a second vector of station names. Push a name only on its first appearance. Print counts in first-seen order.</p>
+<figure class="code blowfish"><figcaption><span>maps.bf</span><a download href="examples/collections/maps.bf" aria-label="Download maps.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+<span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">collections</span><span class="o">::</span>{<span class="nc">Map</span>, <span class="nc">Vec</span>}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">counts</span> <span class="o">=</span> <span class="nc">Map</span>.<span class="n">new</span>[<span class="nc">Str</span>, <span class="nc">Int</span>]()
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">order</span> <span class="o">=</span> <span class="nc">Vec</span>.<span class="n">new</span>[<span class="nc">Str</span>]()
+
+    <span class="k">for</span> <span class="n">city</span> <span class="k">in</span> [<span class="s">&quot;Oslo&quot;</span>, <span class="s">&quot;Riga&quot;</span>, <span class="s">&quot;Oslo&quot;</span>, <span class="s">&quot;Lima&quot;</span>, <span class="s">&quot;Riga&quot;</span>] {
+        <span class="k">if</span> <span class="k">not</span> <span class="n">counts</span>.<span class="nf">contains_key</span>(<span class="n">city</span>) {
+            <span class="n">order</span>.<span class="nf">push</span>(<span class="n">city</span>)
+        }
+        <span class="k">let</span> <span class="n">prev</span> <span class="o">=</span> <span class="n">counts</span>.<span class="nf">get</span>(<span class="n">city</span>) <span class="o">??</span> <span class="m">0</span>
+        <span class="n">counts</span>.<span class="nf">insert</span>(<span class="n">city</span>, <span class="n">prev</span> <span class="o">+</span> <span class="m">1</span>)
+    }
+
+    <span class="k">for</span> <span class="n">city</span> <span class="k">in</span> <span class="n">order</span> {
+        <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;</span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s">: </span><span class="si">{</span><span class="n">counts</span>[<span class="n">city</span>]<span class="si">}</span><span class="s">&quot;</span>)
+    }
+    <span class="k">let</span> <span class="n">removed</span> <span class="o">=</span> <span class="n">counts</span>.<span class="nf">remove</span>(<span class="s">&quot;Lima&quot;</span>)<span class="o">?</span>
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;removed Lima=</span><span class="si">{</span><span class="n">removed</span><span class="si">}</span><span class="s"> remaining=</span><span class="si">{</span><span class="n">counts</span>.<span class="nf">len</span>()<span class="si">}</span><span class="s">&quot;</span>)
+    <span class="nt">#Ok</span>(())
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>Oslo: 2
+Riga: 2
+Lima: 1
+removed Lima=1 remaining=2
+</code></pre></figure>
+<h2 id="ranges-combinators-and-custom-ufcs-iterators">Ranges, Combinators and Custom UFCS Iterators</h2>
+<p>Bounded ranges (<code>a..b</code>, <code>a..=b</code>), arrays, <code>Vec[T]</code>, <code>Bytes</code>, and iterators all support <code>.map(f)</code>, <code>.filter(f)</code>, and <code>.fold(init, f)</code>. To make any custom type iterable in <code>for</code> loops (and eligible for <code>.map</code>/<code>.filter</code>/<code>.fold</code>), define <code>iter(self)</code> and <code>next(mut self) -&gt; [#Next(T) | #Done]</code> — no special interface is needed.</p>
+<figure class="code blowfish"><figcaption><span>custom_iter.bf</span><a download href="examples/collections/custom_iter.bf" aria-label="Download custom_iter.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">type</span> <span class="nc">Countdown</span> <span class="o">=</span> { <span class="n">current</span>: <span class="nc">Int</span> }
+
+<span class="k">fn</span> <span class="nf">iter</span>(<span class="n">c</span>: <span class="nc">Countdown</span>) <span class="o">-&gt;</span> <span class="nc">Countdown</span> { <span class="n">c</span> }
+
+<span class="k">fn</span> <span class="nf">next</span>(<span class="k">mut</span> <span class="n">c</span>: <span class="nc">Countdown</span>) <span class="o">-&gt;</span> [<span class="nt">#Next</span>(<span class="nc">Int</span>) | <span class="nt">#Done</span>] {
+    <span class="k">if</span> <span class="n">c</span>.<span class="n">current</span> <span class="o">&lt;=</span> <span class="m">0</span> {
+        <span class="nt">#Done</span>
+    } <span class="k">else</span> {
+        <span class="k">let</span> <span class="n">out</span> <span class="o">=</span> <span class="n">c</span>.<span class="n">current</span>
+        <span class="n">c</span>.<span class="n">current</span> <span class="o">=</span> <span class="n">c</span>.<span class="n">current</span> <span class="o">-</span> <span class="m">1</span>
+        <span class="nt">#Next</span>(<span class="n">out</span>)
+    }
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">parts</span> <span class="o">=</span> <span class="nc">Vec</span>.<span class="n">new</span>[<span class="nc">Int</span>]()
+    <span class="k">let</span> <span class="n">countdown</span> <span class="o">=</span> <span class="nc">Countdown</span> { <span class="n">current</span>: <span class="m">4</span> }
+    <span class="k">for</span> <span class="n">n</span> <span class="k">in</span> <span class="n">countdown</span> {
+        <span class="n">parts</span>.<span class="nf">push</span>(<span class="n">n</span>)
+    }
+    <span class="k">let</span> <span class="n">sum_sq</span> <span class="o">=</span> (<span class="m">1</span><span class="o">..=</span><span class="m">4</span>).<span class="nf">filter</span>(<span class="k">fn</span>(<span class="n">n</span>) { <span class="n">n</span> % <span class="m">2</span> <span class="o">==</span> <span class="m">0</span> }).<span class="nf">fold</span>(<span class="m">0</span>, <span class="k">fn</span>(<span class="n">acc</span>, <span class="n">n</span>) { <span class="n">acc</span> <span class="o">+</span> <span class="n">n</span> <span class="o">*</span> <span class="n">n</span> })
+    <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;countdown=</span><span class="si">{</span><span class="n">parts</span><span class="si">}</span><span class="s"> even_squares=</span><span class="si">{</span><span class="n">sum_sq</span><span class="si">}</span><span class="s">&quot;</span>)
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>countdown=[4, 3, 2, 1] even_squares=20
+</code></pre></figure>
 </article>
-    <nav class="pager" aria-label="Adjacent chapters"><a href="errors.html"><small>← Previous</small>Effects and errors</a><a href="codecs.html"><small>Next →</small>Using codecs</a></nav>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="nullable.html"><small>← Previous</small>Nullability & narrowing</a><a href="functions.html"><small>Next →</small>Functions, mut & closures</a></nav>
   </main>
-  <aside><nav aria-label="On this page"><h2>On this page</h2><a href="#fixed-length-and-growing-sequences">Fixed length and growing sequences</a><a href="#count-by-key">Count by key</a><a href="#handle-missing-elements">Handle missing elements</a></nav>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#fixed-size-arrays-t-n-and-vec-t">Fixed-Size Arrays `[T; N]` and `Vec[T]`</a><a href="#hash-maps-map-k-v-and-deterministic-ordering">Hash Maps (`Map[K, V]`) and Deterministic Ordering</a><a href="#ranges-combinators-and-custom-ufcs-iterators">Ranges, Combinators and Custom UFCS Iterators</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>
 <dialog id="search" aria-label="Search the manual">
-  <form method="dialog"><input id="query" type="search" aria-label="Search chapters and code" placeholder="Search chapters and code" autocomplete="off"><button type="submit">Esc</button></form>
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
   <div id="results"></div>
 </dialog>
 </body>

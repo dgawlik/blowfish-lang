@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Effect System and Error Handling · The Blowfish Programming Language Manual — checked, compilable examples for Perceus RC, inferred effects, row polymorphism, and native Cranelift builds.">
+  <title>Effect System and Error Handling · Blowfish Manual</title>
+  <link rel="icon" href="fish.svg">
+  <link rel="stylesheet" href="style.css">
+  <noscript><style>@media(max-width:860px){#chapters{display:block;position:static;max-height:36vh} #menu{display:none!important}}</style></noscript>
+  <script defer src="search.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body class="effects">
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="top">
+  <button id="menu" aria-label="Toggle chapters" aria-controls="chapters" aria-expanded="false">☰</button>
+  <a class="brand" href="index.html">
+    <img src="fish.svg" alt="" width="44" height="38">
+    <span>Blowfish</span>
+    <span class="ver-pill">v0.4.0</span>
+  </a>
+  <button type="button" id="find" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <span>Search manual…</span><kbd>Ctrl K</kbd>
+  </button>
+  <a class="top-link" href="reference.html">Reference</a>
+  <a class="top-link" href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+  <button id="theme" hidden aria-label="Toggle dark mode" title="Toggle dark mode">☾</button>
+</div></header>
+<div class="layout">
+  <nav id="chapters" aria-label="Chapters"><h2>Getting started</h2>
+<a href="index.html"><small>01</small>Overview & install</a>
+<a href="syntax.html"><small>02</small>Syntax, bindings & operators</a>
+<a href="types.html"><small>03</small>Numbers, strings & bytes</a>
+<a href="control.html"><small>04</small>Control flow & matching</a>
+<h2>Data modeling</h2>
+<a href="records.html"><small>05</small>Records, nominals & rows</a>
+<a href="variants.html"><small>06</small>Tagged variants & ADTs</a>
+<a href="nullable.html"><small>07</small>Nullability & narrowing</a>
+<a href="collections.html"><small>08</small>Arrays, vectors & maps</a>
+<h2>Functions & abstraction</h2>
+<a href="functions.html"><small>09</small>Functions, mut & closures</a>
+<a href="effects.html" aria-current="page"><small>10</small>Effects & error handling</a>
+<a href="generics.html"><small>11</small>Generics & interfaces</a>
+<a href="metadata.html"><small>12</small>Metadata & reflection</a>
+<a href="codecs.html"><small>13</small>JSON & custom codecs</a>
+<h2>Runtime & standard library</h2>
+<a href="memory.html"><small>14</small>Perceus RC, FBIP & Weak</a>
+<a href="concurrency.html"><small>15</small>Threads & mailboxes</a>
+<a href="io-and-os.html"><small>16</small>Files, paths, proc & time</a>
+<a href="http.html"><small>17</small>Networking, TLS & HTTP</a>
+<h2>Projects & verification</h2>
+<a href="modules.html"><small>18</small>Modules, packages & registries</a>
+<a href="testing.html"><small>19</small>Testing, leaks & auditing</a>
+<h2>Native interop & reference</h2>
+<a href="c-abi.html"><small>20</small>Direct C ABI</a>
+<a href="rust.html"><small>21</small>Rust crate interop</a>
+<a href="performance.html"><small>22</small>Performance & IR dumps</a>
+<a href="reference.html"><small>23</small>Quick reference</a></nav>
+  <main id="main">
+    <div class="kicker"><span class="part-badge">Functions & abstraction</span><span class="sep">/</span><span class="num">Chapter 10 of 23</span></div>
+    <article><h1 id="effect-system-and-error-handling">Effect System and Error Handling</h1>
+<p>Blowfish separates <strong>side effects</strong> (tracked in the function signature by <code>effect</code>) from <strong>recoverable errors</strong> (pure structural variant values propagated with postfix <code>?</code>).</p>
+<h2 id="purity-by-default-effect-fn-and-capability-ceilings">Purity by Default, <code>effect fn</code> and Capability Ceilings</h2>
+<p>A plain <code>fn</code> is guaranteed pure (<code>&lt;&gt;</code>) — calling any <code>effect fn</code> from a pure <code>fn</code> is a compile-time error (<code>E_EFFECT_IN_PURE_FN</code>). Local <code>let mut</code> counters and buffers remain pure. Marking a function <code>effect fn</code> lets the compiler infer its exact effect row over eight built-in tags, while explicit ceilings (<code>effect&lt;io, fs&gt; fn</code>) constrain what the function and its callees may touch.</p>
+<div class="table" tabindex="0"><table>
+<thead>
+<tr>
+<th>Effect tag</th>
+<th>Operations covered</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>io</code></td>
+<td><code>std::io</code> (<code>println</code>, <code>eprintln</code>, <code>print</code>, <code>read_line</code>, <code>env_get</code>, <code>exit</code>)</td>
+</tr>
+<tr>
+<td><code>fs</code></td>
+<td><code>std::fs</code> and <code>File</code> handles</td>
+</tr>
+<tr>
+<td><code>net</code></td>
+<td><code>std::net</code>, <code>std::http</code> network calls, <code>TcpStream</code> / <code>TcpListener</code> / <code>UdpSocket</code></td>
+</tr>
+<tr>
+<td><code>proc</code></td>
+<td><code>std::proc::spawn</code> and <code>ChildProcess</code> handles</td>
+</tr>
+<tr>
+<td><code>time</code></td>
+<td><code>std::time</code> (<code>now</code>, <code>monotonic</code>, <code>sleep</code>)</td>
+</tr>
+<tr>
+<td><code>rand</code></td>
+<td><code>std::rand</code> OS entropy and randomness</td>
+</tr>
+<tr>
+<td><code>conc</code></td>
+<td><code>spawn</code> / <code>try_spawn</code>, <code>Thread</code>, <code>Inbox</code>, <code>Reply</code></td>
+</tr>
+<tr>
+<td><code>ffi</code></td>
+<td>Calls to imported <code>extern &quot;C&quot;</code> and <code>extern &quot;rust&quot;</code> functions</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="higher-order-effect-polymorphism">Higher-Order Effect Polymorphism</h2>
+<p>Combinators such as <code>.map</code>, <code>.filter</code>, <code>.fold</code>, and <code>Thread.ask</code> are effect-polymorphic: passing a pure <code>fn(...)</code> keeps the call pure, while passing an <code>effect fn(...)</code> propagates its effects into the enclosing function.</p>
+<figure class="code blowfish"><figcaption><span>effects_demo.bf</span><a download href="examples/effects/effects_demo.bf" aria-label="Download effects_demo.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">fn</span> <span class="nf">double_all</span>(<span class="n">nums</span>: [<span class="nc">Int</span>; <span class="m">3</span>]) <span class="o">-&gt;</span> [<span class="nc">Int</span>; <span class="m">3</span>] {
+    <span class="n">nums</span>.<span class="nf">map</span>(<span class="k">fn</span>(<span class="n">x</span>) { <span class="n">x</span> <span class="o">*</span> <span class="m">2</span> })
+}
+
+<span class="k">effect</span><span class="o">&lt;</span><span class="n">io</span><span class="o">&gt;</span> <span class="k">fn</span> <span class="nf">log_all</span>(<span class="n">nums</span>: [<span class="nc">Int</span>; <span class="m">3</span>]) {
+    <span class="k">let</span> <span class="n">_</span> <span class="o">=</span> <span class="n">nums</span>.<span class="nf">map</span>(<span class="k">effect</span> <span class="k">fn</span>(<span class="n">x</span>) { <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;item=</span><span class="si">{</span><span class="n">x</span><span class="si">}</span><span class="s">&quot;</span>) })
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="nf">log_all</span>(<span class="nf">double_all</span>([<span class="m">2</span>, <span class="m">4</span>, <span class="m">6</span>]))
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>item=4
+item=8
+item=12
+</code></pre></figure>
+<h2 id="recoverable-errors-with-postfix-and-main-return-rules">Recoverable Errors with Postfix <code>?</code> and <code>main</code> Return Rules</h2>
+<p>Postfix <code>?</code> operates strictly on <code>[#Ok(T) | ..r]</code> variants: it unwraps <code>#Ok(v)</code> and forwards every other tag directly into the enclosing function's return row. Two <code>?</code> sites forwarding the same tag name must unify their payload types, so prefer descriptive tag names (<code>#InvalidInt(Str)</code>, <code>#OutOfRange(Int)</code>).</p>
+<p>An <code>app</code> entry point <code>main</code> may be pure (<code>fn main</code>) or effectful (<code>effect fn main</code>), optionally take <code>(args: Vec[Str])</code>, and return <code>Unit</code>, <code>Never</code>, <code>i32</code>/<code>Int</code> (exit code <code>0..=99</code>), or <code>[#Ok(()) | ..]</code> (unhandled error variants print to <code>stderr</code> and exit <code>1</code>). Reserve <code>panic(msg)</code> for broken internal invariants (aborts immediately with exit <code>101</code>).</p>
+<figure class="code blowfish"><figcaption><span>errors_demo.bf</span><a download href="examples/effects/errors_demo.bf" aria-label="Download errors_demo.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
+
+<span class="k">fn</span> <span class="nf">parse_port</span>(<span class="n">raw</span>: <span class="nc">Str</span>) {
+    <span class="k">if</span> <span class="n">raw</span> <span class="o">==</span> <span class="s">&quot;&quot;</span> { <span class="k">return</span> <span class="nt">#Empty</span> }
+    <span class="k">let</span> <span class="n">value</span> <span class="o">=</span> <span class="nc">Int</span>.<span class="nf">parse</span>(<span class="n">raw</span>)<span class="o">?</span>
+    <span class="k">if</span> <span class="n">value</span> <span class="o">&lt;</span> <span class="m">1</span> <span class="k">or</span> <span class="n">value</span> <span class="o">&gt;</span> <span class="m">65535</span> {
+        <span class="nt">#OutOfRange</span>(<span class="n">value</span>)
+    } <span class="k">else</span> {
+        <span class="nt">#Ok</span>(<span class="n">value</span>)
+    }
+}
+
+<span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
+    <span class="k">for</span> <span class="n">raw</span> <span class="k">in</span> [<span class="s">&quot;80&quot;</span>, <span class="s">&quot;&quot;</span>, <span class="s">&quot;abc&quot;</span>, <span class="s">&quot;70000&quot;</span>] {
+        <span class="k">let</span> <span class="n">msg</span> <span class="o">=</span> <span class="k">match</span> <span class="nf">parse_port</span>(<span class="n">raw</span>) {
+            <span class="nt">#Ok</span>(<span class="n">p</span>) <span class="o">=&gt;</span> <span class="s">&quot;connect :</span><span class="si">{</span><span class="n">p</span><span class="si">}</span><span class="s">&quot;</span>
+            <span class="nt">#Empty</span> <span class="o">=&gt;</span> <span class="s">&quot;missing port&quot;</span>
+            <span class="nt">#InvalidInt</span>(<span class="n">s</span>) <span class="o">=&gt;</span> <span class="s">&quot;bad digits: </span><span class="si">{</span><span class="n">s</span><span class="si">}</span><span class="s">&quot;</span>
+            <span class="nt">#OutOfRange</span>(<span class="n">n</span>) <span class="o">=&gt;</span> <span class="s">&quot;out of range: </span><span class="si">{</span><span class="n">n</span><span class="si">}</span><span class="s">&quot;</span>
+        }
+        <span class="n">io</span>.<span class="nf">println</span>(<span class="n">msg</span>)
+    }
+}
+</code></pre></figure>
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>connect :80
+missing port
+bad digits: abc
+out of range: 70000
+</code></pre></figure>
+</article>
+    <nav class="pager" aria-label="Adjacent chapters"><a href="functions.html"><small>← Previous</small>Functions, mut & closures</a><a href="generics.html"><small>Next →</small>Generics & interfaces</a></nav>
+  </main>
+  <aside>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#purity-by-default-effect-fn-and-capability-ceilings">Purity by Default, `effect fn` and Capability Ceilings</a><a href="#higher-order-effect-polymorphism">Higher-Order Effect Polymorphism</a><a href="#recoverable-errors-with-postfix-and-main-return-rules">Recoverable Errors with Postfix `?` and `main` Return Rules</a></nav>
+    <a class="up" href="#main">Back to top ↑</a>
+  </aside>
+</div>
+<dialog id="search" aria-label="Search the manual">
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21" stroke-linecap="round"/></svg>
+    <input id="query" type="search" aria-label="Search chapters and code" placeholder="Search types, syntax, stdlib, CLI…" autocomplete="off">
+    <button type="submit">Esc</button>
+  </form>
+  <div id="results"></div>
+</dialog>
+</body>
+</html>

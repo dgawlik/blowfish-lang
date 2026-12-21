@@ -1,24 +1,24 @@
-# Functions and type inference
+# Functions, Inference, `mut` Parameters and Closures
 
-A function signature is a promise about inputs and outputs. A pure function can still use a local counter. Reading a file or printing a value requires an effectful function.
+Functions in Blowfish are pure by default (`fn`), infer types automatically via Hindley–Milner unification, make in-out mutations explicit at the call site, and capture closure environments by immutable CoW snapshot.
 
-## Follow the constraints
+## Hindley–Milner Type Inference and Generalization
 
-Blowfish uses **Hindley–Milner type inference**. Think of each missing type as a blank. Operations connect the blanks, and the compiler solves the resulting constraints before the program runs.
+Each unannotated parameter or local binding starts as a type variable. Operations emit constraints; the compiler solves them at compile time and generalizes unconstrained local helpers automatically. Write explicit types on `pub` functions, empty collections (`Vec.new[Int]()`), and unconstrained `null` bindings.
 
-```blowfish infer.bf
+```blowfish inference.bf
 use std::io
 
-fn keep(value) { value }
+fn identity(x) { x }
 
-fn below_limit(value: Int, limit: Int) -> Bool {
-    value < limit
+fn in_bounds(v: Int, limit: Int) -> Bool {
+    v >= 0 and v < limit
 }
 
 effect fn main() {
-    let count = keep(12)
-    let station = keep("Oslo")
-    io.println("{station}: {below_limit(count, 20)}")
+    let count = identity(12)       // Instantiated with Int
+    let city = identity("Oslo")    // Instantiated with Str
+    io.println("{city}: {in_bounds(count, 20)}")
 }
 ```
 
@@ -26,15 +26,14 @@ effect fn main() {
 Oslo: true
 ```
 
-1. The input of `keep` starts with an unknown type. Returning the input forces the output to have that same type. This process of making types agree is called **unification**.
-2. Nothing else restricts that unknown. The compiler can **generalize** the function to the rule “for any T, take T and return T.”
-3. Each call gets a fresh instance of the rule. One call uses `Int` and another uses `Str`. The binding `count` itself still has one static type.
+## In-Out `mut` Parameters and Disjoint-Place Aliasing
 
-Replacing `count` with `station` in the comparison fails. The compiler cannot make `Str` agree with an `Int` parameter. If an error appears far from its cause, annotate an intermediate binding to check your assumption.
+- Marking a non-`self` parameter `mut` lets the callee write back to the caller's binding; the call site **must** repeat `mut` (`add_reading(mut total, 4)`).
+- Method receivers (`items.push(4)`) omit `mut` at the call site, though `items` itself must be a `mut` place.
+- **Disjoint-place check (`E_MUT_ALIAS`):** Passing two `mut` arguments rooted at the same local variable (even distinct fields such as `swap(mut p.x, mut p.y)`), or mutating that root local inside a sibling argument or RHS, is rejected at compile time. Passing the same variable once as `mut` and once as read-only (`append(mut buf, buf)`) is safe because the read copy is `dup`'d first.
+- Nested path mutations (`state.rows[0].push(5)`) update along the path using Perceus CoW.
 
-## Pass an update back
-
-```blowfish update.bf
+```blowfish inout_mut.bf
 use std::io
 
 fn add_reading(mut total: Int, value: Int) {
@@ -44,18 +43,46 @@ fn add_reading(mut total: Int, value: Int) {
 effect fn main() {
     let mut total = 10
     add_reading(mut total, 4)
-    io.println(total)
+
+    let mut grid = Vec.new[Vec[Int]]()
+    let mut row = Vec.new[Int]()
+    row.push(1)
+    grid.push(row)
+    grid[0].push(2)
+
+    io.println("total={total} grid={grid}")
 }
 ```
 
 ```text output
-14
+total=14 grid=[[1, 2]]
 ```
 
-`mut` on the parameter permits writing back to the caller. `mut` at the call site identifies the destination. Passing the same location twice to overlapping mutable parameters is an error. For a method like `items.push(4)`, the receiver can be mutable without writing `mut` before `items` at the call.
+## Closures and Immutable Snapshot Captures
 
-## When to write a type
+Closures reuse the `fn(...) { ... }` (pure) and `effect fn(...) { ... }` (effectful) syntax — there is no `|x|` lambda syntax and no `Fn`/`FnOnce` split.
 
-Use explicit signatures for public APIs, empty collections and values such as `null` with no other type information. Inside a short function, let clear initializers carry the detail. For a named type variable or an interface requirement, use [generics](generics.md).
+Outer variables are captured by **immutable CoW snapshot** at closure creation time. Mutating an outer `mut` variable from inside a closure is a compile-time error (`E_MUT_CLOSURE_CAPTURE`) — preventing reference cycles by construction. Carry changing state via a `for`/`while` loop or pass and return updated values.
 
-**Try it.** Turn `add_reading` into a function returning `Int` and assign the result at the call site. Which version makes the update easier to spot?
+```blowfish closures.bf
+use std::io
+
+fn apply_twice(f: fn(Int) -> Int, n: Int) -> Int {
+    f(f(n))
+}
+
+effect fn main() {
+    let mut offset = 2
+    let shift = fn(x) { x + offset }   // Captures snapshot offset = 2
+    offset = 100
+
+    let nums = [1, 2, 3, 4]
+    let total = nums.map(fn(n) { n * n }).fold(0, fn(acc, n) { acc + n })
+
+    io.println("twice={apply_twice(shift, 3)} offset={offset} sum_sq={total}")
+}
+```
+
+```text output
+twice=7 offset=100 sum_sq=30
+```
