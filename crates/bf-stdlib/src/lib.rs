@@ -1,9 +1,18 @@
 //! Embedded Blowfish-written standard library (`stdlib/*.bf`).
 //!
-//! Modules live as real `.bf` source files under `stdlib/` and are embedded
-//! directly into `bf` and `bf-analyzer` so standalone releases remain 100%
-//! self-contained and offline. Set `BF_STDLIB_DIR` to override with a local
-//! directory during standard library development.
+//! Standard library modules are authored as real `.bf` source files under the
+//! repository's `stdlib/` directory and compiled directly into this crate via
+//! `include_str!`. Both `bf` (`bf-cli`) and `bf-analyzer` consume this crate so
+//! standalone releases remain 100% self-contained and work offline.
+//!
+//! # Public API
+//! - [`all_module_names`] enumerates every shipped `std::*` module.
+//! - [`lookup`] retrieves the source text for a module, honoring an optional
+//!   `BF_STDLIB_DIR` environment override during standard library development.
+//! - [`load_std_modules`] scans parsed user [`Program`]s for direct and
+//!   transitive `std::*` references, parses the needed modules into a
+//!   [`SourceDb`], and returns them in dependency order ready to prepend to
+//!   downstream `ModuleInput` lists.
 
 use bf_diagnostics::{DiagnosticBag, SourceDb};
 use bf_syntax::ast::{Block, Expr, ExprKind, InterpPart, Item, Program, StmtKind};
@@ -12,7 +21,13 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-/// Embedded `(canonical_module_name, relative_file_name, source)` table.
+/// Registry of embedded standard library modules as
+/// `(canonical_module_name, relative_file_name, embedded_source)` triples.
+///
+/// This table is the single source of truth for which `std::*` modules are
+/// backed by Blowfish source files in `bf-stdlib`. When `BF_STDLIB_DIR` is set,
+/// `relative_file_name` is joined onto that directory to look for a local
+/// override; otherwise `embedded_source` (baked in at compile time) is used.
 const EMBEDDED_MODULES: &[(&str, &str, &str)] = &[
     ("std::ascii", "ascii.bf", include_str!("../../../stdlib/ascii.bf")),
     ("std::fs", "fs.bf", include_str!("../../../stdlib/fs.bf")),
@@ -27,19 +42,35 @@ const EMBEDDED_MODULES: &[(&str, &str, &str)] = &[
     ("std::json", "json.bf", include_str!("../../../stdlib/json.bf")),
 ];
 
-/// Returns all Blowfish-written `std::*` module names shipped in `bf-stdlib`.
+/// Returns the canonical names of all Blowfish-written `std::*` modules
+/// shipped in `bf-stdlib`, in [`EMBEDDED_MODULES`] declaration order.
 pub fn all_module_names() -> Vec<&'static str> {
     EMBEDDED_MODULES.iter().map(|(name, _, _)| *name).collect()
 }
 
-/// Looks up the Blowfish source for a `std::*` module name (e.g. `"std::math"`).
-/// Honors `BF_STDLIB_DIR` if set and the matching `.bf` file exists on disk.
+/// Looks up the Blowfish source text for a canonical `std::*` module name
+/// (such as `"std::math"`).
+///
+/// If the `BF_STDLIB_DIR` environment variable is set and the corresponding
+/// `.bf` file exists and is readable as UTF-8, that file's contents are
+/// returned as [`Cow::Owned`]. Otherwise, the compile-time embedded source is
+/// returned as [`Cow::Borrowed`].
+///
+/// # Arguments
+/// - `module_name`: Canonical module name (e.g. `"std::json"`).
+///
+/// # Returns
+/// `Some(source)` if `module_name` is registered in [`EMBEDDED_MODULES`], or
+/// `None` for unknown or non-embedded modules. Because `BF_STDLIB_DIR` is only
+/// consulted after matching an entry in [`EMBEDDED_MODULES`], it overrides
+/// existing modules rather than introducing new ones.
 pub fn lookup(module_name: &str) -> Option<Cow<'static, str>> {
     let (_, rel_file, embedded) = EMBEDDED_MODULES
         .iter()
         .find(|(name, _, _)| *name == module_name)?;
     if let Some(dir) = std::env::var_os("BF_STDLIB_DIR") {
         let override_path = PathBuf::from(dir).join(rel_file);
+        // Silently fall back to the embedded copy if the override file is missing or unreadable.
         if let Ok(text) = std::fs::read_to_string(&override_path) {
             return Some(Cow::Owned(text));
         }
@@ -47,11 +78,24 @@ pub fn lookup(module_name: &str) -> Option<Cow<'static, str>> {
     Some(Cow::Borrowed(*embedded))
 }
 
+/// Recursively traverses an expression AST node, appending any referenced
+/// embedded `std::<module>` names to `out`.
+///
+/// Only qualified path expressions (`ExprKind::Path`) and expression-position
+/// type references (`ExprKind::TypeRef`) whose leading segments are `std` and
+/// a known module name are recorded. Duplicates are intentionally preserved;
+/// callers deduplicate via a visited set during loading.
+///
+/// # Arguments
+/// - `expr`: Root expression node to inspect.
+/// - `out`: Accumulator receiving canonical module names (e.g. `"std::str"`).
 fn collect_std_from_expr(expr: &Expr, out: &mut Vec<String>) {
     match &expr.kind {
         ExprKind::Path(parts) | ExprKind::TypeRef { path: parts, .. }
             if parts.len() >= 2 && parts[0] == "std" =>
         {
+            // Filter through `lookup` so unknown `std::*` paths or compiler
+            // built-ins without a `.bf` backing file are ignored.
             let cand = format!("std::{}", parts[1]);
             if lookup(&cand).is_some() {
                 out.push(cand);
@@ -159,10 +203,19 @@ fn collect_std_from_expr(expr: &Expr, out: &mut Vec<String>) {
                 collect_std_from_expr(e, out);
             }
         }
+        // Remaining variants are leaf expressions (e.g. literals, simple idents)
+        // that cannot contain nested expressions or qualified `std::*` paths.
         _ => {}
     }
 }
 
+/// Traverses every statement and optional tail expression in `block`,
+/// collecting referenced embedded `std::*` module names into `out`.
+///
+/// # Arguments
+/// - `block`: Block whose statements, nested loop bodies, and tail expression
+///   are scanned.
+/// - `out`: Accumulator receiving canonical module names.
 fn collect_std_from_block(block: &Block, out: &mut Vec<String>) {
     for stmt in &block.stmts {
         match &stmt.kind {
@@ -191,6 +244,17 @@ fn collect_std_from_block(block: &Block, out: &mut Vec<String>) {
     }
 }
 
+/// Scans top-level items in `program` for direct references to embedded
+/// `std::*` modules and appends matching canonical names to `out`.
+///
+/// Inspects both direct imports (`use std::foo::...`) and grouped root imports
+/// (`use std::{foo, bar}`), as well as function bodies, `impl` and `interface`
+/// method bodies, and `const` initializer expressions. Type and alias
+/// declarations are not traversed.
+///
+/// # Arguments
+/// - `program`: Parsed module AST to inspect.
+/// - `out`: Accumulator receiving canonical module names.
 fn collect_std_from_program(program: &Program, out: &mut Vec<String>) {
     for item in &program.items {
         match item {
@@ -201,6 +265,7 @@ fn collect_std_from_program(program: &Program, out: &mut Vec<String>) {
                         out.push(cand);
                     }
                 } else if u.path.len() == 1 && u.path[0].node == "std" {
+                    // Handle grouped imports at the root namespace, e.g. `use std::{math, str};`.
                     for member in &u.group {
                         let cand = format!("std::{}", member.name.node);
                         if lookup(&cand).is_some() {
@@ -226,8 +291,29 @@ fn collect_std_from_program(program: &Program, out: &mut Vec<String>) {
     }
 }
 
-/// Loads all Blowfish-written `std::*` modules referenced (directly or transitively)
-/// by `programs`, returning them in dependency order ready to prepend to `ModuleInput`s.
+/// Discovers, registers, and parses all Blowfish-written `std::*` modules
+/// referenced (directly or transitively) by `programs`.
+///
+/// Returned `(module_name, program)` pairs are emitted in post-order dependency
+/// order (dependencies before dependents), ready to be prepended to downstream
+/// `ModuleInput` lists. Each module is loaded at most once even if referenced
+/// repeatedly or involved in a mutual dependency cycle.
+///
+/// # Arguments
+/// - `programs`: Parsed root programs whose imports and bodies seed discovery.
+/// - `db`: Source database receiving each loaded stdlib module under a virtual
+///   display name (`"<std::...>"`).
+/// - `diags`: Diagnostic accumulator used during lexing and parsing.
+///
+/// # Returns
+/// A deduplicated vector of `(canonical_name, parsed_program)` pairs ordered so
+/// that transitive dependencies precede the modules that reference them.
+///
+/// # Errors
+/// Returns rendered diagnostics via [`DiagnosticBag::render_all`] if
+/// `diags.has_errors()` is true after parsing any loaded stdlib module (note
+/// that this also triggers immediately if `diags` already contained errors
+/// prior to calling this function).
 pub fn load_std_modules(
     programs: &[&Program],
     db: &mut SourceDb,
@@ -245,6 +331,24 @@ pub fn load_std_modules(
     Ok(loaded)
 }
 
+/// Recursively loads `mod_name` and all of its transitive `std::*`
+/// dependencies in post-order.
+///
+/// Inserts `mod_name` into `visited` before reading, parsing, or recursing so
+/// duplicate references are skipped and cyclic dependencies between stdlib
+/// modules terminate cleanly. Each loaded module is appended to `loaded` only
+/// after its own dependencies have been loaded.
+///
+/// # Arguments
+/// - `mod_name`: Canonical `std::*` module name to load.
+/// - `db`: Source database where the module text is registered.
+/// - `diags`: Diagnostic bag collecting lex/parse errors.
+/// - `visited`: Set of module names already processed or currently in progress.
+/// - `loaded`: Post-order accumulator of `(module_name, ast)` pairs.
+///
+/// # Errors
+/// Returns [`DiagnosticBag::render_all`] if parsing fails (or if `diags`
+/// already holds errors).
 fn load_one(
     mod_name: &str,
     db: &mut SourceDb,
@@ -252,12 +356,14 @@ fn load_one(
     visited: &mut HashSet<String>,
     loaded: &mut Vec<(String, Program)>,
 ) -> Result<(), String> {
+    // Mark visited upfront to deduplicate repeated references and break import cycles.
     if !visited.insert(mod_name.to_string()) {
         return Ok(());
     }
     let Some(src) = lookup(mod_name) else {
         return Ok(());
     };
+    // Angle-bracketed virtual name distinguishes embedded stdlib sources from disk paths.
     let display_path = format!("<{mod_name}>");
     let text = src.into_owned();
     let file_id = db.add_str(display_path, &text);
@@ -270,6 +376,7 @@ fn load_one(
     for dep in transitive {
         load_one(&dep, db, diags, visited, loaded)?;
     }
+    // Append after recursing so dependencies precede dependents in `loaded`.
     loaded.push((mod_name.to_string(), ast));
     Ok(())
 }
