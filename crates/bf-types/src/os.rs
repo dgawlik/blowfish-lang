@@ -1,8 +1,69 @@
+//! Type-checking, effect-checking, and first-class value lifting for Blowfish's
+//! built-in OS runtime operations.
+//!
+//! This module maps calls to the built-in OS standard library namespaces
+//! (`std::io`, `std::fs`, `std::net`, `std::proc`, `std::time`, `std::rand`),
+//! the standard-library-internal `std::__os` bridge, and methods on OS resource
+//! handles onto [`TypedExprKind::CtorCall`] nodes backed by [`CtorOp::Os`].
+//!
+//! # Responsibilities
+//!
+//! - [`TypeChecker::os_call`] resolves direct module calls and handle method
+//!   calls, enforces `std::__os` visibility and effectful-context rules,
+//!   validates argument count/mutability/types, and synthesizes each
+//!   operation's return type (either a raw value for infallible calls or a
+//!   closed [`Ty::Variant`] carrying `Ok` plus operation-specific error tags).
+//! - [`TypeChecker::os_reference`] eta-expands first-class references to
+//!   built-in OS functions into capture-free effectful closures so they reuse
+//!   the exact same checking path as direct calls.
+//!
+//! Callers in `bf-types/src/lib.rs` invoke `os_call` only when `std::<m>` is
+//! either `__os` or not shadowed by a loaded Blowfish `.bf` module (or, for
+//! handle methods, with `module == ""` and a typed receiver).
+
 use super::*;
+
+/// Constructs an unparameterized OS resource handle type for `k`.
+///
+/// Unlike concurrency handles (`Thread`, `Inbox`, `Reply`), OS resource handles
+/// carry no message or reply type parameters, so both [`Ty::Handle`] slots are
+/// filled with the unit type `()`.
 fn handle(k: HandleKind) -> Ty {
     Ty::Handle(k, Box::new(Ty::unit()), Box::new(Ty::unit()))
 }
+
 impl TypeChecker<'_> {
+    /// Type-checks a direct built-in OS function call or a method call on an OS
+    /// resource handle, lowering it to [`TypedExprKind::CtorCall`] with
+    /// [`CtorOp::Os`].
+    ///
+    /// # Arguments
+    ///
+    /// - `module`: Standard library submodule name (e.g. `"fs"`, `"net"`,
+    ///   `"__os"`), or `""` when dispatching a method on `receiver`.
+    /// - `name`: Function or method name within `module` (or `<mod>_<op>` for
+    ///   `"__os"`).
+    /// - `receiver`: Typed handle receiver for value-method calls, or `None`
+    ///   for module-qualified calls.
+    /// - `args`: Unevaluated AST call arguments (excluding `receiver`).
+    /// - `span`: Source span of the full call expression for diagnostics and
+    ///   the resulting [`TypedExpr`].
+    ///
+    /// # Returns
+    ///
+    /// - `Some(expr)` when the call matches a built-in OS operation, or when a
+    ///   non-`std::` module attempts to call `std::__os` (in which case a fresh
+    ///   type-variable recovery expression is returned).
+    /// - `None` when the `(module, name, receiver)` combination is not a
+    ///   built-in OS operation, allowing the caller to fall through to other
+    ///   dispatch tiers (such as `check_io_call` or unknown-op diagnostics).
+    ///
+    /// # Diagnostics
+    ///
+    /// - Emits `E_PRIVATE_ITEM` if code outside `std::*` references `std::__os`.
+    /// - Emits `E_EFFECT_IN_PURE_FN` if called from a pure context.
+    /// - Reports disallowed `mut` arguments, arity mismatches, and argument type
+    ///   coercion errors via the shared checker helpers.
     pub(super) fn os_call(
         &mut self,
         module: &str,
@@ -23,6 +84,8 @@ impl TypeChecker<'_> {
             Ty::Handle(k, ..) => Some(k),
             _ => None,
         });
+        // `std::__os` is an internal bridge restricted to `std::*` modules; it
+        // encodes the target namespace as a `<mod>_<op>` prefix on `name`.
         let (eff_mod, eff_name) = if module == "__os" {
             if !self.module_names[self.cur_module_id.0 as usize].starts_with("std::") {
                 self.diags.error(
@@ -30,6 +93,8 @@ impl TypeChecker<'_> {
                     "`std::__os` is internal to the standard library",
                     span,
                 );
+                // Return a recovery expression so the caller does not emit a
+                // redundant "unknown operation" diagnostic for the same site.
                 return Some(TypedExpr {
                     kind: TypedExprKind::UnitLit,
                     ty: self.subst.fresh_var(),
@@ -63,6 +128,8 @@ impl TypeChecker<'_> {
             ("fs", "exists", _) => (Exists, vec![s()], Ty::bool()),
             ("net", "dns" | "resolve", _) => (Dns, vec![s()], strings()),
             ("net", "connect" | "tcp_connect", _) => (Connect, vec![s()], handle(TcpStream)),
+            // Raw TLS primitives are intentionally gated to `std::__os` so user
+            // code goes through the higher-level standard library wrappers.
             ("net", "tls_connect", _) if module == "__os" => {
                 (TlsConnect, vec![s(), ms(), b()], handle(TcpStream))
             }
@@ -74,6 +141,7 @@ impl TypeChecker<'_> {
             ("net", "bind" | "tcp_bind", _) => (Bind, vec![s()], handle(TcpListener)),
             ("net", "udp_bind", _) => (UdpBind, vec![s()], handle(UdpSocket)),
             ("net", "send_to", _) => (SendTo, vec![handle(UdpSocket), s(), b()], n()),
+            // `proc.spawn` accepts either `(cmd)` or `(cmd, args)`.
             ("proc", "spawn", _) => (
                 Spawn,
                 if args.len() == 1 {
@@ -121,6 +189,7 @@ impl TypeChecker<'_> {
         self.reject_mut_args(args);
         self.check_arity(name, args.len(), params.len(), span);
         let mut values = Vec::new();
+        // Lower handle receivers as the implicit first operand expected by the runtime.
         if let Some(r) = receiver {
             values.push((r.clone(), r.ty.clone()));
         }
@@ -129,6 +198,9 @@ impl TypeChecker<'_> {
             self.coerce_or_error(&e.ty, &t, a.span);
             values.push((e, t))
         }
+        // Infallible clock, RNG, sleep, and existence probes return their value
+        // directly; all other operations return a closed variant starting with
+        // `Ok(value)` and `IoError(Str)`, plus operation-specific failure tags.
         let ty = if matches!(op, Now | Monotonic | Random | Sleep | Exists) {
             value
         } else {
@@ -148,6 +220,8 @@ impl TypeChecker<'_> {
             ) {
                 arms.insert("Timeout".into(), vec![]);
             }
+            // Free operations that accept an already-open handle (`SendTo`,
+            // `TlsAccept`) can also observe a closed handle like method calls.
             if receiver.is_some() || matches!(op, SendTo | TlsAccept) {
                 arms.insert("Closed".into(), vec![]);
             }
@@ -168,14 +242,35 @@ impl TypeChecker<'_> {
 }
 
 impl TypeChecker<'_> {
-    // Lift a first-class standard function to an ordinary capture-free closure.
-    // Its body follows the same effect and argument checks as a direct call.
+    /// Lifts a first-class reference to a built-in OS function into an
+    /// ordinary capture-free effectful closure.
+    ///
+    /// Recognizes unshadowed references written as `alias.name`, an imported
+    /// item `name`, `std::m::n`, or `alias::n` targeting one of the public OS
+    /// modules (`io`, `fs`, `net`, `proc`, `rand`, `time`). The synthesized
+    /// closure eta-expands the function with fresh `__arg<i>` parameters and
+    /// delegates directly to `std::<m>::<n>(...)`, so its body inherits the
+    /// exact same effect, arity, and argument checks as a direct call via
+    /// [`Self::os_call`].
+    ///
+    /// # Arguments
+    ///
+    /// - `e`: Candidate expression to inspect as a standard OS function value.
+    /// - `expected`: Optional expected type forwarded to
+    ///   [`Self::check_closure_expr`] for bidirectional inference.
+    ///
+    /// # Returns
+    ///
+    /// `Some(typed_closure)` if `e` refers to a built-in OS function backed by
+    /// the compiler rather than a loaded Blowfish `std::<m>` module; `None`
+    /// otherwise.
     pub(super) fn os_reference(
         &mut self,
         e: &ast::Expr,
         expected: Option<&Ty>,
     ) -> Option<TypedExpr> {
         let imports = &self.imported_modules[self.cur_module_id.0 as usize];
+        // Ignore module aliases shadowed by an in-scope lexical binding.
         let module = |id: &str| -> Option<&str> {
             if self.lookup_any_lexical_readonly(id).is_some() {
                 return None;
@@ -213,6 +308,8 @@ impl TypeChecker<'_> {
         if self.mod_by_name.contains_key(&format!("std::{m}")) {
             return None;
         }
+        // Eta-expansion arity table; `proc::spawn` lifts to its 2-argument form
+        // and all unlisted OS functions take a single argument.
         let count = match (m, n) {
             ("io", "stdin" | "read_line")
             | ("time", "now" | "now_ms" | "monotonic" | "monotonic_ms")
@@ -262,6 +359,8 @@ impl TypeChecker<'_> {
             tail_expr: Some(Box::new(call)),
             span,
         };
+        // Open effect spec marks the synthesized wrapper as effectful so the
+        // inner OS call satisfies `cur_is_effectful` and infers its effect tag.
         let spec = ast::EffectSpec {
             explicit_tags: None,
             span,
