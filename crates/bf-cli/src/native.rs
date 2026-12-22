@@ -1,24 +1,64 @@
-//! Native link driver.
-//! - Ordinary executables, `--staticlib` exports, and `extern "C"` (`ffi.c_libs`)
-//!   programs build and link completely Cargo-free using the prebuilt runtime
-//!   archives (`libbf_standalone.a` / `bf_staticlib.lib` / `libbf_staticlib.a`)
-//!   and the bundled linker (`rust-lld.exe` on Windows, `zig` on Linux/macOS).
-//! - `extern "rust"` (and dev checkouts without staged `runtime/`) fall back to
-//!   Cargo + the host toolchain.
+//! Native compilation, linking, and static-library archiving driver.
+//!
+//! Coordinates ahead-of-time builds (`bf build`) and JIT C-archive loading
+//! (`bf run` / `bf test`) using two distinct backend tiers:
+//! - **Cargo-free fast path**: Ordinary executables, `--staticlib` exports,
+//!   and `extern "C"` (`ffi.c_libs`) programs compile and link directly using
+//!   the prebuilt runtime archives (`libbf_standalone.a` / `bf_staticlib.lib` /
+//!   `libbf_staticlib.a`) and the bundled linker (`rust-lld.exe` on Windows,
+//!   `zig` on Linux/macOS) located under `<exe_dir>/runtime/`.
+//! - **Cargo fallback**: Programs with `extern "rust"` imports, and developer
+//!   checkouts lacking a staged `runtime/` directory, synthesize a temporary
+//!   Cargo crate wired to `bf-rt` and compile it via [`cargo`] against a shared
+//!   target cache.
 use super::*;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
+/// Converts any displayable error into a `String` for uniform error propagation.
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Returns the expected `runtime/` directory sibling to the current executable.
+///
+/// Bundled releases stage prebuilt runtime archives, CRT objects, the bundled
+/// linker (`rust-lld.exe` or `zig`), and optionally vendored Cargo crates here.
+/// Does not verify that the directory exists on disk.
+///
+/// # Errors
+/// Returns an error if [`std::env::current_exe`] fails.
 fn bundled_runtime_dir() -> Result<PathBuf, String> {
     Ok(std::env::current_exe().map_err(err)?.with_file_name("runtime"))
 }
 
-/// Ordinary executables and `extern "C"` programs link directly with the
-/// bundled linker and precompiled runtime archive — zero Cargo required.
+/// Links `dir/program.o` into a standalone executable using the bundled linker
+/// and precompiled runtime archive (`libbf_standalone.a`), requiring no Cargo.
+///
+/// Selects platform-specific linker front-ends, CRT startup/teardown objects,
+/// and system libraries:
+/// - **macOS**: Invokes `zig build-exe` with the bundled Zig lib directory and
+///   links `-lc` plus requested system libraries (disabling compiler-rt/ubsan).
+/// - **Windows**: Invokes `rust-lld.exe` in GNU/MinGW flavor (`-flavor gnu`)
+///   statically against `crt2.o`/`crtbegin.o`/`crtend.o` and MinGW/Win32 libs.
+/// - **Linux**: Invokes `zig ld.lld` to produce a fully static PIE binary
+///   (`--no-dynamic-linker -z noexecstack`) against musl/libunwind archives.
+///
+/// # Arguments
+/// * `runtime` - Path to the staged `runtime/` directory containing the linker,
+///   CRT objects, and `libbf_standalone.a`.
+/// * `dir` - Temporary working directory already containing `program.o`.
+/// * `out` - Final destination path for the linked executable.
+/// * `local_c_libs` - Local C archive or object paths resolved from `ffi.c_libs`.
+/// * `system_c_libs` - Bare system library names passed as `-l<name>`.
+///
+/// # Side Effects
+/// Runs the bundled linker in `dir`, writes a temporary executable inside `dir`,
+/// and copies the finished binary to `out`.
+///
+/// # Errors
+/// Returns an error if the bundled linker cannot be spawned, exits non-zero
+/// (including its stderr), or if copying the output binary fails.
 fn link_standalone(
     runtime: &Path,
     dir: &Path,
@@ -135,8 +175,31 @@ fn link_standalone(
     Ok(())
 }
 
-/// Packages `program.o` + the prebuilt staticlib runtime (+ optional local C archives)
-/// into a standalone `.lib` / `.a` archive without Cargo.
+/// Packages `dir/program.o`, the prebuilt staticlib runtime, and optional local
+/// C archives into a standalone `.lib` / `.a` archive without Cargo.
+///
+/// On Windows, `rust-lld.exe -flavor link /lib` merges all inputs directly. On
+/// Unix, `zig ar` is used with `--format=darwin` (macOS) or `--format=gnu`
+/// (Linux): when no local C archives are present, `program.o` is simply added
+/// to a copy of `staticlib_rt`; otherwise an MRI script (`-M`) flattens the
+/// runtime and every local archive into a single archive so nested `.a` files
+/// are not embedded verbatim.
+///
+/// # Arguments
+/// * `runtime` - Path to the staged `runtime/` directory containing the archiver.
+/// * `staticlib_rt` - Path to the prebuilt staticlib runtime (`bf_staticlib.lib`
+///   or `libbf_staticlib.a`).
+/// * `dir` - Temporary working directory already containing `program.o`.
+/// * `out` - Final destination path for the output static library.
+/// * `local_c_libs` - Optional local C archive files to merge into the output.
+///
+/// # Side Effects
+/// Runs the bundled archiver in `dir`, copies input archives into `dir` as
+/// needed, and copies the resulting archive to `out`.
+///
+/// # Errors
+/// Returns an error if the bundled archiver cannot be started, exits non-zero,
+/// or if any file copy or stdin write fails.
 fn archive_staticlib(
     runtime: &Path,
     staticlib_rt: &Path,
@@ -186,6 +249,8 @@ fn archive_staticlib(
                 ));
             }
         } else {
+            // Use an MRI script so `ar` unpacks and merges archive members rather
+            // than inserting `rt.a` and `c{i}.a` as nested archive entries.
             fs::copy(staticlib_rt, dir.join("rt.a")).map_err(err)?;
             let mut mri = String::from("CREATE out.a\nADDLIB rt.a\nADDMOD program.o\n");
             for (i, lib) in local_c_libs.iter().enumerate() {
@@ -220,7 +285,29 @@ fn archive_staticlib(
 }
 
 /// Links static C archives into a temporary shared library for `bf run` / `bf test`
-/// using the bundled linker (Cargo-free).
+/// using the bundled linker (Cargo-free) and loads it into the current process.
+///
+/// Only the requested `symbols` are explicitly exported:
+/// - **Windows**: Generates a module-definition (`exports.def`) file and links
+///   `bf_cjit.dll` with `rust-lld.exe -flavor link /dll /noentry`.
+/// - **macOS**: Links `libbf_cjit.dylib` with `zig build-lib -dynamic`,
+///   passing `-Wl,-exported_symbol,_<sym>` for each requested symbol.
+/// - **Linux**: Returns an error because statically linked Linux binaries
+///   cannot `dlopen` foreign shared objects.
+///
+/// # Arguments
+/// * `static_files` - Local static C archive paths to link into the dylib.
+/// * `system_libs` - System library names required by `static_files`.
+/// * `symbols` - Unmangled C ABI symbol names to export from the dylib.
+///
+/// # Returns
+/// A `(library, tempdir)` pair. Callers must keep the `TempDir` alive for as
+/// long as the returned [`libloading::Library`] remains loaded and referenced.
+///
+/// # Errors
+/// Returns an error on static Linux, if the bundled linker is missing or fails,
+/// if creating the temporary directory or export file fails, or if loading the
+/// resulting shared library fails.
 pub fn link_c_jit_dylib(
     static_files: &[PathBuf],
     system_libs: &[String],
@@ -256,6 +343,7 @@ pub fn link_c_jit_dylib(
                 "link",
                 "/dll",
                 "/noentry",
+                // Satisfy CRT float-use marker references emitted by C/MSVC objects without a DLL entry point.
                 "/alternatename:_fltused=__ImageBase",
                 machine,
             ])
@@ -343,6 +431,34 @@ pub fn link_c_jit_dylib(
     }
 }
 
+/// Compiles `ir` to a native object artifact with content-addressed disk caching.
+///
+/// Cache entries live under the `"objects"` namespace of `bf_bundle::cache` and
+/// are keyed by:
+/// - [`bf_codegen::object_target`] (triple, ISA features, and flags),
+/// - `release`, `checked`, and whether `BF_STRIP_DOCS` is set,
+/// - all source texts in `db`, and
+/// - the JSON-serialized `ir`.
+///
+/// `object_target` is computed unconditionally before checking the cache so
+/// target-verification diagnostics are never hidden by a cache hit.
+///
+/// # Arguments
+/// * `db` - Source database providing all source files folded into the cache key.
+/// * `ir` - Lowered Perceus IR module to compile.
+/// * `release` - Enables Cranelift release optimizations when `true`.
+/// * `checked` - Recorded in the cache key to distinguish overflow-checking modes.
+///
+/// # Returns
+/// The cached or freshly compiled [`bf_codegen::NativeObject`] containing the
+/// object bytes, serialized metadata, and CLIF dump.
+///
+/// # Side Effects
+/// Reads from and (on cache miss) best-effort publishes to the disk cache.
+///
+/// # Errors
+/// Returns an error if target resolution, IR serialization, or Cranelift
+/// object compilation fails.
 pub fn object(
     db: &SourceDb,
     ir: &IrModule,
@@ -369,6 +485,47 @@ pub fn object(
     Ok(obj)
 }
 
+/// CLI entrypoint for `bf build`.
+///
+/// Parses build flags (`--staticlib`, `--locked`, `--release`,
+/// `--checked-overflow` / `--no-checked-overflow`, `-o <path>`, `--emit <stages>`,
+/// and an optional positional input defaulting to `.`), stages any bundle input,
+/// compiles the program to Perceus IR and a native object file, writes any
+/// requested intermediate outputs (`out.with_extension(stage)`), and produces
+/// the final binary or static library.
+///
+/// Checked arithmetic defaults to enabled in debug builds and disabled under
+/// `--release` unless explicitly overridden. Valid `--emit` stages are `obj`,
+/// `o`, `ast`, `hir`, `perceus`, `clif`, and `asm`.
+///
+/// Backend selection follows this precedence:
+/// 1. **Cargo-free executable**: When building an executable without
+///    `extern "rust"` imports and `runtime/libbf_standalone.a` is present.
+/// 2. **Cargo-free staticlib**: When building `--staticlib` without
+///    `extern "rust"` imports and `runtime/bf_staticlib.lib` /
+///    `runtime/libbf_staticlib.a` is present.
+/// 3. **Cargo fallback**: Generates a temporary `bf_program` crate referencing
+///    either the bundled vendored `crates/bf-rt` or the workspace `bf-rt` crate,
+///    emits `bf_native_descriptor` (and `main` for executables) plus FFI bridge
+///    glue from [`bridge::native_source`], and builds it via [`cargo`].
+///
+/// # Arguments
+/// * `args` - Raw command-line arguments following `bf build`.
+///
+/// # Returns
+/// [`ExitCode::SUCCESS`] after writing the final executable or static library.
+///
+/// # Side Effects
+/// Renders compiler diagnostics to stderr, may update `bundle.lock` when
+/// building an unlocked bundle directory, reads/writes the object cache,
+/// creates temporary build directories, invokes the bundled linker/archiver or
+/// `cargo`, and writes `--emit` sidecar files plus the final output artifact.
+///
+/// # Errors
+/// Returns an error on invalid flags or emit stages, missing `-o`/`--emit`
+/// values, bundle/compile failures, executables missing `main`, missing Rust
+/// toolchain support for `extern "rust"` in Cargo-free releases, linking or
+/// archiving failures, or I/O errors.
 pub fn build(args: &[String]) -> Result<ExitCode, String> {
     let mut input = None;
     let mut output = None;
@@ -544,8 +701,34 @@ fn main(){
     Ok(ExitCode::SUCCESS)
 }
 
-// Keep dependencies warm across builds. Cargo serializes writers to a
-// target directory. Copy the artifact before releasing our outer lock.
+/// Runs `cargo build` for a generated crate against a shared, locked target cache.
+///
+/// Uses `BF_CACHE_DIR` (falling back to `<temp_dir>/blowfish-native`) as the
+/// shared `--target-dir` so dependencies stay warm across builds. An exclusive
+/// file lock on `<cache>/build.lock` serializes concurrent invocations, and
+/// `BF_GENERATED_ROOT` is exported so generated `build.rs` and `program.rs`
+/// files invalidate cached crate outputs when rebuilt from a new directory.
+/// Passes `--locked` automatically whenever `dir/Cargo.lock` exists.
+///
+/// # Arguments
+/// * `dir` - Directory containing the generated `Cargo.toml` and sources.
+/// * `release` - Adds `--release` and resolves output under `release/` instead
+///   of `debug/`.
+/// * `file` - Expected artifact filename inside `<cache>/<profile>/`.
+/// * `offline` - Adds `--offline` to prevent network access.
+///
+/// # Returns
+/// The absolute path to `<cache>/<profile>/<file>`.
+///
+/// # Side Effects
+/// Creates `cache` if missing, acquires `build.lock` for the duration of the
+/// `cargo build` invocation (released when this function returns), and spawns
+/// `cargo` as a subprocess.
+///
+/// # Errors
+/// Returns an error if creating/resolving the cache directory or lock file
+/// fails, if `cargo` cannot be spawned, or if `cargo build` exits non-zero
+/// (returning its stderr).
 pub fn cargo(dir: &Path, release: bool, file: &str, offline: bool) -> Result<PathBuf, String> {
     let cache = PathBuf::from(std::env::var_os("BF_CACHE_DIR").unwrap_or_else(|| {
         std::env::temp_dir()
@@ -554,9 +737,12 @@ pub fn cargo(dir: &Path, release: bool, file: &str, offline: bool) -> Result<Pat
     }));
     fs::create_dir_all(&cache).map_err(err)?;
     let cache = std::path::absolute(cache).map_err(err)?;
+    // Serialize writers to the shared target directory; Cargo itself also locks
+    // the profile directory, and this outer lock avoids contention across builds.
     let lock = fs::File::create(cache.join("build.lock")).map_err(err)?;
     lock.lock().map_err(err)?;
     let mut cmd = Command::new("cargo");
+    // Expose the generated crate path so `env!("BF_GENERATED_ROOT")` busts stale artifacts.
     cmd.env("BF_GENERATED_ROOT", dir);
     cmd.current_dir(dir)
         .args(["build", "--quiet", "--target-dir"])
