@@ -1,3 +1,12 @@
+//! End-to-end integration tests for the `bf` CLI binary's Sprint 8 capabilities.
+//!
+//! Exercises OS and runtime integration (fixture suite with leak checking, aliased-handle
+//! rejection, argument/stdin forwarding, subprocess spawning, and exit-code bounds),
+//! static capability/effect auditing and drift detection, FFI bridge and `Cargo.lock`
+//! digest verification, `.bfz` archive execution and dependency aliasing, typed receiver
+//! resolution in audit reports, unknown stdlib operation diagnostics, and nominal type
+//! identity across diamond dependency graphs.
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -5,11 +14,20 @@ use std::{
     path::Path,
     process::{Command, Output, Stdio},
 };
+
+/// Builds a `Command` for the compiled `bf` binary rooted at `dir`.
 fn bf(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_bf"));
     cmd.current_dir(dir);
     cmd
 }
+
+/// Asserts that a subprocess succeeded and returns its UTF-8 stdout.
+///
+/// # Panics
+///
+/// Panics if the process exited with a non-zero status (printing both stdout and stderr
+/// for debugging) or if stdout is not valid UTF-8.
 fn ok(out: Output) -> String {
     assert!(
         out.status.success(),
@@ -19,21 +37,45 @@ fn ok(out: Output) -> String {
     );
     String::from_utf8(out.stdout).unwrap()
 }
+
+/// Runs `bf` with `args` inside `dir`, asserts success, and returns stdout.
 fn run(dir: &Path, args: &[&str]) -> String {
     ok(bf(dir).args(args).output().unwrap())
 }
+
+/// Returns the path to the shared Sprint 8 fixture directory (`tests/sprint8`).
 fn fixtures() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/sprint8"))
 }
+
+/// Writes `s` to `dir/path`, creating any missing parent directories first.
+///
+/// # Panics
+///
+/// Panics if `path` has no parent directory or if directory creation or file writing fails.
 fn write(dir: &Path, path: &str, s: &str) {
     let f = dir.join(path);
     fs::create_dir_all(f.parent().unwrap()).unwrap();
     fs::write(f, s).unwrap();
 }
+
+/// Scaffolds a minimal `ex/app` (`0.1.0`) bundle manifest and `src/main.bf` in `dir`.
 fn app(dir: &Path, source: &str) {
     write(dir,"bundle.json",&json!({"schema_version":1,"name":"ex/app","kind":"app","main":"src/main.bf","version":"0.1.0"}).to_string());
     write(dir, "src/main.bf", source);
 }
+
+/// Verifies runtime OS integration, leak checking, handle isolation, I/O, and exit codes.
+///
+/// Covers:
+/// - The full `tests/sprint8` suite passing under `--check-leaks`.
+/// - Rejection of a UDP socket handle shared between a spawned task and its parent
+///   (`E_ALIASED_HANDLE`).
+/// - Forwarding of CLI arguments after `--` (including spaces and flag-like tokens)
+///   alongside piped stdin.
+/// - Subprocess spawning via `std::proc::spawn` and `wait` using the `bf` binary itself.
+/// - Exit-code propagation for valid codes and `InvalidExitCode` (status `101`) for
+///   out-of-range values.
 #[test]
 fn operating_system() {
     let dir = tempfile::tempdir().unwrap();
@@ -44,6 +86,7 @@ fn operating_system() {
     assert!(out.contains("10 passed"));
     let fail = bf(fixtures()).args(["run", "aliased.bf"]).output().unwrap();
     assert!(String::from_utf8_lossy(&fail.stderr).contains("E_ALIASED_HANDLE"));
+    // Arguments after `--` must pass through verbatim, including whitespace and flags.
     let mut child = bf(fixtures())
         .args(["run", "args.bf", "--", "two words", "--strip-docs"])
         .stdin(Stdio::piped())
@@ -70,6 +113,7 @@ fn operating_system() {
         .trim(),
         "0"
     );
+    // `io.exit` accepts 0..=99 and rejects values outside that range with status 101.
     for (n, status) in [(0, 0), (99, 99), (100, 101), (-1, 101)] {
         write(
             dir.path(),
@@ -83,6 +127,13 @@ fn operating_system() {
         }
     }
 }
+
+/// Verifies deterministic capability auditing, drift checking, and indirect effect discovery.
+///
+/// Snapshots a baseline audit for a pure library dependency, confirms whitespace-only
+/// edits in the app do not trigger drift, then adds hidden aliased, first-class, FFI,
+/// subprocess, and bounded-concurrency effects to confirm both `audit --check` and
+/// `audit --locked` fail while the regenerated report surfaces all targets and sites.
 #[test]
 fn audit_surface_and_drift() {
     let t = tempfile::tempdir().unwrap();
@@ -102,8 +153,10 @@ fn audit_surface_and_drift() {
     assert_eq!(old, run(d, &["audit"]));
     let v: Value = serde_json::from_str(&old).unwrap();
     assert_eq!(v["summary"]["pure_bundles"], json!(["ex/base@1.0.0"]));
+    // Formatting-only changes must leave the audited capability surface unchanged.
     write(d, "src/main.bf", "\n\neffect fn main(){ io.println(1) }");
     run(d, &["audit", "--check", "base.json"]);
+    // Exercise aliased imports, nested effect closures, first-class values, extern C, proc, and spawn caps.
     write(
         d,
         "base/src/hidden.bf",
@@ -154,6 +207,8 @@ effect fn go() { let t = spawn(q, cap: 9) { q.recv() } }
             .any(|s| s["fn"] == "hidden" && s["loc"] == "src/hidden.bf:5")
     );
 }
+
+/// Verifies that `audit` hashes Rust FFI bridges, records build scripts, and catches edits.
 #[test]
 fn bridge_digest_and_build_script() {
     let t = tempfile::tempdir().unwrap();
@@ -178,6 +233,8 @@ fn bridge_digest_and_build_script() {
         Some(1)
     );
 }
+
+/// Verifies running packed `.bfz` archives and resolving aliased dependencies with custom test dirs.
 #[test]
 fn run_archive_and_module_alias() {
     let t = tempfile::tempdir().unwrap();
@@ -206,6 +263,12 @@ fn run_archive_and_module_alias() {
     assert_eq!(run(d, &["run", "--locked"]).trim(), "42");
     assert!(run(d, &["test", "--locked"]).contains("1 passed"));
 }
+
+/// Verifies capability target extraction across aliased stdlib imports and typed method receivers.
+///
+/// Ensures literal `env_get`, `udp_bind`, and `send_to` arguments are recorded under `io`
+/// and `net` even when called through aliases or a socket binding, without falsely
+/// reporting concurrency capabilities.
 #[test]
 fn typed_targets_and_receiver_resolution() {
     let t = tempfile::tempdir().unwrap();
@@ -230,12 +293,15 @@ effect fn main(){
     );
     assert!(caps["conc"].is_null(), "{caps}");
 }
+
+/// Verifies that `lock` records a SHA-256 digest for `ffi_lock` and `audit --locked` detects tampering.
 #[test]
 fn cargo_lock_digest() {
     let t = tempfile::tempdir().unwrap();
     let d = t.path();
     write(d,"bundle.json",&json!({"schema_version":1,"name":"ex/base","kind":"lib","version":"1.0.0","ffi":{"rust_crates":{"serde":{"version":"1","default_features":false}}}}).to_string());
     write(d, "src/lib.bf", "pub fn pure(){ 1 }");
+    // Run offline so the test does not depend on network access to resolve crate metadata.
     ok(bf(d)
         .env("CARGO_NET_OFFLINE", "true")
         .arg("lock")
@@ -258,6 +324,7 @@ fn cargo_lock_digest() {
     );
 }
 
+/// Verifies that unknown stdlib calls and member accesses report `E_UNKNOWN_STD_OP`.
 #[test]
 fn unknown_operations_are_diagnostics() {
     let t = tempfile::tempdir().unwrap();
@@ -272,6 +339,11 @@ fn unknown_operations_are_diagnostics() {
     }
 }
 
+/// Verifies nominal type identity across a diamond dependency graph.
+///
+/// Both `ex/left` and `ex/right` depend on `ex/model` containing structurally identical
+/// `Item` types. Execution succeeds when both resolve to `v1`, but fails with
+/// `E_TYPE_MISMATCH` once `ex/right` points to `v2`.
 #[test]
 fn nominal_identity_across_a_diamond() {
     let temp = tempfile::tempdir().unwrap();
@@ -282,6 +354,7 @@ fn nominal_identity_across_a_diamond() {
         "src/main.bf",
         "use left::source\nuse right::sink\neffect fn main(){io.println(sink(source()))}",
     );
+    // Two distinct versions declare identically shaped `Item` structs to test nominal identity.
     for ver in [1, 2] {
         let d = dir.join(format!("v{ver}"));
         write(&d,"bundle.json",&json!({"schema_version":1,"name":"ex/model","version":format!("{ver}.0.0"),"kind":"lib"}).to_string());
