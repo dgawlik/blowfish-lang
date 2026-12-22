@@ -1,24 +1,46 @@
 //! Foreign-function symbol loading and Rust bridge compilation.
-//! - `extern "C"` imports bind directly to C ABI symbols (dynamic libraries via
-//!   `libloading`, or static archives linked into a temporary shared library
-//!   using the bundled linker without Cargo).
-//! - `extern "rust"` imports synthesize an isolated Cargo shim crate per package.
+//!
+//! Bridges Blowfish IR foreign declarations to host code for both JIT execution
+//! (`bf run`, `bf test`) and ahead-of-time native builds (`bf build`):
+//! - `extern "C"` imports bind directly to C ABI symbols. In JIT mode, dynamic
+//!   and system libraries are opened via `libloading` first, and any remaining
+//!   symbols are linked from local static archives into a temporary shared
+//!   library via the bundled linker ([`native::link_c_jit_dylib`]) without
+//!   invoking Cargo (with a dev-only Cargo fallback). In AOT builds without Rust
+//!   imports, plain C libraries are linked directly into the final artifact.
+//! - `extern "rust"` imports synthesize an isolated, content-addressed Cargo shim
+//!   crate per package using [`abi::Emitter`] slot adapters and the runtime
+//!   vtable ([`bf_rt::FFI_API`]), producing a `cdylib` for JIT or a `staticlib`
+//!   for AOT linking.
+//!
+//! For JIT runs, all loaded dynamic libraries and temporary build directories
+//! are returned inside an opaque lifetime guard passed to
+//! [`bf_codegen::compile_with_assembly`] so code stays mapped for the lifetime
+//! of the compiled module and any detached worker threads.
 use super::*;
 use abi::Emitter;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+/// Converts any displayable error into a `String` for uniform error propagation.
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Returns `true` if `ir` contains at least one `extern "rust"` import
+/// (a non-export foreign function with a declared Rust `source`).
 pub fn has_rust_imports(ir: &IrModule) -> bool {
     ir.functions
         .iter()
         .any(|f| f.foreign.as_ref().is_some_and(|e| !e.export && e.source.is_some()))
 }
 
+/// Resolves the staged package directory under `bindings/` that owns `module`.
+///
+/// Modules prefixed with `bf_bundle_` map directly to `<root>/<prefix>`; all
+/// other modules fall back to the root package name recorded in `<root>/root`.
+/// Returns an empty [`PathBuf`] when `root` is `None`.
 fn package_dir_for_module(root: Option<&Path>, module: &str) -> PathBuf {
     if let Some(root) = root {
         let prefix = module.split("::").next().unwrap();
@@ -32,6 +54,8 @@ fn package_dir_for_module(root: Option<&Path>, module: &str) -> PathBuf {
     }
 }
 
+/// Locates the staged `bindings/` directory sibling to the enclosing `src/`
+/// directory of `path`, provided it contains a `root` marker file.
 fn bindings_root(path: &Path) -> Option<PathBuf> {
     path.ancestors()
         .find(|p| p.ends_with("src"))
@@ -40,6 +64,11 @@ fn bindings_root(path: &Path) -> Option<PathBuf> {
         .filter(|p| p.join("root").is_file())
 }
 
+/// Groups non-export foreign import function indices by their owning package
+/// directory.
+///
+/// When `rust_only` is `true`, only `extern "rust"` imports (`source.is_some()`)
+/// are included; when `false`, only `extern "C"` imports are included.
 fn groups_filtered(path: &Path, ir: &IrModule, rust_only: bool) -> BTreeMap<PathBuf, Vec<usize>> {
     let root = bindings_root(path);
     let mut groups = BTreeMap::<PathBuf, Vec<usize>>::new();
@@ -55,7 +84,26 @@ fn groups_filtered(path: &Path, ir: &IrModule, rust_only: bool) -> BTreeMap<Path
 }
 
 /// Collects all local C library files and system library names declared in `ffi.c_libs`
-/// across all packages participating in `ir`.
+/// across all packages participating in `ir` (plus the staged root package, if any).
+///
+/// Each manifest entry is resolved in order and deduplicated while preserving
+/// first-seen order:
+/// - Existing files under `<pkg>/source/<name>` are returned as local library paths.
+/// - Otherwise, bare library names containing only ASCII alphanumerics, `-`, `_`,
+///   or `.` are treated as system libraries to link by name.
+///
+/// # Arguments
+/// * `path` - Entry source path used to locate the staged `bindings/` directory.
+/// * `ir` - Concrete IR module whose foreign functions determine participating packages.
+///
+/// # Returns
+/// A tuple `(local_files, system_libs)` of deduplicated local archive/dylib paths
+/// and system library names.
+///
+/// # Errors
+/// Returns an error if a `bundle.json` file cannot be read or parsed, if an
+/// `ffi.c_libs` entry is not a string, or if a missing library entry contains
+/// characters not valid for a system library name.
 pub fn resolve_c_libs(path: &Path, ir: &IrModule) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let root = bindings_root(path);
     let mut packages = BTreeSet::<PathBuf>::new();
@@ -67,6 +115,8 @@ pub fn resolve_c_libs(path: &Path, ir: &IrModule) -> Result<(Vec<PathBuf>, Vec<S
             }
         }
     }
+    // Always inspect the root package manifest too, since it may declare shared
+    // C libraries even when foreign declarations originate in imported bundles.
     if let Some(r) = &root
         && let Ok(root_pkg) = fs::read_to_string(r.join("root"))
     {
@@ -112,6 +162,8 @@ pub fn resolve_c_libs(path: &Path, ir: &IrModule) -> Result<(Vec<PathBuf>, Vec<S
     Ok((local_files, system_libs))
 }
 
+/// Returns `true` if `path` refers to a dynamic/shared library rather than a
+/// static archive (matching `.dll`, `.so`, `.dylib`, or versioned `.so.*` names).
 fn is_dynamic_lib(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -125,13 +177,46 @@ fn is_dynamic_lib(path: &Path) -> bool {
             .is_some_and(|n| n.contains(".so."))
 }
 
+/// Compiled output of an isolated per-package Rust bridge shim crate.
 struct Product {
+    /// System libraries requested by the package's `ffi.c_libs` that must be
+    /// forwarded to the final AOT link step.
     system_libs: Vec<String>,
+    /// Temporary crate directory kept alive until `path` is loaded or copied out.
     _dir: tempfile::TempDir,
+    /// Path to the built `cdylib` (JIT) or `staticlib` (AOT) artifact.
     path: PathBuf,
+    /// Exported runtime-vtable initializer symbol (`__bf_ffi_init` for JIT,
+    /// or `__bf_ffi_init_{hash}` for AOT to avoid collisions across packages).
     init: String,
 }
 
+/// Synthesizes, caches (when reproducible), and builds an isolated Cargo shim
+/// crate containing [`abi::Emitter`] adapters for one package's `extern "rust"`
+/// imports.
+///
+/// The shim crate embeds the package's `Cargo.toml`, optional `Cargo.lock`,
+/// `source/` tree (when `ffi.rust_bridge` is set), and local static C archives
+/// listed in `ffi.c_libs`. Content-addressed caching under the `"ffi"` namespace
+/// is enabled only when builds are offline (no `ffi.rust_crates`) or lockfile-pinned.
+///
+/// # Arguments
+/// * `package` - Staged package directory holding `Cargo.toml`, `bundle.json`, and
+///   optional `Cargo.lock`/`source/`, or an empty path for synthetic/builtin imports.
+/// * `ir` - Concrete IR module defining the foreign signatures and nominal layouts.
+/// * `indices` - Indices into `ir.functions` belonging to this package's bridge shim.
+/// * `aot` - Builds a `staticlib` with a hash-scoped init symbol when `true`, or a
+///   `cdylib` with `__bf_ffi_init` when `false` (JIT).
+/// * `release` - Enables Cargo `--release` profile when `true`.
+///
+/// # Returns
+/// A [`Product`] owning the temporary build directory and pointing to the compiled
+/// library artifact.
+///
+/// # Errors
+/// Returns an error if package metadata or sources cannot be read, a referenced
+/// C library is missing, an import references an undeclared `ffi.rust_crates` entry
+/// or missing `ffi.rust_bridge`, or Cargo compilation fails.
 fn compile(
     package: &Path,
     ir: &IrModule,
@@ -151,10 +236,14 @@ fn compile(
             fs::copy(package.join("Cargo.lock"), dir.join("Cargo.lock")).map_err(err)?;
         }
     }
+    // Derive a short per-package/group identifier to namespace generated bridge
+    // modules, crate names, and AOT init symbols without collisions.
     let hash =
         bf_bundle::sha(format!("{}:{}:{}", meta["name"], meta["version"], indices[0]).as_bytes())
             [..16]
             .to_string();
+    // Fold compiler version, profile, lockfile, and toolchain env vars into the
+    // content-addressed cache key so stale artifacts are never reused.
     let mut key = bf_bundle::cache::Key::new();
     key.add([release as u8, aot as u8]);
     key.add(&manifest);
@@ -178,6 +267,8 @@ fn compile(
     let mut system_libs = Vec::new();
     let mut emitter = Emitter::new(ir);
     let ffi = &meta["ffi"];
+    // `BF_GENERATED_ROOT` acts as a guardrail ensuring generated build scripts
+    // and sources are only compiled via `native::cargo`.
     let mut build = String::from("const _: &str=env!(\"BF_GENERATED_ROOT\");fn main(){\n");
     if let Some(libs) = ffi["c_libs"].as_array() {
         for (i, lib) in libs.iter().enumerate() {
@@ -210,6 +301,9 @@ fn compile(
     key.add(&build);
     fs::write(dir.join("build.rs"), build).map_err(err)?;
     if let Some(file) = ffi["rust_bridge"].as_str() {
+        /// Recursively copies `src` to `dst` in sorted filename order while
+        /// hashing directory structure and file bytes into `key` so the cache
+        /// key is independent of filesystem enumeration order.
         fn copy_tree(
             src: &Path,
             dst: &Path,
@@ -241,6 +335,8 @@ fn compile(
         let bridge = Path::new("source").join(file);
         writeln!(emitter.code, "#[path={bridge:?}] pub mod bf_bridge_{hash};").unwrap();
     }
+    // In AOT mode, multiple staticlibs are linked into a single binary so init
+    // symbols must be hash-scoped; JIT loads each cdylib into its own namespace.
     let init = if aot {
         format!("__bf_ffi_init_{hash}")
     } else {
@@ -248,6 +344,8 @@ fn compile(
     };
     writeln!(emitter.code,"#[unsafe(no_mangle)] pub unsafe extern \"C\" fn {init}(v:*const BfRtVtable){{let _=API.set(unsafe{{*v}});}}").unwrap();
     for &i in indices {
+        // Validate declared Rust sources up front to emit clear errors instead
+        // of opaque rustc unresolved-module failures.
         if let Some(src) = &ir.functions[i].foreign.as_ref().unwrap().source {
             if src == "bridge" && !ffi["rust_bridge"].is_string() {
                 return Err("extern rust from bridge needs ffi.rust_bridge".into());
@@ -284,6 +382,8 @@ fn compile(
         )
     };
     let offline = ffi["rust_crates"].as_object().is_none_or(|o| o.is_empty());
+    // Only read/publish the shared cache when dependencies are fully pinned
+    // (offline or accompanied by Cargo.lock) to guarantee reproducibility.
     let pinned = offline || dir.join("Cargo.lock").exists();
     let cache = key.entry("ffi");
     let path = if let Some(bytes) = pinned.then(|| cache.read()).flatten() {
@@ -307,6 +407,21 @@ fn compile(
 
 /// Dev-only fallback for JIT loading static C archives when the bundled linker
 /// cannot link an MSVC-built staticlib (e.g. a Rust `staticlib` in workspace tests).
+///
+/// Generates a minimal `cdylib` crate that links `static_files` and `system_libs`,
+/// references every symbol in `symbols` so the linker retains them, and writes a
+/// Windows `.def` export table when targeting Windows.
+///
+/// # Arguments
+/// * `static_files` - Local static archive paths to link into the temporary `cdylib`.
+/// * `system_libs` - System library names to link alongside the archives.
+/// * `symbols` - C symbol names that must be retained and exported from the `cdylib`.
+///
+/// # Returns
+/// The loaded [`libloading::Library`] paired with the [`tempfile::TempDir`] backing it.
+///
+/// # Errors
+/// Returns an error if generating, compiling, or dynamically loading the shim fails.
 fn compile_c_static_for_jit_cargo(
     static_files: &[PathBuf],
     system_libs: &[String],
@@ -342,6 +457,8 @@ fn compile_c_static_for_jit_cargo(
         writeln!(lib_rs, "    fn {sym}();").unwrap();
     }
     writeln!(lib_rs, "}}").unwrap();
+    // Reference every requested symbol inside an exported function so the linker
+    // pulls the corresponding archive members into the final shared library.
     writeln!(
         lib_rs,
         "#[unsafe(no_mangle)] pub extern \"C\" fn __bf_cjit_keep() -> usize {{ let mut x = 0usize;"
@@ -382,6 +499,9 @@ fn compile_c_static_for_jit_cargo(
     Ok((lib, temp))
 }
 
+/// Attempts to open a system shared library using platform naming conventions
+/// (verbatim name, `<name>.dll` on Windows, `lib<name>.dylib` on macOS, or
+/// `lib<name>.so` / `lib<name>.so.6` elsewhere). Returns `None` if no candidate loads.
 fn try_open_system_lib(name: &str) -> Option<libloading::Library> {
     let mut candidates = vec![name.to_owned()];
     if cfg!(windows) {
@@ -404,6 +524,29 @@ fn try_open_system_lib(name: &str) -> Option<libloading::Library> {
     None
 }
 
+/// Resolves all foreign imports in `ir`, loads their backing libraries, and
+/// compiles the module for JIT execution.
+///
+/// Resolution proceeds in two stages:
+/// 1. Each package with `extern "rust"` imports is compiled into a `cdylib` shim,
+///    initialized with [`bf_rt::FFI_API`], and registered under `__bf_import_{idx}`.
+/// 2. `extern "C"` imports are resolved from local dynamic libraries and system
+///    libraries first. Any symbols still unresolved are linked from local static
+///    archives via [`native::link_c_jit_dylib`] (Cargo-free), falling back to
+///    [`compile_c_static_for_jit_cargo`] only if standalone linking fails.
+///
+/// All loaded libraries and temporary directories are retained inside the returned
+/// [`bf_codegen::CompiledJit`]'s lifetime guard.
+///
+/// # Arguments
+/// * `path` - Entry source path used to locate staged `bindings/` manifests.
+/// * `ir` - Concrete IR module to JIT-compile.
+/// * `assembly` - Whether to retain disassembled native listings for `--emit`.
+///
+/// # Errors
+/// Returns an error if compiling/loading a Rust bridge shim fails, resolving C
+/// libraries or linking static archives fails, a required symbol is missing, or
+/// Cranelift JIT compilation fails.
 pub fn jit(path: &Path, ir: &IrModule, assembly: bool) -> Result<bf_codegen::CompiledJit, String> {
     let mut rust_libs: Vec<(libloading::Library, Product)> = Vec::new();
     let mut c_libs_guard: Vec<(libloading::Library, Option<tempfile::TempDir>)> = Vec::new();
@@ -466,6 +609,7 @@ pub fn jit(path: &Path, ir: &IrModule, assembly: bool) -> Result<bf_codegen::Com
                     used = true;
                 }
             }
+            // Only keep handles alive for libraries that actually supplied a symbol.
             if used {
                 c_libs_guard.push((lib, None));
             }
@@ -474,6 +618,7 @@ pub fn jit(path: &Path, ir: &IrModule, assembly: bool) -> Result<bf_codegen::Com
         let unresolved: Vec<String> = needed.difference(&resolved).cloned().collect();
         if !unresolved.is_empty() && !static_files.is_empty() {
             // Try Cargo-free linking via bundled linker first; fall back to Cargo only in dev builds.
+            // Preserve the standalone error if both strategies fail for clearer diagnostics.
             let linked = native::link_c_jit_dylib(&static_files, &system_libs, &unresolved)
                 .or_else(|standalone_err| {
                     compile_c_static_for_jit_cargo(&static_files, &system_libs, &unresolved)
@@ -496,6 +641,30 @@ pub fn jit(path: &Path, ir: &IrModule, assembly: bool) -> Result<bf_codegen::Com
     unsafe { bf_codegen::compile_with_assembly(ir, &symbols, guard, assembly) }
 }
 
+/// Generates the Rust FFI adapter source and `build.rs` link directives for an
+/// ahead-of-time native build via Cargo.
+///
+/// When `ir` contains `extern "rust"` imports, compiles each package's bridge
+/// shim as a staticlib copied into `out`, emits `#[unsafe(no_mangle)]` Rust export
+/// adapters (checking for duplicate or reserved `bf_rt_*` / `__bf_*` names), and
+/// generates `init_bridges()` to initialize every shim's runtime vtable. When no
+/// Rust imports are present, plain C libraries are copied into `out` and linked
+/// directly without building any Rust shim crate.
+///
+/// # Arguments
+/// * `path` - Entry source path used to locate staged `bindings/` manifests.
+/// * `ir` - Concrete IR module whose foreign imports and exports are wired up.
+/// * `out` - Staging directory for the generated Cargo crate where static archives
+///   are copied.
+/// * `release` - Compiles Rust bridge staticlibs in `--release` mode when `true`.
+///
+/// # Returns
+/// A tuple `(rust_source, build_rs_links)` containing the Rust source fragment
+/// (including `init_bridges()`) and `cargo:rustc-link-*` print statements.
+///
+/// # Errors
+/// Returns an error if an exported symbol is duplicated or uses a reserved prefix,
+/// if compiling a bridge staticlib fails, or if resolving/copying C libraries fails.
 pub fn native_source(
     path: &Path,
     ir: &IrModule,
@@ -547,6 +716,8 @@ pub fn native_source(
     if !has_rust {
         let (local_c, sys_c) = resolve_c_libs(path, ir)?;
         for (i, p) in local_c.iter().enumerate() {
+            // Prefix copied archives uniquely so identically named libs from different
+            // packages do not overwrite one another in `out`.
             let local = format!("bf_c_direct_{i}");
             let file = if cfg!(windows) {
                 format!("{local}.lib")
