@@ -1,19 +1,51 @@
 //! Disjoint-place and sibling-mutation aliasing checker (`LANGUAGE.md §3.6`).
 //!
-//! Enforces:
-//! 1. No overlapping `mut` arguments in a single call (e.g. `swap(mut v, mut v)` or `v.op(mut v)`).
-//! 2. No mutation of a place `P` inside any sibling argument expression of a call already taking `mut P`
-//!    (e.g. `foo(mut b, { b.push(1); 0 })` or `b.push({ b.push(1); 2 })`).
-//! 3. No mutation of place `P` inside the RHS or index expression of an assignment `P = rhs` or
-//!    `P[idx] = rhs` (e.g. `v[0] = { v.push(9); 42 }`).
+//! This module implements Pass 5 of `bf-types`, running immediately after monomorphization
+//! ([`bf_hir::HirProgram`] construction) and before `bf-ir` lowers in-out `mut` calls and
+//! copy-on-write projections. It enforces four static invariants at root-[`LocalId`] granularity:
 //!
-//! Note: passing the same binding once as `mut` and once as read-only (`b.append(b)`, `f(mut x, x)`)
-//! is explicitly ALLOWED — Perceus `dup`s the read copy first, triggering CoW cleanly.
+//! 1. **Disjoint `mut` arguments**: no root local may be passed as `mut` more than once in a
+//!    single call (e.g. `swap(mut v, mut v)` or `v.op(mut v)`).
+//! 2. **No sibling mutation**: no root local `P` may be mutated inside any sibling argument
+//!    expression of a direct call, indirect call, or `mut self` method call that already takes
+//!    `mut P` (e.g. `foo(mut b, { b.push(1); 0 })` or `b.push({ b.push(1); 2 })`), nor inside an
+//!    index expression computing the `mut P` place itself.
+//! 3. **No self-mutating assignment subexpressions**: no root local `P` may be mutated inside the
+//!    RHS or index expressions of `P = rhs`, `P.field = rhs`, or `P[idx] = rhs`
+//!    (e.g. `v[0] = { v.push(9); 42 }`).
+//! 4. **Writable places only**: every in-out `mut` argument and `mut self` projection must be a
+//!    chain of true field, tuple, or index projections rooted at the target [`LocalId`].
+//!
+//! Passing the same binding once as `mut` and once as read-only (`b.append(b)`, `f(mut x, x)`)
+//! is explicitly ALLOWED — Perceus inserts a `dup` for the read copy first, triggering CoW
+//! cleanly.
+//!
+//! # Diagnostics
+//!
+//! - `E_MUT_ALIAS`: emitted for overlapping `mut` places or sibling/self-referential mutations.
+//! - `E_MUT_REQUIRED`: emitted when an in-out `mut` position is not a writable projection place.
+//!
+//! # Conservatism & Scope
+//!
+//! Aliasing is tracked per root [`LocalId`], so projections into distinct fields of the same root
+//! local (e.g. `swap(mut p.a, mut p.b)`) are conservatively treated as overlapping. Mutation
+//! collection only inspects syntactic mutations directly within the traversed HIR expression or
+//! block; it does not recurse into separately lifted closure bodies.
 
 use bf_diagnostics::{DiagnosticBag, Span};
 use bf_hir::*;
 use std::collections::HashMap;
 
+/// Runs disjoint-place and sibling-mutation aliasing checks across an entire monomorphized program.
+///
+/// Traverses every lowered function body in [`HirProgram::functions`] as well as every isolated
+/// test thunk in [`HirProgram::expect_exit_thunks`], reporting all violations into `diags`
+/// without halting on the first error.
+///
+/// # Arguments
+///
+/// * `program` - The monomorphized Stage 3 HIR program produced by `bf-types`.
+/// * `diags` - Diagnostic accumulator receiving any `E_MUT_ALIAS` or `E_MUT_REQUIRED` errors.
 pub fn check_program_aliasing(program: &HirProgram, diags: &mut DiagnosticBag) {
     for f in &program.functions {
         check_block(&f.body, diags);
@@ -23,8 +55,18 @@ pub fn check_program_aliasing(program: &HirProgram, diags: &mut DiagnosticBag) {
     }
 }
 
-/// Only actual projections can be split and restored. In particular a
-/// user-defined Index getter returns a value, never a writable reference.
+/// Validates that `expr` is a writable projection chain rooted at `root`.
+///
+/// Only actual projections ([`HirExprKind::FieldAccess`], [`HirExprKind::Index`], and
+/// [`HirExprKind::TupleIndex`]) can be split and restored by `bf-ir` for copy-on-write in-out
+/// write-back. Any other expression — in particular a user-defined `Index` getter call, which
+/// returns a value rather than a writable reference — reports `E_MUT_REQUIRED`.
+///
+/// # Arguments
+///
+/// * `expr` - Candidate place expression to unwind to its base local.
+/// * `root` - Expected [`LocalId`] at the base of the projection chain.
+/// * `diags` - Diagnostic accumulator receiving `E_MUT_REQUIRED` on invalid places.
 fn check_place(mut expr: &HirExpr, root: LocalId, diags: &mut DiagnosticBag) {
     loop {
         match &expr.kind {
@@ -44,6 +86,12 @@ fn check_place(mut expr: &HirExpr, root: LocalId, diags: &mut DiagnosticBag) {
     }
 }
 
+/// Checks every statement and optional trailing expression of a [`HirBlock`] for aliasing violations.
+///
+/// # Arguments
+///
+/// * `block` - Lexical block whose statements and tail expression are checked.
+/// * `diags` - Diagnostic accumulator receiving any reported aliasing or place errors.
 fn check_block(block: &HirBlock, diags: &mut DiagnosticBag) {
     for stmt in &block.stmts {
         check_stmt(stmt, diags);
@@ -53,6 +101,16 @@ fn check_block(block: &HirBlock, diags: &mut DiagnosticBag) {
     }
 }
 
+/// Checks a single [`HirStmt`] for nested aliasing errors and self-referential assignment mutations.
+///
+/// For `Assign`, `FieldAssign`, and `IndexAssign`, this verifies that the target root local is
+/// not mutated inside the assignment's RHS or any index expression in its LHS projection path.
+/// All other statement forms simply recurse into their contained expressions and child blocks.
+///
+/// # Arguments
+///
+/// * `stmt` - Statement node to inspect.
+/// * `diags` - Diagnostic accumulator receiving any `E_MUT_ALIAS` or `E_MUT_REQUIRED` errors.
 fn check_stmt(stmt: &HirStmt, diags: &mut DiagnosticBag) {
     match stmt {
         HirStmt::Let { value, .. } | HirStmt::LetPat { value, .. } => check_expr(value, diags),
@@ -83,6 +141,8 @@ fn check_stmt(stmt: &HirStmt, diags: &mut DiagnosticBag) {
             span,
             ..
         } => {
+            // Accumulate mutations across every index expression in the projection path
+            // as well as the RHS before testing against the assignment's root target.
             let mut mutated = HashMap::new();
             for step in path {
                 if let HirFieldStep::Index { index, .. } = step {
@@ -150,6 +210,24 @@ fn check_stmt(stmt: &HirStmt, diags: &mut DiagnosticBag) {
     }
 }
 
+/// Recursively checks a [`HirExpr`] for invalid `mut` places, overlapping `mut` targets, and sibling mutations.
+///
+/// The three call forms carry the aliasing rules:
+/// - [`HirExprKind::CallIndirect`]: validates the receiver/first-argument place when `mut_local`
+///   is set (`callee` for `dyn` vtable slot calls, `args[0]` for closure calls), then rejects any
+///   mutation of that root inside `callee` or any argument.
+/// - [`HirExprKind::MutMethodCall`]: validates the optional nested `place` projection against
+///   `target_id`, then rejects any mutation of `target_id` inside `place` or any argument.
+/// - [`HirExprKind::Call`]: validates each `mut` argument's place and self-disjointness, detects
+///   duplicate `mut` root locals across arguments, and rejects mutations of any `mut` target in
+///   any sibling argument.
+///
+/// All other expression variants recurse into their subexpressions and child blocks.
+///
+/// # Arguments
+///
+/// * `expr` - Expression node to inspect.
+/// * `diags` - Diagnostic accumulator receiving any `E_MUT_ALIAS` or `E_MUT_REQUIRED` errors.
 fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
     match &expr.kind {
         HirExprKind::IntLit(_)
@@ -233,11 +311,15 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
             mut_local,
         } => {
             if let Some(root) = mut_local {
+                // `dyn` vtable calls carry the in-out receiver in `callee`; closure/fn-value
+                // calls carry the in-out target as the first explicit argument.
                 if slot.is_some() {
                     check_place(callee, *root, diags);
                 } else if let Some(first) = args.first() {
                     check_place(first, *root, diags);
                 }
+                // Check both `callee` and every argument so mutations inside either the receiver's
+                // index expressions or any sibling argument are rejected.
                 for arg in std::iter::once(callee.as_ref()).chain(args) {
                     let mut mutated = HashMap::new();
                     collect_mutated_in_expr(arg, &mut mutated);
@@ -327,11 +409,14 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
         }
         HirExprKind::Call { args, .. } => {
             // 1. Check duplicate `mut` targets across arguments (`swap(mut v, mut v)`).
+            //    Retains the first occurrence's index per root `LocalId` for pass 2 below.
             let mut mut_targets: HashMap<LocalId, (usize, String, Span)> = HashMap::new();
             for (idx, arg) in args.iter().enumerate() {
                 check_expr(&arg.expr, diags);
                 if let Some(id) = arg.mut_local {
                     check_place(&arg.expr, id, diags);
+                    // Guard against mutating the root while evaluating its own place projection
+                    // (e.g. `f(mut v[{ v.push(1); 0 }])`).
                     let mut mutated = HashMap::new();
                     collect_mutated_in_expr(&arg.expr, &mut mutated);
                     if mutated.contains_key(&id) {
@@ -454,6 +539,15 @@ fn check_expr(expr: &HirExpr, diags: &mut DiagnosticBag) {
     }
 }
 
+/// Collects every root [`LocalId`] directly mutated within a [`HirBlock`].
+///
+/// Records targets of `Assign`, `FieldAssign`, and `IndexAssign` statements along with any
+/// mutations discovered recursively in subexpressions and nested loop blocks.
+///
+/// # Arguments
+///
+/// * `block` - Block whose statements and optional tail expression are scanned.
+/// * `out` - Map accumulating each mutated root local and an associated mutation [`Span`].
 fn collect_mutated_in_block(block: &HirBlock, out: &mut HashMap<LocalId, Span>) {
     for stmt in &block.stmts {
         match stmt {
@@ -514,6 +608,17 @@ fn collect_mutated_in_block(block: &HirBlock, out: &mut HashMap<LocalId, Span>) 
     }
 }
 
+/// Collects every root [`LocalId`] directly mutated within a [`HirExpr`].
+///
+/// Records `mut_local` targets of [`HirExprKind::Call`] and [`HirExprKind::CallIndirect`],
+/// `target_id` of [`HirExprKind::MutMethodCall`], and any mutations occurring inside nested
+/// blocks or subexpressions (including all control-flow branches). Because the traversal is
+/// purely syntactic over the current function's HIR, it does not enter lifted closure bodies.
+///
+/// # Arguments
+///
+/// * `expr` - Expression tree to scan for mutations.
+/// * `out` - Map accumulating each mutated root local and an associated mutation [`Span`].
 fn collect_mutated_in_expr(expr: &HirExpr, out: &mut HashMap<LocalId, Span>) {
     match &expr.kind {
         HirExprKind::IntLit(_)
