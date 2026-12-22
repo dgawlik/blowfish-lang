@@ -1,17 +1,32 @@
-//! Sprint 1 Automated Test Harnesses:
-//! 1. `// @error` compile-fail directive runner (`tests/compile_fail/*.bf`).
-//! 2. Golden `.perceus` & `.clif` IR snapshot runner (`tests/golden/*.bf`).
-//! 3. `bf dump` (`ast`, `hir`, `perceus`, `clif`, `--fn`, `--pass`, `--json`) & `--emit` tests.
-//! 4. End-to-end Cranelift JIT execution, trap exit-code (`101`), and SSA stress tests (`tests/run/*.bf`).
+//! Sprint 1 integration test harnesses exercising the compiled `bf` CLI end-to-end.
+//!
+//! Running the real `bf` binary as a subprocess keeps these checks aligned with user-facing
+//! CLI behavior, exit codes, and emitted artifacts. Fixtures are resolved relative to the
+//! workspace root across four test suites:
+//!
+//! 1. **Compile-fail directive runner** (`tests/compile_fail/*.bf`): asserts that each fixture
+//!    fails lowering and emits every expected `// @error <CODE>` diagnostic on stderr.
+//! 2. **Golden IR snapshot runner** (`tests/golden/*.bf`): diffs (or regenerates when
+//!    `UPDATE_GOLDENS=1`) normalized `.perceus` and pre-opt `.clif` IR snapshots.
+//! 3. **CLI inspection and emission tests**: verifies `bf dump` stages (`ast`, `hir`,
+//!    `perceus`, `clif`), `--fn` glob filtering, `--pass` selection, `--json` output, and
+//!    `bf run --emit=...` side-effect artifacts.
+//! 4. **Cranelift JIT execution suite** (`tests/run/*.bf`): checks core vertical-slice output,
+//!    SSA control-flow stress tests, exit-code propagation, fail-fast trap code `101`, and
+//!    `--no-checked-overflow`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// Returns the path to the compiled `bf` CLI binary built by Cargo for this test target.
 fn bf_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_bf"))
 }
 
+/// Resolves the repository workspace root directory from `CARGO_MANIFEST_DIR`.
+///
+/// Assumes this crate lives two levels below the workspace root (`<root>/crates/bf-cli`).
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -21,6 +36,14 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Invokes the `bf` CLI binary with `args`, capturing stdout, stderr, and exit status.
+///
+/// The process runs with the workspace root as its working directory so relative fixture and
+/// module paths resolve consistently across environments.
+///
+/// # Panics
+///
+/// Panics if the `bf` subprocess fails to spawn.
 fn run_bf(args: &[&str]) -> Output {
     Command::new(bf_bin())
         .args(args)
@@ -29,11 +52,16 @@ fn run_bf(args: &[&str]) -> Output {
         .expect("failed to execute `bf` binary")
 }
 
+/// Converts CRLF line endings to LF for platform-independent snapshot and output comparisons.
 fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n")
 }
 
-/// Parses `// @error <expected>` directives from a compile-fail `.bf` file.
+/// Parses `// @error <expected>` directives from a compile-fail `.bf` fixture.
+///
+/// Each matching line has leading and trailing whitespace trimmed before stripping the
+/// `// @error` prefix; empty directives are ignored. Returned substrings are matched verbatim
+/// against the compiler's stderr output in order of appearance.
 fn parse_error_directives(src: &str) -> Vec<String> {
     src.lines()
         .filter_map(|line| {
@@ -46,6 +74,12 @@ fn parse_error_directives(src: &str) -> Vec<String> {
         .collect()
 }
 
+/// Runs every `.bf` fixture in `tests/compile_fail/` and verifies expected diagnostics.
+///
+/// Each fixture must declare at least one `// @error` directive. Fixtures are compiled with
+/// `bf dump perceus` so the full frontend through Perceus lowering executes without requiring
+/// JIT runtime execution. Asserts non-zero exit status and that stderr contains every declared
+/// directive.
 #[test]
 fn compile_fail_directive_suite() {
     let dir = workspace_root().join("tests").join("compile_fail");
@@ -56,6 +90,7 @@ fn compile_fail_directive_suite() {
             (p.extension().and_then(|x| x.to_str()) == Some("bf")).then_some(p)
         })
         .collect();
+    // Sort for deterministic execution order regardless of filesystem directory iteration.
     entries.sort();
     assert!(!entries.is_empty(), "expected compile_fail .bf fixtures");
 
@@ -86,6 +121,11 @@ fn compile_fail_directive_suite() {
     }
 }
 
+/// Compares Perceus SSA and Cranelift CLIF dumps against checked-in golden snapshots.
+///
+/// Iterates over every `.bf` fixture in `tests/golden/` in sorted order and checks both its
+/// `.perceus` and `.clif` snapshot files. Set `UPDATE_GOLDENS=1` in the environment to
+/// regenerate the golden files instead of asserting equality.
 #[test]
 fn golden_ir_snapshots() {
     let dir = workspace_root().join("tests").join("golden");
@@ -166,6 +206,11 @@ fn golden_ir_snapshots() {
     }
 }
 
+/// Verifies `bf dump` stage selection, `--fn` glob filtering, `--pass`, and `--json` schema.
+///
+/// Uses `tests/golden/fib_and_loop.bf` to confirm that `ast` and `hir` text dumps filter
+/// functions properly and that JSON output for `perceus` and post-opt `clif` reports the
+/// expected stage metadata, function entries, block counts, and instruction counts.
 #[test]
 fn bf_dump_flags_and_json_output() {
     let sample = workspace_root()
@@ -213,6 +258,10 @@ fn bf_dump_flags_and_json_output() {
     assert!(parsed_c["functions"][0]["clif_inst_count"].as_u64().unwrap() > 0);
 }
 
+/// Executes `tests/run/core_vertical_slice.bf` under the Cranelift JIT and checks exact stdout.
+///
+/// Serves as the primary end-to-end smoke test covering core Sprint 1 types, arithmetic,
+/// strings/Unicode output, and control flow through runtime execution.
 #[test]
 fn jit_core_vertical_slice_execution() {
     let path = workspace_root()
@@ -259,6 +308,10 @@ L3
     assert_eq!(stdout, expected);
 }
 
+/// Stress-tests SSA construction and Cranelift lowering on recursive and nested mutable loops.
+///
+/// Runs `tests/run/stress_ssa_control_flow.bf` via `bf run` and verifies the exact normalized
+/// stdout produced by the JIT-compiled program.
 #[test]
 fn jit_stress_ssa_control_flow() {
     let path = workspace_root()
@@ -279,6 +332,14 @@ fn jit_stress_ssa_control_flow() {
     assert_eq!(stdout, expected);
 }
 
+/// Verifies process exit codes, fail-fast trap semantics, and `--no-checked-overflow`.
+///
+/// Covers:
+/// - Explicit exit codes returned by `main() -> i32` and `io.exit` (alongside `io.eprintln`).
+/// - Standard exit code `101` and diagnostic substrings for checked arithmetic traps,
+///   invalid exit codes, and explicit panics (per `RUNTIME.md §7.3`).
+/// - Wrapping arithmetic under `--no-checked-overflow`, ensuring overflow traps are suppressed
+///   while downstream invariants (such as `InvalidExitCode`) still trap with `101`.
 #[test]
 fn jit_exit_codes_and_traps() {
     let run_dir = workspace_root().join("tests").join("run");
@@ -333,6 +394,10 @@ fn jit_exit_codes_and_traps() {
     assert!(wrap_err.contains("InvalidExitCode"));
 }
 
+/// Confirms `bf run --emit=perceus,clif` executes the program and writes requested IR files.
+///
+/// Runs inside a dedicated temporary directory so emitted artifacts do not pollute the
+/// workspace root, and cleans up the directory on success.
 #[test]
 fn jit_run_with_emit_flag() {
     let tmp = std::env::temp_dir().join("bf_sprint1_emit_test");
@@ -340,6 +405,7 @@ fn jit_run_with_emit_flag() {
     let src = tmp.join("emit_demo.bf");
     fs::write(&src, "effect fn main() { io.println(2 + 2) }\n").unwrap();
 
+    // Invoke `bf` directly instead of `run_bf` so emitted files land in `tmp`.
     let out = Command::new(bf_bin())
         .args(["run", "--emit=perceus,clif", src.to_str().unwrap()])
         .current_dir(&tmp)
