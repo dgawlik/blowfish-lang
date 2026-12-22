@@ -1,6 +1,28 @@
 //! Stage 3 Typed HIR: concrete monomorphized types, nominal layout definitions,
 //! inferred effect sets, explicit widening/downcast operations, resolved local variable IDs,
 //! and deterministic pretty-printing (`bf dump hir`).
+//!
+//! Typed HIR is the compiler's canonical, monomorphized intermediate representation produced
+//! by `bf-types` and consumed by downstream stages:
+//! - [`layout`] and [`finalize_program_layouts`] compute concrete memory layouts (boxing,
+//!   alignment, reference-count presence, null-pointer niches) and patch every embedded
+//!   [`HirNominalRef`].
+//! - `bf-ir` lowers [`HirProgram`] into Perceus-annotated basic-block IR for RC insertion,
+//!   FBIP reuse analysis, and verification.
+//! - `bf-codegen` mirrors [`ForeignSig`] and layout metadata to emit Cranelift machine code
+//!   and C/Rust ABI shims, while `bf-rt` dispatches [`OsOp`] discriminants at runtime.
+//! - `bf-cli` formats HIR dumps via [`format_program`] and generates foreign bridges.
+//!
+//! # Core Invariants
+//!
+//! - All generic types and functions have already been monomorphized into concrete [`HirType`]
+//!   values; no type variables remain.
+//! - Every [`HirNominalRef`] carries precomputed layout flags inline so queries in [`layout`]
+//!   and [`HirType::uses_null_niche`] run in O(1) without recursing into cyclic definitions.
+//! - Numeric widening, truncating casts, and checked downcasts are explicit expression nodes
+//!   rather than implicit coercions.
+//! - Local bindings and functions are addressed by dense, resolved [`LocalId`] and [`FnId`]
+//!   identifiers rather than lexical names.
 
 pub mod layout;
 
@@ -29,6 +51,7 @@ pub enum IntKind {
 }
 
 impl IntKind {
+    /// Returns `true` for signed integer kinds (`i8`–`i128` and `isize`).
     pub fn is_signed(self) -> bool {
         matches!(
             self,
@@ -41,7 +64,9 @@ impl IntKind {
         )
     }
 
-    /// Bit width on the 64-bit target architecture.
+    /// Returns the bit width of this integer kind on the 64-bit target architecture.
+    ///
+    /// Both `isize` and `usize` are fixed at 64 bits.
     pub fn bit_width(self) -> u32 {
         match self {
             IntKind::I8 | IntKind::U8 => 8,
@@ -52,7 +77,10 @@ impl IntKind {
         }
     }
 
-    /// Inclusive `(min, max)` representable bounds as `(i128, u128)` for literal & cast checks.
+    /// Returns the inclusive lower representable bound as an `i128` for literal and cast checks.
+    ///
+    /// Unsigned kinds always return `0`. Paired with [`Self::max_unsigned`], this covers the
+    /// full range of every integer kind without overflow.
     pub fn min_signed(self) -> i128 {
         match self {
             IntKind::I8 => i8::MIN as i128,
@@ -69,6 +97,10 @@ impl IntKind {
         }
     }
 
+    /// Returns the inclusive upper representable bound as a `u128` for literal and cast checks.
+    ///
+    /// Paired with [`Self::min_signed`], this covers the full range of every integer kind
+    /// (including `u128::MAX`) without overflow.
     pub fn max_unsigned(self) -> u128 {
         match self {
             IntKind::I8 => i8::MAX as u128,
@@ -105,11 +137,14 @@ impl fmt::Display for IntKind {
     }
 }
 
+/// Concrete IEEE-754 floating-point primitive kinds.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
 )]
 pub enum FloatKind {
+    /// 32-bit single-precision float (`f32`).
     F32,
+    /// 64-bit double-precision float (`f64`).
     F64,
 }
 
@@ -123,6 +158,10 @@ impl fmt::Display for FloatKind {
 }
 
 /// First-class range kinds (`LANGUAGE.md §3.1`).
+///
+/// The range kind determines which endpoint fields are present in [`HirExprKind::MakeRange`]
+/// and whether the element type parameter in [`HirType::Range`] is `Some(T)` or `None`
+/// (for [`RangeKind::Full`]).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
 )]
@@ -148,34 +187,49 @@ impl fmt::Display for RangeKind {
     }
 }
 
-/// Identifier for a concrete monomorphized nominal type definition in `HirProgram.type_defs`.
+/// Dense identifier indexing a concrete monomorphized nominal type definition in
+/// [`HirProgram::type_defs`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
 )]
 pub struct HirNominalId(pub u32);
 
 /// Self-contained handle to a concrete nominal type carrying precomputed layout flags.
-/// Carrying these flags inline lets `mem_layout`, `uses_null_niche`, `is_boxed`, and `has_rc`
-/// execute in O(1) without recursing into `HirProgram.type_defs` (safe on recursive types).
+///
+/// Carrying these flags inline lets [`layout::mem_layout`], [`HirType::uses_null_niche`],
+/// [`layout::is_boxed_type`], and [`layout::type_has_rc`] execute in O(1) without recursing
+/// into [`HirProgram::type_defs`], making layout queries inherently safe on cyclic types.
+/// Values are initially populated as placeholders and finalized by [`finalize_program_layouts`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
 )]
 pub struct HirNominalRef {
+    /// Index/ID of the backing [`HirTypeDef`] in [`HirProgram::type_defs`].
     pub id: HirNominalId,
+    /// Inline representation size in bytes (`8` for boxed pointer handles).
     pub size: u32,
+    /// Inline alignment requirement in bytes.
     pub align: u32,
+    /// Whether values of this type are Perceus-boxed on the heap.
     pub is_boxed: bool,
+    /// Whether values of this type directly or transitively own reference-counted resources.
     pub has_rc: bool,
+    /// Whether `T?` represents `null` using the zero-overhead `0x0` pointer niche.
     pub uses_null_niche: bool,
 }
 
+/// Single field in a nominal [`HirTypeDefKind::Record`] definition with its computed byte offset.
 #[derive(Debug, Clone, Serialize)]
 pub struct HirRecordField {
+    /// Source field name.
     pub name: String,
+    /// Concrete monomorphized field type.
     pub ty: HirType,
+    /// Byte offset from the start of the record payload, populated by [`finalize_program_layouts`].
     pub offset: u32,
 }
 
+/// Structural body of a concrete nominal type definition.
 #[derive(Debug, Clone, Serialize)]
 pub enum HirTypeDefKind {
     /// Nominal record (`type User = { name: Str, score: Int }`).
@@ -186,25 +240,42 @@ pub enum HirTypeDefKind {
     Newtype { inner: HirType },
 }
 
+/// Concrete monomorphized nominal type definition with finalized memory layout metadata.
 #[derive(Debug, Clone, Serialize)]
 pub struct HirTypeDef {
+    /// Whether this record uses C ABI layout (`repr(C)`) and suppresses Perceus boxing headers
+    /// when embedded inside other `repr(C)` records.
     pub repr_c: bool,
+    /// Unique identifier matching this definition's entry in [`HirProgram::type_defs`].
     pub id: HirNominalId,
+    /// Defining module path.
     pub module: String,
+    /// Monomorphized type name.
     pub name: String,
+    /// Whether the type's representation is encapsulated outside its defining module.
     pub is_opaque: bool,
+    /// Whether the type can reach itself via one or more inline (non-heap-indirected) edges.
     pub is_recursive: bool,
+    /// Whether values are Perceus-boxed on the heap (always `true` for recursive types or `> 32B`).
     pub is_boxed: bool,
+    /// Whether values directly or transitively require Perceus reference counting.
     pub has_rc: bool,
+    /// Whether nullable wrappers `T?` reuse the `0x0` null-pointer niche.
     pub uses_null_niche: bool,
+    /// Inline representation size in bytes (`8` for boxed types).
     pub size: u32,
+    /// Inline alignment in bytes.
     pub align: u32,
+    /// Total heap allocation size in bytes (including header and padding) when boxed.
     pub alloc_size: u32,
+    /// Byte offset from the heap allocation base to the payload start when boxed.
     pub payload_offset: u32,
+    /// Nominal shape (record, ADT, or newtype).
     pub kind: HirTypeDefKind,
 }
 
 impl HirTypeDef {
+    /// Builds a self-contained [`HirNominalRef`] snapshot from this definition's layout fields.
     pub fn as_ref(&self) -> HirNominalRef {
         HirNominalRef {
             id: self.id,
@@ -218,9 +289,15 @@ impl HirTypeDef {
 }
 
 /// Concrete resolved Blowfish types supported in Stage 3 HIR.
+///
+/// All generics have been substituted prior to HIR construction. Composite types backed by
+/// [`BTreeMap`] (`Variant`, `Record`) maintain deterministic sorted key order for hashing,
+/// layout calculation, and pretty-printing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum HirType {
+    /// Opaque FFI raw pointer tagged with its C pointee type name (`RawPtr[T]`).
     RawPtr(String),
+    /// Dynamic interface object (`dyn InterfaceName`), represented as a closure-style vtable box.
     Dyn(String),
     Int(IntKind),
     Float(FloatKind),
@@ -230,13 +307,20 @@ pub enum HirType {
     Bytes,
     Vec(Box<HirType>),
     Map(Box<HirType>, Box<HirType>),
+    /// Non-owning weak reference to a heap-managed value (`Weak[T]`).
     Weak(Box<HirType>),
+    /// OS or concurrency resource handle (`File`, `TcpStream`, `Thread[Msg, Ret]`, `Inbox[Msg]`, `Reply[Msg]`, etc.).
     Handle(HandleKind, Box<HirType>, Box<HirType>),
+    /// Explicitly boxed raw heap value (`RawVal[T]`).
     RawVal(Box<HirType>),
+    /// Flat optional type `T?` (constructed via [`HirType::nullable`] to enforce `T?? == T?`).
     Nullable(Box<HirType>),
+    /// First-class range type; element type is `None` only for [`RangeKind::Full`].
     Range(RangeKind, Option<Box<HirType>>),
+    /// Built-in runtime reference-count statistics snapshot returned by `testing.rc_stats`.
     RcStats,
     Unit,
+    /// Bottom (diverging) type for expressions such as `return`, `break`, `continue`, or `panic`.
     Never,
     /// `[#Ok(T) | #Overflow]` checked-downcast result variant (preserved for Sprint 1 goldens).
     CheckedOverflow(Box<HirType>),
@@ -258,19 +342,22 @@ pub enum HirType {
 }
 
 impl HirType {
+    /// Returns `true` for integer and floating-point primitive types.
     pub fn is_numeric(&self) -> bool {
         matches!(self, HirType::Int(_) | HirType::Float(_))
     }
 
+    /// Returns `true` if this type is any signed or unsigned [`IntKind`].
     pub fn is_int(&self) -> bool {
         matches!(self, HirType::Int(_))
     }
 
+    /// Returns `true` if this type is any [`FloatKind`].
     pub fn is_float(&self) -> bool {
         matches!(self, HirType::Float(_))
     }
 
-    /// Idempotent flat nullable constructor (`T?? == T?`, `LANGUAGE.md §3.2`).
+    /// Idempotent flat nullable constructor enforcing `T?? == T?` (`LANGUAGE.md §3.2`).
     pub fn nullable(inner: HirType) -> HirType {
         match inner {
             HirType::Nullable(_) => inner,
@@ -278,7 +365,11 @@ impl HirType {
         }
     }
 
-    /// Returns true if `T?` uses the zero-overhead `0x0` null-pointer niche (`LANGUAGE.md §8.2`).
+    /// Returns `true` if `T?` uses the zero-overhead `0x0` null-pointer niche (`LANGUAGE.md §8.2`).
+    ///
+    /// Heap-represented handles, raw pointers, `dyn` objects, and function values (`fn_ptr == 0`)
+    /// always qualify. Structural aggregates delegate to [`layout::is_boxed_type`] so only
+    /// heap-boxed composites reuse the null niche, while nominal types consult their cached flag.
     pub fn uses_null_niche(&self) -> bool {
         match self {
             HirType::RawPtr(_) => true,
@@ -300,7 +391,13 @@ impl HirType {
         }
     }
 
-    /// Helper to build a 2-arm `[#Ok(ok_ty) | #ErrTag]` or `[#Ok(ok_ty) | #ErrTag(err_ty)]` variant.
+    /// Builds a 2-arm `[#Ok(ok_ty) | #ErrTag]` or `[#Ok(ok_ty) | #ErrTag(err_ty)]` structural variant.
+    ///
+    /// # Arguments
+    ///
+    /// * `ok_ty` - Payload type for the `#Ok` arm.
+    /// * `err_tag` - Name of the error tag (without leading `#`).
+    /// * `err_ty` - Optional payload type for the error arm; `None` creates a unit tag.
     pub fn ok_err_variant(ok_ty: HirType, err_tag: &str, err_ty: Option<HirType>) -> HirType {
         let mut arms = BTreeMap::new();
         arms.insert("Ok".to_string(), vec![ok_ty]);
@@ -308,7 +405,7 @@ impl HirType {
         HirType::Variant(arms)
     }
 
-    /// Standard `std::testing` result type `[#Ok(()) | #Fail(Str)]`.
+    /// Returns the standard `std::testing` result type `[#Ok(()) | #Fail(Str)]`.
     pub fn testing_result() -> HirType {
         HirType::ok_err_variant(HirType::Unit, "Fail", Some(HirType::Str))
     }
@@ -376,6 +473,7 @@ impl fmt::Display for HirType {
                     }
                     write!(f, "{e}")?;
                 }
+                // Preserve disambiguating trailing comma for 1-tuples.
                 if elems.len() == 1 {
                     f.write_str(",")?;
                 }
@@ -398,7 +496,7 @@ impl fmt::Display for HirType {
     }
 }
 
-/// Built-in Blowfish effect tags per LANGUAGE.md §5.2.
+/// Built-in Blowfish effect tags per `LANGUAGE.md §5.2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub enum EffectTag {
     Io,
@@ -412,6 +510,7 @@ pub enum EffectTag {
 }
 
 impl EffectTag {
+    /// Parses a lowercase effect tag name from source syntax, returning `None` for unknown names.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "io" => Some(EffectTag::Io),
@@ -426,6 +525,7 @@ impl EffectTag {
         }
     }
 
+    /// Returns the canonical lowercase source name of this effect tag.
     pub fn as_str(self) -> &'static str {
         match self {
             EffectTag::Io => "io",
@@ -446,14 +546,18 @@ impl fmt::Display for EffectTag {
     }
 }
 
+/// Deterministic ordered set of inferred or declared [`EffectTag`]s on a function.
 pub type EffectSet = BTreeSet<EffectTag>;
 
+/// Dense identifier indexing a function in [`HirProgram::functions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct FnId(pub u32);
 
+/// Dense identifier for a local variable or parameter within a single [`HirFunction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct LocalId(pub u32);
 
+/// Compiler-known intrinsics lowered directly by `bf-ir` and `bf-codegen`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Intrinsic {
     IoPrintln,
@@ -486,12 +590,16 @@ impl fmt::Display for Intrinsic {
     }
 }
 
+/// Unary operators on typed HIR expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum HirUnaryOp {
+    /// Arithmetic negation (`-x`).
     Neg,
+    /// Logical boolean negation (`not x`).
     Not,
 }
 
+/// Binary arithmetic, comparison, and short-circuiting logical operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum HirBinaryOp {
     Add,
@@ -512,11 +620,15 @@ pub enum HirBinaryOp {
 /// Compile-time evaluated constant value stored in immortal `.rodata` (`header == 0`).
 #[derive(Debug, Clone, Serialize)]
 pub struct HirConstEntry {
+    /// Unique symbol/display name for the constant entry.
     pub name: String,
+    /// Concrete type of the evaluated value (patched by [`finalize_program_layouts`]).
     pub ty: HirType,
+    /// Evaluated constant payload.
     pub val: HirConstVal,
 }
 
+/// Compile-time constant value representation emitted into immortal `.rodata`.
 #[derive(Debug, Clone, Serialize)]
 pub enum HirConstVal {
     Int(i128),
@@ -528,8 +640,10 @@ pub enum HirConstVal {
     Bytes(Vec<u8>),
     Null,
     Unit,
+    /// Non-null payload of a `T?` constant.
     Some(Box<HirConstVal>),
     Array(Vec<HirConstVal>),
+    /// Repeat array constant `[elem; count]`, avoiding eager element duplication in HIR.
     ArrayRepeat {
         elem: Box<HirConstVal>,
         count: usize,
@@ -540,80 +654,120 @@ pub enum HirConstVal {
         tag: String,
         payloads: Vec<HirConstVal>,
     },
+    /// Wraps a constant value in a nominal newtype or ADT shell.
     WrapNominal(Box<HirConstVal>),
 }
 
+/// Root compilation unit produced by Stage 2 monomorphization and consumed by `bf-ir`.
 #[derive(Debug, Clone, Serialize)]
 pub struct HirProgram {
+    /// Concrete monomorphized nominal type definitions, indexed by [`HirNominalId`].
     pub type_defs: Vec<HirTypeDef>,
     /// Immortal `.rodata` constants (`header == 0`, zero runtime heap allocation).
     pub rodata_consts: Vec<HirConstEntry>,
+    /// All monomorphized functions, lifted closures, and adapter thunks, indexed by [`FnId`].
     pub functions: Vec<HirFunction>,
+    /// Entry-point function ID if the program defines `main`.
     pub main_fn: Option<FnId>,
     /// Isolated thunks lifted from `testing.expect_exit(code, effect fn() { ... })`.
     pub expect_exit_thunks: Vec<HirFunction>,
 }
 
+/// Typed parameter declaration on a [`HirFunction`].
 #[derive(Debug, Clone, Serialize)]
 pub struct HirParam {
+    /// Function-local identifier referenced by [`HirExprKind::Local`] and assignment statements.
     pub id: LocalId,
+    /// Source parameter name (preserved for diagnostics and pretty-printing).
     pub name: String,
+    /// Whether the parameter uses in-out `mut` calling convention with caller write-back.
     pub is_mut: bool,
+    /// Concrete parameter type.
     pub ty: HirType,
 }
 
+/// Foreign function ABI metadata attached to `extern` declarations and exports.
+///
+/// Consumed by `bf-codegen::foreign` and `bf-cli` bridge generation to select C vs. Rust
+/// calling conventions and validate parameter passing modes.
 #[derive(Debug, Clone, Serialize)]
 pub struct ForeignSig {
+    /// Linker symbol name at the foreign boundary.
     pub symbol: String,
+    /// `true` when this Blowfish function is exported to foreign callers; `false` for imports.
     pub export: bool,
-    /// None selects C. Rust imports name their crate or the local bridge.
+    /// `None` selects the C ABI; `Some(name)` selects a Rust import naming its crate or local bridge.
     pub source: Option<String>,
+    /// Zero-based parameter indices passed by shared reference (disjoint from `mut` parameters).
     pub refs: Vec<usize>,
 }
+
+/// Fully typed, monomorphized function (or lifted closure / adapter thunk) in HIR.
 #[derive(Debug, Clone, Serialize)]
 pub struct HirFunction {
+    /// Foreign import/export ABI specification when declared `extern`.
     pub foreign: Option<ForeignSig>,
+    /// Dense ID matching this function's position in [`HirProgram::functions`].
     pub id: FnId,
+    /// Defining module path.
     pub module: String,
+    /// Internal/mangled monomorphized function name.
     pub name: String,
     /// Human-readable source name (used by `to_str` for `<fn name>` vs `<closure>`).
     pub display_name: String,
+    /// Whether the function is publicly exported from its module.
     pub is_pub: bool,
-    /// True only for root-module `test_*()` functions eligible for `bf test`.
+    /// `true` only for root-module `test_*()` functions eligible for `bf test`.
     pub is_test: bool,
-    /// True for lifted closure bodies and fn-value adapter thunks (pinned indirect-call ABI).
+    /// `true` for lifted closure bodies and fn-value adapter thunks (pinned indirect-call ABI).
     pub is_closure: bool,
     /// Ordered types of captured values in the closure environment box (empty for captureless/normal fns).
     pub capture_tys: Vec<HirType>,
+    /// Whether the function is marked `effect` (or inherits effects from its body).
     pub is_effectful: bool,
+    /// Inferred/declared set of effect tags required to invoke this function.
     pub effects: EffectSet,
+    /// Ordered parameter list.
     pub params: Vec<HirParam>,
+    /// Concrete return type.
     pub ret_ty: HirType,
+    /// Function body block.
     pub body: HirBlock,
+    /// Source span covering the function declaration.
     pub span: Span,
 }
 
+/// Lexical statement sequence with an optional trailing value expression.
 #[derive(Debug, Clone, Serialize)]
 pub struct HirBlock {
+    /// Ordered statements executed before `tail`.
     pub stmts: Vec<HirStmt>,
+    /// Optional trailing expression producing the block's value; `None` yields `Unit` (unless divergent).
     pub tail: Option<Box<HirExpr>>,
+    /// Resulting type of the block.
     pub ty: HirType,
+    /// Source span spanning the block braces.
     pub span: Span,
 }
 
+/// Single projection step in a chained copy-on-write [`HirStmt::FieldAssign`] path.
 #[derive(Debug, Clone, Serialize)]
 pub enum HirFieldStep {
+    /// Record or nominal-record field step.
     Field {
         name: String,
+        /// Canonical layout slot index within `container_ty`.
         index: usize,
         container_ty: HirType,
         field_ty: HirType,
     },
+    /// Tuple positional projection step.
     TupleIndex {
         index: usize,
         container_ty: HirType,
         elem_ty: HirType,
     },
+    /// Indexed collection step (`Vec`, `Bytes`, `Map`, or fixed array).
     Index {
         index: Box<HirExpr>,
         container_ty: HirType,
@@ -621,13 +775,16 @@ pub enum HirFieldStep {
     },
 }
 
+/// Typed pattern node used in `let` destructuring, `while let`, and `match` arms.
 #[derive(Debug, Clone, Serialize)]
 pub struct HirPattern {
     pub kind: HirPatternKind,
+    /// Concrete type matched by this pattern.
     pub ty: HirType,
     pub span: Span,
 }
 
+/// Pattern forms supported by Stage 3 HIR.
 #[derive(Debug, Clone, Serialize)]
 pub enum HirPatternKind {
     Wildcard,
@@ -671,13 +828,16 @@ pub enum HirPatternKind {
     Or(Vec<HirPattern>),
 }
 
+/// Single arm of a general [`HirExprKind::Match`] expression.
 #[derive(Debug, Clone, Serialize)]
 pub struct HirMatchArm {
     pub pattern: HirPattern,
+    /// Optional boolean guard evaluated after `pattern` matches and bindings are in scope.
     pub guard: Option<HirExpr>,
     pub body: HirExpr,
 }
 
+/// Imperative statement forms inside a [`HirBlock`].
 #[derive(Debug, Clone, Serialize)]
 pub enum HirStmt {
     Let {
@@ -756,10 +916,11 @@ pub enum HirStmt {
 #[derive(Debug, Clone, Serialize)]
 pub struct HirCallArg {
     pub expr: HirExpr,
+    /// When `Some(id)`, the callee receives the argument as `mut` and writes the updated value back to `id`.
     pub mut_local: Option<LocalId>,
 }
 
-/// Built-in associated constructors (`Vec.new`, `Bytes.from`, `Str.from_utf8`, etc.).
+/// Built-in OS and concurrency resource handle kinds stored in [`HirType::Handle`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
 )]
@@ -775,6 +936,8 @@ pub enum HandleKind {
 }
 
 impl HandleKind {
+    /// Returns `true` for OS resource handles that represent exclusive ownership and omit type
+    /// parameters when formatted (for example, `File` rather than `File[Msg]`).
     pub fn is_exclusive(self) -> bool {
         matches!(
             self,
@@ -783,8 +946,10 @@ impl HandleKind {
     }
 }
 
+/// Structured concurrency operations lowered via [`CtorOp::Concurrent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ConcOp {
+    /// Spawns a worker thread; `mailbox` enables an inbox channel and `fallible` returns a checked result.
     Spawn { mailbox: bool, fallible: bool },
     Send,
     TrySend,
@@ -799,6 +964,10 @@ pub enum ConcOp {
     Reply,
 }
 
+/// OS runtime operation opcodes dispatched across the `bf-codegen` / `bf-rt` boundary.
+///
+/// The `#[repr(u64)]` representation lets codegen pass opcode values directly to the runtime's
+/// OS dispatcher (`bf-rt::os`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[repr(u64)]
 pub enum OsOp {
@@ -843,6 +1012,7 @@ pub enum OsOp {
     TlsAccept,
 }
 
+/// Built-in associated constructors and runtime entry points (`Vec.new`, `Bytes.from`, `Str.from_utf8`, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum CtorOp {
     Os(OsOp),
@@ -862,7 +1032,7 @@ pub enum CtorOp {
     RawValAlloc,
 }
 
-/// Read-only or consuming methods on Sprint 2 built-in types.
+/// Read-only or consuming methods on built-in types (`Str`, `Char`, `Bytes`, `Vec`, `Map`, `Weak`, `RawVal`, arrays).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ReadMethodOp {
     StrLen,
@@ -914,10 +1084,11 @@ pub enum ReadMethodOp {
     ArrayTryGet,
 }
 
-/// In-out `mut self` methods on Sprint 2 built-in types (`Bytes`, `Vec`, `Map`, `RawVal`).
+/// In-out `mut self` methods on built-in types (`Bytes`, `Vec`, `Map`, `RawVal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum MutMethodOp {
-    /// Internal paired moves. No user expression executes with an open slot.
+    /// Internal paired moves used by `bf-ir::lower` during nested CoW element mutation.
+    /// No user expression executes with an open slot.
     VecTake,
     VecRestore,
     BytesPush,
@@ -941,20 +1112,26 @@ pub enum MutMethodOp {
     RawValWrite,
 }
 
+/// Single tag arm of a [`HirExprKind::MatchVariant`] expression.
 #[derive(Debug, Clone, Serialize)]
 pub struct HirVariantArm {
+    /// Variant tag name (without leading `#`).
     pub tag: String,
+    /// Optional local binding for the arm's payload value.
     pub binding: Option<(LocalId, String, HirType)>,
     pub body: HirExpr,
 }
 
+/// Typed HIR expression node paired with its concrete [`HirType`] and source [`Span`].
 #[derive(Debug, Clone, Serialize)]
 pub struct HirExpr {
     pub kind: HirExprKind,
+    /// Concrete monomorphized result type of evaluating this expression.
     pub ty: HirType,
     pub span: Span,
 }
 
+/// All expression forms in Stage 3 Typed HIR.
 #[derive(Debug, Clone, Serialize)]
 pub enum HirExprKind {
     IntLit(i128),
@@ -1042,10 +1219,11 @@ pub enum HirExprKind {
     LoadCapture {
         index: usize,
     },
-    /// Indirect call through a first-class function / closure value.
+    /// Indirect call through a first-class function / closure value (or `dyn` object method slot).
     CallIndirect {
+        /// When set, propagates in-out `mut` write-back to the target local (for `mut self` methods).
         mut_local: Option<LocalId>,
-        /// None for a closure, zero for metadata, one-based method slot otherwise.
+        /// `None` for a closure, `Some(0)` for metadata, or a one-based `dyn` method vtable slot.
         slot: Option<usize>,
         callee: Box<HirExpr>,
         args: Vec<HirExpr>,
@@ -1097,16 +1275,20 @@ pub enum HirExprKind {
         ok_ty: HirType,
         target_ret_ty: HirType,
     },
+    /// Calls a built-in associated constructor or OS/concurrency runtime operation.
     CtorCall {
         op: CtorOp,
         args: Vec<HirExpr>,
     },
+    /// Calls a read-only or consuming built-in method.
     MethodCall {
         receiver: Box<HirExpr>,
         op: ReadMethodOp,
         args: Vec<HirExpr>,
     },
+    /// Calls an in-out `mut self` built-in method on a local variable or projected place.
     MutMethodCall {
+        /// Optional projection expression rooted at `target_id` when mutating a nested container field/element.
         place: Option<Box<HirExpr>>,
         target_id: LocalId,
         target_name: String,
@@ -1134,6 +1316,7 @@ pub enum HirExprKind {
     },
     TestingExpectExit {
         expected_code: Box<HirExpr>,
+        /// Index into [`HirProgram::expect_exit_thunks`].
         thunk_id: u32,
     },
     Unary {
@@ -1163,11 +1346,13 @@ pub enum HirExprKind {
         to: HirType,
         expr: Box<HirExpr>,
     },
+    /// Direct call to a statically resolved monomorphized function.
     Call {
         callee: FnId,
         callee_name: String,
         args: Vec<HirCallArg>,
     },
+    /// Direct invocation of a compiler-known [`Intrinsic`].
     CallIntrinsic {
         intrinsic: Intrinsic,
         args: Vec<HirExpr>,
@@ -1221,6 +1406,7 @@ pub enum HirExprKind {
     },
 }
 
+/// Single literal equality arm of a [`HirExprKind::MatchScalar`] expression.
 #[derive(Debug, Clone, Serialize)]
 pub struct HirScalarArm {
     pub literal: HirExpr,
@@ -1228,10 +1414,14 @@ pub struct HirScalarArm {
 }
 
 /// Finalizes all nominal type layouts in `program.type_defs` (cycle detection, `<= 32B` vs `> 32B`
-/// boxing, `has_rc`, `uses_null_niche`, field offsets) and patches every embedded `HirNominalRef`
-/// across all functions, statements, expressions, and patterns.
+/// boxing, `has_rc`, `uses_null_niche`, field offsets) and patches every embedded [`HirNominalRef`]
+/// across all constants, functions, thunks, statements, expressions, and patterns.
+///
+/// Must be called after Stage 2 monomorphization finishes emitting types and before lowering
+/// to `bf-ir` or emitting code.
 pub fn finalize_program_layouts(program: &mut HirProgram) {
     layout::finalize_nominal_layouts(&mut program.type_defs);
+    // Avoid traversing the entire HIR when no nominal types exist to patch.
     if program.type_defs.is_empty() {
         return;
     }
@@ -1251,6 +1441,7 @@ pub fn finalize_program_layouts(program: &mut HirProgram) {
     }
 }
 
+/// Patches every [`HirNominalRef`] embedded in a function's signature, captures, and body.
 fn patch_fn_refs(f: &mut HirFunction, refs_map: &HashMap<HirNominalId, HirNominalRef>) {
     for p in &mut f.params {
         layout::patch_type_refs(&mut p.ty, refs_map);
@@ -1262,6 +1453,7 @@ fn patch_fn_refs(f: &mut HirFunction, refs_map: &HashMap<HirNominalId, HirNomina
     patch_block_refs(&mut f.body, refs_map);
 }
 
+/// Patches the block result type and recursively patches all statements and the optional tail expression.
 fn patch_block_refs(b: &mut HirBlock, refs_map: &HashMap<HirNominalId, HirNominalRef>) {
     layout::patch_type_refs(&mut b.ty, refs_map);
     for s in &mut b.stmts {
@@ -1272,6 +1464,7 @@ fn patch_block_refs(b: &mut HirBlock, refs_map: &HashMap<HirNominalId, HirNomina
     }
 }
 
+/// Recursively patches every [`HirNominalRef`] in a pattern and any narrowed/rest binding types.
 fn patch_pat_refs(p: &mut HirPattern, refs_map: &HashMap<HirNominalId, HirNominalRef>) {
     layout::patch_type_refs(&mut p.ty, refs_map);
     match &mut p.kind {
@@ -1305,6 +1498,7 @@ fn patch_pat_refs(p: &mut HirPattern, refs_map: &HashMap<HirNominalId, HirNomina
     }
 }
 
+/// Recursively patches every [`HirNominalRef`] stored in a statement's types, patterns, and subexpressions.
 fn patch_stmt_refs(s: &mut HirStmt, refs_map: &HashMap<HirNominalId, HirNominalRef>) {
     match s {
         HirStmt::Let { ty, value, .. } => {
@@ -1401,6 +1595,7 @@ fn patch_stmt_refs(s: &mut HirStmt, refs_map: &HashMap<HirNominalId, HirNominalR
     }
 }
 
+/// Recursively patches `e.ty` and every nested type, pattern, block, or subexpression in `e`.
 fn patch_expr_refs(e: &mut HirExpr, refs_map: &HashMap<HirNominalId, HirNominalRef>) {
     layout::patch_type_refs(&mut e.ty, refs_map);
     match &mut e.kind {
@@ -1625,6 +1820,7 @@ fn patch_expr_refs(e: &mut HirExpr, refs_map: &HashMap<HirNominalId, HirNominalR
                 patch_expr_refs(v, refs_map);
             }
         }
+        // Leaf expressions carry no nested subexpressions or secondary types beyond `e.ty`.
         HirExprKind::IntLit(_)
         | HirExprKind::UintLit(_)
         | HirExprKind::FloatLit(_)
@@ -1642,9 +1838,20 @@ fn patch_expr_refs(e: &mut HirExpr, refs_map: &HashMap<HirNominalId, HirNominalR
     }
 }
 
-/// Formats Typed HIR for `bf dump hir [--fn glob]`.
+/// Formats Typed HIR deterministically for `bf dump hir [--fn glob]`.
+///
+/// # Arguments
+///
+/// * `program` - The finalized HIR program to render.
+/// * `fn_filter` - Optional predicate selecting functions by name. When `Some`, nominal type
+///   definitions are omitted so filtered dumps stay focused on matching functions.
+///
+/// # Returns
+///
+/// A deterministic multi-line textual representation suitable for golden tests and debugging.
 pub fn format_program(program: &HirProgram, fn_filter: Option<&dyn Fn(&str) -> bool>) -> String {
     let mut out = String::new();
+    // Emit type layout headers only for unfiltered full-program dumps.
     if fn_filter.is_none() {
         for td in &program.type_defs {
             let opq = if td.is_opaque { "opaque " } else { "" };
@@ -1721,6 +1928,7 @@ pub fn format_program(program: &HirProgram, fn_filter: Option<&dyn Fn(&str) -> b
     out
 }
 
+/// Renders a [`HirBlock`] with two-space indentation at the given nesting depth.
 fn fmt_block(block: &HirBlock, indent: usize, out: &mut String) {
     out.push_str("{\n");
     let pad = "  ".repeat(indent + 1);
@@ -1849,6 +2057,7 @@ fn fmt_block(block: &HirBlock, indent: usize, out: &mut String) {
     out.push('}');
 }
 
+/// Renders a single [`HirExpr`] including explicit type annotations on literals, casts, and binary ops.
 fn fmt_expr(expr: &HirExpr, indent: usize, out: &mut String) {
     match &expr.kind {
         HirExprKind::IntLit(v) => {
@@ -2391,6 +2600,7 @@ fn fmt_expr(expr: &HirExpr, indent: usize, out: &mut String) {
     }
 }
 
+/// Renders a [`HirPattern`] using resolved `name#id` bindings for deterministic HIR dumps.
 fn fmt_hir_pattern(pat: &HirPattern, out: &mut String) {
     match &pat.kind {
         HirPatternKind::Wildcard => out.push('_'),
