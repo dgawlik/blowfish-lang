@@ -1,3 +1,18 @@
+/**
+ * @module analyzer
+ *
+ * Manages asynchronous semantic analysis for the Blowfish VS Code language server.
+ *
+ * This module bridges the fast lexical index ({@link Source} / {@link Workspace})
+ * and the external `bf-analyzer` compiler worker process communicating over
+ * newline-delimited JSON on stdio. It provides:
+ * - Dependency-graph snapshotting with deterministic synthetic module names.
+ * - Debounced, epoch-guarded background diagnostic publishing mapped back to LSP
+ *   {@link Diagnostic} objects.
+ * - Low-latency inferred type-site caching and ephemeral recovery snapshots for
+ *   hover and completion requests (including dangling `.` / `?.` member access).
+ */
+
 import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -5,22 +20,72 @@ import { Diagnostic, Position, Range } from "vscode-languageserver/node";
 import { Source } from "./indexer";
 import { Workspace, stdlib } from "./workspace";
 
+/**
+ * Serializable module payload sent to the `bf-analyzer` worker.
+ *
+ * `imports` maps each resolved qualified import prefix (e.g. `foo::bar`) to the
+ * synthetic or stdlib module name assigned in the same snapshot.
+ */
 type Module = { name: string; text: string; imports: Record<string, string> };
+
+/**
+ * Raw compiler diagnostic emitted by `bf-analyzer` for a module in a snapshot.
+ */
 type Issue = {
+  /** Zero-based index into the snapshot's `files` array identifying the source file. */
   file: number;
+  /** UTF-16 start offset within the referenced file's document. */
   start: number;
+  /** UTF-16 end offset (exclusive) within the referenced file's document. */
   end: number;
+  /** Compiler diagnostic code. */
   code: string;
+  /** LSP severity value: `1` for error, `2` for warning. */
   severity: 1 | 2;
+  /** Primary human-readable diagnostic message. */
   message: string;
+  /** Supplementary note lines appended to `message`. */
   notes: string[];
 };
+
+/**
+ * Inferred expression type site returned by `bf-analyzer` for the root file:
+ * `[startOffset, endOffset, typeText, structuralFields]`.
+ *
+ * Offsets are UTF-16 code-unit positions into the analyzed text, and each entry
+ * in `structuralFields` is a `[fieldName, fieldType]` pair. Consumers such as
+ * `Features` prefer the innermost site ending at a receiver token.
+ */
 export type Site = [number, number, string, [string, string][]];
+
+/**
+ * JSON response frame returned by `bf-analyzer` for a single snapshot request.
+ */
 type Reply = { types: Site[]; diagnostics: Issue[] };
+
+/**
+ * Self-contained compilation snapshot built for one root document.
+ *
+ * `modules`, `files`, and `via` are parallel arrays ordered post-order so the
+ * root file is always the last element. Each `via[i]` holds the token index in
+ * the root file through which dependency `files[i]` was first reached (`-1` for
+ * the root itself).
+ */
 type Snapshot = { modules: Module[]; files: Source[]; via: number[] };
 
-// Follow module prefixes only. Resolving exported symbols here would drop
-// unknown/private imports before the compiler could diagnose them.
+/**
+ * Builds a dependency-closed {@link Snapshot} rooted at `root`, substituting
+ * `text` for the root file's contents while keeping dependencies at their current
+ * workspace text.
+ *
+ * Follows module prefixes only. Resolving exported symbols here would drop
+ * unknown/private imports before the compiler could diagnose them.
+ *
+ * @param ws - Workspace providing module root bindings and file lookups.
+ * @param root - Entry document being analyzed.
+ * @param text - Source text to analyze for `root` (may be a transient edit snapshot).
+ * @returns Post-order snapshot ending with `root`.
+ */
 function snapshot(ws: Workspace, root: Source, text: string): Snapshot {
   const modules: Module[] = [],
     files: Source[] = [],
@@ -36,6 +101,7 @@ function snapshot(ws: Workspace, root: Source, text: string): Snapshot {
       ? "std::" + path.basename(file.path, ".bf")
       : "editor_" + names.size;
     names.set(file.path, name);
+    // Use a null-prototype map so import prefixes like "constructor" cannot collide with Object.prototype.
     const imports: Record<string, string> = Object.create(null);
     for (const imp of file.imports) {
       if (imp.path[0] === "std") continue;
@@ -63,7 +129,20 @@ function snapshot(ws: Workspace, root: Source, text: string): Snapshot {
   return { modules, files, via };
 }
 
+/**
+ * Translates raw worker {@link Issue} entries into LSP {@link Diagnostic} objects.
+ *
+ * Synthetic `editor_<n>` names in messages and notes are rewritten back to their
+ * source file basenames. Issues originating in an imported dependency are anchored
+ * on the root file's import token (via `Snapshot.via`) with the original file
+ * location preserved in `relatedInformation`.
+ *
+ * @param s - Snapshot that produced `issues`.
+ * @param issues - Diagnostics returned by `bf-analyzer`.
+ * @returns LSP diagnostics ready to publish for the root document.
+ */
 function diagnostics(s: Snapshot, issues: Issue[]): Diagnostic[] {
+  // `visit` appends in post-order, so the root document is always last.
   const root = s.files.at(-1)!;
   const displayNames = new Map(
     s.modules.map((m, i) => [m.name, path.basename(s.files[i].path, ".bf")]),
@@ -104,24 +183,45 @@ function diagnostics(s: Snapshot, issues: Issue[]): Diagnostic[] {
   });
 }
 
-// One outstanding line at a time makes cancellation and restarts unambiguous.
-// An old process can never satisfy a request sent to its replacement.
+/**
+ * Supervises a single `bf-analyzer` child process over stdio JSON lines.
+ *
+ * One outstanding line at a time makes cancellation and restarts unambiguous.
+ * An old process can never satisfy a request sent to its replacement.
+ */
 class Worker {
   private child?: ChildProcessWithoutNullStreams;
   private pending?: (reply?: Reply) => void;
+
+  /**
+   * @param log - Sink for worker errors, stderr output, and timeout notices.
+   */
   constructor(private log: (message: string) => void) {}
+
+  /**
+   * Terminates the active worker process, if any, and resolves any pending
+   * request with `undefined`.
+   */
   stop() {
     const child = this.child;
     this.child = undefined;
     this.pending?.();
     child?.kill();
   }
+
+  /**
+   * Spawns the platform-specific `bf-analyzer` executable co-located with this
+   * bundle and wires stdio line framing and failure handling.
+   *
+   * @returns The newly spawned child process.
+   */
   private start() {
     const exe = path.join(
       __dirname,
       process.platform === "win32" ? "bf-analyzer.exe" : "bf-analyzer",
     );
     const child = (this.child = spawn(exe, [], { windowsHide: true }));
+    // Guard callbacks with identity comparison so a dying predecessor cannot tear down its replacement.
     const fail = (reason: unknown) => {
       if (this.child !== child) return;
       this.log("Blowfish analysis unavailable: " + reason);
@@ -143,6 +243,17 @@ class Worker {
     });
     return child;
   }
+
+  /**
+   * Sends a snapshot to the worker (spawning it lazily if needed) and waits for
+   * the single JSON line response.
+   *
+   * Enforces a 10-second timeout; on timeout the worker is stopped and `undefined`
+   * is returned. Callers must ensure no other `run()` call is currently in flight.
+   *
+   * @param modules - Serialized snapshot modules to analyze.
+   * @returns Parsed {@link Reply}, or `undefined` on error, cancellation, or timeout.
+   */
   run(modules: Module[]) {
     const child = this.child ?? this.start();
     return new Promise<Reply | undefined>((resolve) => {
@@ -160,12 +271,28 @@ class Worker {
   }
 }
 
+/**
+ * Queued analysis work item processed sequentially by {@link Analyzer.pump}.
+ */
 type Job = {
+  /** Target document being analyzed. */
   file: Source;
+  /** Source text submitted for `file` (may differ from `file.text` for recovery snapshots). */
   text: string;
+  /** Resolves the caller with inferred type sites, or `undefined` if canceled/failed. */
   finish: (sites?: Site[]) => void;
+  /** When `true`, publishes diagnostics and updates `dependencies`/`cache`; otherwise acts as a transient query. */
   publish: boolean;
 };
+
+/**
+ * Orchestrates background diagnostic publishing and on-demand type-site queries
+ * for open Blowfish documents.
+ *
+ * Uses monotonic `epoch` invalidation and a debounced dirty set so stale worker
+ * responses are never published, while prioritizing short-deadline completion and
+ * hover queries ahead of queued diagnostic jobs.
+ */
 export class Analyzer {
   private worker: Worker;
   private timer?: NodeJS.Timeout;
@@ -178,6 +305,12 @@ export class Analyzer {
   private dirty = new Set<Source>();
   private enabled = true;
   private delay = 160;
+
+  /**
+   * @param ws - Workspace providing open documents, trust state, and module resolution.
+   * @param send - Callback that publishes LSP diagnostics for a document URI and version.
+   * @param log - Diagnostic logging callback forwarded to the underlying worker.
+   */
   constructor(
     private ws: Workspace,
     private send: (
@@ -189,6 +322,13 @@ export class Analyzer {
   ) {
     this.worker = new Worker(log);
   }
+
+  /**
+   * Returns whether semantic analysis should run for `file`.
+   *
+   * Skips analysis when diagnostics are disabled, the workspace is untrusted, or
+   * the document belongs to the bundled stdlib or a read-only `blowfish:` archive.
+   */
   private active(file: Source) {
     return (
       this.enabled &&
@@ -197,12 +337,25 @@ export class Analyzer {
       !file.doc.uri.startsWith("blowfish:")
     );
   }
+
+  /**
+   * Updates analyzer settings, resets any in-flight work, and schedules a fresh
+   * pass across all open documents.
+   *
+   * @param settings - User configuration; `diagnostics` defaults to enabled and
+   *   `diagnosticDelay` is clamped to `[0, 2000]` ms (default `160`).
+   */
   configure(settings: { diagnostics?: boolean; diagnosticDelay?: number }) {
     this.enabled = settings.diagnostics !== false;
     this.delay = Math.max(0, Math.min(2000, settings.diagnosticDelay ?? 160));
     this.stop();
     this.changed();
   }
+
+  /**
+   * Cancels all pending/in-flight jobs, clears caches and dependency tracking,
+   * and shuts down the `bf-analyzer` worker process.
+   */
   stop() {
     this.epoch++;
     clearTimeout(this.timer);
@@ -213,6 +366,14 @@ export class Analyzer {
     this.lastQuery = undefined;
     this.dependencies.clear();
   }
+
+  /**
+   * Invalidates affected documents after a workspace edit, close, or watched-file
+   * change and schedules a debounced diagnostic run.
+   *
+   * @param uri - URI of the changed or closed document; omit to invalidate all open documents.
+   * @param closed - When `true`, immediately clears published diagnostics for `uri`.
+   */
   changed(uri?: string, closed = false) {
     this.epoch++;
     clearTimeout(this.timer);
@@ -232,6 +393,7 @@ export class Analyzer {
         continue;
       }
       const deps = this.dependencies.get(file);
+      // Re-dirty files with non-std imports and zero recorded deps so newly appearing modules get picked up.
       if (
         !uri ||
         !deps ||
@@ -254,6 +416,15 @@ export class Analyzer {
       void this.pump();
     }, this.delay);
   }
+
+  /**
+   * Drains {@link queue} sequentially so only one request is in flight on the
+   * worker at a time.
+   *
+   * Results from superseded epochs are discarded silently. Publishing jobs record
+   * the transitive dependency URI set (excluding the root itself), cache inferred
+   * sites, and emit LSP diagnostics; non-publishing jobs only populate `lastQuery`.
+   */
   private async pump() {
     if (this.busy) return;
     this.busy = true;
@@ -266,6 +437,7 @@ export class Analyzer {
         const result = await this.worker.run(s.modules);
         if (epoch === this.epoch && result) {
           if (job.publish) {
+            // `s.files` ends with the root file, so slice it off to keep only dependency URIs.
             this.dependencies.set(
               file,
               new Set(s.files.slice(0, -1).map((f) => f.doc.uri)),
@@ -292,8 +464,20 @@ export class Analyzer {
     }
     this.busy = false;
   }
-  // Recover a dangling dot in a private snapshot only. Never publish errors
-  // from that snapshot. A slow compiler must not block the lexical index.
+
+  /**
+   * Returns inferred type sites for `file` to power hover and completion.
+   *
+   * When `pos` is omitted (e.g. hover), returns cached sites immediately if
+   * present. When `pos` is given (e.g. completion), recovers a dangling `.` or
+   * `?.` in a private snapshot without publishing errors from that snapshot. A
+   * slow compiler must not block the lexical index, so on-demand queries are
+   * prioritized ahead of background jobs and fall back to cached sites after 80 ms.
+   *
+   * @param file - Active document being queried.
+   * @param pos - Optional cursor position for member-access recovery.
+   * @returns Inferred {@link Site} list, or cached/empty sites on timeout or inactive files.
+   */
   async sites(file: Source, pos?: Position): Promise<Site[]> {
     if (!this.active(file)) return [];
     let text = file.text;
@@ -306,6 +490,7 @@ export class Analyzer {
       if (!dot || ![".", "?."].includes(dot.text))
         return this.cache.get(file) ?? [];
       const end = word === dot ? dot.end : word.end;
+      // Preserve existing call syntax instead of blanking out a dot before an argument list.
       if (file.word(i + 2) === "(") {
         if (this.cache.has(file)) return this.cache.get(file)!;
       } else {
@@ -314,7 +499,7 @@ export class Analyzer {
           " ".repeat(end - dot.start) +
           text.slice(end);
       }
-      // Complete a still-open body when the user types at EOF.
+      // Complete a still-open body when the user types at EOF so the worker can type-check the receiver.
       if (!text.slice(end).trim()) {
         for (let j = i; j >= 0; j--) {
           const token = file.tokens[j];
@@ -340,6 +525,7 @@ export class Analyzer {
           resolve(sites ?? this.cache.get(file) ?? []);
         },
       };
+      // Prepend interactive queries ahead of background diagnostic jobs.
       this.queue.unshift(job);
       void this.pump();
     });
