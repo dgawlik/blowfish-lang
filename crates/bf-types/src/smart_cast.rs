@@ -1,33 +1,53 @@
 //! Flow-sensitive nullability smart-cast tracking with `mut` write invalidation (`LANGUAGE.md §3.2`).
 //!
-//! Tracks proven non-null places (`x`, `cfg.port`, `a.b.c`) across:
-//! - `if p != null { ... }`, `if p == null { ... } else { ... }`, symmetric `null != p` / `null == p`
-//! - `not cond` (swaps true/false refinements)
-//! - Short-circuit `and` / `or` (e.g., `x != null and x.len() > 0`, `x == null or x.len() == 0`)
-//! - Early divergence (`if x == null { return ... }`, `break`, `continue`, `panic`, `io.exit`)
-//! - `while p != null { ... }` and `match` guards (`pat if p != null => ...`)
+//! This module provides the pure AST- and state-level building blocks used by `bf-types` to narrow
+//! nullable places (`T?` → `T`) along control-flow paths and to soundly revoke those narrowings
+//! whenever storage could be mutated. The type checker in `crates/bf-types/src/lib.rs` owns the
+//! active [`SmartCastState`], merges branches with [`SmartCastState::intersect`], and wraps
+//! proven non-null reads in `TypedExprKind::UnwrapNullable`.
 //!
-//! Invalidation rules:
-//! - Any assignment `p = ...`, `p.f = ...`, `p[i] = ...`, `mut` call arg `foo(mut p)`, or
-//!   `mut self` method call `p.push(...)` immediately invalidates every active smart-cast
-//!   whose path overlaps `p` (prefix or extension).
-//! - Entering a `while` / `loop` pre-invalidates every `mut` local mutated anywhere in the loop
-//!   body so a non-null proof from before the loop cannot leak into iteration 2+.
+//! # Supported Refinements
+//!
+//! [`analyze_cond_refinements`] extracts proven non-null places (`x`, `cfg.port`, `a.b.c`, `t.0`)
+//! across:
+//! - `p != null`, `p == null`, and symmetric `null != p` / `null == p`
+//! - `not cond` (swaps true- and false-branch refinements)
+//! - Short-circuit `and` / `or` (e.g., `x != null and x.len() > 0`, `x == null or x.len() == 0`)
+//! - Control-flow constructs driven by the caller, including early divergence (`return`, `break`,
+//!   `continue`, `panic`, `io.exit`), `while` conditions, and `match` guards
+//!
+//! # Invalidation Rules
+//!
+//! - Any write to `p` (`p = ...`, `p.f = ...`, `p[i] = ...`), `mut` call argument `foo(mut p)`, or
+//!   `mut self` method call `p.push(...)` invalidates every active smart-cast whose path overlaps
+//!   `p` (prefix or extension) via [`SmartPlace::overlaps`].
+//! - Before checking a loop header or body, callers invoke [`collect_mutated_var_names_in_block`]
+//!   (and [`collect_mutated_in_expr`] for header expressions) to pre-invalidate every local that
+//!   may be mutated anywhere in the loop, preventing a pre-loop non-null proof from leaking into
+//!   later iterations.
 
 use bf_hir::LocalId;
 use bf_syntax::ast::{self, BinaryOp, Expr, ExprKind, Place, PlaceProj, Stmt, StmtKind, UnaryOp};
 use std::collections::{HashMap, HashSet};
 
 /// A statically addressable place eligible for flow-sensitive smart-casting (`x`, `x.a.b`, `x.0`).
+///
+/// Represents a rooted projection chain starting from a resolved [`LocalId`] and followed solely
+/// by deterministic field accesses and tuple-index projections (dynamic array indexing cannot be
+/// represented precisely and is excluded or truncated to its prefix).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SmartPlace {
+    /// Resolved binding ID of the root local variable.
     pub root: LocalId,
-    /// Sequence of field names or tuple-index strings (`".0"`).
+    /// Ordered sequence of field names or tuple-index strings (formatted with a leading dot,
+    /// e.g. `".0"`, so tuple indices cannot collide with valid identifier field names).
     pub fields: Vec<String>,
 }
 
 #[allow(dead_code)]
 impl SmartPlace {
+    /// Constructs a [`SmartPlace`] referring directly to the root local variable with no
+    /// field or tuple-index projections.
     pub(crate) fn local(root: LocalId) -> Self {
         Self {
             root,
@@ -35,8 +55,12 @@ impl SmartPlace {
         }
     }
 
-    /// Returns true if writing to `written` could alter the value stored at `self`
-    /// (i.e. `written` is a prefix of `self`, or `self` is a prefix of `written`).
+    /// Returns `true` if writing to `written` could alter the value stored at `self`.
+    ///
+    /// Two places with the same [`Self::root`] overlap when one projection path is a prefix of
+    /// the other (including exact equality). For example, writing `cfg` invalidates `cfg.port`
+    /// (prefix → extension), and writing `cfg.port` invalidates `cfg` (extension → prefix) so
+    /// container-level proofs cannot go stale after a partial mutation.
     pub(crate) fn overlaps(&self, written: &SmartPlace) -> bool {
         if self.root != written.root {
             return false;
@@ -46,41 +70,55 @@ impl SmartPlace {
     }
 }
 
-/// Active set of places proven non-null at the current program point.
+/// Active set of places statically proven non-null at the current program point.
+///
+/// Acts as the dataflow fact maintained by the type checker during expression and statement
+/// traversal. Callers snapshot/restore this state across branches and join diverging paths
+/// conservatively with [`Self::intersect`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SmartCastState {
-    /// Places statically proven to be non-null (narrowed from `T?` to `T`).
+    /// Places statically proven to be non-null (eligible to narrow from `T?` to `T`).
     pub non_null: HashSet<SmartPlace>,
 }
 
 impl SmartCastState {
+    /// Returns `true` if `place` is currently proven non-null.
     pub(crate) fn is_non_null(&self, place: &SmartPlace) -> bool {
         self.non_null.contains(place)
     }
 
+    /// Records `place` as proven non-null at the current program point.
     #[allow(dead_code)]
     pub(crate) fn mark_non_null(&mut self, place: SmartPlace) {
         self.non_null.insert(place);
     }
 
-    /// Applies all refinements from `other` into `self`.
+    /// Inserts all non-null refinements from `places` into `self`.
     pub(crate) fn apply_refinements(&mut self, places: &HashSet<SmartPlace>) {
         for p in places {
             self.non_null.insert(p.clone());
         }
     }
 
-    /// Invalidates all smart-casts overlapping `written` (e.g., after `x = null`, `x.f = v`, `f(mut x)`).
+    /// Invalidates all smart-casts overlapping `written`.
+    ///
+    /// Used after assignments (`x = null`, `x.f = v`, `x[i] = v`) and mutating calls (`f(mut x)`)
+    /// so neither parent places nor nested field paths retain stale non-null proofs.
     pub(crate) fn invalidate_place(&mut self, written: &SmartPlace) {
         self.non_null.retain(|p| !p.overlaps(written));
     }
 
-    /// Invalidates all smart-casts rooted at `root`.
+    /// Invalidates all smart-casts rooted at `root`, regardless of their projection chain.
+    ///
+    /// Used for coarse-grained invalidation such as loop pre-invalidation or when a local is
+    /// passed to an operation whose mutated sub-paths cannot be narrowed further.
     pub(crate) fn invalidate_local(&mut self, root: LocalId) {
         self.non_null.retain(|p| p.root != root);
     }
 
-    /// Conservative join of two control-flow paths (intersection of proven non-null sets).
+    /// Computes the conservative join of two control-flow paths.
+    ///
+    /// Only places proven non-null on *both* `self` and `other` remain proven after the merge.
     pub(crate) fn intersect(&self, other: &SmartCastState) -> SmartCastState {
         SmartCastState {
             non_null: self.non_null.intersection(&other.non_null).cloned().collect(),
@@ -88,14 +126,17 @@ impl SmartCastState {
     }
 }
 
-/// Extracted true-branch and false-branch non-null refinements from a boolean condition expression.
+/// Non-null refinements implied by the true and false outcomes of a boolean condition expression.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CondRefinements {
+    /// Places guaranteed non-null when the condition evaluates to `true`.
     pub when_true: HashSet<SmartPlace>,
+    /// Places guaranteed non-null when the condition evaluates to `false`.
     pub when_false: HashSet<SmartPlace>,
 }
 
 impl CondRefinements {
+    /// Swaps the true- and false-branch refinement sets, corresponding to logical negation (`not`).
     pub(crate) fn invert(self) -> Self {
         Self {
             when_true: self.when_false,
@@ -104,7 +145,15 @@ impl CondRefinements {
     }
 }
 
-/// Extracts a `SmartPlace` from an AST expression if it is a pure local/field/tuple-index chain.
+/// Extracts a [`SmartPlace`] from an AST expression if it is a pure local/field/tuple-index chain.
+///
+/// Walks inward from the outermost projection to the base identifier, resolves the base name
+/// with `lookup`, and returns `None` if `lookup` fails or if any non-static expression node
+/// (such as array indexing, function calls, or optional chaining) appears in the chain.
+///
+/// # Arguments
+/// - `expr`: Candidate AST expression to decompose into a smart-castable place.
+/// - `lookup`: Closure mapping a lexical identifier name to its resolved [`LocalId`] in scope.
 pub(crate) fn extract_ast_smart_place(
     expr: &Expr,
     lookup: &dyn Fn(&str) -> Option<LocalId>,
@@ -115,6 +164,7 @@ pub(crate) fn extract_ast_smart_place(
         match &cur.kind {
             ExprKind::Ident(name) => {
                 let root = lookup(name)?;
+                // Projections were pushed outermost-first while walking down receivers.
                 fields.reverse();
                 return Some(SmartPlace { root, fields });
             }
@@ -131,7 +181,14 @@ pub(crate) fn extract_ast_smart_place(
     }
 }
 
-/// Extracts a `SmartPlace` from an AST `Place` up to the first dynamic `[idx]` projection.
+/// Extracts a [`SmartPlace`] prefix from an assignment target [`Place`], stopping at the first
+/// dynamic `[idx]` projection.
+///
+/// Truncating at [`PlaceProj::Index`] yields a conservative ancestor place: combined with
+/// [`SmartPlace::overlaps`], invalidating `a.b` after `a.b[i] = v` soundly drops proofs for `a`,
+/// `a.b`, and any nested path beneath `a.b`.
+///
+/// Returns `None` if `place.base` does not resolve via `lookup`.
 pub(crate) fn extract_place_prefix(
     place: &Place,
     lookup: &dyn Fn(&str) -> Option<LocalId>,
@@ -148,7 +205,21 @@ pub(crate) fn extract_place_prefix(
     Some(SmartPlace { root, fields })
 }
 
-/// Analyzes a boolean condition AST expression to find nullity refinements for both true & false branches.
+/// Analyzes a boolean condition AST expression to extract non-null refinements for both branches.
+///
+/// Recognizes:
+/// - Logical negation (`not e`) by inverting the inner refinements.
+/// - Null inequality (`p != null` / `null != p`), refining `p` in `when_true`.
+/// - Null equality (`p == null` / `null == p`), refining `p` in `when_false`.
+/// - Conjunction (`a and b`): union for `when_true`, intersection for `when_false`.
+/// - Disjunction (`a or b`): intersection for `when_true`, union for `when_false`.
+///
+/// All other expressions return empty [`CondRefinements`]. Note that `p == null` does not record
+/// a positive proof of nullness; this analysis only tracks non-null narrowings.
+///
+/// # Arguments
+/// - `cond`: Condition expression to inspect.
+/// - `lookup`: Closure resolving lexical variable names to [`LocalId`]s in the current scope.
 pub(crate) fn analyze_cond_refinements(
     cond: &Expr,
     lookup: &dyn Fn(&str) -> Option<LocalId>,
@@ -197,8 +268,8 @@ pub(crate) fn analyze_cond_refinements(
             lhs,
             rhs,
         } => {
-            // `a and b` is true iff both `a` and `b` are true (so `when_true` is their union).
-            // `when_false` is their intersection (if either is false, we only know facts implied by both).
+            // `a and b` is true iff both `a` and `b` are true (union), while when it is false
+            // either operand could have failed, so only facts implied by both hold (intersection).
             let ra = analyze_cond_refinements(lhs, lookup);
             let rb = analyze_cond_refinements(rhs, lookup);
             let mut when_true = ra.when_true;
@@ -214,7 +285,8 @@ pub(crate) fn analyze_cond_refinements(
             lhs,
             rhs,
         } => {
-            // `a or b` is false iff both `a` and `b` are false (so `when_false` is their union).
+            // Dual of `and`: `a or b` is false iff both operands are false (union), while when
+            // it is true either operand could have succeeded, so only shared facts hold (intersection).
             let ra = analyze_cond_refinements(lhs, lookup);
             let rb = analyze_cond_refinements(rhs, lookup);
             let when_true = ra.when_true.intersection(&rb.when_true).cloned().collect();
@@ -229,9 +301,13 @@ pub(crate) fn analyze_cond_refinements(
     }
 }
 
-/// Collects all local variable names potentially mutated inside an AST block (assignments,
-/// `mut` call args, `mut self` method calls) so loops can conservatively pre-invalidate
-/// pre-existing smart-casts before checking the loop header/body.
+/// Collects all local variable names potentially mutated inside an AST block.
+///
+/// Records targets of assignments, `mut` call arguments, and method-call receivers into `out`
+/// so callers can conservatively pre-invalidate pre-existing smart-casts before checking a loop
+/// header or body. Because this walk operates purely on syntax without lexical scope tracking,
+/// inner shadowed names may cause harmless over-invalidation when the caller resolves names in
+/// the enclosing scope.
 pub(crate) fn collect_mutated_var_names_in_block(block: &ast::Block, out: &mut HashSet<String>) {
     for stmt in &block.stmts {
         collect_mutated_in_stmt(stmt, out);
@@ -241,6 +317,8 @@ pub(crate) fn collect_mutated_var_names_in_block(block: &ast::Block, out: &mut H
     }
 }
 
+/// Recursively records variable names potentially mutated by a single statement, including
+/// assignment targets and nested sub-expressions/blocks.
 fn collect_mutated_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
     match &stmt.kind {
         StmtKind::Let { value, .. } => collect_mutated_in_expr(value, out),
@@ -271,6 +349,12 @@ fn collect_mutated_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
     }
 }
 
+/// Recursively records variable names potentially mutated within an AST expression into `out`.
+///
+/// Treats every `is_mut` call argument and every method-call receiver (`MethodCall` /
+/// `OptMethodCall`) as a potential mutation site, because this syntactic pre-pass runs before
+/// method signatures are resolved and therefore cannot distinguish `&self` from `mut self`.
+/// Leaves (literals, bare identifiers, etc.) and nodes with no nested expressions are ignored.
 pub(crate) fn collect_mutated_in_expr(expr: &Expr, out: &mut HashSet<String>) {
     match &expr.kind {
         ExprKind::Call { callee, args, .. } => {
@@ -388,6 +472,11 @@ pub(crate) fn collect_mutated_in_expr(expr: &Expr, out: &mut HashSet<String>) {
     }
 }
 
+/// Returns the root local identifier name of a place-like expression, peeling off field,
+/// tuple-index, and array-index projections.
+///
+/// Unlike [`extract_ast_smart_place`], this helper traverses through [`ExprKind::Index`] because
+/// mutating `a[i].f` can still invalidate container `a`.
 fn root_ident_of_expr(expr: &Expr) -> Option<&str> {
     let mut cur = expr;
     loop {
