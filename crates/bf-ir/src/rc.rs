@@ -1,20 +1,52 @@
 //! Stage 4 Pass 2: Exact Perceus Reference Counting (`dup`/`drop`) Insertion (`LANGUAGE.md §8.3`).
 //!
-//! Algorithm:
-//! 1. Skip functions containing zero RC-managed values (preserves zero-overhead scalar CFGs).
-//! 2. Split any `br_if` outgoing edge targeting a multi-predecessor block OR carrying RC edge args
-//!    so every `br_if` successor has a unique predecessor and empty RC edge args.
-//! 3. Run iterative backward liveness over all RC-managed SSA values.
-//! 4. Forward-insert exact `dup` (when an owned value is needed after an `owned` use, or a `borrowed`
-//!    param is passed to an `owned` slot) and `drop` (immediately after last `borrowed` use, on
-//!    dead definitions, and on branch entries where a live-out value becomes dead).
+//! Runs after borrow inference (`borrow::infer_borrows`) has finalized every function's
+//! [`ParamMode`] annotations and before FBIP reuse pairing (`fbip::optimize_fbip`) turns eligible
+//! `drop`/allocation sequences into linear reuse tokens.
+//!
+//! # Role in the Pipeline
+//!
+//! Lowering (`lower`) emits pure SSA IR with no explicit RC management (`PerceusPass::PreRc`).
+//! This pass transforms the module to `PerceusPass::PostRc` by inserting balanced strong
+//! ([`IrInst::Dup`]/[`IrInst::Drop`]) and weak ([`IrInst::WeakDup`]/[`IrInst::WeakDrop`])
+//! reference-counting operations as well as [`IrInst::MarkShared`] barriers before cross-thread
+//! ownership transfers. Downstream verification (`verify`) enforces exact RC balance across all
+//! control-flow paths.
+//!
+//! # Algorithm
+//!
+//! 1. **Scalar fast path**: Skip functions containing zero RC-managed values, preserving
+//!    zero-overhead scalar CFGs.
+//! 2. **Edge splitting** ([`split_br_if_edges`]): Split any `BrIf` outgoing edge targeting a
+//!    multi-predecessor block or carrying RC edge arguments so every `BrIf` successor has a
+//!    unique predecessor and empty RC edge arguments.
+//! 3. **Backward liveness**: Run iterative backward dataflow analysis over RC-managed SSA values
+//!    to compute exact `live_in` and `live_out` sets per basic block.
+//! 4. **Forward RC insertion**: Walk each block sequentially, emitting:
+//!    - branch-entry `drop`s for owned values live out of a unique predecessor but dead on entry;
+//!    - `drop`s for unused owned block (and entry function) parameters;
+//!    - pre-instruction `dup`s for `Owned` uses that remain live or borrow a `Borrowed` parameter;
+//!    - [`IrInst::MarkShared`] before transferring concurrent operations;
+//!    - post-instruction `drop`s for owned operands not consumed and now dead, plus dead defs;
+//!    - terminator `dup`/`drop`s for `Jump` edge arguments and `Return` values (including `mut_outs`).
+//! 5. **Weak RC lowering**: Rewrite `Dup`/`Drop` on `Weak(_)` and `Nullable(Weak(_))` values to
+//!    [`IrInst::WeakDup`]/[`IrInst::WeakDrop`].
 
 use crate::ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// Inserts exact Perceus reference-counting operations into every function in `module`.
+///
+/// Requires [`borrow::infer_borrows`](crate::borrow::infer_borrows) to have already assigned
+/// final [`ParamMode`] values to all functions. Functions with no RC-managed values are left
+/// untouched.
+///
+/// # Arguments
+/// * `module` - Stage 4 IR module to transform in place from `PostBorrow` to `PostRc`.
 pub fn insert_rc(module: &mut IrModule) {
     let num_fns = module.functions.len();
-    // Snapshot callee parameter modes so we can mutably transform each function cleanly.
+    // Snapshot callee parameter modes before mutating individual functions so we can borrow
+    // `module.functions[idx]` mutably while still querying any callee's ABI ownership modes.
     let callee_modes: Vec<Vec<ParamMode>> = module
         .functions
         .iter()
@@ -27,6 +59,10 @@ pub fn insert_rc(module: &mut IrModule) {
     }
 }
 
+/// Returns `true` if `f` declares, returns, or defines any RC-managed SSA value.
+///
+/// Used as a fast path to skip edge splitting, liveness analysis, and rewriting on purely
+/// scalar functions.
 fn fn_has_any_rc_value(f: &IrFunction) -> bool {
     if f.params.iter().any(|p| p.ty.is_rc()) || f.ret_ty.is_rc() {
         return true;
@@ -44,18 +80,28 @@ fn fn_has_any_rc_value(f: &IrFunction) -> bool {
     false
 }
 
+/// Runs the complete Perceus RC-insertion pipeline on a single function.
+///
+/// Performs `BrIf` edge splitting, iterative backward liveness over RC values, forward
+/// `dup`/`drop`/`MarkShared` emission, and weak-reference lowering.
+///
+/// # Arguments
+/// * `f` - Function to rewrite in place.
+/// * `callee_modes` - Pre-snapshotted [`ParamMode`] lists indexed by callee function index.
 fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
     if !fn_has_any_rc_value(f) {
         return;
     }
 
-    // Collect SSA value types before edge splitting.
+    // Collect SSA value types before edge splitting so `split_br_if_edges` can inspect edge args.
     let val_types = collect_value_types(f);
 
     // Step 1: Split `br_if` edges that target multi-predecessor blocks or pass RC edge args.
     split_br_if_edges(f, &val_types);
 
     let val_types = collect_value_types(f);
+    // Borrowed RC parameters are owned by the caller: this function must never drop them and
+    // must always `dup` them when passing to an `Owned` slot or returning them.
     let borrowed_params: HashSet<ValueId> = f
         .params
         .iter()
@@ -75,6 +121,9 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
     let mut live_in: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
     let mut live_out: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
 
+    // Standard backward dataflow fixpoint; iterating blocks in reverse accelerates convergence
+    // on forward-flowing CFGs. Block parameters are bound at entry and therefore removed from
+    // `live_in`, while jump arguments passed to successors appear in `terminator.used_values()`.
     loop {
         let mut changed = false;
         for b_idx in (0..n).rev() {
@@ -120,6 +169,8 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
         let bb = &mut f.blocks[b_idx];
 
         // Compute `live_after_inst[i]` for every instruction and `live_after_entry`.
+        // Note: `live_at_term` includes RC values read by the terminator itself (e.g., `Jump`
+        // edge arguments and `Return` values), so instructions keep them live until step 3d.
         let mut live_at_term = live_out[b_idx].clone();
         for u in bb.terminator.used_values() {
             if val_types.get(&u).is_some_and(|t| t.is_rc()) {
@@ -144,8 +195,10 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
 
         let mut new_insts = Vec::with_capacity(bb.insts.len() * 2);
 
-        // 3a. Edge drops at entry of a `br_if` target (unique predecessor whose live_out had owned
-        // values that are dead in this branch!).
+        // 3a. Edge drops at entry of a unique-predecessor block whose predecessor's `live_out`
+        // contains owned values that are dead in this branch. For `Jump` predecessors this set
+        // is empty (since `live_out[pred] == live_in[b_idx]`); for `BrIf` predecessors it drops
+        // values live only on the sibling branch. Using `BTreeSet` keeps emission deterministic.
         if b_idx > 0 && preds[b_idx].len() == 1 {
             let pred_idx = preds[b_idx][0];
             let mut edge_drops = BTreeSet::new();
@@ -186,6 +239,11 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
                 .filter(|(v, _)| val_types.get(v).is_some_and(|t| t.is_rc()))
                 .collect();
 
+            // `consumed` tracks owned SSA values whose original reference has already been
+            // transferred into an `Owned` operand slot of this instruction. When a value is
+            // passed to multiple `Owned` slots and is dead afterwards, only the final `Owned`
+            // slot consumes the original copy while earlier ones receive fresh `Dup`s. Checking
+            // `used_later_in_inst` also guards a later `Borrowed` operand of the same value.
             let mut consumed: HashSet<ValueId> = HashSet::new();
             for (k, &(u, mode)) in rc_uses.iter().enumerate() {
                 if mode == ParamMode::Owned {
@@ -203,8 +261,10 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
                 }
             }
 
-            // Mark after duplicating any still-live sender alias. The final
-            // operand of a transferring operation is always the owned packet.
+            // Transition the packet's heap graph to atomic/shared RC mode after duplicating any
+            // still-live sender alias and before transferring ownership across threads. By
+            // `IrInst::operand_uses`, transferring `CtorOp::Concurrent` ops (`Spawn`, `Send`,
+            // `TrySend`, `Ask`, `AskTimeout`, `Reply`) always mark their final operand `Owned`.
             if let IrInst::CtorCall {
                 op: bf_hir::CtorOp::Concurrent(_),
                 args,
@@ -221,7 +281,8 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
             let defs = inst.defs();
             new_insts.push(inst);
 
-            // Drop any owned RC operands that were only borrowed and are now dead.
+            // Drop any owned RC operands that were not consumed (either borrowed-only or
+            // duplicated because of an earlier use in this instruction) and are now dead.
             let mut post_drops = BTreeSet::new();
             for &(u, _) in &rc_uses {
                 if !borrowed_params.contains(&u)
@@ -246,6 +307,8 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
         }
 
         // 3d. Process terminator (`Jump` edge args and `Return` values).
+        // `BrIf` terminators carry no RC edge args after `split_br_if_edges`, and any values
+        // dropped along a branch are handled at the unique successor's entry in step 3a.
         match &bb.terminator {
             IrTerminator::Jump { target, args } => {
                 let target_live_in = &live_in[target.0 as usize];
@@ -297,6 +360,8 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
                         rc_rets.push(*v);
                     }
                 }
+                // If the same value is returned in both `val` and `mut_outs` (or multiple
+                // `mut_outs` slots), every slot needs an independent owned reference.
                 let mut consumed = HashSet::new();
                 for (k, &r) in rc_rets.iter().enumerate() {
                     let used_later = rc_rets[k + 1..].contains(&r) || consumed.contains(&r);
@@ -313,8 +378,9 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
             IrTerminator::BrIf { .. } | IrTerminator::Unreachable => {}
         }
 
-        // Nullable weak values use the same zero-handle niche. Aggregate
-        // fields are handled recursively by their runtime type descriptors.
+        // Lower uniform `Dup`/`Drop` instructions on weak handles to `WeakDup`/`WeakDrop`.
+        // Nullable weak values use the same zero-handle niche, so the weak RC ops handle null
+        // directly; weak aggregate fields are handled recursively by their runtime type descriptors.
         let weak = |ty: &IrType| {
             matches!(ty, IrType::Weak(_))
                 || matches!(ty, IrType::Nullable(t) if matches!(**t, IrType::Weak(_)))
@@ -340,6 +406,8 @@ fn insert_rc_in_function(f: &mut IrFunction, callee_modes: &[Vec<ParamMode>]) {
     }
 }
 
+/// Builds a map from every SSA [`ValueId`] defined in `f` (block parameters and instruction
+/// definitions) to its concrete [`IrType`].
 fn collect_value_types(f: &IrFunction) -> HashMap<ValueId, IrType> {
     let mut map = HashMap::new();
     for bb in &f.blocks {
@@ -356,6 +424,21 @@ fn collect_value_types(f: &IrFunction) -> HashMap<ValueId, IrType> {
 }
 
 /// Splits any `br_if` outgoing edge targeting a block with >1 incoming edges or carrying RC edge args.
+///
+/// Each split edge gets a dedicated empty trampoline block ending in an unconditional `Jump` to
+/// the original target carrying the original edge arguments. This establishes two invariants
+/// required by [`insert_rc_in_function`]:
+/// - Every `BrIf` successor has a unique predecessor, so branch-entry `drop`s execute strictly
+///   on that edge.
+/// - No `BrIf` carries RC edge arguments, allowing all edge-arg `dup`/`drop` logic to live
+///   uniformly in the `Jump` terminator handler.
+///
+/// Note: if `then_bb == else_bb`, both entries are counted in `in_degree`, so both edges are
+/// split into distinct trampolines automatically.
+///
+/// # Arguments
+/// * `f` - Function whose CFG blocks may be extended with trampoline blocks.
+/// * `val_types` - Type map used to detect RC-managed edge arguments.
 fn split_br_if_edges(f: &mut IrFunction, val_types: &HashMap<ValueId, IrType>) {
     let mut in_degree = vec![0usize; f.blocks.len()];
     for bb in &f.blocks {
@@ -364,6 +447,7 @@ fn split_br_if_edges(f: &mut IrFunction, val_types: &HashMap<ValueId, IrType>) {
         }
     }
 
+    // Snapshot original block count so newly appended trampolines are not re-inspected.
     let orig_len = f.blocks.len();
     for b_idx in 0..orig_len {
         let split_info = match &f.blocks[b_idx].terminator {
@@ -449,6 +533,18 @@ fn split_br_if_edges(f: &mut IrFunction, val_types: &HashMap<ValueId, IrType>) {
     }
 }
 
+/// Returns `(value, mode)` operand uses for `inst` using pre-snapshotted callee parameter modes.
+///
+/// Mirrors [`IrInst::operand_uses`], including defaulting to [`ParamMode::Owned`] when a direct
+/// call's callee or parameter index is out of bounds, while avoiding an immutable borrow on the
+/// enclosing [`IrModule`] during per-function mutation.
+///
+/// # Arguments
+/// * `inst` - Instruction whose operand ownership modes are requested.
+/// * `callee_modes` - Snapshotted [`ParamMode`] table indexed by `callee_idx`.
+///
+/// # Returns
+/// Ordered list of `(operand, ownership_mode)` pairs for `inst`.
 fn operand_uses_with_callee_modes(
     inst: &IrInst,
     callee_modes: &[Vec<ParamMode>],
@@ -470,7 +566,8 @@ fn operand_uses_with_callee_modes(
             })
             .collect();
     }
-    // Dummy empty module suffices for all non-Call instructions.
+    // `IrInst::operand_uses` only consults `module.functions` for `IrInst::Call`, which is
+    // handled above; a lazily initialized empty module suffices for all other variants.
     static EMPTY_MOD: std::sync::OnceLock<IrModule> = std::sync::OnceLock::new();
     let m = EMPTY_MOD.get_or_init(|| IrModule {
         type_defs: Vec::new(),
