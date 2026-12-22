@@ -1,20 +1,34 @@
 //! HIR -> Stage 4 Perceus SSA Block-Parameter IR lowering (`pre-rc`).
 //!
-//! Guarantees:
-//! - Strictly left-to-right operand and argument evaluation order (`LANGUAGE.md Â§2.2`).
-//! - Short-circuiting `and` / `or` and `??` via CFG `br_if` branches.
-//! - Pure SSA construction for `mut` bindings using explicit typed block parameters at `if`/`match`
-//!   merges and loop headers (zero PHI nodes).
-//! - Multi-value Cranelift returns for in-out `mut` function parameters (`LANGUAGE.md Â§3.6 & Â§8.4`).
+//! This module translates monomorphized Stage 3 Typed HIR ([`HirProgram`]) into the
+//! initial Stage 4 Perceus SSA IR ([`IrModule`]) prior to borrow inference (`borrow`),
+//! reference-count insertion (`rc`), and FBIP reuse optimization (`fbip`).
+//!
+//! # Guarantees
+//! - Strictly left-to-right operand and argument evaluation order (`LANGUAGE.md §2.2`).
+//! - Short-circuiting `and` / `or`, optional chaining (`?.`), and null-coalescing (`??`)
+//!   via explicit CFG `br_if` branches.
+//! - Pure SSA construction for `mut` bindings using explicit typed block parameters at
+//!   `if`/`match` merges, `or`-pattern joins, and loop headers (zero PHI nodes).
+//! - Multi-value Cranelift returns for in-out `mut` function parameters (`LANGUAGE.md §3.6 & §8.4`).
 //! - Overflow-safe inclusive `for i in a..=b` loops and CoW snapshot `for x in vec/bytes` loops.
+//! - FBIP-friendly field ordering for record updates and direct nominal ADT construction/matching.
+//! - Safe place splitting/restoring for mutable calls into nested record, tuple, and `Vec` slots.
+//!
+//! # Key Entry Points
+//! - [`lower_program_pre_rc`]: Lowers an entire [`HirProgram`] into an [`IrModule`].
+//! - [`lower_type_def`] and [`lower_type`]: Translate HIR type definitions and types into IR equivalents.
+//! - [`LowerOptions`]: Controls lowering flags such as checked vs. wrapping integer overflow.
 
 use crate::ir::*;
 use bf_hir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Options controlling IR lowering (e.g., checked vs wrapping integer arithmetic).
+/// Options controlling IR lowering (e.g., checked vs. wrapping integer arithmetic).
 #[derive(Debug, Clone, Copy)]
 pub struct LowerOptions {
+    /// When `true`, arithmetic ops and unary negation emit checked overflow instructions;
+    /// when `false`, they emit wrapping operations.
     pub checked_overflow: bool,
 }
 
@@ -26,7 +40,19 @@ impl Default for LowerOptions {
     }
 }
 
-/// Lowers a concrete Typed HIR program into Stage 4 `pre-rc` Perceus SSA IR.
+/// Lowers a concrete, monomorphized Typed HIR program into Stage 4 `pre-rc` Perceus SSA IR.
+///
+/// Builds module-level type definitions, rodata constants, interned string/bytes tables,
+/// lowered user functions, and lowered `expect_exit` test thunks. Every user function's
+/// `mut` parameter types are precomputed before lowering bodies so direct call sites can
+/// allocate matching `mut_outs` SSA return values regardless of declaration order.
+///
+/// # Arguments
+/// * `hir` - Concrete Stage 3 Typed HIR program produced by `bf-types` and `bf-hir::layout`.
+/// * `opts` - Lowering configuration controlling arithmetic overflow checks.
+///
+/// # Returns
+/// A `pre-rc` [`IrModule`] ready for borrow inference, RC insertion, and FBIP optimization.
 pub fn lower_program_pre_rc(hir: &HirProgram, opts: LowerOptions) -> IrModule {
     let type_defs: Vec<IrTypeDef> = hir.type_defs.iter().map(lower_type_def).collect();
     let const_table: Vec<IrConstEntry> = hir
@@ -44,8 +70,8 @@ pub fn lower_program_pre_rc(hir: &HirProgram, opts: LowerOptions) -> IrModule {
     let mut bytes_intern: HashMap<Vec<u8>, BytesId> = HashMap::new();
     let mut functions = Vec::with_capacity(hir.functions.len() + hir.expect_exit_thunks.len());
 
-    // Precompute every user function's `mut` parameter indices/types so calls can allocate
-    // matching `mut_outs` SSA return values.
+    // Precompute every user function's `mut` parameter types so calls can allocate
+    // matching `mut_outs` SSA return values even for forward/mutual references.
     let fn_mut_param_tys: Vec<Vec<IrType>> = hir
         .functions
         .iter()
@@ -72,6 +98,7 @@ pub fn lower_program_pre_rc(hir: &HirProgram, opts: LowerOptions) -> IrModule {
         functions.push(ir_fn);
     }
 
+    // `expect_exit` thunks are appended after user functions and tracked separately by index.
     let mut expect_exit_thunks = Vec::with_capacity(hir.expect_exit_thunks.len());
     for t in &hir.expect_exit_thunks {
         let idx = functions.len();
@@ -100,6 +127,11 @@ pub fn lower_program_pre_rc(hir: &HirProgram, opts: LowerOptions) -> IrModule {
     }
 }
 
+/// Translates a nominal [`HirTypeDef`] and its precomputed layout metadata into an [`IrTypeDef`].
+///
+/// Preserves all layout flags (`is_boxed`, `has_rc`, `uses_null_niche`, sizes, alignments,
+/// and offsets) computed during HIR layout finalization while recursively lowering field,
+/// arm payload, and newtype inner types.
 pub fn lower_type_def(def: &HirTypeDef) -> IrTypeDef {
     let kind = match &def.kind {
         HirTypeDefKind::Record { fields } => IrTypeDefKind::Record {
@@ -140,6 +172,10 @@ pub fn lower_type_def(def: &HirTypeDef) -> IrTypeDef {
     }
 }
 
+/// Converts a concrete Stage 3 [`HirType`] into its Stage 4 [`IrType`] representation.
+///
+/// This is a structural 1:1 translation preserving nominal references, variant/record
+/// deterministic `BTreeMap` ordering, and function signatures.
 pub fn lower_type(ty: &HirType) -> IrType {
     match ty {
         HirType::Int(k) => IrType::Int(*k),
@@ -189,34 +225,56 @@ pub fn lower_type(ty: &HirType) -> IrType {
     }
 }
 
+/// Active loop lowering context pushed onto [`FnBuilder::loops`] for `break`/`continue`.
+///
+/// Tracks the target blocks and the ordered list of outer locals mutated inside the loop
+/// so jumps carry matching SSA block-parameter arguments.
 struct LoopTarget {
+    /// Block targeted by `continue` (loop header for `while`/`loop`, step block for `for`).
     continue_bb: BlockId,
+    /// Block targeted by `break` and normal loop exit.
     break_bb: BlockId,
+    /// Outer locals assigned anywhere in the loop, threaded as block params in this exact order.
     mutated_locals: Vec<LocalId>,
+    /// Expression result type carried by `break <val>` (always `Unit` for statement loops).
     result_ty: IrType,
+    /// Tracks whether any control-flow path reaches `break_bb` (used to detect diverging `loop`).
     exit_reached: bool,
 }
 
+/// A single access step along a lowered mutable place path.
 enum Projection {
+    /// Record field or tuple element projection `(container_ty, field_or_elem_index)`.
     Field(IrType, usize),
+    /// Indexed container projection `(container_ty, index_val, index_ty, elem_ty)`.
     Index(IrType, ValueId, IrType, IrType),
 }
 
+/// Saved container frame produced by [`FnBuilder::split_place`] for rebuilding a mutated place.
 enum Parent {
+    /// Reconstructs a record or tuple by replacing field `index` in the saved sibling list.
     Product(IrType, usize, Vec<(ValueId, IrType)>),
+    /// Reconstructs an indexed container via `VecRestore` or `IndexWrite`.
     Index(ValueId, IrType, ValueId, IrType, IrType),
 }
 
+/// Stateful builder lowering a single [`HirFunction`] into Perceus SSA basic blocks.
+///
+/// Maintains the current insertion cursor, SSA local bindings (`env`), active loop stack,
+/// closure capture metadata, and mutable references to module-wide interning tables.
 struct FnBuilder<'a> {
     next_val: u32,
     blocks: Vec<IrBlock>,
     cur_bb: usize,
     terminated: bool,
+    /// Maps each live HIR [`LocalId`] to its current SSA [`ValueId`] at the insertion point.
     env: HashMap<LocalId, ValueId>,
     local_tys: HashMap<LocalId, IrType>,
+    /// Ordered list of in-out `mut` parameter locals returned via `mut_outs` on every `Return`.
     mut_param_locals: Vec<LocalId>,
     loops: Vec<LoopTarget>,
     fn_ret_ty: IrType,
+    /// Leading `ClosureEnv` block parameter when lowering a closure body.
     closure_env_val: Option<ValueId>,
     capture_offsets: Vec<usize>,
     type_defs: &'a [IrTypeDef],
@@ -228,6 +286,11 @@ struct FnBuilder<'a> {
     opts: LowerOptions,
 }
 
+/// Lowers a single [`HirFunction`] (user function or test thunk) into a `pre-rc` [`IrFunction`].
+///
+/// Initializes the entry block parameters (prepending a borrowed `ClosureEnv` parameter for
+/// closures and shifting `mut_param_indices` accordingly), lowers the function body, emits an
+/// implicit `Return` if the body falls through, and prunes unreachable blocks before returning.
 #[allow(clippy::too_many_arguments)]
 fn lower_function(
     f: &HirFunction,
@@ -244,6 +307,7 @@ fn lower_function(
     let (capture_offsets, _, _) = compute_closure_env_layout(&capture_tys);
     let mut mut_param_indices = Vec::new();
     let mut mut_param_locals = Vec::new();
+    // Closures prepend the implicit environment pointer at parameter index 0.
     let param_offset = if f.is_closure { 1 } else { 0 };
     for (i, p) in f.params.iter().enumerate() {
         if p.is_mut {
@@ -337,12 +401,14 @@ fn lower_function(
 }
 
 impl<'a> FnBuilder<'a> {
+    /// Allocates a new monotonically numbered SSA [`ValueId`] local to this function.
     fn fresh_val(&mut self) -> ValueId {
         let id = ValueId(self.next_val);
         self.next_val += 1;
         id
     }
 
+    /// Appends a new empty basic block initialized with an `Unreachable` terminator.
     fn new_block(&mut self) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
         self.blocks.push(IrBlock {
@@ -354,27 +420,34 @@ impl<'a> FnBuilder<'a> {
         id
     }
 
+    /// Appends a typed SSA block parameter to `bb` and returns its allocated [`ValueId`].
     fn add_block_param(&mut self, bb: BlockId, ty: IrType) -> ValueId {
         let v = self.fresh_val();
         self.blocks[bb.0 as usize].params.push((v, ty));
         v
     }
 
+    /// Moves the insertion cursor to `bb` and clears the `terminated` flag for emitting into it.
     fn switch_to(&mut self, bb: BlockId) {
         self.cur_bb = bb.0 as usize;
         self.terminated = false;
     }
 
+    /// Appends a single-result instruction to the current block and returns its destination value.
     fn emit(&mut self, inst: IrInst) -> ValueId {
         let dst = inst.defs()[0].0;
         self.blocks[self.cur_bb].insts.push(inst);
         dst
     }
 
+    /// Appends an instruction directly to the current block without extracting a primary `dst`.
+    ///
+    /// Used for instructions with zero or multiple outputs (e.g., `Call`, `MutMethod`, `IndexWrite`).
     fn emit_raw(&mut self, inst: IrInst) {
         self.blocks[self.cur_bb].insts.push(inst);
     }
 
+    /// Sets the current block's terminator if it has not already been terminated.
     fn terminate(&mut self, term: IrTerminator) {
         if !self.terminated {
             self.blocks[self.cur_bb].terminator = term;
@@ -382,6 +455,7 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Collects the current SSA values for all in-out `mut` parameters in declaration order.
     fn current_mut_outs(&self) -> Vec<ValueId> {
         self.mut_param_locals
             .iter()
@@ -389,6 +463,7 @@ impl<'a> FnBuilder<'a> {
             .collect()
     }
 
+    /// Interns a UTF-8 string literal in the module string table and returns its [`StringId`].
     fn intern_string(&mut self, s: &str) -> StringId {
         if let Some(&id) = self.string_intern.get(s) {
             return id;
@@ -399,6 +474,7 @@ impl<'a> FnBuilder<'a> {
         id
     }
 
+    /// Interns a byte slice literal in the module bytes table and returns its [`BytesId`].
     fn intern_bytes(&mut self, b: &[u8]) -> BytesId {
         if let Some(&id) = self.bytes_intern.get(b) {
             return id;
@@ -409,11 +485,13 @@ impl<'a> FnBuilder<'a> {
         id
     }
 
+    /// Emits a `ConstUnit` placeholder value representing zero-sized `Unit` results or fields.
     fn emit_unit(&mut self) -> ValueId {
         let dst = self.fresh_val();
         self.emit(IrInst::ConstUnit { dst })
     }
 
+    /// Emits either a heap-allocated `AllocBoxedRecord` or inline `MakeRecord` based on `ty`.
     fn emit_record_ctor(&mut self, ty: IrType, fields: Vec<(ValueId, IrType)>) -> ValueId {
         let dst = self.fresh_val();
         if ty.is_boxed() {
@@ -423,6 +501,7 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Emits either `AllocBoxedVariant` or inline `MakeVariant` based on whether `ty` is boxed.
     fn emit_variant_ctor(
         &mut self,
         ty: IrType,
@@ -447,6 +526,7 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Returns the ordered field types for an anonymous `Record` or nominal record type.
     fn record_field_tys(&self, ty: &IrType) -> Vec<IrType> {
         match ty {
             IrType::Record(fields) => fields.values().cloned().collect(),
@@ -458,6 +538,8 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Looks up the numeric discriminant tag index and payload types for `tag` on a `Variant`
+    /// or nominal ADT type.
     fn variant_or_adt_arm_payloads(&self, ty: &IrType, tag: &str) -> Option<(u8, Vec<IrType>)> {
         let arms = match ty {
             IrType::Variant(arms) => arms,
@@ -475,6 +557,10 @@ impl<'a> FnBuilder<'a> {
         None
     }
 
+    /// Lowers a sequence of statements followed by an optional tail expression.
+    ///
+    /// Returns `None` if execution terminates early (e.g., `return`, `break`, `continue`, or
+    /// diverging call), or `Some(unit)` when no tail expression is present.
     fn lower_block(&mut self, block: &HirBlock) -> Option<ValueId> {
         for stmt in &block.stmts {
             if self.terminated {
@@ -492,6 +578,10 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Lowers a single [`HirStmt`], updating `env` and emitting SSA blocks/instructions.
+    ///
+    /// Loops compute the set of outer locals assigned anywhere in their condition/body and
+    /// thread them explicitly as typed block parameters through headers, step blocks, and exits.
     fn lower_stmt(&mut self, stmt: &HirStmt) {
         match stmt {
             HirStmt::Let {
@@ -639,6 +729,7 @@ impl<'a> FnBuilder<'a> {
                     self.env.insert(id, pv);
                 }
 
+                // Allocate exit block params before lowering `body` so nested `break` edges match.
                 let mut exit_param_vals = Vec::with_capacity(mutated_locals.len());
                 for &id in &mutated_locals {
                     let ty = self.local_tys[&id].clone();
@@ -724,6 +815,8 @@ impl<'a> FnBuilder<'a> {
 
                 let scrut_ty = lower_type(&scrutinee.ty);
                 let scrut_val = self.lower_expr(scrutinee);
+                // Snapshot SSA bindings after evaluating the scrutinee (before pattern bindings
+                // overwrite anything) so `fail_bb` forwards the exact post-scrutinee state.
                 let env_after_scrut = self.env.clone();
 
                 if !self.terminated {
@@ -836,6 +929,9 @@ impl<'a> FnBuilder<'a> {
 
     /// Lowers `for i in start..end` / `for i in start..=end` with a dedicated `step_bb` so
     /// `continue` always advances `i` and inclusive `..=` never overflows at `T::MAX`.
+    ///
+    /// For inclusive ranges, entry is guarded by `start <= end` and the step block checks
+    /// `i_cur == end_v` *before* incrementing so iterating up to `T::MAX` exits cleanly.
     fn lower_for_range_vals(
         &mut self,
         var_id: LocalId,
@@ -868,6 +964,7 @@ impl<'a> FnBuilder<'a> {
         init_hdr_args.extend_from_slice(&init_mut_args);
 
         if inclusive {
+            // Skip the loop immediately when `start > end` so `header_bb` always executes at least once.
             let pre_dst = self.fresh_val();
             let pre_ok = self.emit(IrInst::Cmp {
                 dst: pre_dst,
@@ -972,6 +1069,7 @@ impl<'a> FnBuilder<'a> {
         };
 
         if inclusive {
+            // Check equality before incrementing so `end_v == T::MAX` cannot wrap or trap.
             let done_dst = self.fresh_val();
             let done = self.emit(IrInst::Cmp {
                 dst: done_dst,
@@ -1032,9 +1130,10 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Lowers `for item in vec/bytes` via CoW snapshot iteration (`LANGUAGE.md Â§3.1`):
-    /// holds an immutable SSA handle `snap_v` across the loop so mutating the original collection
-    /// binding inside the loop triggers CoW while the loop iterates the original snapshot.
+    /// Lowers `for item in vec/bytes/array` via CoW snapshot iteration (`LANGUAGE.md §3.1`):
+    /// holds an immutable SSA handle `snap_v` and precomputed length `len_v` across the loop so
+    /// mutating the original collection binding inside the body triggers copy-on-write while the
+    /// loop continues reading the original snapshot.
     fn lower_for_collection_snapshot(
         &mut self,
         var_id: LocalId,
@@ -1204,6 +1303,11 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Lowers a Stage 3 [`HirExpr`] into SSA instructions and returns its resulting [`ValueId`].
+    ///
+    /// Evaluates operands and call arguments strictly left-to-right. Returns `None` when
+    /// lowering the expression terminates the current control-flow path (e.g., `return`,
+    /// `break`, `continue`, `panic`, `exit`, or a diverging `Never`-typed call/loop).
     fn lower_expr(&mut self, expr: &HirExpr) -> Option<ValueId> {
         let ty = lower_type(&expr.ty);
         match &expr.kind {
@@ -1311,6 +1415,7 @@ impl<'a> FnBuilder<'a> {
                 let some_raw = self.lower_expr(some_expr);
                 let some_exit = if !self.terminated {
                     let sv = some_raw.unwrap();
+                    // Flatten nested optionals: wrap only when `some_expr` is non-nullable.
                     let wrapped = if matches!(some_expr_ty, IrType::Nullable(_)) {
                         sv
                     } else {
@@ -1595,6 +1700,8 @@ impl<'a> FnBuilder<'a> {
                 mut_local,
             } => {
                 let callee_ty = lower_type(&callee.ty);
+                // Dyn-trait `&mut self` dispatch returns `(ret_val, updated_receiver)` as a tuple
+                // so the caller can restore the updated trait object into its owning place path.
                 if let (Some(id), Some(index)) = (mut_local, slot) {
                     let path = self.projections(callee)?;
                     let mut values = vec![];
@@ -1990,6 +2097,7 @@ impl<'a> FnBuilder<'a> {
                 Some(self.emit(IrInst::TestingFail { dst, msg: mv }))
             }
             HirExprKind::TestingRcStats { body } => {
+                // Bracket the body with raw RC counter snapshots and compute the delta.
                 let b_dst = self.fresh_val();
                 let before = self.emit(IrInst::RcRawSnapshot { dst: b_dst });
                 let _ = self.lower_block(body);
@@ -2164,6 +2272,8 @@ impl<'a> FnBuilder<'a> {
             } => {
                 let mut arg_vals = Vec::with_capacity(args.len());
                 let mut mut_targets = Vec::new();
+                // Evaluate all argument expressions and index projections strictly left-to-right
+                // before splitting any `mut` container slots so no early exit leaves a hole.
                 for (i, a) in args.iter().enumerate() {
                     if let Some(lid) = a.mut_local {
                         let steps = self.projections(&a.expr)?;
@@ -2285,6 +2395,7 @@ impl<'a> FnBuilder<'a> {
                     self.env.insert(id, pv);
                 }
 
+                // Exit block params are ordered `[result_val?, mutated_locals...]` to match `Break`.
                 let res_param = if ty.has_runtime_repr() {
                     Some(self.add_block_param(exit_bb, ty.clone()))
                 } else {
@@ -2326,6 +2437,7 @@ impl<'a> FnBuilder<'a> {
                         Some(self.emit_unit())
                     }
                 } else {
+                    // No `break` reached `exit_bb`; the loop diverges (`Never`) and `exit_bb` is pruned.
                     self.terminated = true;
                     None
                 }
@@ -2386,6 +2498,10 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Widens a narrower `Variant` or `CheckedOverflow` into a target `Variant` supertype.
+    ///
+    /// Dispatches on the source tag, extracts any runtime-represented payloads, and rebuilds
+    /// the corresponding target tag index into a shared merge block parameter. Returns `src_v`
+    /// directly when the types are already identical.
     fn lower_widen_variant(
         &mut self,
         src_v: ValueId,
@@ -2513,6 +2629,9 @@ impl<'a> FnBuilder<'a> {
 
     /// Narrows a wider `Variant` scrutinee to a subset `Variant` type (after earlier `match` arms
     /// have already eliminated the excluded tags).
+    ///
+    /// Remaps each surviving tag index from `src_ty`'s layout to `dst_ty`'s compact tag indices
+    /// and merges them into a single SSA result value.
     fn lower_narrow_variant(
         &mut self,
         src_v: ValueId,
@@ -2594,8 +2713,12 @@ impl<'a> FnBuilder<'a> {
         res_param
     }
 
-    // Evaluate projections before the remaining arguments, then split the
-    // owned root. No early exit can occur while a Vec slot is moved out.
+    /// Walks a rooted place expression (`x.a[i].b`) and returns its projections outermost-first,
+    /// evaluating any index expressions immediately so all arguments execute left-to-right before
+    /// [`Self::split_place`] moves anything out of a `Vec`.
+    ///
+    /// Returns `None` if evaluation of an index expression terminates control flow or if the
+    /// expression is not rooted at a local binding.
     fn projections(&mut self, mut place: &HirExpr) -> Option<Vec<Projection>> {
         let mut path = vec![];
         loop {
@@ -2633,6 +2756,11 @@ impl<'a> FnBuilder<'a> {
         Some(steps)
     }
 
+    /// Deconstructs an owned container value along `steps`, returning the extracted leaf value
+    /// and a stack of [`Parent`] frames used by [`Self::restore_place`] to rebuild the root.
+    ///
+    /// For `Vec` indexing, emits `VecTake` so the moved-out slot leaves the vector element
+    /// exclusively owned during the callee execution (preventing unintended CoW copies).
     fn split_place(
         &mut self,
         mut value: ValueId,
@@ -2707,6 +2835,8 @@ impl<'a> FnBuilder<'a> {
         (value, parents)
     }
 
+    /// Reassembles an owning root container from innermost to outermost using the [`Parent`]
+    /// frames saved by [`Self::split_place`], installing the updated leaf `value`.
     fn restore_place(&mut self, mut value: ValueId, parents: Vec<Parent>) -> ValueId {
         for parent in parents.into_iter().rev() {
             value = match parent {
@@ -2755,8 +2885,9 @@ impl<'a> FnBuilder<'a> {
         value
     }
 
-    /// Recursively rebuilds a record/tuple path for `FieldAssign` (`a.b.c = leaf_v`), ordering
-    /// unmodified sibling reads immediately before `AllocBoxedRecord` so FBIP reuses cells in-place.
+    /// Recursively rebuilds a record/tuple/index path for `FieldAssign` (`a.b.c = leaf_v`),
+    /// ordering unmodified sibling reads immediately before `AllocBoxedRecord` so FBIP reuses
+    /// cells in-place.
     fn rebuild_field_path(
         &mut self,
         cur_val: ValueId,
@@ -2902,7 +3033,8 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Lowers postfix `expr?` on `[#Ok(T) | ..r]` (or `CheckedOverflow(T)`):
-    /// unwraps `#Ok(v)` into the continuation block and returns any other tag early.
+    /// unwraps `#Ok(v)` into the continuation block and returns any other tag early
+    /// (forwarding its payloads into `ret_ty` when the source and return variants differ).
     fn lower_try_expr(
         &mut self,
         scrut_v: ValueId,
@@ -3071,6 +3203,8 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Lowers a flat single-tag variant `match` as a chain of tag comparisons followed by an
+    /// optional default arm, merging all live arm exits through [`Self::merge_multi_branches`].
     fn lower_match_variant(
         &mut self,
         scrutinee: &HirExpr,
@@ -3161,9 +3295,12 @@ impl<'a> FnBuilder<'a> {
         self.merge_multi_branches(env_before, exits, result_ty)
     }
 
-
     /// Lowers general Sprint 3 `match` expressions (nested patterns, records, tuples, arrays,
     /// nominals, or-patterns, guards, and open-variant row narrowing) into Perceus SSA blocks.
+    ///
+    /// When an arm guard mutates outer locals, pattern-match failure routes through a trampoline
+    /// forwarding pre-guard SSA values while guard failure forwards post-guard values to the
+    /// next arm header.
     fn lower_match_general(
         &mut self,
         scrutinee: &HirExpr,
@@ -3254,6 +3391,11 @@ impl<'a> FnBuilder<'a> {
 
     /// Emits pattern-matching checks and bindings against `val: val_ty`, branching to `fail_bb`
     /// on mismatch and leaving the builder positioned at the matched continuation block.
+    ///
+    /// Handles wildcards, row-narrowing bindings, literals, nullables, variants/`CheckedOverflow`,
+    /// nominal ADTs (fast-pathed without `UnwrapNominal`), records (synthesizing `null`/`MakeSome`
+    /// for optional fields), tuples, arrays (with rest slicing), and `Or` patterns merged via
+    /// block parameters.
     fn lower_pattern(
         &mut self,
         pat: &HirPattern,
@@ -3597,6 +3739,8 @@ impl<'a> FnBuilder<'a> {
                 if let Some((rest_id, _, rest_hty)) = rest {
                     let rest_ty = lower_type(rest_hty);
                     let rest_len = total_len.saturating_sub(elems.len());
+                    // Boxed or long (> 4 element) tail slices use `ArraySlice`; small unboxed tails
+                    // extract elements inline into `MakeArray`.
                     let rest_arr = if rest_ty.is_boxed() || rest_len > 4 {
                         let dst = self.fresh_val();
                         self.emit(IrInst::ArraySlice {
@@ -3643,6 +3787,8 @@ impl<'a> FnBuilder<'a> {
                     });
                     return;
                 }
+                // All alternatives in an `Or` pattern are type-checked to bind the same locals
+                // and types, so collecting from `alts[0]` defines `or_ok_bb`'s parameter signature.
                 let mut bound = Vec::new();
                 collect_pattern_bindings(&alts[0], &mut bound);
                 let or_ok_bb = self.new_block();
@@ -3680,6 +3826,8 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Emits an equality check `val == lit` for literal pattern matching, branching to `fail_bb`
+    /// on mismatch and leaving the builder positioned at the newly created match-success block.
     fn emit_pat_eq_check(&mut self, val: ValueId, lit: ValueId, ty: &IrType, fail_bb: BlockId) {
         let eq_dst = self.fresh_val();
         let eq = self.emit(IrInst::Cmp {
@@ -3700,6 +3848,7 @@ impl<'a> FnBuilder<'a> {
         self.switch_to(ok_bb);
     }
 
+    /// Lowers a specialized two-arm `match` over a `Nullable` scrutinee (`null` vs `some`).
     fn lower_match_nullable(
         &mut self,
         scrutinee: &HirExpr,
@@ -3755,6 +3904,10 @@ impl<'a> FnBuilder<'a> {
         self.merge_two_branches(env_before, some_exit, null_exit, result_ty)
     }
 
+    /// Lowers short-circuiting boolean `and` (`is_and = true`) or `or` (`is_and = false`)
+    /// using explicit CFG branching so `rhs` is only evaluated when needed.
+    ///
+    /// Threads any outer locals mutated inside `rhs` through `merge_bb` block parameters.
     fn lower_short_circuit(&mut self, lhs_val: ValueId, rhs: &HirExpr, is_and: bool) -> Option<ValueId> {
         let env_before = self.env.clone();
         let rhs_bb = self.new_block();
@@ -3832,6 +3985,8 @@ impl<'a> FnBuilder<'a> {
         Some(res_param)
     }
 
+    /// Lowers an `if` / `else` expression, merging live branch results and mutated outer locals
+    /// via [`Self::merge_two_branches`].
     fn lower_if(
         &mut self,
         cond: &HirExpr,
@@ -3868,6 +4023,7 @@ impl<'a> FnBuilder<'a> {
         self.merge_two_branches(env_before, then_exit, else_exit, result_ty)
     }
 
+    /// Lowers a specialized two-arm `match` on a `CheckedOverflow(T)` scrutinee (`Ok` vs `Overflow`).
     fn lower_match_checked(
         &mut self,
         scrutinee: &HirExpr,
@@ -3919,6 +4075,8 @@ impl<'a> FnBuilder<'a> {
         self.merge_two_branches(env_before, ok_exit, ov_exit, result_ty)
     }
 
+    /// Lowers a flat `match` over scalar literals as sequential equality branches followed by
+    /// an optional default arm.
     fn lower_match_scalar(
         &mut self,
         scrutinee: &HirExpr,
@@ -3979,6 +4137,10 @@ impl<'a> FnBuilder<'a> {
         self.merge_multi_branches(env_before, exits, result_ty)
     }
 
+    /// Joins zero or more live branch exits into a fresh `merge_bb` with typed block parameters
+    /// for the expression result (if runtime-represented) and every outer local mutated by any exit.
+    ///
+    /// Returns `None` and marks the builder terminated when all branches diverged.
     fn merge_multi_branches(
         &mut self,
         env_before: HashMap<LocalId, ValueId>,
@@ -4037,6 +4199,11 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Joins two optional live branch exits (`a`, `b`), avoiding a merge block when only one
+    /// branch continues and returning `None` if both diverged.
+    ///
+    /// When both branches survive, allocates block parameters for the result (if runtime-sized)
+    /// and any local in `env_before` modified on either branch.
     fn merge_two_branches(
         &mut self,
         env_before: HashMap<LocalId, ValueId>,
@@ -4051,6 +4218,8 @@ impl<'a> FnBuilder<'a> {
             }
             (Some((bb_idx, val_opt, env_exit)), None)
             | (None, Some((bb_idx, val_opt, env_exit))) => {
+                // Single surviving branch: continue emitting directly into it without a merge block,
+                // dropping any branch-local bindings absent from `env_before`.
                 self.cur_bb = bb_idx;
                 self.terminated = false;
                 self.env = env_before;
@@ -4118,6 +4287,7 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Emits the constant integer `1` typed as `ty` (falling back to `usize` for non-int types).
     fn emit_int_one(&mut self, ty: &IrType) -> ValueId {
         let dst = self.fresh_val();
         match ty {
@@ -4141,6 +4311,9 @@ impl<'a> FnBuilder<'a> {
 
     /// Lowers `.map(f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]` into SSA loops
     /// invoking `f` via `CallIndirect`.
+    ///
+    /// For fixed-size arrays with `N >= 1`, seeds the output buffer with `MakeArrayRepeat(f(arr[0]), N)`
+    /// so no default value of `U` is required, then overwrites indices `1..N`.
     fn lower_collection_map(
         &mut self,
         receiver: &HirExpr,
@@ -4168,6 +4341,7 @@ impl<'a> FnBuilder<'a> {
                     elems: Vec::new(),
                 }));
             }
+            // Compute element 0 upfront to seed the result array without requiring a `Default` value.
             let e0 = if elem_ty.has_runtime_repr() {
                 let d = self.fresh_val();
                 self.emit(IrInst::ArrayElem {
@@ -4450,6 +4624,7 @@ impl<'a> FnBuilder<'a> {
                     arg_tys: vec![out_elem_ty],
                     ret_ty: IrType::Unit,
                 });
+                // Check end before incrementing so `end_v == T::MAX` does not overflow.
                 let done_d = self.fresh_val();
                 let at_end = self.emit(IrInst::Cmp {
                     dst: done_d,
@@ -4486,7 +4661,7 @@ impl<'a> FnBuilder<'a> {
             }
         }
 
-        // `Vec[T].map(f)` or `Bytes.map(f) -> Vec[U]`
+        // `Vec[T].map(f)` or `Bytes.map(f) -> Vec[U]` (pre-sized with `VecWithCapacity`)
         let idx_ty = IrType::Int(IntKind::Usize);
         let (elem_ty, len_op) = match &recv_ty {
             IrType::Vec(e) => ((**e).clone(), ReadMethodOp::VecLen),
@@ -4601,6 +4776,9 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Lowers `.filter(pred)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]` -> `Vec[T]`.
+    ///
+    /// Uses overflow-safe entry/end checks for inclusive ranges and threads the growing output
+    /// `Vec` through `step_bb`/`after_bb` block parameters across keep/skip branches.
     fn lower_collection_filter(
         &mut self,
         receiver: &HirExpr,
@@ -4999,6 +5177,9 @@ impl<'a> FnBuilder<'a> {
     }
 
     /// Lowers `.fold(init, f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]` -> `Acc`.
+    ///
+    /// Threads the accumulator SSA value through the loop header and returns the final
+    /// accumulator from the exit block (with overflow-safe handling for inclusive ranges).
     fn lower_collection_fold(
         &mut self,
         receiver: &HirExpr,
@@ -5278,6 +5459,8 @@ impl<'a> FnBuilder<'a> {
     }
 }
 
+/// Returns the sorted list of locals present in `before` whose SSA [`ValueId`] changed in
+/// either `env_a` or `env_b`.
 fn diff_mutated_locals(
     before: &HashMap<LocalId, ValueId>,
     env_a: &HashMap<LocalId, ValueId>,
@@ -5297,6 +5480,10 @@ fn diff_mutated_locals(
     mutated
 }
 
+/// Collects every distinct `(LocalId, IrType)` bound by `pat` in traversal order.
+///
+/// For `Or` patterns, inspects only the first alternative since type checking guarantees all
+/// alternatives bind the same set of locals with identical types.
 fn collect_pattern_bindings(pat: &HirPattern, out: &mut Vec<(LocalId, IrType)>) {
     match &pat.kind {
         HirPatternKind::Binding { id, narrow_to, .. } => {
@@ -5340,6 +5527,8 @@ fn collect_pattern_bindings(pat: &HirPattern, out: &mut Vec<(LocalId, IrType)>) 
     }
 }
 
+/// Recursively records all [`LocalId`]s mutated within `block` (via assignment, field/index
+/// mutation, `mut` method/call arguments, or nested expressions).
 fn collect_assigned_in_block(block: &HirBlock, out: &mut BTreeSet<LocalId>) {
     for stmt in &block.stmts {
         match stmt {
@@ -5403,6 +5592,10 @@ fn collect_assigned_in_block(block: &HirBlock, out: &mut BTreeSet<LocalId>) {
     }
 }
 
+/// Recursively records all [`LocalId`]s mutated within `expr` into `out`.
+///
+/// Used to determine the minimal set of outer locals that must be threaded as SSA block
+/// parameters across loop headers, `if`/`match` merges, and guarded `match` arms.
 fn collect_assigned_in_expr(expr: &HirExpr, out: &mut BTreeSet<LocalId>) {
     match &expr.kind {
         HirExprKind::Unary { expr: e, .. }
@@ -5629,6 +5822,8 @@ fn collect_assigned_in_expr(expr: &HirExpr, out: &mut BTreeSet<LocalId>) {
     }
 }
 
+/// Removes basic blocks unreachable from entry block `0` and densely renumbers the surviving
+/// blocks and all terminator jump targets to match their indices in the returned vector.
 fn prune_and_renumber_blocks(blocks: Vec<IrBlock>) -> Vec<IrBlock> {
     if blocks.is_empty() {
         return blocks;
