@@ -1,5 +1,33 @@
 //! Stage 4 Custom Perceus SSA Block-Parameter IR, HIR->IR lowering, Borrow Inference,
 //! Perceus RC Insertion, FBIP Reuse Optimization, Pretty-Printer, and RC/Token Verifier.
+//!
+//! `bf-ir` is the compiler's middle-end bridge between monomorphized Typed HIR (`bf-hir`) and
+//! downstream code generation (`bf-codegen`), runtime ABI shims (`bf-rt`), and CLI dump tools
+//! (`bf-cli`). It lowers a concrete [`HirProgram`] into a pure SSA IR with typed block parameters
+//! (zero PHI nodes) and executes a deterministic, four-stage Perceus pipeline ordered by
+//! [`PerceusPass`]:
+//!
+//! 1. [`lower`] (`pre-rc`): Lowers Typed HIR into SSA IR with explicit left-to-right evaluation,
+//!    short-circuiting control flow, and multi-value `mut_outs` returns.
+//! 2. [`borrow`] (`post-borrow`): Runs monotonic inter-procedural borrow inference to annotate
+//!    RC-typed parameters as [`ParamMode::Borrowed`] or [`ParamMode::Owned`].
+//! 3. [`rc`] (`post-rc`): Inserts balanced Perceus reference-counting operations (`dup`/`drop`)
+//!    via backward liveness analysis and branch-edge splitting.
+//! 4. [`fbip`] (`post-fbip`): Expands explicit `RawValWrite` operations and pairs eligible
+//!    intra-block `drop`/allocation sequences into linear `drop_reuse`/`alloc_reuse*` tokens.
+//!
+//! # Supporting Modules
+//!
+//! - [`ir`]: Core IR data structures (`IrModule`, `IrFunction`, `IrBlock`, `IrInst`, `IrType`),
+//!   re-exported at the crate root for convenience.
+//! - [`verify`]: Structural, typing, SSA dominance, RC-balance, and linear FBIP token verifier
+//!   parameterized by [`PerceusPass`].
+//! - [`pretty`]: Canonical IR formatter backing `bf dump perceus`.
+//!
+//! # Primary Entry Points
+//!
+//! Use [`lower_program`] for full compilation through [`PerceusPass::PostFbip`], or
+//! [`lower_program_to_pass`] to inspect or verify intermediate stages.
 
 pub mod borrow;
 pub mod fbip;
@@ -17,18 +45,44 @@ pub use verify::{VerifyError, verify_function, verify_function_at_pass, verify_m
 use bf_hir::HirProgram;
 
 /// Runs the full Stage 4 Perceus pipeline (`pre-rc` -> `post-borrow` -> `post-rc` -> `post-fbip`).
+///
+/// This is a convenience wrapper around [`lower_program_to_pass`] targeting
+/// [`PerceusPass::PostFbip`].
+///
+/// # Arguments
+/// * `hir` - Concrete, monomorphized Stage 3 Typed HIR program to lower.
+/// * `opts` - Lowering configuration (such as checked vs. wrapping integer overflow).
+///
+/// # Returns
+/// A fully lowered [`IrModule`] ready for [`verify_module`] and downstream code generation.
 pub fn lower_program(hir: &HirProgram, opts: LowerOptions) -> IrModule {
     lower_program_to_pass(hir, opts, PerceusPass::PostFbip)
 }
 
 /// Runs Stage 4 lowering and stops right after the requested [`PerceusPass`]
 /// (supporting `bf dump perceus --pass=pre-rc|post-borrow|post-rc|post-fbip`).
+///
+/// Because [`PerceusPass`] variants are ordered sequentially along the pipeline, each optional
+/// pass runs cumulatively when `pass` reaches or exceeds its stage.
+///
+/// # Arguments
+/// * `hir` - Concrete, monomorphized Stage 3 Typed HIR program to lower.
+/// * `opts` - Lowering configuration (such as checked vs. wrapping integer overflow).
+/// * `pass` - Final pipeline stage to execute before returning.
+///
+/// # Returns
+/// The resulting [`IrModule`] at the requested [`PerceusPass`] boundary. Pass the same `pass`
+/// value to [`verify_module_at_pass`] if validating an intermediate stage, since RC-balance and
+/// token-pairing checks only apply once `post-rc` and `post-fbip` have run.
 pub fn lower_program_to_pass(
     hir: &HirProgram,
     opts: LowerOptions,
     pass: PerceusPass,
 ) -> IrModule {
     let mut module = lower::lower_program_pre_rc(hir, opts);
+    // Passes have strict cumulative dependencies: borrow inference reads pre-rc SSA uses,
+    // RC insertion relies on finalized parameter modes, and FBIP pairs explicit RC drops
+    // with matching allocations.
     if pass >= PerceusPass::PostBorrow {
         borrow::infer_borrows(&mut module);
     }
@@ -41,13 +95,18 @@ pub fn lower_program_to_pass(
     module
 }
 
+/// Unit tests exercising the Stage 4 verifier invariants and end-to-end FBIP reuse fusion.
 #[cfg(test)]
 mod tests {
     use super::*;
     use bf_hir::{EffectSet, IntKind};
 
+    /// Ensures the verifier rejects non-dominating value uses across diverging branches and
+    /// jump edges whose argument count does not match the target block's parameter list.
     #[test]
     fn verifier_catches_dominance_and_arity_bugs() {
+        // `%v1` is defined only on the `then` branch (`bb1`), so returning it from the merge
+        // block (`bb2`) violates strict SSA dominance.
         let bad_dom = IrFunction {
             foreign: None,
             module: "main".into(),
@@ -160,6 +219,8 @@ mod tests {
         assert!(errs2.iter().any(|e| e.message.contains("passes 0 args")));
     }
 
+    /// Verifies post-FBIP ownership and linear token diagnostics: unfreed owned parameters
+    /// (RC leaks), duplicate drops on the same SSA value, and unconsumed `drop_reuse` tokens.
     #[test]
     fn verifier_catches_rc_leak_use_after_drop_and_fbip_token_bugs() {
         // 1. RC leak: owned `Str` param never dropped before return.
@@ -300,11 +361,14 @@ mod tests {
         assert!(errs3.iter().any(|e| e.message.contains("FBIP token leak")));
     }
 
+    /// Confirms that running `borrow` -> `rc` -> `fbip` on a functional update of a Perceus-boxed
+    /// record (>32 bytes inline) fuses the dropped input cell into a single in-place reuse pair
+    /// and passes full post-FBIP verification.
     #[test]
     fn fbip_fuses_boxed_record_and_variant_updates() {
         use std::collections::BTreeMap;
 
-        // 5 x i64 = 40 bytes > 32B -> Perceus-boxed record.
+        // 5 x i64 = 40 bytes > 32B -> Perceus-boxed record eligible for null-niche & FBIP reuse.
         let mut rec_fields = BTreeMap::new();
         for k in ["a", "b", "c", "d", "e"] {
             rec_fields.insert(k.to_string(), IrType::Int(IntKind::I64));
