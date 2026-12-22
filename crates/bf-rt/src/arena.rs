@@ -1,4 +1,24 @@
-//! Descriptor construction shared by the compiler and native runtime.
+//! Runtime `TypeOps` descriptor construction shared by the compiler and native runtimes.
+//!
+//! Translates lowered Blowfish [`IrType`]s, nominal [`IrTypeDef`] tables, and closure capture
+//! layouts into immutable C-ABI [`TypeOps`] descriptor graphs used for reference counting,
+//! structural equality, hashing, string formatting, and `repr_c` field marshaling.
+//!
+//! # Key Abstractions
+//!
+//! - [`mem_layout`], [`composite_field_offsets`], and [`variant_payload_layout`]: layout helpers
+//!   that mirror `bf-hir::layout` and `bf-ir::ir` so runtime descriptor offsets match generated
+//!   machine code exactly.
+//! - [`TypeOpsArena`]: memoizing owner of heap-allocated [`TypeOps`] and auxiliary descriptor
+//!   tables (`RecordOpsDesc`, `VariantOpsDesc`, `ArrayOpsDesc`, `NewtypeOpsDesc`,
+//!   `ClosureEnvOpsDesc`) with stable addresses for the lifetime of a JIT session or process.
+//!   Cyclic nominal types are supported by pre-allocating and caching a placeholder slot before
+//!   recursing into fields or ADT arm payloads.
+//! - [`Recipe`] and [`NativeDescriptors`]: process-independent metadata emitted by `bf-codegen`
+//!   and rehydrated once at startup in `bf-standalone` executables and `bf-staticlib` archives.
+//! - [`bf_rt_c_field`]: C-ABI bridge that copies `repr_c` fields between standalone Blowfish
+//!   values and inline embedded struct/array storage.
+
 use crate as bf_rt;
 use bf_hir::layout::{HEAP_HEADER_BYTES, align_up};
 use bf_hir::{FloatKind, IntKind, RangeKind};
@@ -13,11 +33,20 @@ use bf_rt::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ptr;
+
+/// Returns `(size, align)` in bytes for `ty` by delegating to [`IrType::mem_layout`].
 pub fn mem_layout(ty: &IrType) -> (usize, usize) {
     ty.mem_layout()
 }
 
-/// Computes `(offsets, total_size, max_align)` for an ordered sequence of fields/payloads.
+/// Computes C-style aligned layout for an ordered sequence of record fields or variant payloads.
+///
+/// Each element is aligned to its own alignment (clamped to at least `1`), and the total size is
+/// rounded up to the maximum alignment across all elements.
+///
+/// # Returns
+///
+/// `(offsets, total_size, max_align)` where `offsets[i]` is the byte offset of `fields[i]`.
 pub fn composite_field_offsets(fields: &[IrType]) -> (Vec<usize>, usize, usize) {
     let mut offsets = Vec::with_capacity(fields.len());
     let mut cur = 0usize;
@@ -34,6 +63,9 @@ pub fn composite_field_offsets(fields: &[IrType]) -> (Vec<usize>, usize, usize) 
 }
 
 /// Computes `(max_payload_size, max_payload_align)` across all arms of a `Variant` or `Adt`.
+///
+/// Arms with no payloads contribute size `0` and alignment `1`, so an empty or all-unit enum
+/// yields `(0, 1)`.
 pub fn variant_payload_layout(arms: &BTreeMap<String, Vec<IrType>>) -> (usize, usize) {
     let mut max_sz = 0usize;
     let mut max_align = 1usize;
@@ -45,31 +77,60 @@ pub fn variant_payload_layout(arms: &BTreeMap<String, Vec<IrType>>) -> (usize, u
     (max_sz, max_align)
 }
 
-/// Arena owning dynamically synthesized `TypeOps` descriptors for all composite/nominal `IrType`s
-/// used during a JIT session. Supports cyclic recursive nominal types by pre-allocating a stable
-/// `Box<TypeOps>` slot in `cache` before recursing into fields or ADT arm payloads.
+/// Arena owning dynamically synthesized [`TypeOps`] descriptors for all composite and nominal
+/// [`IrType`]s used during a JIT session or native process.
+///
+/// # Invariants
+///
+/// - Every returned `*const TypeOps` points either to a `'static` primitive singleton or to a
+///   `Box`-allocated entry stored inside one of this arena's `owned_*` vectors, keeping all
+///   addresses stable even as the vectors grow.
+/// - Sub-descriptor tables (`*_descs`, `*_fields`, `*_arms`, `*_payloads`) and interned UTF-8
+///   names (`owned_strings`) live as long as `self`, so pointers embedded inside `TypeOps`
+///   remain valid until the arena is dropped.
+/// - Cyclic recursive nominal types terminate by pre-allocating a stable `Box<TypeOps>` slot in
+///   `cache` via [`Self::alloc_placeholder`] before recursing into fields or ADT arm payloads.
+/// - After construction finishes and descriptors are published to generated code or worker
+///   threads, descriptors are treated as immutable.
 #[derive(Default)]
 #[allow(clippy::vec_box)] // Descriptor addresses must survive arena growth.
 pub struct TypeOpsArena {
+    /// Memoization table from lowered `IrType` to its canonical descriptor pointer.
     cache: HashMap<IrType, *const TypeOps>,
+    /// Heap-boxed `TypeOps` nodes whose addresses remain pinned across vector reallocations.
     owned_ops: Vec<Box<TypeOps>>,
+    /// Backing storage for `VariantOpsDesc` structs referenced by `TypeOps::extra`.
     owned_variant_descs: Vec<Box<VariantOpsDesc>>,
+    /// Backing storage for per-variant arm metadata slices.
     owned_variant_arms: Vec<Box<[VariantArmOps]>>,
+    /// Backing storage for per-arm payload field metadata slices.
     owned_variant_payloads: Vec<Box<[VariantPayloadOps]>>,
+    /// Backing storage for `RecordOpsDesc` structs (records, tuples, and inline `repr_c` views).
     owned_record_descs: Vec<Box<RecordOpsDesc>>,
+    /// Backing storage for record, tuple, and closure-environment field tables.
     owned_record_fields: Vec<Box<[RecordFieldOps]>>,
+    /// Backing storage for fixed-size `ArrayOpsDesc` structs.
     owned_array_descs: Vec<Box<ArrayOpsDesc>>,
+    /// Backing storage for nominal `NewtypeOpsDesc` structs.
     owned_newtype_descs: Vec<Box<NewtypeOpsDesc>>,
+    /// Backing storage for `ClosureEnvOpsDesc` structs.
     owned_closure_env_descs: Vec<Box<ClosureEnvOpsDesc>>,
+    /// Arena-owned UTF-8 byte slices backing type, field, and variant-arm names.
     owned_strings: Vec<Box<[u8]>>,
 }
 
+// SAFETY: Every raw pointer held by `TypeOpsArena` targets either a `'static` immutable runtime
+// singleton or a heap allocation exclusively owned by this arena. Once constructed, descriptors
+// are only read across threads (for example via `WorkerLease` / `NativeDescriptors`).
 unsafe impl Send for TypeOpsArena {}
 unsafe impl Sync for TypeOpsArena {}
 
 impl TypeOpsArena {
-    // Inline descriptors share the ordinary record's field table, but never
-    // trace or free a nested allocation. Arrays also need a new stride.
+    /// Builds an unboxed inline descriptor for a field embedded inside a `repr_c` record.
+    ///
+    /// Inline descriptors reuse the ordinary record's field table while clearing boxing flags and
+    /// header offsets so runtime traversal never dereferences or frees a nested heap box. Fixed
+    /// arrays are rebuilt with the element's inline stride so indexing matches the flat C layout.
     fn inline_ops(&mut self, t: &IrType, defs: &[IrTypeDef]) -> *const TypeOps {
         unsafe {
             if let IrType::Array(v, len) = t {
@@ -113,6 +174,9 @@ impl TypeOpsArena {
         }
     }
 
+    /// Copies `s` into an arena-owned UTF-8 byte slice and returns its raw `(ptr, len)` pair.
+    ///
+    /// Empty strings return `(ptr::null(), 0)` without allocating.
     fn intern_bytes(&mut self, s: &str) -> (*const u8, usize) {
         if s.is_empty() {
             return (ptr::null(), 0);
@@ -124,10 +188,14 @@ impl TypeOpsArena {
         (p, len)
     }
 
+    /// Allocates and caches a placeholder `TypeOps` slot for a nominal type before recursing into
+    /// its fields or variant arms.
+    ///
+    /// Populating exact `size`, `align`, and non-`None` placeholder `dup_fn`/`drop_fn` hooks when
+    /// `def.has_rc` is true is required up front so wrapper builders like `make_nullable_ops`
+    /// (for example `Node?` inside `type Node = { next: Node? }`) compute accurate sizes and
+    /// preserve reference-counting hooks before the final descriptor overwrites the slot.
     fn alloc_placeholder(&mut self, ty: &IrType, def: &IrTypeDef) -> *mut TypeOps {
-        // Populate exact `size`, `align`, and non-None placeholder `dup_fn`/`drop_fn` when
-        // `def.has_rc` BEFORE recursing into fields/arms so wrappers like `make_nullable_ops`
-        // (`Node?` inside `type Node = { next: Node? }`) compute the right layout and RC hooks!
         let mut boxed = Box::new(TypeOps {
             trace: bf_rt::Trace::Plain,
             size: def.size as usize,
@@ -147,6 +215,11 @@ impl TypeOpsArena {
         raw_ptr
     }
 
+    /// Constructs the [`TypeOps`] value and arena-owned [`VariantOpsDesc`] tables for a
+    /// structural variant or nominal ADT.
+    ///
+    /// Arm iteration order follows `BTreeMap` ordering so discriminants match the compiler's
+    /// canonical tag assignment.
     #[allow(clippy::too_many_arguments)]
     fn build_variant_ops_struct(
         &mut self,
@@ -211,8 +284,20 @@ impl TypeOpsArena {
         make_variant_ops(size, align, has_rc, desc_ptr)
     }
 
-    /// Builds a `TypeOps` descriptor whose `drop_elem` drops all captured fields of a closure
+    /// Builds a [`TypeOps`] descriptor whose `drop_elem` drops all captured fields of a closure
     /// environment box and frees the env allocation (`BfClosureEnvHeader` + captures).
+    ///
+    /// Unlike [`Self::get_or_build`], closure environment descriptors are not keyed in `cache`
+    /// because callers deduplicate them by [`Recipe::Environment`].
+    ///
+    /// # Arguments
+    ///
+    /// * `captures` - Ordered types of values captured by the closure.
+    /// * `type_defs` - Nominal type definitions referenced by any captured type.
+    ///
+    /// # Returns
+    ///
+    /// Arena-owned descriptor pointer valid for the lifetime of `self`.
     pub fn build_closure_env_ops(
         &mut self,
         captures: &[IrType],
@@ -248,6 +333,25 @@ impl TypeOpsArena {
         self.alloc_ops(make_closure_env_ops(desc_ptr))
     }
 
+    /// Returns the canonical, arena-owned [`TypeOps`] pointer for `ty`, building and caching it
+    /// on first request.
+    ///
+    /// Primitives reuse `'static` runtime singletons; structural types are memoized by `ty`;
+    /// `CheckedOverflow` lowers to a two-arm `Ok`/`Overflow` structural variant; and recursive
+    /// `Nominal` types resolve cycles by overwriting a pre-cached placeholder slot in place.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - Lowered IR type requiring a runtime descriptor.
+    /// * `type_defs` - Program's nominal type definitions indexed by `IrNominalRef::id`.
+    ///
+    /// # Returns
+    ///
+    /// Stable pointer to a [`TypeOps`] descriptor valid for the lifetime of `self`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a `Nominal` type references an out-of-bounds index in `type_defs`.
     pub fn get_or_build(&mut self, ty: &IrType, type_defs: &[IrTypeDef]) -> *const TypeOps {
         if let Some(&ptr) = self.cache.get(ty) {
             return ptr;
@@ -304,7 +408,9 @@ impl TypeOpsArena {
             }
             IrType::Nullable(inner) => {
                 let inner_ops = self.get_or_build(inner, type_defs);
-                // Both descriptors are stable allocations in this JIT's TypeOps arena.
+                // SAFETY: `inner_ops` is either a `'static` singleton or an arena-owned slot that
+                // outlives this descriptor; for cyclic nominals it already holds exact size/align
+                // and placeholder RC hooks.
                 self.alloc_ops(unsafe { make_nullable_ops(inner_ops, inner.uses_null_niche()) })
             }
             IrType::CheckedOverflow(inner) => {
@@ -450,8 +556,8 @@ impl TypeOpsArena {
                 self.alloc_ops(make_array_ops(sz, align, ty.is_rc(), desc_ptr))
             }
             IrType::Nominal(n) => {
-                // Pre-allocate and cache the stable `Box<TypeOps>` slot BEFORE recursing into
-                // fields/arms so cyclic recursive types (`List`, `Tree`, `Node`) terminate cleanly!
+                // Pre-allocate and cache the stable `Box<TypeOps>` slot before recursing into
+                // fields or arms so cyclic recursive types (`List`, `Tree`, `Node`) terminate.
                 let def = &type_defs[n.id.0 as usize];
                 let slot_ptr = self.alloc_placeholder(ty, def);
                 let display_name = if def.is_opaque {
@@ -464,6 +570,8 @@ impl TypeOpsArena {
                         let mut rf_vec = Vec::with_capacity(fields.len());
                         for f in fields {
                             let (name_ptr, name_len) = self.intern_bytes(&f.name);
+                            // `repr_c` structs embed nested records and arrays directly instead of
+                            // storing Perceus box pointers.
                             let fops = if def.repr_c {
                                 self.inline_ops(&f.ty, type_defs)
                             } else {
@@ -539,12 +647,17 @@ impl TypeOpsArena {
                         )
                     }
                 };
+                // SAFETY: `slot_ptr` points to the heap-boxed `TypeOps` already registered in
+                // `self.owned_ops` and `self.cache`; overwriting it patches the placeholder for
+                // every recursive back-edge that captured this address.
                 unsafe { *slot_ptr = final_ops };
                 return slot_ptr as *const TypeOps;
             }
             IrType::Range(kind, Some(elem)) => {
                 let e_ops = self.get_or_build(elem, type_defs);
                 let (sz, align) = mem_layout(ty);
+                // Pack range shape into `TypeOps::extra`:
+                // bit 0 = has_start, bit 1 = has_end, bit 2 = inclusive.
                 let has_start = matches!(
                     kind,
                     RangeKind::HalfOpen | RangeKind::Inclusive | RangeKind::From
@@ -582,6 +695,7 @@ impl TypeOpsArena {
         ptr
     }
 
+    /// Moves `ops` into a heap `Box` owned by `self` and returns its stable raw pointer.
     fn alloc_ops(&mut self, ops: TypeOps) -> *const TypeOps {
         let boxed = Box::new(ops);
         let ptr = &*boxed as *const TypeOps;
@@ -590,6 +704,10 @@ impl TypeOpsArena {
     }
 }
 
+/// Equality callback for non-empty `Range` values described by `TypeOps`.
+///
+/// Compares the first stored endpoint (start or end) and, when both endpoint flags (`extra & 3`)
+/// are set, the second endpoint located at byte offset `inner.size`.
 unsafe extern "C" fn range_eq(a: *const u8, b: *const u8, ops: *const TypeOps) -> u8 {
     let o = unsafe { &*ops };
     let inner = unsafe { &*o.inner_a };
@@ -604,6 +722,10 @@ unsafe extern "C" fn range_eq(a: *const u8, b: *const u8, ops: *const TypeOps) -
     1
 }
 
+/// Hash callback for non-empty `Range` values described by `TypeOps`.
+///
+/// Mixes the packed range-kind flags (`o.extra`) before the endpoint hashes so ranges sharing
+/// endpoints with different kinds (for example `1..5` vs `1..=5`) hash distinctly.
 unsafe extern "C" fn range_hash(a: *const u8, ops: *const TypeOps) -> u64 {
     let o = unsafe { &*ops };
     let inner = unsafe { &*o.inner_a };
@@ -616,6 +738,11 @@ unsafe extern "C" fn range_hash(a: *const u8, ops: *const TypeOps) -> u64 {
     h.finish()
 }
 
+/// Formatting callback for non-empty `Range` values, producing `"<start>..<end>"` or
+/// `"<start>..=<end>"` with omitted bounds rendered as empty strings.
+///
+/// Temporary endpoint strings returned by `inner.to_str_elem` are dropped after copying into Rust
+/// `String`s.
 unsafe extern "C" fn range_to_str(a: *const u8, ops: *const TypeOps) -> *mut bf_rt::BfBufHeader {
     let o = unsafe { &*ops };
     let inner = unsafe { &*o.inner_a };
@@ -643,19 +770,45 @@ unsafe extern "C" fn range_to_str(a: *const u8, ops: *const TypeOps) -> *mut bf_
     bf_rt::alloc_str_from_rust(&format!("{s1}{sep}{s2}"))
 }
 
-/// Native objects use process-independent descriptor indices. Rebuild the
-/// immutable graph once in the destination process, including closure layouts.
+/// Serializable instruction describing a single entry in a native descriptor table.
+///
+/// Native objects reference descriptors by process-independent integer indices; at process startup
+/// [`NativeDescriptors::load`] replays each `Recipe` to materialize runtime pointers.
 #[derive(serde::Serialize, serde::Deserialize, Hash, Eq, PartialEq, Clone)]
 pub enum Recipe {
+    /// Materializes a [`TypeOps`] descriptor for a value type via [`TypeOpsArena::get_or_build`].
     Value(IrType),
+    /// Materializes a closure-environment descriptor via [`TypeOpsArena::build_closure_env_ops`].
     Environment(Vec<IrType>),
+    /// Resolves to the process-wide [`bf_rt::WorkerLease`] pointer keeping the arena alive.
     Lease,
 }
+
+/// Process-lifetime table of reconstructed descriptor and lease pointers loaded from serialized
+/// native program metadata (`bf_program_metadata`).
 pub struct NativeDescriptors {
+    /// Shared lease keeping the backing [`TypeOpsArena`] alive for all worker threads.
     _lease: std::sync::Arc<bf_rt::WorkerLease>,
+    /// Resolved raw pointer addresses (`*const TypeOps` or `*const WorkerLease`) indexed by recipe ID.
     pointers: Vec<usize>,
 }
+
 impl NativeDescriptors {
+    /// Deserializes `(Vec<IrTypeDef>, Vec<Recipe>)` JSON metadata and reconstructs the immutable
+    /// descriptor graph in a fresh [`TypeOpsArena`].
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - UTF-8 JSON payload matching the tuple produced by `bf-codegen`.
+    ///
+    /// # Returns
+    ///
+    /// A table holding resolved pointers for every recipe and retaining the owning arena via
+    /// [`bf_rt::WorkerLease`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` cannot be deserialized as `(Vec<IrTypeDef>, Vec<Recipe>)`.
     pub fn load(bytes: &[u8]) -> Self {
         let (defs, recipes): (Vec<IrTypeDef>, Vec<Recipe>) =
             serde_json::from_slice(bytes).expect("native metadata");
@@ -669,23 +822,43 @@ impl NativeDescriptors {
                 Recipe::Lease => std::sync::Arc::as_ptr(&lease) as usize,
             })
             .collect();
+        // Publish the completed arena into the fresh lease so workers share its lifetime.
         assert!(lease.set(Box::new(arena)).is_ok());
         Self {
             _lease: lease,
             pointers,
         }
     }
+
+    /// Returns the raw pointer address materialized for recipe index `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i` is out of bounds for this descriptor table.
     pub fn get(&self, i: usize) -> usize {
         self.pointers[i]
     }
 }
 
-/// Copy a C field across the standalone/embedded representation boundary.
+/// Copies a `repr_c` record field across the standalone (possibly boxed) and embedded (flat
+/// inline) representation boundary.
+///
+/// # Arguments
+///
+/// * `obj` - Pointer to the enclosing `repr_c` record object (header included when boxed).
+/// * `ops` - Descriptor for the enclosing `repr_c` record.
+/// * `index` - Zero-based field index inside `ops`'s `RecordOpsDesc`.
+/// * `slot` - Source storage when `write != 0`, or destination storage when `write == 0`, for the
+///   field's standalone Blowfish representation described by `child`.
+/// * `child` - Standalone [`TypeOps`] descriptor for the field type.
+/// * `write` - Non-zero to write from `slot` into `obj` (consuming `slot`), or `0` to read from
+///   `obj` into freshly initialized storage at `slot`.
 ///
 /// # Safety
-/// `obj` must hold the record described by `ops` and `index` must select a
-/// field of standalone type `child`. A write consumes one owned value in
-/// `slot`. A read initializes fresh, disjoint storage at `slot`.
+///
+/// `obj` must hold the record described by `ops` and `index` must select a field of standalone
+/// type `child`. A write consumes one owned value in `slot` and drops it after copying. A read
+/// initializes fresh, disjoint storage at `slot`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_c_field(
     obj: *mut u8,
@@ -711,6 +884,13 @@ pub unsafe extern "C" fn bf_rt_c_field(
     }
 }
 
+/// Recursively copies bytes between an `inline` embedded C-layout location and a standalone
+/// Blowfish `slot`.
+///
+/// Boxed standalone records and arrays store a heap pointer in `slot`; reads allocate a fresh
+/// box via [`crate::bf_rt_alloc_box`] before writing into its payload, while writes read out of
+/// the existing box's payload. Arrays whose elements carry destructors are traversed
+/// element-by-element so nested boxed composites convert between standalone and inline strides.
 unsafe fn transfer(inline: *mut u8, flat: &TypeOps, slot: *mut u8, normal: &TypeOps, write: bool) {
     unsafe {
         let (offset, size) = match normal.trace {
@@ -736,6 +916,8 @@ unsafe fn transfer(inline: *mut u8, flat: &TypeOps, slot: *mut u8, normal: &Type
         if matches!(normal.trace, crate::Trace::Array) {
             let a = &*(normal.extra as *const ArrayOpsDesc);
             let b = &*(flat.extra as *const ArrayOpsDesc);
+            // Elements with a drop hook may themselves be boxed composites needing per-element
+            // conversion between `a.stride` (standalone) and `b.stride` (inline).
             if (*a.elem_ops).drop_fn.is_some() {
                 for j in 0..a.len {
                     transfer(
