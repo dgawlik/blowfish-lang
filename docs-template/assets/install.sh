@@ -1,10 +1,49 @@
 #!/usr/bin/env bash
-# Blowfish standalone toolchain installer for Linux and macOS
-# Usage: curl -fsSL https://dgawlik.github.io/blowfish-lang/install.sh | bash
+#
+# Blowfish standalone toolchain installer for Linux and macOS.
+#
+# Downloads a release tarball from GitHub Releases, verifies its SHA-256
+# checksum against the published SHA256SUMS manifest, installs the self-
+# contained bundle (bf, bf-analyzer, runtime/, and optional VS Code .vsix),
+# and optionally adds the install directory to the user's shell PATH.
+#
+# Usage:
+#   curl -fsSL https://dgawlik.github.io/blowfish-lang/install.sh | bash
+#
+# Environment variables:
+#   BF_VERSION         Release version to install (default: 0.4.0; optional leading 'v').
+#   BF_INSTALL_DIR     Destination directory (default: "$HOME/.blowfish").
+#   BF_NO_MODIFY_PATH  Set to "1" to skip editing shell startup files.
+#
+# Requirements:
+#   curl or wget, sha256sum or shasum, tar, awk, mktemp.
+#   Windows users should run install.ps1 via PowerShell instead.
+
+# Fail fast on command errors, unset variables, or failures inside pipelines.
 set -euo pipefail
 
+# Runs the complete installation workflow.
+#
+# Wrapping the entire script in main() ensures that when piped directly from
+# curl/wget into bash, execution only begins after the full script is parsed,
+# preventing partial-download hazards.
+#
+# Environment inputs:
+#   BF_VERSION, BF_INSTALL_DIR, BF_NO_MODIFY_PATH, SHELL, TMPDIR,
+#   XDG_CONFIG_HOME, HOME, PATH.
+#
+# Side effects:
+#   - Downloads release artifacts into a temporary directory (removed on exit).
+#   - Replaces BF_INSTALL_DIR with the extracted standalone toolchain.
+#   - Appends a PATH entry to the detected shell profile unless disabled.
+#   - Prints installation status, Gatekeeper guidance (macOS), and VS Code
+#     extension instructions to stdout/stderr.
+#
+# Exits non-zero on unsupported platforms, missing tools, checksum mismatches,
+# or unexpected archive layouts.
 main() {
     local version="${BF_VERSION:-0.4.0}"
+    # Accept both "0.4.0" and "v0.4.0" since release URLs prepend 'v'.
     version="${version#v}"
     local repo="dgawlik/blowfish-lang"
     local base_url="https://github.com/${repo}/releases/download/v${version}"
@@ -13,6 +52,7 @@ main() {
     os="$(uname -s)"
     arch="$(uname -m)"
 
+    # Map uname OS/architecture aliases to release archive target triples.
     case "${os}:${arch}" in
         Linux:x86_64|Linux:amd64)
             platform="linux-x64"
@@ -24,6 +64,7 @@ main() {
             platform="darwin-x64"
             ;;
         MINGW*:*|MSYS*:*|CYGWIN*:*)
+            # Redirect POSIX compatibility layers on Windows to the native installer.
             echo "error: Windows detected. Run the PowerShell installer instead:" >&2
             echo "  irm https://dgawlik.github.io/blowfish-lang/install.ps1 | iex" >&2
             exit 1
@@ -49,6 +90,14 @@ main() {
         exit 1
     fi
 
+    # Downloads a remote file to a local path using the selected HTTP client.
+    #
+    # Arguments:
+    #   $1  Source URL to fetch.
+    #   $2  Destination file path to write.
+    #
+    # Follows redirects and fails silently on HTTP errors (curl -fsSL) or
+    # suppresses progress output (wget -qO), aborting main() under set -e.
     download() {
         local url="$1"
         local dest="$2"
@@ -61,6 +110,7 @@ main() {
 
     local tmp_dir
     tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/bf-install.XXXXXX")"
+    # Always remove the staging directory on exit, including error exits.
     trap 'rm -rf "$tmp_dir"' EXIT
 
     echo "Installing Blowfish ${version} (${platform})..."
@@ -68,7 +118,8 @@ main() {
     download "$sums_url" "${tmp_dir}/SHA256SUMS"
     download "$archive_url" "${tmp_dir}/${archive_name}"
 
-    # Verify SHA-256 against the release SHA256SUMS file.
+    # Match both text-mode ("<hash>  <file>") and binary-mode ("<hash> *<file>")
+    # SHA256SUMS entries, normalizing the hex digest to lowercase for comparison.
     local expected_hash actual_hash
     expected_hash="$(awk -v name="$archive_name" '$2 == name || $2 == "*" name { print tolower($1); exit }' "${tmp_dir}/SHA256SUMS")"
     if [ -z "$expected_hash" ]; then
@@ -100,16 +151,19 @@ main() {
         exit 1
     fi
 
+    # Ensure executables retain +x bits even if archive metadata stripped them.
     chmod +x "${source_dir}/bf" "${source_dir}/bf-analyzer"
     if [ -f "${source_dir}/runtime/zig" ]; then
         chmod +x "${source_dir}/runtime/zig"
     fi
 
-    # Replace existing installation cleanly so runtime/ always stays beside bf.
+    # Replace existing installation cleanly so runtime/ always stays matched to bf.
     mkdir -p "$(dirname "$install_dir")"
     rm -rf "$install_dir"
     mv "$source_dir" "$install_dir"
 
+    # Persist install_dir on PATH for the user's default login/interactive shell.
+    # Uses literal substring matching (grep -Fq) to stay idempotent on re-runs.
     if [ "${BF_NO_MODIFY_PATH:-0}" != "1" ]; then
         local export_line="export PATH=\"${install_dir}:\$PATH\""
         local shell_name profile=""
@@ -117,6 +171,8 @@ main() {
         case "$shell_name" in
             zsh)  profile="$HOME/.zshrc" ;;
             bash)
+                # macOS terminal apps start login shells (.bash_profile), while Linux
+                # desktop terminals typically start non-login interactive shells (.bashrc).
                 if [ "$os" = "Darwin" ]; then
                     profile="$HOME/.bash_profile"
                 else
@@ -144,6 +200,7 @@ main() {
         fi
     fi
 
+    # Smoke-test the installed binary; failure on macOS commonly indicates Gatekeeper quarantine.
     local installed_version=""
     if installed_version="$("${install_dir}/bf" --version 2>/dev/null)"; then
         echo ""
@@ -157,6 +214,7 @@ main() {
         fi
     fi
 
+    # Wrap PATH in colons so exact directory boundaries are matched (avoiding prefix false positives).
     case ":${PATH}:" in
         *":${install_dir}:"*) ;;
         *)
@@ -165,6 +223,7 @@ main() {
             ;;
     esac
 
+    # Guard against SIGPIPE / non-zero exit under pipefail when no .vsix is bundled.
     local vsix
     vsix="$(find "$install_dir" -maxdepth 1 -name '*.vsix' | head -n 1 || true)"
     if [ -n "$vsix" ]; then
