@@ -1,10 +1,29 @@
 //! Stage 4 Custom Perceus SSA Block-Parameter IR data structures.
 //!
-//! Aligns 1:1 with LANGUAGE.md §8.3:
+//! Aligns 1:1 with `LANGUAGE.md §8.3`:
 //! - SSA basic blocks with typed block parameters (zero PHI nodes).
 //! - Explicit `owned`/`borrowed` parameter modes inferred by the Borrow Inference pass.
 //! - Multi-value returns for in-out `mut` parameters (`Call` / `Return` `mut_outs`).
 //! - First-class Perceus RC & FBIP instructions (`dup`, `drop`, `is_unique`, `drop_reuse`, `alloc_reuse`).
+//!
+//! # Role in the Compiler Pipeline
+//!
+//! This module defines the shared representation consumed by every Stage 4 pass and downstream
+//! backend:
+//! - `lower` constructs an [`IrModule`] at [`PerceusPass::PreRc`].
+//! - `borrow` infers [`ParamMode`] annotations for non-closure functions ([`PerceusPass::PostBorrow`]).
+//! - `rc` inserts balanced [`IrInst::Dup`]/[`IrInst::Drop`] and weak RC ops ([`PerceusPass::PostRc`]).
+//! - `fbip` expands `RawValWrite` and pairs eligible drops with allocations into linear
+//!   `DropReuse`/`AllocReuse*` reuse tokens ([`PerceusPass::PostFbip`]).
+//! - `verify` checks SSA integrity, dominance, types, RC balance, and linear token pairing.
+//! - `pretty` formats modules for `bf dump perceus`, and `bf-codegen` lowers them to Cranelift IR.
+//!
+//! # Key Invariants
+//!
+//! - [`IrType::mem_layout`] and boxing predicates mirror `bf_hir::layout` byte-for-byte so IR
+//!   offsets, RC insertion, and Cranelift codegen agree on every unboxed/boxed boundary.
+//! - [`IrInst::operand_uses`] is the single source of truth for instruction-level ownership modes
+//!   across borrow inference, RC insertion, and verification.
 
 use bf_hir::layout::{HEAP_HEADER_BYTES, UNBOXED_MAX_BYTES, align_up};
 use bf_hir::{ConcOp, HandleKind};
@@ -16,41 +35,70 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Dense identifier indexing into [`IrModule::type_defs`], shared with HIR.
 pub type IrNominalId = HirNominalId;
+/// Inline nominal type reference carrying precomputed layout flags to avoid cyclic recursion.
 pub type IrNominalRef = HirNominalRef;
 
+/// A single field within an [`IrTypeDefKind::Record`] definition with its computed byte offset.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct IrRecordField {
+    /// Field name as declared in source.
     pub name: String,
+    /// Lowered concrete IR type of the field.
     pub ty: IrType,
+    /// Byte offset from the start of the record payload (relative to payload start for boxed records).
     pub offset: u32,
 }
 
+/// Structural body of a monomorphized nominal type definition.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub enum IrTypeDefKind {
+    /// Product record with precomputed field offsets.
     Record { fields: Vec<IrRecordField> },
+    /// Tagged algebraic data type whose arms are stored in canonical sorted tag order.
     Adt { arms: BTreeMap<String, Vec<IrType>> },
+    /// Single-field nominal wrapper around `inner`.
     Newtype { inner: IrType },
 }
 
+/// Complete lowered metadata and layout description for a monomorphized nominal type.
+///
+/// Stored in [`IrModule::type_defs`] and referenced via [`IrNominalId`]. Precomputed flags mirror
+/// `bf_hir::layout` so downstream passes never recurse into self-referential definitions.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct IrTypeDef {
+    /// Whether this type follows C ABI layout rules (bypassing Perceus headers when embedded).
     pub repr_c: bool,
+    /// Unique index of this definition inside [`IrModule::type_defs`].
     pub id: IrNominalId,
+    /// Defining module path.
     pub module: String,
+    /// Monomorphized type name.
     pub name: String,
+    /// Whether internal fields/arms are encapsulated as an `opaque type`.
     pub is_opaque: bool,
+    /// Whether the type definition participates in a layout cycle (forces heap boxing).
     pub is_recursive: bool,
+    /// Whether values are Perceus-boxed on the heap (`[ header: i64 | payload ]`).
     pub is_boxed: bool,
+    /// Whether values own or transitively contain Perceus RC handles requiring `dup`/`drop`.
     pub has_rc: bool,
+    /// Whether `T?` encodes `None` as the zero-overhead `0x0` null pointer.
     pub uses_null_niche: bool,
+    /// Inline representation size in bytes (`8` when heap-boxed).
     pub size: u32,
+    /// Inline representation alignment in bytes (`8` when heap-boxed).
     pub align: u32,
+    /// Total heap allocation size in bytes including header and trailing alignment padding (when boxed).
     pub alloc_size: u32,
+    /// Byte offset from the heap object header to the start of the payload (when boxed).
     pub payload_offset: u32,
+    /// Record, ADT, or newtype definition body.
     pub kind: IrTypeDefKind,
 }
 
+/// Dense function-local SSA value identifier formatted as `%v<n>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct ValueId(pub u32);
 
@@ -60,6 +108,9 @@ impl fmt::Display for ValueId {
     }
 }
 
+/// Dense function-local basic block identifier formatted as `bb<n>`.
+///
+/// The entry block of every valid [`IrFunction`] is `bb0` (`BlockId(0)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct BlockId(pub u32);
 
@@ -69,22 +120,36 @@ impl fmt::Display for BlockId {
     }
 }
 
+/// Interned UTF-8 string index into [`IrModule::string_table`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct StringId(pub u32);
 
+/// Interned byte-literal index into [`IrModule::bytes_table`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct BytesId(pub u32);
 
 /// Selected Stage 4 Perceus IR pass for `bf dump perceus --pass=...` (`RUNTIME.md §6.2`).
+///
+/// Variants are ordered sequentially along the lowering pipeline so comparisons such as
+/// `pass >= PerceusPass::PostRc` select cumulative transformations and verification rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum PerceusPass {
+    /// Initial SSA IR directly after HIR lowering, before borrow inference or RC insertion.
     PreRc,
+    /// After borrow inference has annotated non-closure function parameters as `Owned` or `Borrowed`.
     PostBorrow,
+    /// After Perceus RC insertion has emitted balanced `dup`/`drop` and weak RC operations.
     PostRc,
+    /// Final IR after FBIP reuse optimization has expanded `RawValWrite` and paired reuse tokens.
     PostFbip,
 }
 
 impl PerceusPass {
+    /// Parses a CLI pass name (`"pre-rc"`, `"post-borrow"`, `"post-rc"`, `"post-fbip"`).
+    ///
+    /// # Returns
+    ///
+    /// `Some(pass)` for recognized pass names, or `None` otherwise.
     pub fn from_name(s: &str) -> Option<Self> {
         match s {
             "pre-rc" => Some(PerceusPass::PreRc),
@@ -95,6 +160,7 @@ impl PerceusPass {
         }
     }
 
+    /// Returns the canonical kebab-case CLI name for this pass.
     pub fn as_str(self) -> &'static str {
         match self {
             PerceusPass::PreRc => "pre-rc",
@@ -106,9 +172,18 @@ impl PerceusPass {
 }
 
 /// Perceus parameter ownership mode (`LANGUAGE.md §8.3`).
+///
+/// Governs who is responsible for balancing strong reference counts across a call or instruction
+/// boundary:
+/// - `Owned`: ownership transfers from caller/operand to callee/instruction, which must consume or
+///   drop the value.
+/// - `Borrowed`: caller retains ownership; callee/instruction may inspect the value (or `dup` it
+///   to retain its own copy) but must never drop it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum ParamMode {
+    /// Caller transfers ownership; callee must consume, return, or drop the value.
     Owned,
+    /// Caller retains ownership; callee borrows the value read-only without dropping it.
     Borrowed,
 }
 
@@ -122,13 +197,23 @@ impl fmt::Display for ParamMode {
 }
 
 /// Concrete SSA value types in Perceus IR.
+///
+/// All generics have already been monomorphized in Stage 3 HIR. Nominal types carry precomputed
+/// layout flags inside [`IrNominalRef`] so queries like [`IrType::mem_layout`] and
+/// [`IrType::is_rc`] remain O(1) on recursive types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
 pub enum IrType {
+    /// Opaque non-RC foreign raw pointer (`RawPtr[T]`).
     RawPtr(String),
+    /// Dynamic trait/interface fat pointer (`{ env_ptr, vtable_ptr }`).
     Dyn(String),
+    /// Fixed-width signed or unsigned integer primitive.
     Int(IntKind),
+    /// IEEE-754 floating-point primitive (`f32` or `f64`).
     Float(FloatKind),
+    /// 1-byte boolean value.
     Bool,
+    /// 4-byte Unicode scalar value.
     Char,
     /// Perceus RC `Str` pointer (`[ header: i64 | cap | len | utf8... ]`).
     Str,
@@ -140,6 +225,7 @@ pub enum IrType {
     Map(Box<IrType>, Box<IrType>),
     /// One weak handle plus any slice or dispatch words from the target.
     Weak(Box<IrType>),
+    /// Concurrency or runtime handle (such as threads, channels, or exclusive handles).
     Handle(HandleKind, Box<IrType>, Box<IrType>),
     /// Perceus RC `RawVal[T]` single-value heap box pointer.
     RawVal(Box<IrType>),
@@ -151,7 +237,9 @@ pub enum IrType {
     RcStats,
     /// Internal raw counter snapshot for `testing.rc_stats` / `assert_no_leaks`.
     RcRawSnapshot,
+    /// Zero-sized unit value.
     Unit,
+    /// Uninhabited diverging type (bottom type).
     Never,
     /// Multi-field checked downcast result `[#Ok(T) | #Overflow]` (preserved for Sprint 1 goldens).
     CheckedOverflow(Box<IrType>),
@@ -180,6 +268,19 @@ pub enum IrType {
 pub const CLOSURE_ENV_HEADER_BYTES: usize = 24;
 
 /// Computes `(capture_offsets, max_align, alloc_size)` for a closure environment box.
+///
+/// Captures are laid out sequentially immediately after [`CLOSURE_ENV_HEADER_BYTES`], with each
+/// capture aligned to its natural alignment from [`IrType::mem_layout`].
+///
+/// # Arguments
+///
+/// * `captures` - Types of the values captured by the closure in declaration order.
+///
+/// # Returns
+///
+/// A tuple `(offsets, max_align, alloc_size)` where `offsets[i]` is the byte offset of capture `i`
+/// from the start of the environment allocation, `max_align` is the maximum alignment (at least 8),
+/// and `alloc_size` is the total allocation size rounded up to `max_align`.
 pub fn compute_closure_env_layout(captures: &[IrType]) -> (Vec<usize>, usize, usize) {
     let mut offsets = Vec::with_capacity(captures.len());
     let mut cur = CLOSURE_ENV_HEADER_BYTES;
@@ -197,19 +298,24 @@ pub fn compute_closure_env_layout(captures: &[IrType]) -> (Vec<usize>, usize, us
 }
 
 impl IrType {
+    /// Returns `true` if this type is a signed or unsigned integer primitive.
     pub fn is_int(&self) -> bool {
         matches!(self, IrType::Int(_))
     }
 
+    /// Returns `true` if this type is a floating-point primitive (`f32` or `f64`).
     pub fn is_float(&self) -> bool {
         matches!(self, IrType::Float(_))
     }
 
+    /// Returns `true` if this type is an integer or floating-point numeric primitive.
     pub fn is_numeric(&self) -> bool {
         matches!(self, IrType::Int(_) | IrType::Float(_))
     }
 
     /// Canonical `(size, align)` in memory, matching `bf_hir::layout::mem_layout` byte-for-byte.
+    ///
+    /// Aggregates exceeding [`UNBOXED_MAX_BYTES`] decay to an 8-byte aligned heap pointer `(8, 8)`.
     pub fn mem_layout(&self) -> (usize, usize) {
         match self {
             IrType::Int(k) => {
@@ -227,8 +333,10 @@ impl IrType {
             | IrType::ReuseToken(_)
             | IrType::RawPtr(_)
             | IrType::ClosureEnv => (8, 8),
+            // Fat pointers: `{ env_ptr, vtable_ptr }` for `Dyn`, `{ fn_ptr, env_ptr }` for `Fn`.
             IrType::Dyn(_) | IrType::Fn { .. } => (16, 8),
             IrType::Handle(..) => (8, 8),
+            // Weak handles mirror the target word layout so extra slice/vtable words stay intact.
             IrType::Weak(target) => target.mem_layout(),
             IrType::Bytes => (24, 8),
             IrType::RcStats => (48, 8),
@@ -283,6 +391,7 @@ impl IrType {
         }
     }
 
+    /// Computes `(payload_size, max_align, is_boxed)` for an ordered sequence of aggregate fields.
     fn composite_payload_metrics<'a, I: Iterator<Item = &'a IrType>>(
         fields: I,
     ) -> (usize, usize, bool) {
@@ -299,6 +408,10 @@ impl IrType {
         (payload_size, max_align, payload_size > UNBOXED_MAX_BYTES)
     }
 
+    /// Computes `(unboxed_size, unboxed_align, is_boxed)` for a structural tagged variant.
+    ///
+    /// Unboxed variants reserve a 1-byte tag before the aligned payload and always align to at
+    /// least 8 bytes to match `bf_hir::layout::compute_variant_layout`.
     fn variant_unboxed_metrics(arms: &BTreeMap<String, Vec<IrType>>) -> (usize, usize, bool) {
         let mut max_payload_size = 0usize;
         let mut max_payload_align = 1usize;
@@ -337,7 +450,10 @@ impl IrType {
         }
     }
 
-    /// Returns `(payload_offset, alloc_size)` for a boxed composite/variant/nominal.
+    /// Returns `(payload_offset, alloc_size)` for a boxed composite, variant, or nominal type.
+    ///
+    /// For non-boxed/other types, returns `(0, 0)`. Allocation sizes are rounded up to an 8-byte
+    /// boundary after accounting for [`HEAP_HEADER_BYTES`] (and the 1-byte discriminant for variants).
     pub fn boxed_alloc_metrics(&self, type_defs: &[IrTypeDef]) -> (usize, usize) {
         match self {
             IrType::Nominal(n) => {
@@ -376,6 +492,7 @@ impl IrType {
                     max_psize = max_psize.max(align_up(cur, aa));
                     max_palign = max_palign.max(aa);
                 }
+                // Boxed variants store their 1-byte tag right after the Perceus header.
                 let po = align_up(HEAP_HEADER_BYTES + 1, max_palign.max(8));
                 (po, align_up(po + max_psize, 8))
             }
@@ -385,6 +502,10 @@ impl IrType {
 
     /// Returns `true` if this type owns or transitively contains a Perceus RC heap handle
     /// requiring `dup`/`drop` management.
+    ///
+    /// Note that `Bytes` owns an underlying RC buffer handle, `Dyn`/`Fn` may carry a heap
+    /// environment pointer, and any heap-boxed composite requires RC management even when its
+    /// fields are plain scalars.
     pub fn is_rc(&self) -> bool {
         match self {
             IrType::Str
@@ -403,6 +524,7 @@ impl IrType {
             }
             IrType::Record(fields) => self.is_boxed() || fields.values().any(IrType::is_rc),
             IrType::Tuple(elems) => self.is_boxed() || elems.iter().any(IrType::is_rc),
+            // Zero-length arrays hold no elements and therefore never carry element RC handles.
             IrType::Array(elem, len) => self.is_boxed() || (*len > 0 && elem.is_rc()),
             IrType::Int(_)
             | IrType::Float(_)
@@ -453,6 +575,8 @@ impl IrType {
     }
 
     /// Returns the sorted canonical index of a variant tag name.
+    ///
+    /// Returns `None` if `self` is not an [`IrType::Variant`] or does not contain `tag`.
     pub fn variant_tag_index(&self, tag: &str) -> Option<u8> {
         if let IrType::Variant(arms) = self {
             arms.keys().position(|k| k == tag).map(|i| i as u8)
@@ -462,6 +586,8 @@ impl IrType {
     }
 
     /// Returns the sorted canonical index of a tag on either a structural `Variant` or nominal `Adt`.
+    ///
+    /// Returns `None` if `self` is neither a structural variant nor a nominal ADT, or if `tag` is absent.
     pub fn variant_or_adt_tag_index(&self, tag: &str, type_defs: &[IrTypeDef]) -> Option<u8> {
         match self {
             IrType::Variant(arms) => arms.keys().position(|k| k == tag).map(|i| i as u8),
@@ -561,125 +687,186 @@ impl fmt::Display for IrType {
     }
 }
 
+/// Unary arithmetic or logical operator in [`IrInst::Unary`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum IrUnaryOp {
+    /// Numeric negation (`-x`).
     Neg,
+    /// Boolean or bitwise negation (`!x`).
     Not,
 }
 
+/// Binary arithmetic operator in [`IrInst::Binary`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum IrBinOp {
+    /// Addition (`+`).
     Add,
+    /// Subtraction (`-`).
     Sub,
+    /// Multiplication (`*`).
     Mul,
+    /// Division (`/`).
     Div,
+    /// Remainder (`%`).
     Rem,
 }
 
+/// Relational comparison operator in [`IrInst::Cmp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum IrCmpOp {
+    /// Equality (`==`).
     Eq,
+    /// Inequality (`!=`).
     Ne,
+    /// Less than (`<`).
     Lt,
+    /// Less than or equal (`<=`).
     Le,
+    /// Greater than (`>`).
     Gt,
+    /// Greater than or equal (`>=`).
     Ge,
 }
 
+/// Formal parameter descriptor on an [`IrFunction`].
 #[derive(Debug, Clone, Serialize)]
 pub struct IrParam {
+    /// SSA value bound in the entry block (`bb0`).
     pub value: ValueId,
+    /// Perceus ownership convention inferred by borrow inference (or pinned for closures).
     pub mode: ParamMode,
+    /// Whether this parameter is an in-out `mut` parameter returned via `mut_outs`.
     pub is_mut: bool,
+    /// Concrete parameter type.
     pub ty: IrType,
 }
 
+/// Immutable `.rodata` constant entry stored in [`IrModule::const_table`].
 #[derive(Debug, Clone, Serialize)]
 pub struct IrConstEntry {
+    /// Constant symbol name.
     pub name: String,
+    /// Lowered IR type of the constant.
     pub ty: IrType,
+    /// Compile-time constant payload.
     pub val: bf_hir::HirConstVal,
 }
 
+/// Complete Stage 4 Perceus IR compilation unit lowered from an HIR program.
 #[derive(Debug, Clone, Serialize)]
 pub struct IrModule {
+    /// All monomorphized nominal type definitions, indexed by [`IrNominalId`].
     pub type_defs: Vec<IrTypeDef>,
     /// Immortal `.rodata` `const` entries (`header == 0`, zero runtime heap allocation).
     pub const_table: Vec<IrConstEntry>,
+    /// All functions in the module, including lifted closures, adapters, and test thunks.
     pub functions: Vec<IrFunction>,
+    /// Index into `functions` for the program entry point, if present.
     pub main_fn: Option<usize>,
     /// Indices into `functions` for lifted `testing.expect_exit` thunks.
     pub expect_exit_thunks: Vec<usize>,
+    /// Interned UTF-8 string literals indexed by [`StringId`].
     pub string_table: Vec<String>,
+    /// Interned byte literals indexed by [`BytesId`].
     pub bytes_table: Vec<Vec<u8>>,
 }
 
+/// A single lowered function in SSA basic-block form with Perceus parameter modes.
 #[derive(Debug, Clone, Serialize)]
 pub struct IrFunction {
+    /// Foreign ABI signature when this entry represents an imported external function.
     pub foreign: Option<bf_hir::ForeignSig>,
+    /// Owning module path.
     pub module: String,
+    /// Lowered function name.
     pub name: String,
+    /// Whether this function is a unit test entry point.
     pub is_test: bool,
     /// When true, parameter modes are pinned to the canonical indirect-call ABI (`Owned` RC params,
     /// `Borrowed` hidden `%env: ClosureEnv` param 0).
     pub is_closure: bool,
+    /// Types of values captured in this closure's heap environment box (empty for non-closures).
     pub capture_tys: Vec<IrType>,
+    /// Formal parameters bound in entry block `bb0`.
     pub params: Vec<IrParam>,
     /// Indices into `params` for in-out `mut` parameters returned alongside `ret_ty`.
     pub mut_param_indices: Vec<usize>,
+    /// Primary return value type.
     pub ret_ty: IrType,
+    /// Whether the function may perform observable effects.
     pub is_effectful: bool,
+    /// Inferred concrete effect set propagated from HIR.
     pub effects: EffectSet,
+    /// Basic blocks comprising the function CFG (`blocks[0]` is entry `bb0`).
     pub blocks: Vec<IrBlock>,
 }
 
+/// An SSA basic block with typed block parameters (replacing PHI nodes) and a single terminator.
 #[derive(Debug, Clone, Serialize)]
 pub struct IrBlock {
+    /// Block identifier matching its index in [`IrFunction::blocks`].
     pub id: BlockId,
+    /// Typed SSA parameters populated by predecessor terminators on incoming edges.
     pub params: Vec<(ValueId, IrType)>,
+    /// Straight-line instructions executed sequentially before `terminator`.
     pub insts: Vec<IrInst>,
+    /// Control-flow transfer ending this block.
     pub terminator: IrTerminator,
 }
 
+/// Primitive SSA instruction set for Stage 4 Perceus IR.
+///
+/// Covers constants, concurrency/shared-RC transitions, weak references, Perceus RC and FBIP reuse
+/// primitives, aggregate construction/projection, closures and dynamic dispatch, runtime container
+/// operations, testing primitives, arithmetic/comparisons/casts, and direct/intrinsic calls.
 #[derive(Debug, Clone, Serialize)]
 pub enum IrInst {
+    /// Transitions a value's reachable heap graph to shared atomic RC mode before cross-thread transfer.
     MarkShared {
         val: ValueId,
         ty: IrType,
     },
+    /// Allocates a one-shot reply channel paired with `worker`, defining both `dst` and the waiter token (`usize`).
     ReplyNew {
         dst: ValueId,
         waiter: ValueId,
         worker: ValueId,
         ty: IrType,
     },
+    /// Materializes a signed integer constant of type `ty`.
     ConstInt {
         dst: ValueId,
         ty: IrType,
         val: i128,
     },
+    /// Materializes an unsigned integer constant of type `ty`.
     ConstUint {
         dst: ValueId,
         ty: IrType,
         val: u128,
     },
+    /// Materializes a floating-point constant of type `ty`.
     ConstFloat {
         dst: ValueId,
         ty: IrType,
         val: f64,
     },
+    /// Materializes a boolean constant.
     ConstBool {
         dst: ValueId,
         val: bool,
     },
+    /// Materializes a Unicode scalar (`char`) constant.
     ConstChar {
         dst: ValueId,
         val: char,
     },
+    /// Loads an interned UTF-8 string literal from [`IrModule::string_table`].
     ConstStr {
         dst: ValueId,
         str_id: StringId,
     },
+    /// Loads an interned byte-slice literal from [`IrModule::bytes_table`].
     ConstBytes {
         dst: ValueId,
         bytes_id: BytesId,
@@ -690,10 +877,12 @@ pub enum IrInst {
         const_id: usize,
         ty: IrType,
     },
+    /// Materializes the null value of `Nullable(inner_ty)`.
     ConstNull {
         dst: ValueId,
         inner_ty: IrType,
     },
+    /// Materializes the zero-sized `Unit` value.
     ConstUnit {
         dst: ValueId,
     },
@@ -703,19 +892,23 @@ pub enum IrInst {
         val: ValueId,
         target: IrType,
     },
+    /// Attempts to upgrade a weak handle to `Nullable(target)`, zeroing trailing words on failure.
     WeakUpgrade {
         dst: ValueId,
         val: ValueId,
         target: IrType,
     },
+    /// Tests whether the heap object backing a weak handle is still alive.
     WeakIsAlive {
         dst: ValueId,
         val: ValueId,
     },
+    /// Increments the weak reference count on `val`'s managed handle word.
     WeakDup {
         val: ValueId,
         ty: IrType,
     },
+    /// Decrements the weak reference count on `val`'s managed handle word.
     WeakDrop {
         val: ValueId,
         ty: IrType,
@@ -737,6 +930,10 @@ pub enum IrInst {
         ty: IrType,
     },
     /// Perceus FBIP `drop_reuse`: drops children and returns reuse token if `header == 1`, else drops and returns null token.
+    ///
+    /// When `observer_write` is `true` (emitted only when lowering `MutMethodOp::RawValWrite`),
+    /// runtime codegen calls `rawval_write_prepare` so an observed thread-local strong-unique cell
+    /// may be reused in place without leaking weak observers to unrelated allocations.
     DropReuse {
         observer_write: bool,
         dst: ValueId,
@@ -756,21 +953,25 @@ pub enum IrInst {
         elem_ty: IrType,
         val: ValueId,
     },
+    /// Wraps `val` into a non-null `Nullable(inner_ty)` value.
     MakeSome {
         dst: ValueId,
         inner_ty: IrType,
         val: ValueId,
     },
+    /// Tests whether a `Nullable(inner_ty)` value is present (`Some`).
     NullableIsSome {
         dst: ValueId,
         inner_ty: IrType,
         val: ValueId,
     },
+    /// Extracts the inner value from a `Nullable(inner_ty)` known to be present.
     NullableUnwrap {
         dst: ValueId,
         inner_ty: IrType,
         val: ValueId,
     },
+    /// Constructs a range value from optional `start` and `end` bounds according to `kind`.
     MakeRange {
         dst: ValueId,
         kind: RangeKind,
@@ -778,18 +979,21 @@ pub enum IrInst {
         start: Option<ValueId>,
         end: Option<ValueId>,
     },
+    /// Extracts the lower bound from a range value.
     RangeStart {
         dst: ValueId,
         kind: RangeKind,
         elem_ty: IrType,
         range: ValueId,
     },
+    /// Extracts the upper bound from a range value.
     RangeEnd {
         dst: ValueId,
         kind: RangeKind,
         elem_ty: IrType,
         range: ValueId,
     },
+    /// Constructs an unboxed structural variant or nominal ADT with canonical tag index `tag_idx`.
     MakeVariant {
         dst: ValueId,
         ty: IrType,
@@ -811,11 +1015,13 @@ pub enum IrInst {
         tag_idx: u8,
         payloads: Vec<(ValueId, IrType)>,
     },
+    /// Reads the `u8` canonical tag discriminant from a variant or nominal ADT.
     VariantTag {
         dst: ValueId,
         ty: IrType,
         val: ValueId,
     },
+    /// Reads payload slot `payload_idx` of arm `tag_idx` from a variant or nominal ADT (returns owned).
     VariantPayload {
         dst: ValueId,
         variant_ty: IrType,
@@ -889,6 +1095,9 @@ pub enum IrInst {
         dst_ty: IrType,
     },
     /// Constructs a closure value `{ fn_ptr, env_ptr }` capturing values by owned Perceus snapshot.
+    ///
+    /// When `vtable` is `Some((type_id, method_fn_indices))`, codegen instead emits a `Dyn` fat
+    /// pointer `{ env_ptr, vtable_ptr }` referencing the generated method dispatch table.
     MakeClosure {
         vtable: Option<(usize, Vec<usize>)>,
         dst: ValueId,
@@ -912,6 +1121,11 @@ pub enum IrInst {
         ty: IrType,
     },
     /// Indirect call through a first-class function/closure value (`callee` borrowed, `args` owned).
+    ///
+    /// When `slot` is `Some(index)`, `callee` is a `Dyn` fat pointer `{ env_ptr, vtable_ptr }` and
+    /// dispatch loads entry `index` (byte offset `index * 8`) from the vtable; `slot == Some(0)`
+    /// reads the slot-0 metadata word directly without invoking a function. When `mut_out` is
+    /// `Some`, the callee returns an updated receiver/value alongside `ret_ty`.
     CallIndirect {
         mut_out: Option<(ValueId, IrType)>,
         slot: Option<usize>,
@@ -944,21 +1158,25 @@ pub enum IrInst {
         to_ty: IrType,
         val: ValueId,
     },
+    /// Concatenates two borrowed `Str` values into a new owned `Str`.
     StrConcat {
         dst: ValueId,
         lhs: ValueId,
         rhs: ValueId,
     },
+    /// Formats a value of type `ty` into a newly allocated `Str`.
     ToStr {
         dst: ValueId,
         val: ValueId,
         ty: IrType,
     },
+    /// Computes the `u64` hash of a borrowed value of type `ty`.
     Hash {
         dst: ValueId,
         val: ValueId,
         ty: IrType,
     },
+    /// Reads field `field_idx` from a built-in runtime struct (such as `RcStats`).
     StructField {
         dst: ValueId,
         val: ValueId,
@@ -966,6 +1184,7 @@ pub enum IrInst {
         field_idx: u8,
         field_ty: IrType,
     },
+    /// Invokes a built-in runtime constructor (including concurrency ops in [`ConcOp`]).
     CtorCall {
         dst: ValueId,
         op: CtorOp,
@@ -973,6 +1192,7 @@ pub enum IrInst {
         arg_tys: Vec<IrType>,
         ret_ty: IrType,
     },
+    /// Invokes a read-only method on a built-in runtime container or handle.
     ReadMethod {
         dst: ValueId,
         op: ReadMethodOp,
@@ -982,6 +1202,7 @@ pub enum IrInst {
         arg_tys: Vec<IrType>,
         ret_ty: IrType,
     },
+    /// Invokes a mutating method on an owned receiver, returning both `dst` and updated `new_recv`.
     MutMethod {
         dst: ValueId,
         new_recv: ValueId,
@@ -992,6 +1213,7 @@ pub enum IrInst {
         arg_tys: Vec<IrType>,
         ret_ty: IrType,
     },
+    /// Reads an element from a container (`Vec`, `Map`, `Bytes`, etc.) at `index`.
     IndexRead {
         dst: ValueId,
         receiver: ValueId,
@@ -1000,6 +1222,7 @@ pub enum IrInst {
         idx_ty: IrType,
         elem_ty: IrType,
     },
+    /// Updates an element in an owned container, producing the updated handle in `new_recv`.
     IndexWrite {
         new_recv: ValueId,
         receiver: ValueId,
@@ -1009,11 +1232,13 @@ pub enum IrInst {
         val: ValueId,
         val_ty: IrType,
     },
+    /// Evaluates a test assertion, returning `[#Fail(str) | #Ok(unit)]`.
     TestingAssert {
         dst: ValueId,
         cond: ValueId,
         msg: Option<ValueId>,
     },
+    /// Evaluates a test equality/inequality assertion, returning `[#Fail(str) | #Ok(unit)]`.
     TestingAssertEq {
         dst: ValueId,
         actual: ValueId,
@@ -1021,27 +1246,33 @@ pub enum IrInst {
         op_ty: IrType,
         negate: bool,
     },
+    /// Unconditionally fails the current test with an owned message, returning `[#Fail(str) | #Ok(unit)]`.
     TestingFail {
         dst: ValueId,
         msg: ValueId,
     },
+    /// Runs lifted thunk `thunk_id` and verifies it exits with `expected_code`.
     TestingExpectExit {
         dst: ValueId,
         expected_code: ValueId,
         thunk_id: u32,
     },
+    /// Captures the runtime's current raw RC allocation/free counter snapshot.
     RcRawSnapshot {
         dst: ValueId,
     },
+    /// Computes the [`IrType::RcStats`] delta between two [`IrType::RcRawSnapshot`] values.
     RcStatsDiff {
         dst: ValueId,
         before: ValueId,
         after: ValueId,
     },
+    /// Checks an [`IrType::RcStats`] diff for zero leaks, returning `[#Fail(str) | #Ok(unit)]`.
     TestingCheckNoLeaks {
         dst: ValueId,
         stats: ValueId,
     },
+    /// Unary arithmetic or logical operation; traps on overflow when `checked` is `true`.
     Unary {
         dst: ValueId,
         op: IrUnaryOp,
@@ -1049,6 +1280,7 @@ pub enum IrInst {
         operand: ValueId,
         checked: bool,
     },
+    /// Binary arithmetic operation; traps on overflow when `checked` is `true`.
     Binary {
         dst: ValueId,
         op: IrBinOp,
@@ -1057,6 +1289,7 @@ pub enum IrInst {
         rhs: ValueId,
         checked: bool,
     },
+    /// Relational comparison producing a `Bool`.
     Cmp {
         dst: ValueId,
         op: IrCmpOp,
@@ -1064,33 +1297,39 @@ pub enum IrInst {
         lhs: ValueId,
         rhs: ValueId,
     },
+    /// Lossless numeric widening conversion from `from_ty` to `to_ty`.
     Widen {
         dst: ValueId,
         from_ty: IrType,
         to_ty: IrType,
         val: ValueId,
     },
+    /// Explicit truncating or lossy numeric cast from `from_ty` to `to_ty`.
     TruncCast {
         dst: ValueId,
         from_ty: IrType,
         to_ty: IrType,
         val: ValueId,
     },
+    /// Range-checked numeric downcast producing `CheckedOverflow(to_ty)`.
     TryCast {
         dst: ValueId,
         from_ty: IrType,
         to_ty: IrType,
         val: ValueId,
     },
+    /// Tests whether a `CheckedOverflow` value holds `#Ok`.
     CheckedIsOk {
         dst: ValueId,
         val: ValueId,
     },
+    /// Extracts the `#Ok(inner_ty)` payload from a `CheckedOverflow` value known to succeed.
     CheckedUnwrap {
         dst: ValueId,
         inner_ty: IrType,
         val: ValueId,
     },
+    /// Direct call to `module.functions[callee_idx]`.
     Call {
         dst: ValueId,
         /// Updated SSA values returned by Cranelift multi-value return for in-out `mut` params.
@@ -1100,6 +1339,7 @@ pub enum IrInst {
         args: Vec<ValueId>,
         ret_ty: IrType,
     },
+    /// Call to a compiler-recognized scalar or math intrinsic.
     CallIntrinsic {
         dst: ValueId,
         intrinsic: Intrinsic,
@@ -1110,7 +1350,12 @@ pub enum IrInst {
 }
 
 impl IrInst {
-    /// All SSA values defined by this instruction along with their types.
+    /// Returns all SSA values defined by this instruction along with their types.
+    ///
+    /// Multi-result instructions (`ReplyNew`, `MutMethod`, `CallIndirect` with `mut_out`, `Call`
+    /// with `mut_outs`) return their primary result followed by auxiliary/in-out definitions.
+    /// Pure side-effect instructions (`Dup`, `Drop`, `WeakDup`, `WeakDrop`, `MarkShared`) return
+    /// an empty vector.
     pub fn defs(&self) -> Vec<(ValueId, IrType)> {
         match self {
             IrInst::ReplyNew {
@@ -1158,6 +1403,10 @@ impl IrInst {
         }
     }
 
+    /// Returns the sole SSA definition and its type when this instruction defines a single result.
+    ///
+    /// Returns `None` for zero-result instructions (such as RC barriers) and multi-result
+    /// instructions (`Call`, `MutMethod`, `ReplyNew`, etc.) handled by [`IrInst::defs`].
     pub fn single_def(&self) -> Option<(ValueId, IrType)> {
         let (dst, ty) = match self {
             IrInst::ConstInt { dst, ty, .. }
@@ -1264,6 +1513,14 @@ impl IrInst {
 
     /// Single source of truth for operand ownership requirements across borrow inference,
     /// Perceus RC insertion, and the Perceus IR Verifier.
+    ///
+    /// # Arguments
+    ///
+    /// * `module` - Enclosing module used to look up callee parameter modes on [`IrInst::Call`].
+    ///
+    /// # Returns
+    ///
+    /// `(value, mode)` pairs for every SSA operand read by this instruction.
     pub fn operand_uses(&self, module: &IrModule) -> Vec<(ValueId, ParamMode)> {
         use ParamMode::{Borrowed, Owned};
         match self {
@@ -1365,6 +1622,8 @@ impl IrInst {
             | IrInst::Hash { val, .. }
             | IrInst::StructField { val, .. } => vec![(*val, Borrowed)],
 
+            // Transferring concurrency ops always take ownership of their final argument
+            // (the spawned closure/value or message sent across threads); handles remain borrowed.
             IrInst::CtorCall {
                 op: CtorOp::Concurrent(op),
                 args,
@@ -1441,6 +1700,8 @@ impl IrInst {
             IrInst::IndexRead {
                 receiver, index, ..
             } => vec![(*receiver, Borrowed), (*index, Borrowed)],
+            // Map writes store the key inside the table and therefore consume `index`;
+            // integer-indexed containers only borrow `index`.
             IrInst::IndexWrite {
                 receiver,
                 recv_ty,
@@ -1480,6 +1741,8 @@ impl IrInst {
             | IrInst::CheckedIsOk { val, .. }
             | IrInst::CheckedUnwrap { val, .. } => vec![(*val, Borrowed)],
 
+            // Default to `Owned` when callee metadata is unavailable (e.g. out-of-bounds index)
+            // so verification fails conservatively rather than silently under-counting RC drops.
             IrInst::Call {
                 callee_idx, args, ..
             } => {
@@ -1499,6 +1762,7 @@ impl IrInst {
         }
     }
 
+    /// Returns all SSA operand [`ValueId`]s read by this instruction without querying callee modes.
     pub fn used_values(&self) -> Vec<ValueId> {
         match self {
             IrInst::ConstInt { .. }
@@ -1635,12 +1899,15 @@ impl IrInst {
     }
 }
 
+/// Control-flow transfer instruction ending an [`IrBlock`].
 #[derive(Debug, Clone, Serialize)]
 pub enum IrTerminator {
+    /// Unconditional branch passing `args` to `target`'s block parameters.
     Jump {
         target: BlockId,
         args: Vec<ValueId>,
     },
+    /// Conditional branch selecting `then_bb` or `else_bb` based on boolean `cond`.
     BrIf {
         cond: ValueId,
         then_bb: BlockId,
@@ -1648,15 +1915,18 @@ pub enum IrTerminator {
         else_bb: BlockId,
         else_args: Vec<ValueId>,
     },
+    /// Returns from the enclosing function, optionally carrying a primary return value.
     Return {
         val: Option<ValueId>,
         /// Updated values of in-out `mut` parameters returned via Cranelift multi-value return.
         mut_outs: Vec<ValueId>,
     },
+    /// Marks a control-flow point that must never be reached at runtime (e.g. after diverging calls).
     Unreachable,
 }
 
 impl IrTerminator {
+    /// Returns the list of successor basic block IDs reachable via this terminator.
     pub fn successors(&self) -> Vec<BlockId> {
         match self {
             IrTerminator::Jump { target, .. } => vec![*target],
@@ -1667,6 +1937,7 @@ impl IrTerminator {
         }
     }
 
+    /// Returns all SSA [`ValueId`]s consumed by this terminator (condition, branch args, return values).
     pub fn used_values(&self) -> Vec<ValueId> {
         match self {
             IrTerminator::Jump { args, .. } => args.clone(),
@@ -1698,16 +1969,24 @@ impl IrTerminator {
 /// Per-function IR & Perceus RC telemetry emitted by `bf dump perceus --json` (`RUNTIME.md §6.2`).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PerceusFnStats {
+    /// Total number of basic blocks in the function.
     pub block_count: usize,
+    /// Total number of non-terminator instructions across all basic blocks.
     pub inst_count: usize,
+    /// Number of [`IrInst::Dup`] instructions.
     pub dup_count: usize,
+    /// Number of [`IrInst::Drop`] instructions (plus unlowered `RawValWrite` ops pre-FBIP).
     pub drop_count: usize,
+    /// Number of FBIP `AllocReuse*` instructions eligible for in-place cell reuse.
     pub fbip_reuse_count: usize,
+    /// Number of weak-reference management instructions (`WeakNew`/`Upgrade`/`IsAlive`/`Dup`/`Drop`).
     pub weak_op_count: usize,
+    /// Number of [`IrInst::MarkShared`] cross-thread promotion barriers.
     pub mark_shared_count: usize,
 }
 
 impl IrFunction {
+    /// Aggregates block, instruction, RC, weak-reference, sharing, and FBIP reuse counts.
     pub fn stats(&self) -> PerceusFnStats {
         let mut stats = PerceusFnStats {
             block_count: self.blocks.len(),
@@ -1724,6 +2003,7 @@ impl IrFunction {
                     | IrInst::WeakDup { .. }
                     | IrInst::WeakDrop { .. } => stats.weak_op_count += 1,
                     IrInst::Dup { .. } => stats.dup_count += 1,
+                    // Before FBIP runs, `RawValWrite` stands in for the drop-and-reuse pair it lowers to.
                     IrInst::MutMethod {
                         op: MutMethodOp::RawValWrite,
                         ..
@@ -1740,6 +2020,9 @@ impl IrFunction {
     }
 
     /// Returns the next unused `ValueId` in this function.
+    ///
+    /// Scans all block parameters and instruction definitions to guarantee fresh IDs do not collide
+    /// with existing SSA definitions.
     pub fn next_value_id(&self) -> u32 {
         let mut max_id = 0u32;
         for bb in &self.blocks {
