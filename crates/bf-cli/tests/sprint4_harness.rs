@@ -1,14 +1,33 @@
-//! Sprint 4 Automated Integration, Leak-Check, Module Encapsulation & Perceus IR Dump Harness.
+//! Sprint 4 automated integration, leak-check, module encapsulation, and Perceus IR dump harness.
+//!
+//! This integration test suite exercises the compiled `bf` CLI binary against the Sprint 4
+//! fixtures in `tests/sprint4` and isolated temporary multi-module projects. It verifies:
+//! - End-to-end execution of the Sprint 4 test suite with `--check-leaks --json`, confirming
+//!   balanced reference-counting statistics and that dependency-module `test_*` functions are
+//!   never discovered or run as root tests.
+//! - Perceus IR emission and pass verification (`pre-rc`, `post-borrow`, `post-rc`, `post-fbip`)
+//!   for immortal `.rodata` constants, repeat/sliced array lowering, and closure invocation.
+//! - Cross-module visibility, `pub use` opacity preservation, import diagnostics, and shadowing
+//!   warnings reported by `bf dump hir`.
 
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// Returns the path to the `bf` CLI binary compiled by Cargo for this integration test crate.
 fn bf_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_bf"))
 }
 
+/// Resolves the repository workspace root directory.
+///
+/// Cargo sets `CARGO_MANIFEST_DIR` to `crates/bf-cli`, so walking up two parent directories
+/// yields the workspace root where relative fixture paths like `tests/sprint4` live.
+///
+/// # Panics
+///
+/// Panics if `CARGO_MANIFEST_DIR` does not have at least two parent directories.
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -18,6 +37,19 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Executes the `bf` CLI binary with the given arguments from [`workspace_root`].
+///
+/// # Arguments
+///
+/// * `args` - Command-line arguments forwarded verbatim to `bf`.
+///
+/// # Returns
+///
+/// The captured process [`Output`], including exit status, stdout, and stderr.
+///
+/// # Panics
+///
+/// Panics if the `bf` executable fails to spawn.
 fn run_bf(args: &[&str]) -> Output {
     Command::new(bf_bin())
         .args(args)
@@ -26,6 +58,14 @@ fn run_bf(args: &[&str]) -> Output {
         .expect("failed to execute `bf` binary")
 }
 
+/// Verifies that the Sprint 4 `.bf` test suite passes with zero reference-counting leaks.
+///
+/// Runs `bf test tests/sprint4 --check-leaks --json` and enforces that:
+/// - The command exits successfully and emits valid JSON matching the expected summary schema.
+/// - At least 12 tests execute and every test passes (`failed == 0`, `passed == total`).
+/// - Dependency module test functions (specifically `test_dep_module_should_not_run`) are
+///   excluded from root test execution.
+/// - Every test finishes with both `live_bytes == 0` and `allocs == frees`.
 #[test]
 fn sprint4_bf_test_suite_check_leaks() {
     let out = run_bf(&["test", "tests/sprint4", "--check-leaks", "--json"]);
@@ -54,6 +94,8 @@ fn sprint4_bf_test_suite_check_leaks() {
             "dependency module test_* must never be executed as a root test"
         );
         let rc = &t["rc_stats"];
+        // Assert both zero live bytes and balanced alloc/free counts to catch retained allocations
+        // as well as mismatched RC bookkeeping.
         assert_eq!(
             rc["live_bytes"].as_u64().unwrap(),
             0,
@@ -67,6 +109,16 @@ fn sprint4_bf_test_suite_check_leaks() {
     }
 }
 
+/// Verifies Perceus IR lowering and pass verification for Sprint 4 language features.
+///
+/// Invokes `bf dump perceus` on representative Sprint 4 test fixtures to confirm:
+/// 1. All passes (`pre-rc`, `post-borrow`, `post-rc`, `post-fbip`) succeed on
+///    `const_generics_and_rodata_test.bf` and `post-fbip` emits `const.rodata` for immortal
+///    `.rodata` constants.
+/// 2. `large_arrays_and_cow_test.bf` lowers repeat array literals and rest-pattern slicing to
+///    `make_array_repeat` and `array_slice`.
+/// 3. `closures_and_iterators_test.bf` lowers closures to `make_closure`, `call_indirect`, and
+///    `fn_value`.
 #[test]
 fn sprint4_perceus_dump_emits_closures_const_data_and_boxed_arrays() {
     // 1. Verify `.rodata` `const_data` emission and all Perceus passes verify cleanly.
@@ -131,8 +183,19 @@ fn sprint4_perceus_dump_emits_closures_const_data_and_boxed_arrays() {
     );
 }
 
+/// Verifies cross-module import diagnostics, opaque re-export encapsulation, and shadow warnings.
+///
+/// Builds a self-contained temporary project (`lib_a.bf`, `lib_b.bf`, `reexp.bf`) under the OS
+/// temp directory and runs `bf dump hir` on five entry files to check:
+/// - `E_PRIVATE_ITEM` when importing a non-`pub` function.
+/// - `E_UNKNOWN_IMPORT` when importing a nonexistent item.
+/// - `E_IMPORT_COLLISION` when two modules import the same bare symbol name.
+/// - `E_OPAQUE_ACCESS` when accessing fields of an opaque type re-exported via `pub use`.
+/// - `W_SHADOW_IMPORT` emitted as a warning (exit code 0) when a local binding shadows an
+///   imported module alias.
 #[test]
 fn sprint4_cross_module_errors_opaque_pub_use_and_shadow_import_warning() {
+    // Namespace the temp project by PID and clear any leftover directory from an aborted prior run.
     let tmp_root = std::env::temp_dir().join(format!("bf_s4_mod_err_{}", std::process::id()));
     let src_dir = tmp_root.join("src");
     let _ = fs::remove_dir_all(&tmp_root);
