@@ -1,16 +1,37 @@
 //! Stage 3 Monomorphizer & Concrete Layout Lowering (`LANGUAGE.md §3.9, §8.1, §8.2`).
 //!
 //! Specializes polymorphic functions, row-polymorphic record/variant functions, and generic
-//! nominal types (`type Box[T]`, `type TreeNode[T]`, etc.) into concrete `HirProgram` items:
-//! - Preserves exact original function names & order for monomorphic functions (and single-instance
-//!   specializations), keeping Sprint 1/2 goldens and test discovery 100% deterministic.
+//! nominal types (`type Box[T]`, `type TreeNode[T]`, etc.) from Stage 2 typed AST into a
+//! concrete [`HirProgram`] ready for borrow analysis, Perceus RC insertion, and codegen.
+//!
+//! # Pipeline Overview (`Monomorphizer::run`)
+//! 0. **Constants**: Finalize immortal `.rodata` constant entries into [`HirConstEntry`]s.
+//! 1. **Seeding**: Enqueue all monomorphic, non-closure functions in declaration order
+//!    (skipping private helpers in reflection modules unless actually referenced), keeping
+//!    original names and `FnId`s deterministic for Sprint 1/2 goldens and test discovery.
+//! 2. **Worklist Specialization**: Drain [`PendingMono`] tasks until every reachable generic
+//!    function, closure, interface selection, reflection expansion (`reflect`), and dynamic
+//!    dispatch adapter is lowered to concrete HIR.
+//! 3. **Effect Propagation & Remapping**: Propagate inferred effects across the specialized
+//!    call graph to a fixed point, validate purity and effect ceilings, then reorder functions
+//!    in declaration order (with synthesized adapters appended) and remap every `FnId`.
+//! 4. **Expect-Exit Thunks**: Materialize `testing.expect_exit` thunks and any newly reachable
+//!    specializations or adapters they trigger.
+//! 5. **`main` Validation**: Enforce allowed parameter and return types on the root `main`.
+//! 6. **Layout Finalization**: Invoke [`bf_hir::finalize_program_layouts`] to detect recursive
+//!    nominal cycles and enforce hybrid `<= 32B` unboxed vs `> 32B` (or recursive)
+//!    Perceus-boxed layouts.
+//!
+//! # Key Lowerings & Guarantees
 //! - Lowers absent optional record fields (`port?: Int` omitted by caller) to constant `null`,
-//!   and present non-null fields (`port: Int`) to `MakeSome(FieldAccess)`.
+//!   and present non-null fields (`port: Int`) to `MakeSome(FieldAccess)` via `wrap_widen`.
 //! - Lowers structural row extension (`{ ..x, extra: 1 }`) and nominal-to-structural record
-//!   updates in free row-polymorphic functions cleanly.
-//! - Rejects infinite polymorphic recursion (`E_POLY_RECURSION`).
-//! - Calls `bf_hir::finalize_program_layouts` to detect recursive nominal cycles and enforce
-//!   hybrid `<= 32B` unboxed vs `> 32B` (or recursive) Perceus-boxed layouts.
+//!   updates in free row-polymorphic functions while preserving same-layout `RecordUpdate`
+//!   nodes for FBIP in-place reuse.
+//! - Rejects infinite polymorphic recursion (`E_POLY_RECURSION`) via both call-depth and
+//!   concrete type-size budgets.
+//! - Expands structural reflection (`mod reflect`) strictly after type/row substitution so
+//!   only ordinary typed HIR reaches downstream stages.
 
 use crate::const_eval::ConstDim;
 use crate::{
@@ -24,10 +45,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod reflect;
 
+/// Maximum specialization call depth before reporting `E_POLY_RECURSION`.
 const MAX_MONO_DEPTH: usize = 64;
 // Bound exponential type growth independently of call depth. Shallow records
 // can have hundreds of fields without making recursive type walks deeper.
+/// Maximum total AST node count permitted in any concrete type argument.
 const MAX_TYPE_NODES: usize = 1024;
+/// Maximum structural nesting depth permitted in any concrete type argument.
 const MAX_TYPE_DEPTH: usize = 256;
 
 /// Concrete instantiation of an open record row variable during Stage 3 specialization.
@@ -35,29 +59,47 @@ const MAX_TYPE_DEPTH: usize = 256;
 pub(crate) enum MonoRecordRow {
     /// Bound to a concrete non-opaque nominal record (`ServerConfig`, `TreeNode[Int]`).
     Nominal(HirNominalRef),
-    /// Bound to concrete anonymous structural fields.
+    /// Bound to concrete anonymous structural fields in canonical sorted order.
     Fields(BTreeMap<String, HirType>),
 }
 
 /// Concrete substitution environment for specializing one polymorphic function instance.
+///
+/// Maps generalized Stage 2 scheme variables (types, const dimensions, open record rows,
+/// and open variant rows) to their resolved Stage 3 concrete equivalents.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MonoSubst {
+    /// Concrete bindings for type parameter variables (`?T`).
     pub type_vars: BTreeMap<u32, HirType>,
+    /// Concrete evaluated values for const generic dimension variables.
     pub const_vars: BTreeMap<u32, usize>,
+    /// Concrete bindings for open record row variables.
     pub record_rows: BTreeMap<u32, MonoRecordRow>,
+    /// Concrete arm maps for open variant row variables.
     pub variant_rows: BTreeMap<u32, BTreeMap<String, Vec<HirType>>>,
 }
 
+/// Hashable memoization key uniquely identifying one monomorphized function instance.
+///
+/// Converts [`MonoSubst`]'s `BTreeMap` entries into sorted `Vec`s so specialization lookup
+/// in `Monomorphizer::fn_cache` is deterministic and `Hash`-compatible.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MonoFnKey {
+    /// Index into `TypeChecker::fn_sigs` and `typed_bodies`.
     orig_idx: usize,
+    /// Sorted concrete type variable bindings.
     type_vars: Vec<(u32, HirType)>,
+    /// Sorted concrete const generic bindings.
     const_vars: Vec<(u32, usize)>,
+    /// Sorted concrete record row bindings.
     record_rows: Vec<(u32, MonoRecordRow)>,
+    /// Sorted concrete variant row bindings.
     variant_rows: Vec<(u32, BTreeMap<String, Vec<HirType>>)>,
 }
 
 impl MonoFnKey {
+    /// Builds a canonical hashable specialization key from an original function index
+    /// and its concrete [`MonoSubst`].
     fn new(orig_idx: usize, subst: &MonoSubst) -> Self {
         Self {
             orig_idx,
@@ -81,46 +123,85 @@ impl MonoFnKey {
     }
 }
 
+/// Worklist item representing a queued function specialization whose output slot has
+/// already been reserved in `Monomorphizer::out_fns`.
 struct PendingMono {
+    /// Original function index in `TypeChecker::fn_sigs`.
     orig_idx: usize,
+    /// Pre-allocated pre-remap [`FnId`] slot in `out_fns`.
     fn_id: FnId,
+    /// Final mangled (or original, for the first specialization) function name.
     name: String,
+    /// Concrete substitution environment active while lowering the body.
     subst: MonoSubst,
+    /// Specialization call depth used to guard against infinite polymorphic recursion.
     depth: usize,
 }
 
+/// Stateful Stage 3 monomorphizer that lowers Stage 2 typed functions, generic nominals,
+/// dynamic dispatch vtables, and reflection operations into a concrete [`HirProgram`].
+///
+/// The type checker reference `tc` is held mutably to report diagnostics, reuse type
+/// unification for interface impl selection, and intern reflection metadata descriptors.
 pub(crate) struct Monomorphizer<'a, 'b> {
+    /// Stage 2 type checker supplying signatures, nominal definitions, unification, and diagnostics.
     tc: &'a mut TypeChecker<'b>,
+    /// Typed function bodies indexed identically to `tc.fn_sigs`.
     typed_bodies: Vec<TypedBlock>,
+    /// Inferred effect sets per original function index, used as ceilings during specialization.
     inferred_effects: Vec<EffectSet>,
     /// Concrete monomorphized nominal definitions (`HirProgram.type_defs`).
     type_defs: Vec<HirTypeDef>,
+    /// Memoization table from `(NominalDefId, type_args, const_args)` to interned [`HirNominalId`].
     nominal_cache: HashMap<(NominalDefId, Vec<HirType>, Vec<usize>), HirNominalId>,
-    /// Maps `(orig_fn_idx, mono_key)` -> allocated `FnId`.
+    /// Maps `(orig_fn_idx, mono_key)` -> pre-remap allocated `FnId` and specialized name.
     fn_cache: HashMap<MonoFnKey, (FnId, String)>,
     /// Per original function index, how many specializations have been generated.
     spec_counts: Vec<usize>,
-    /// Allocated output function slots (filled as worklist drains).
+    /// Allocated output function slots (filled as worklist drains or adapters are synthesized).
     out_fns: Vec<Option<HirFunction>>,
-    /// Maps each original function index to its generated `FnId`s in order.
+    /// Maps each original function index to its generated pre-remap `FnId`s in creation order.
     orig_to_out_ids: Vec<Vec<FnId>>,
     /// Synthesized closure-ABI adapter thunks for first-class named functions (`target_fn -> adapter_fn`).
     fn_value_adapters: HashMap<FnId, FnId>,
+    /// Pre-remap `FnId`s of all synthesized adapter thunks (appended after user functions during re-indexing).
     adapter_out_ids: Vec<FnId>,
+    /// LIFO worklist of queued [`PendingMono`] specializations awaiting body lowering.
     worklist: Vec<PendingMono>,
+    /// Counter for synthetic compiler-generated locals, offset far above source-level local IDs.
     next_synth_local: u32,
+    /// Cached vtable adapters for built-in interfaces (`Hashable`, `Display`) keyed by `(interface, receiver_ty)`.
     builtin_adapters: HashMap<(String, HirType), FnId>,
+    /// Cached closure-ABI vtable adapters keyed by `(target_fn, concrete_receiver, dyn_object_ty)`.
     dyn_adapters: HashMap<(FnId, HirType, HirType), FnId>,
+    /// Number of user `.rodata` constants preceding runtime-reflection metadata descriptors.
     const_count: usize,
+    /// Interned reflection metadata descriptor entries appended to `HirProgram.rodata_consts`.
     descriptors: Vec<HirConstEntry>,
+    /// Pre-remap `FnId` of the function currently being specialized (source for call-graph `edges`).
     active: FnId,
+    /// Original `tc.fn_sigs` index of the function currently being specialized.
     active_idx: usize,
     // Preserve the user call site through nested reflection specializations.
     reflection_origins: HashMap<FnId, Span>,
+    /// Specialized call-graph edges `(caller, callee)` recorded for fixed-point effect propagation.
     edges: Vec<(FnId, FnId)>,
 }
 
 impl<'a, 'b> Monomorphizer<'a, 'b> {
+    /// Runs the full Stage 3 monomorphization pipeline and returns a layout-finalized [`HirProgram`].
+    ///
+    /// # Arguments
+    /// - `tc`: Mutable Stage 2 type checker containing signatures, nominal defs, impls, and diagnostics.
+    /// - `typed_bodies`: Typed function bodies aligned 1:1 with `tc.fn_sigs`.
+    /// - `inferred_effects`: Baseline inferred effect sets aligned 1:1 with `tc.fn_sigs`.
+    /// - `raw_thunks`: Typed bodies and source spans for `testing.expect_exit` thunks.
+    ///
+    /// # Returns
+    /// A concrete [`HirProgram`] with remapped `FnId`s, interned descriptors, and finalized
+    /// nominal memory layouts. Errors such as `E_POLY_RECURSION`, `E_EFFECT_IN_PURE_FN`,
+    /// `E_EFFECT_CEILING`, `E_INVALID_MAIN_SIG`, and `E_INVALID_MAIN_RETURN` are recorded in
+    /// `tc.diags`.
     pub(crate) fn run(
         tc: &'a mut TypeChecker<'b>,
         typed_bodies: Vec<TypedBlock>,
@@ -141,6 +222,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             fn_value_adapters: HashMap::new(),
             adapter_out_ids: Vec::new(),
             worklist: Vec::new(),
+            // Start synthetic locals well above any source-level local ID to prevent collisions.
             next_synth_local: 100_000,
             builtin_adapters: HashMap::new(),
             dyn_adapters: HashMap::new(),
@@ -213,6 +295,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 break;
             }
         }
+        // Reject any specialization whose propagated effects exceed the pure/ceiling contract
+        // inferred for the original function declaration.
         for (idx, ids) in mono.orig_to_out_ids.iter().enumerate() {
             let sig = &mono.tc.fn_sigs[idx];
             for id in ids {
@@ -365,6 +449,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             }
         }
 
+        // Append metadata descriptors after user `.rodata` constants so earlier
+        // `ConstRef` indices computed from `self.const_count` remain valid.
         rodata_consts.extend(mono.descriptors);
         // 6. Finalize hybrid <=32B unboxed vs >32B (or recursive) Perceus-boxed layouts!
         let mut program = HirProgram {
@@ -378,12 +464,16 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         program
     }
 
+    /// Allocates a fresh synthetic [`LocalId`] guaranteed not to collide with source locals.
     fn alloc_synth_local(&mut self) -> LocalId {
         let id = LocalId(self.next_synth_local);
         self.next_synth_local += 1;
         id
     }
 
+    /// Resolves and evaluates a [`ConstDim`] expression under `subst` to a concrete `usize`.
+    ///
+    /// Emits `E_CONST_EVAL` (if no prior errors exist) and falls back to `0` on failure.
     fn eval_const_dim(&mut self, dim: &ConstDim, subst: &MonoSubst, span: Span) -> usize {
         let resolved = self.tc.subst.resolve_const_dim_lossy(dim);
         match resolved.eval_concrete(&subst.const_vars) {
@@ -397,6 +487,12 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
+    /// Reserves or retrieves a pre-remap [`FnId`] for `(orig_idx, subst)` and pushes a
+    /// [`PendingMono`] task onto the worklist if not already cached.
+    ///
+    /// Enforces `MAX_MONO_DEPTH`, `MAX_TYPE_NODES`, and `MAX_TYPE_DEPTH`, emitting
+    /// `E_POLY_RECURSION` if exceeded. Reuses the original function name for the first
+    /// specialization and appends `$mono{n}` for subsequent ones.
     fn enqueue_specialization(
         &mut self,
         orig_idx: usize,
@@ -447,8 +543,9 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         fn_id
     }
 
-    /// Synthesizes (or reuses) a closure-ABI adapter thunk for a first-class named function `target_fn_id`
-    /// so `CallIndirect` always passes `(%env, params...)` cleanly regardless of `target_fn_id`'s borrow ABI.
+    /// Synthesizes (or reuses) a closure-ABI adapter thunk for a first-class named function
+    /// `target_fn_id` so `CallIndirect` always passes `(%env, params...)` cleanly regardless
+    /// of `target_fn_id`'s borrow ABI.
     fn get_or_create_fn_value_adapter(
         &mut self,
         target_fn_id: FnId,
@@ -522,8 +619,12 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         adapter_id
     }
 
-    // A vtable entry has the pinned closure ABI. Load the concrete receiver
-    // from the shared environment and forward to the ordinary specialized ABI.
+    /// Synthesizes (or reuses) a closure-ABI vtable entry forwarding from a `dyn` object
+    /// to a concrete interface method specialization.
+    ///
+    /// Loads the concrete receiver from capture slot `0` and forwards the remaining erased
+    /// parameters to the ordinary specialized ABI. Returns `None` if unifying `concrete`
+    /// with the method's receiver parameter fails.
     fn dyn_adapter(
         &mut self,
         idx: usize,
@@ -613,9 +714,13 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         Some(id)
     }
 
-    /// Complete a mutable adapter after all sibling method IDs are known.
-    /// The erased return is (method result, updated object). Reboxing a new
+    /// Completes a mutable `dyn` adapter after all sibling method IDs in the vtable are known.
+    ///
+    /// Rewrites the adapter body to copy capture `0` into a mutable local, pass it via
+    /// `mut_local`, and return `(method result, updated object)`. Reboxing a new closure
     /// environment preserves all outstanding snapshots of the old receiver.
+    ///
+    /// No-ops if `adapter` is missing or has already been rewritten (non-empty `body.stmts`).
     fn finish_mut_adapter(&mut self, adapter: FnId, object: &HirType, meta: usize, table: &[FnId]) {
         let Some(f) = &mut self.out_fns[adapter.0 as usize] else {
             return;
@@ -663,6 +768,10 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }));
     }
 
+    /// Synthesizes (or reuses) a closure-ABI vtable adapter for built-in interfaces
+    /// (`Hashable` -> `HirExprKind::Hash`, `Display` -> `HirExprKind::ToStr`).
+    ///
+    /// Returns `None` for any interface name other than `"Hashable"` or `"Display"`.
     fn builtin_adapter(&mut self, name: &str, concrete: &HirType, span: Span) -> Option<FnId> {
         let key = (name.to_string(), concrete.clone());
         if let Some(id) = self.builtin_adapters.get(&key) {
@@ -711,6 +820,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         Some(id)
     }
 
+    /// Interns a runtime type metadata descriptor for `ty` in `self.descriptors` and
+    /// returns its global `.rodata` constant index (offset past user constants).
     fn descriptor(&mut self, ty: &HirType, span: Span) -> usize {
         let concrete = self.from_hir(ty);
         let canonical = self
@@ -731,6 +842,9 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         self.tc.metadata.insert(desc, id);
         id
     }
+
+    /// Reconstructs a Stage 2 [`Ty`] from a concrete [`HirType`] so Stage 2 interface
+    /// selection, unification, and metadata description can operate on specialized types.
     fn from_hir(&self, h: &HirType) -> Ty {
         let rec = |t: &HirType| Box::new(self.from_hir(t));
         match h {
@@ -781,6 +895,12 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
+    /// Lowers a single queued [`PendingMono`] function task into a concrete [`HirFunction`].
+    ///
+    /// Checks interface bounds and deferred const equations under `task.subst` (emitting
+    /// `E_UNSATISFIED_BOUND` or `E_TYPE_MISMATCH` on failure), finalizes parameter, capture,
+    /// and return types, specializes the body, and marks parameterless root-module `test_*`
+    /// functions for test discovery.
     fn specialize_function(&mut self, task: &PendingMono) -> HirFunction {
         self.active = task.fn_id;
         self.active_idx = task.orig_idx;
@@ -869,9 +989,12 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
-    /// Interns a concrete nominal type instantiation `(def_id, concrete_args, concrete_const_args)` into `self.type_defs`.
-    /// Inserts the placeholder `HirNominalId` BEFORE recursing into fields/arms so recursive
-    /// nominal types (`List[T]`, `TreeNode[T]`) terminate cleanly in O(1).
+    /// Interns a concrete nominal type instantiation `(def_id, concrete_args, concrete_const_args)`
+    /// into `self.type_defs` and returns its [`HirNominalRef`].
+    ///
+    /// Inserts a placeholder [`HirTypeDef`] and caches its [`HirNominalId`] *before* recursing
+    /// into fields or ADT arms so recursive nominal types (`List[T]`, `TreeNode[T]`) terminate
+    /// cleanly in O(1). Layout fields are populated later by [`bf_hir::finalize_program_layouts`].
     fn intern_nominal(
         &mut self,
         def_id: NominalDefId,
@@ -988,7 +1111,10 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         self.type_defs[new_id.0 as usize].as_ref()
     }
 
-    /// Resolves a record row variable ID under `subst` into a concrete `MonoRecordRow`.
+    /// Resolves a record row variable ID under `subst` into a concrete [`MonoRecordRow`].
+    ///
+    /// Preserves a `Nominal` representation when all bound fields already exist on the
+    /// underlying nominal record; otherwise flattens both into structural `Fields`.
     fn resolve_mono_record_row(
         &mut self,
         row_id: u32,
@@ -1053,7 +1179,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
-    /// Resolves an open variant row variable ID under `subst` (including narrowing links!).
+    /// Resolves an open variant row variable ID under `subst`, recursively honoring
+    /// match-narrowing links that exclude previously handled tags.
     fn resolve_mono_variant_row(
         &mut self,
         vrow_id: u32,
@@ -1064,6 +1191,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         if let Some(bound) = subst.variant_rows.get(&root) {
             return bound.clone();
         }
+        // Narrowing links represent residual rows after match arms have subtracted tags
+        // from a parent variant row; resolve the parent first, then drop excluded tags.
         if let Some((parent_id, excluded)) = self.tc.subst.variant_narrow_links.get(&root).cloned() {
             let mut parent_arms = self.resolve_mono_variant_row(parent_id, subst, span);
             for ex in &excluded {
@@ -1097,7 +1226,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
-    /// Finalizes a Stage 2 `Ty` into a concrete Stage 3 `HirType` under `subst`.
+    /// Finalizes a Stage 2 [`Ty`] into a concrete Stage 3 [`HirType`] under `subst`.
+    ///
+    /// Defaults unconstrained numeric literals to `i64`/`f64`, validates concrete `Weak`
+    /// targets (`E_WEAK_TARGET`), interns generic nominals, and reports `E_AMBIGUOUS_TYPE`
+    /// if an unbound type variable remains (falling back to `i64`).
     fn finalize_ty(&mut self, ty: &Ty, subst: &MonoSubst, span: Span) -> HirType {
         match self.tc.subst.resolve(ty) {
             Ty::Concrete(h) => h,
@@ -1302,6 +1435,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
+    /// Specializes a [`TypedBlock`] into an [`HirBlock`], forwarding `expected` to the tail
+    /// expression and preserving `Never` when a block without a tail diverges.
     fn specialize_block(
         &mut self,
         block: &TypedBlock,
@@ -1335,6 +1470,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
+    /// Specializes a [`TypedPattern`] against the concrete scrutinee type `scrut_ty`.
+    ///
+    /// Resolves signed/unsigned integer literal signs, unwraps nominal/variant payloads,
+    /// and represents absent optional record fields with field index `None` so downstream
+    /// pattern compilation matches them against `null`.
     fn specialize_pattern(
         &mut self,
         pat: &TypedPattern,
@@ -1364,6 +1504,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 if let HirType::Int(k) = pty {
                     if k.is_signed() {
                         let signed_val = if *neg {
+                            // Avoid overflow when negating `|i128::MIN|`.
                             if *val == (i128::MAX as u128) + 1 {
                                 i128::MIN
                             } else {
@@ -1501,6 +1642,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
+    /// Specializes a [`TypedStmt`] into an [`HirStmt`] under `subst`.
+    ///
+    /// Resolves field indices and container/element types for `FieldAssign` paths, emitting
+    /// `E_MUT_ABSENT_OPTIONAL_FIELD` if code attempts to mutate an optional field omitted by
+    /// the concrete record instantiation.
     fn specialize_stmt(&mut self, stmt: &TypedStmt, subst: &MonoSubst, depth: usize) -> HirStmt {
         match stmt {
             TypedStmt::Let {
@@ -1728,6 +1874,20 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
+    /// Specializes a [`TypedExpr`] into a concrete [`HirExpr`] under `subst`, optionally
+    /// wrapping the result with `wrap_widen` to match `expected` (e.g., `T -> T?`, numeric
+    /// widening, or variant row widening).
+    ///
+    /// Handles deferred polymorphic behaviors including:
+    /// - Canonical record field ordering and defaulting omitted optional fields to `null`.
+    /// - In-place `RecordUpdate` preservation when layouts match vs. copy-construction on
+    ///   row extensions or nominal-to-structural updates.
+    /// - `BoxDyn` vtable construction, mutable adapter finalization, and metadata descriptors.
+    /// - Structural reflection expansion via `expand_reflection`, forwarding user call-site
+    ///   spans through `self.reflection_origins`.
+    /// - Concrete interface dispatch (`Dispatch`) with fallback lowerings for built-in bounds
+    ///   (`IndexMut`, `Ord`, `Index`, `Hashable`, `Display`, `Eq`).
+    /// - Direct and intra-SCC polymorphic call specialization and call-graph edge recording.
     fn specialize_expr(
         &mut self,
         expr: &TypedExpr,
@@ -2109,6 +2269,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     }
                 } else {
                     let meta = self.descriptor(&v.ty, span);
+                    // Rewrite mutable method adapters only after the full vtable is assembled
+                    // so each returned updated object carries every sibling entry.
                     for (method, &id) in methods.iter().zip(&table) {
                         if method.signature.params.first().is_some_and(|p| p.is_mut) {
                             self.finish_mut_adapter(id, &own_ty, meta, &table);
@@ -2164,6 +2326,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             }
             TypedExprKind::Meta { target, value } => {
                 let t = self.finalize_ty(target, subst, span);
+                // Dynamic trait objects resolve their runtime metadata through vtable slot 0
+                // instead of a statically known `.rodata` descriptor constant.
                 if matches!(t, HirType::Dyn(_))
                     && let Some(v) = value
                 {
@@ -2464,6 +2628,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         CtorOp::Concurrent(ConcOp::Spawn { .. } | ConcOp::Ask | ConcOp::AskTimeout)
                     ) && let HirExprKind::MakeClosure { fn_id, .. } = &arg.kind
                     {
+                        // Track spawned/actor closure bodies so their effects propagate to the caller.
                         self.edges.push((self.active, *fn_id));
                     }
                     hargs.push(arg);
@@ -2747,6 +2912,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         span,
                     }
                 } else {
+                    // Fall back to direct HIR lowering for compiler-provided interface bounds.
                     if interface == "IndexMut"
                         && method == "index_set"
                         && hargs.len() == 3
@@ -2900,6 +3066,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 if callee_sig.is_polymorphic
                     && self.tc.reflection_modules.contains(&callee_sig.module_id)
                 {
+                    // Propagate the outermost user call site through reflection helpers so
+                    // compile-time reflection errors point at user code rather than stdlib internals.
                     let origin = self
                         .reflection_origins
                         .get(&self.active)
@@ -3069,7 +3237,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
-    // Bind both operands once before making the two primitive comparisons.
+    /// Lowers a built-in `Ord.cmp` call into nested primitive `>` and `<` comparisons
+    /// returning `#Greater`, `#Less`, or `#Equal`.
+    ///
+    /// Binds both operands to synthetic locals first so side-effecting arguments are
+    /// evaluated exactly once before the two comparisons.
     fn builtin_cmp(&mut self, args: Vec<HirCallArg>, ty: HirType, span: Span) -> HirExpr {
         let mut stmts = vec![];
         let mut locals = vec![];
@@ -3138,6 +3310,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
+    /// Translates a call site's [`CallInst`] scheme-variable mappings into a concrete
+    /// [`MonoSubst`] for the callee by resolving each binding under `caller_subst`.
     fn build_callee_subst(
         &mut self,
         inst: &CallInst,
@@ -3165,6 +3339,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
     }
 }
 
+/// Recursively remaps every [`FnId`] inside `block` using `map` after declaration-order
+/// compaction in [`Monomorphizer::run`].
 fn remap_fn_ids_in_block(block: &mut HirBlock, map: &HashMap<FnId, FnId>) {
     for s in &mut block.stmts {
         remap_fn_ids_in_stmt(s, map);
@@ -3174,6 +3350,7 @@ fn remap_fn_ids_in_block(block: &mut HirBlock, map: &HashMap<FnId, FnId>) {
     }
 }
 
+/// Recursively remaps every [`FnId`] referenced within a single [`HirStmt`].
 fn remap_fn_ids_in_stmt(stmt: &mut HirStmt, map: &HashMap<FnId, FnId>) {
     match stmt {
         HirStmt::Let { value, .. }
@@ -3216,6 +3393,8 @@ fn remap_fn_ids_in_stmt(stmt: &mut HirStmt, map: &HashMap<FnId, FnId>) {
     }
 }
 
+/// Recursively remaps every [`FnId`] embedded in `expr` (direct calls, closures, vtable
+/// entries, and `FnValue` references) and its subexpressions.
 fn remap_fn_ids_in_expr(expr: &mut HirExpr, map: &HashMap<FnId, FnId>) {
     match &mut expr.kind {
         HirExprKind::Call { callee, args, .. } => {
@@ -3440,6 +3619,11 @@ fn remap_fn_ids_in_expr(expr: &mut HirExpr, map: &HashMap<FnId, FnId>) {
     }
 }
 
+/// Returns `true` if `ty` fits within both the remaining structural nesting `depth`
+/// and total node budget `remaining`.
+///
+/// Tracks the two budgets independently so wide shallow records do not trip the depth
+/// check while exponentially branching recursive types still trigger `E_POLY_RECURSION`.
 fn within_type_budget(ty: &HirType, depth: usize, remaining: &mut usize) -> bool {
     if depth == 0 || *remaining == 0 {
         return false;
