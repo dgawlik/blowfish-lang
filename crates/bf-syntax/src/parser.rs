@@ -1,15 +1,58 @@
-//! Recursive-descent + flat 7-level Pratt parser for Blowfish Sprint 1.
+//! Recursive-descent + flat 7-level Pratt parser for Blowfish Stage 1.
 //!
-//! Enforces LANGUAGE.md §2.2–§2.4 syntax invariants:
-//! - Statement termination before `(` and `[` across newlines outside grouping delimiters.
-//! - Non-associative comparisons (`a < b < c` -> `E_NON_ASSOC_CMP`).
-//! - Disallowed unparenthesized mixing of `and` & `or` (`a and b or c` -> `E_MIXED_LOGIC_OP`).
-//! - No assignment-as-expression (`x = 1` is only valid as a statement).
+//! This module consumes the filtered token stream produced by `crate::lexer`
+//! and constructs an untyped [`Program`] AST for downstream compiler stages
+//! (`bf-types`, `bf-stdlib`, `bf-bundle`, `bf-analyzer`, and `bf-cli`). It is
+//! invoked through [`parse`] (or via `crate::parse_source`).
+//!
+//! # Enforced Syntax Invariants (`LANGUAGE.md §2.2–§2.4`)
+//!
+//! - **Statement termination**: Newlines before `(` and `[` outside grouping
+//!   delimiters terminate statements rather than continuing postfix chains.
+//! - **Flat 7-level expression precedence**:
+//!   1. Prefix unary (`-`, `not`) and postfix (`.`, `?.`, calls, indexing, `?`)
+//!   2. Multiplicative (`*`, `/`, `%`, left-associative)
+//!   3. Additive (`+`, `-`, left-associative)
+//!   4. Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, strictly non-associative,
+//!      emitting `E_NON_ASSOC_CMP` on chains like `a < b < c`)
+//!   5. Logical (`and`, `or`, left-associative; unparenthesized mixing emits
+//!      `E_MIXED_LOGIC_OP`)
+//!   6. Null-coalescing (`??`, right-associative)
+//!   7. Ranges (`..`, `..=`, non-associative, emitting `E_NON_ASSOC_RANGE`)
+//! - **Statement-only assignment**: `x = 1` is only valid as a statement and
+//!   never as an expression.
+//!
+//! # Disambiguation & Recovery
+//!
+//! Contextual lookahead helpers resolve ambiguities without reserving extra
+//! keywords or requiring turbofish syntax (generic calls `f[T](x)`, generic
+//! type refs `T[U].f`, nominal record literals `T[U] { ... }`, anonymous
+//! records vs. blocks, `const` vs. type generic arguments, and `if`/`while`/
+//! `for`/`match` headers where a bare `{` starts the body block). Errors are
+//! accumulated in [`DiagnosticBag`], and synchronization at item
+//! ([`Parser::recover_item`]) and statement ([`Parser::recover_stmt`])
+//! boundaries lets parsing continue to return a best-effort [`Program`].
 
 use crate::ast::*;
 use crate::token::{Token, TokenKind};
 use bf_diagnostics::{DiagnosticBag, SourceId, Span, Spanned};
 
+/// Parses a lexed and line-continuation-filtered token stream into a [`Program`].
+///
+/// The input `tokens` slice is expected to end with a [`TokenKind::Eof`]
+/// sentinel as guaranteed by `crate::lexer::lex`. Any syntax errors encountered
+/// are appended to `diags` without aborting, and a partial, best-effort AST is
+/// returned.
+///
+/// # Arguments
+///
+/// * `tokens` - Token sequence emitted by `crate::lexer::lex`.
+/// * `file` - Source file identifier associated with the token stream.
+/// * `diags` - Diagnostic accumulator receiving parse errors.
+///
+/// # Returns
+///
+/// The parsed [`Program`] containing module doc comments and top-level items.
 pub fn parse(tokens: Vec<Token>, file: SourceId, diags: &mut DiagnosticBag) -> Program {
     let mut parser = Parser {
         tokens,
@@ -21,31 +64,51 @@ pub fn parse(tokens: Vec<Token>, file: SourceId, diags: &mut DiagnosticBag) -> P
     parser.parse_program()
 }
 
+/// Stateful recursive-descent parser walking a buffered token stream.
+///
+/// Holds cursor state, diagnostic reporting context, and the `in_header_expr`
+/// mode flag used to prevent control-flow headers from greedily consuming body
+/// blocks as range endpoints or nominal record literals.
 struct Parser<'a> {
+    /// Complete token sequence ending with [`TokenKind::Eof`].
     tokens: Vec<Token>,
+    /// Index of the current lookahead token inside `tokens`.
     pos: usize,
+    /// Source file identifier for the tokens being parsed.
     file: SourceId,
+    /// Shared diagnostic bag receiving syntax errors.
     diags: &'a mut DiagnosticBag,
     /// When true (inside `if`/`while`/`for`/`match` headers), a bare `{` begins the body block
-    /// rather than a block-expression endpoint of an open-ended range (`a..`).
+    /// rather than a block-expression endpoint of an open-ended range (`a..`) or a nominal
+    /// record literal (`Type { ... }`).
     in_header_expr: bool,
 }
 
 impl<'a> Parser<'a> {
+    // --- Cursor & token helpers ---
+
+    /// Returns the current token, saturating at the trailing EOF token.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tokens` is empty (violating the EOF sentinel invariant).
     fn cur(&self) -> &Token {
         self.tokens
             .get(self.pos)
             .unwrap_or_else(|| self.tokens.last().expect("EOF token always present"))
     }
 
+    /// Returns the [`TokenKind`] of the current token.
     fn kind(&self) -> &TokenKind {
         &self.cur().kind
     }
 
+    /// Returns the source [`Span`] of the current token.
     fn span(&self) -> Span {
         self.cur().span
     }
 
+    /// Consumes and returns the current token, clamping `pos` at the EOF sentinel.
     fn bump(&mut self) -> Token {
         let tok = self.cur().clone();
         if self.pos + 1 < self.tokens.len() {
@@ -54,22 +117,26 @@ impl<'a> Parser<'a> {
         tok
     }
 
+    /// Returns `true` when the parser is positioned at [`TokenKind::Eof`].
     fn at_eof(&self) -> bool {
         matches!(self.kind(), TokenKind::Eof)
     }
 
+    /// Advances past any contiguous newline and semicolon statement separators.
     fn skip_seps(&mut self) {
         while matches!(self.kind(), TokenKind::Newline | TokenKind::Semi) {
             self.bump();
         }
     }
 
+    /// Advances past any contiguous newline tokens without consuming semicolons.
     fn skip_newlines(&mut self) {
         while matches!(self.kind(), TokenKind::Newline) {
             self.bump();
         }
     }
 
+    /// Consumes and returns the current token if its kind equals `expected`.
     fn eat(&mut self, expected: &TokenKind) -> Option<Token> {
         if self.kind() == expected {
             Some(self.bump())
@@ -78,6 +145,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Consumes the current token if it matches `expected`, otherwise emits `E_PARSE_EXPECTED`.
     fn expect(&mut self, expected: &TokenKind) -> Option<Token> {
         if self.kind() == expected {
             Some(self.bump())
@@ -91,6 +159,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Consumes a lowercase/value identifier token or emits `E_PARSE_EXPECTED`.
     fn expect_ident(&mut self) -> Option<Spanned<String>> {
         let tok = self.cur().clone();
         match tok.kind {
@@ -109,6 +178,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Consumes an uppercase type/const identifier token or emits `E_PARSE_EXPECTED`.
     fn expect_pascal_ident(&mut self) -> Option<Spanned<String>> {
         let tok = self.cur().clone();
         match tok.kind {
@@ -127,6 +197,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Consumes either a lowercase or uppercase identifier token, or emits `E_PARSE_EXPECTED`.
     fn expect_any_ident(&mut self) -> Option<Spanned<String>> {
         let tok = self.cur().clone();
         match tok.kind {
@@ -145,6 +216,12 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // --- Top-level program, items, & FFI ---
+
+    /// Parses leading `//!` module doc comments followed by zero or more top-level items.
+    ///
+    /// Recovers to the next item keyword via [`Self::recover_item`] whenever an
+    /// item or `extern` declaration fails to parse.
     fn parse_program(&mut self) -> Program {
         let mut module_docs = Vec::new();
         let mut items = Vec::new();
@@ -166,6 +243,8 @@ impl<'a> Parser<'a> {
             if self.at_eof() {
                 break;
             }
+            // Peek past `pub` so `pub extern "C" fn ...` dispatches to `parse_extern`
+            // rather than `parse_item`.
             if matches!(self.kind(), TokenKind::KwExtern)
                 || (self.kind() == &TokenKind::KwPub
                     && self
@@ -192,6 +271,15 @@ impl<'a> Parser<'a> {
         Program { module_docs, items }
     }
 
+    /// Parses a foreign function declaration block or exported `pub extern "C" fn`.
+    ///
+    /// Only two ABI forms are accepted (others emit `E_FFI_ABI`):
+    /// - `extern "C" { ... }` / `pub extern "C" fn ...` (no `from` source)
+    /// - `extern "rust" from "<source>" { ... }` (import block only)
+    ///
+    /// Foreign imports must be signature-only (`E_FFI_BODY` if a body is given)
+    /// and are assigned an implicit unannotated [`EffectSpec`] when none is
+    /// written. Parsed functions are appended directly to `items`.
     fn parse_extern(&mut self, docs: Vec<String>, items: &mut Vec<Item>) -> Option<()> {
         let start = self.span();
         let export = self.eat(&TokenKind::KwPub).is_some();
@@ -202,6 +290,7 @@ impl<'a> Parser<'a> {
             return None;
         };
         self.bump();
+        // `from` is a contextual keyword accepted only on foreign imports.
         let source = if matches!(self.kind(),TokenKind::Ident(s) if s=="from") {
             self.bump();
             let TokenKind::StrLit(s) = self.kind().clone() else {
@@ -248,6 +337,7 @@ impl<'a> Parser<'a> {
                     .error("E_FFI_BODY", "foreign imports cannot have a body", f.span)
             }
             f.foreign = Some(foreign.clone());
+            // Default foreign imports to an unannotated effect marker so callers treat them as effectful.
             if f.effect.is_none() {
                 f.effect = Some(EffectSpec {
                     explicit_tags: None,
@@ -259,6 +349,10 @@ impl<'a> Parser<'a> {
         Some(())
     }
 
+    /// Skips tokens until EOF or a keyword that can begin a top-level item.
+    ///
+    /// Synchronizes on `fn`, `effect`, `pub`, `use`, `type`, `opaque`, `alias`,
+    /// and `const`.
     fn recover_item(&mut self) {
         while !self.at_eof() {
             if matches!(
@@ -278,9 +372,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses a single top-level item, attaching any preceding `docs`.
+    ///
+    /// Dispatches `interface`, non-`pub` `impl`, `use`, `opaque type` / `type`
+    /// (with optional contextual `repr(C)` prefix), `alias`, `const`, and
+    /// `fn` / `effect fn`. Emits `E_PARSE_ITEM` and consumes one token on an
+    /// unexpected starter token so callers always make forward progress.
     fn parse_item(&mut self, docs: Vec<String>) -> Option<Item> {
         let start = self.span();
         let mut is_pub = self.eat(&TokenKind::KwPub).is_some();
+        // `repr(C)` is recognized contextually rather than as a reserved keyword.
         if matches!(self.kind(),TokenKind::Ident(s) if s=="repr") {
             self.bump();
             self.expect(&TokenKind::LParen)?;
@@ -290,6 +391,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(&TokenKind::RParen)?;
             self.skip_newlines();
+            // Allow `pub` either before or after `repr(C)`.
             is_pub |= self.eat(&TokenKind::KwPub).is_some();
             let mut ty = self.parse_type_decl(docs, is_pub, start)?;
             ty.repr_c = true;
@@ -327,6 +429,7 @@ impl<'a> Parser<'a> {
                     span,
                 }))
             }
+            // `impl` blocks cannot carry `pub` visibility.
             TokenKind::KwImpl if !is_pub => {
                 self.bump();
                 let type_params = self.parse_type_params()?;
@@ -382,6 +485,13 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses an optional `[...]` generic parameter list.
+    ///
+    /// Returns an empty `Vec` when no `[` is present. Otherwise parses any
+    /// comma-separated mix of:
+    /// - const parameters: `const N: Type`
+    /// - type parameters (uppercase): `T` or `T: Bound1 + Bound2`
+    /// - row parameters (lowercase): `r` or `r \ {label1, label2}`
     fn parse_type_params(&mut self) -> Option<Vec<TypeParam>> {
         if self.eat(&TokenKind::LBracket).is_none() {
             return Some(Vec::new());
@@ -419,6 +529,7 @@ impl<'a> Parser<'a> {
                     let name = self.expect_ident()?;
                     let mut end = name.span;
                     let mut lacks = Vec::new();
+                    // Optional row-exclusion constraint: `r \ {foo, bar}`.
                     if self.eat(&TokenKind::Backslash).is_some() {
                         self.expect(&TokenKind::LBrace)?;
                         self.skip_newlines();
@@ -461,6 +572,10 @@ impl<'a> Parser<'a> {
         Some(params)
     }
 
+    /// Parses a nominal or opaque type declaration (`[opaque] type Name[Params] = Body`).
+    ///
+    /// Leaves `repr_c` as `false`; callers parsing a `repr(C)` prefix set it
+    /// after this method returns.
     fn parse_type_decl(&mut self, docs: Vec<String>, is_pub: bool, start: Span) -> Option<TypeDecl> {
         let is_opaque = self.eat(&TokenKind::KwOpaque).is_some();
         self.expect(&TokenKind::KwType)?;
@@ -481,6 +596,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses a transparent type alias declaration (`alias Name[Params] = Body`).
     fn parse_alias_decl(
         &mut self,
         docs: Vec<String>,
@@ -503,6 +619,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses a module-level constant declaration (`const name: Type = expr`).
     fn parse_const_decl(
         &mut self,
         docs: Vec<String>,
@@ -526,6 +643,10 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses a `use` import declaration (`use a::b`, `use a::b as c`, or `use a::{x, y as z}`).
+    ///
+    /// Rejects empty import groups (`use a::{}`) with `E_PARSE_EXPECTED` and
+    /// ignores any trailing `as` alias when a braced group is present.
     fn parse_use(&mut self, is_pub: bool, start: Span) -> Option<UseDecl> {
         self.expect(&TokenKind::KwUse)?;
         let mut path = Vec::new();
@@ -596,6 +717,9 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses an `effect` annotation with an optional `<tag1, tag2>` row list.
+    ///
+    /// When no `<...>` clause is present, `explicit_tags` is `None`.
     fn parse_effect_spec(&mut self) -> Option<EffectSpec> {
         let start = self.expect(&TokenKind::KwEffect)?.span;
         let mut end = start;
@@ -625,6 +749,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Skips leading separators and collects contiguous `///` doc comments for a member item.
     fn member_docs(&mut self) -> Vec<String> {
         self.skip_seps();
         let mut docs = vec![];
@@ -635,6 +760,8 @@ impl<'a> Parser<'a> {
         }
         docs
     }
+
+    /// Parses an optional `+`-separated interface bound list introduced by `:`.
     fn parse_bounds(&mut self) -> Option<Vec<TypeExpr>> {
         let mut bs = vec![];
         if self.eat(&TokenKind::Colon).is_some() {
@@ -647,6 +774,14 @@ impl<'a> Parser<'a> {
         }
         Some(bs)
     }
+
+    /// Parses a function or method declaration, including optional associated-type receiver path.
+    ///
+    /// Supports leading `effect[<...>]`, associated-function syntax
+    /// (`fn Type.func` or `fn mod::Type.func`), generic parameters, `ref`/`mut`
+    /// parameter modifiers (recording `ref` parameter indices in `FnDecl::refs`),
+    /// optional return type, and signature-only declarations when `allow_sig`
+    /// is `true` and no `{` body follows (used in interfaces and `extern` blocks).
     fn parse_fn(
         &mut self,
         docs: Vec<String>,
@@ -682,6 +817,7 @@ impl<'a> Parser<'a> {
         if !matches!(self.kind(), TokenKind::RParen) {
             loop {
                 let p_start = self.span();
+                // Track `ref` parameter positions out-of-band on `FnDecl::refs`.
                 if self.eat(&TokenKind::KwRef).is_some() {
                     refs.push(params.len());
                 }
@@ -769,6 +905,9 @@ impl<'a> Parser<'a> {
         matches!(self.tokens.get(idx).map(|t| &t.kind), Some(TokenKind::Dot))
     }
 
+    // --- Type expressions ---
+
+    /// Parses a type expression with zero or more postfix `?` / `??` nullable wrappers.
     fn parse_type_expr(&mut self) -> Option<TypeExpr> {
         let mut ty = self.parse_base_type_expr()?;
         loop {
@@ -796,11 +935,24 @@ impl<'a> Parser<'a> {
         Some(ty)
     }
 
+    /// Parses a non-nullable base type expression.
+    ///
+    /// Handles:
+    /// - trait objects: `dyn I` and grouped `dyn (I + J)` (non-named bounds emit `E_DYN_INTERFACE`)
+    /// - function types: `[effect[<...>] ] fn([mut] T, ...) [-> R]`
+    /// - unit `()`, grouped `(T)`, and tuples `(T, U, ...)`
+    /// - structural records: `{ doc? field?: T, ..., ..row }`
+    /// - polymorphic variants: `[#Tag(T) | ... | ..row]`
+    /// - fixed-size arrays: `[T; ConstExpr]`
+    /// - named/path types with optional generic arguments: `mod::Type[Arg, ...]`
+    ///
+    /// Emits `E_PARSE_TYPE` if the current token cannot start a type expression.
     fn parse_base_type_expr(&mut self) -> Option<TypeExpr> {
         let start = self.span();
         match self.kind().clone() {
             TokenKind::KwDyn => {
                 self.bump();
+                // Multiple bounds require parentheses: `dyn (A + B)` vs. bare `dyn A`.
                 let grouped = self.eat(&TokenKind::LParen).is_some();
                 let mut bounds = vec![];
                 loop {
@@ -833,6 +985,7 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::KwFn)?;
                 self.expect(&TokenKind::LParen)?;
                 let mut params = Vec::new();
+                // A leading `mut` inside `fn(mut T, ...)` marks an inout function type.
                 let inout = self.eat(&TokenKind::KwMut).is_some();
                 if inout && matches!(self.kind(), TokenKind::RParen) {
                     self.diags
@@ -876,6 +1029,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 let first = self.parse_type_expr()?;
+                // A trailing comma promotes `(T,)` to a 1-tuple; `(T)` simply groups `T`.
                 if self.eat(&TokenKind::Comma).is_some() {
                     let mut elems = vec![first];
                     if !matches!(self.kind(), TokenKind::RParen) {
@@ -952,6 +1106,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LBracket => {
                 self.bump();
+                // Distinguish variant types (`[#Tag | ..r]`) from fixed-size arrays (`[T; N]`).
                 if matches!(self.kind(), TokenKind::Tag(_) | TokenKind::DotDot) {
                     let mut arms = Vec::new();
                     let mut tail = None;
@@ -1051,6 +1206,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // --- Blocks & statements ---
+
+    /// Parses a brace-delimited [`Block`] of statements and an optional tail expression.
+    ///
+    /// Saves and restores `in_header_expr` so expressions inside the block are
+    /// parsed with full `{ ... }` record-literal and range freedom. A final
+    /// expression not followed by `;` becomes `tail_expr` (even across a
+    /// newline before `}`). Consecutive statements require a newline or `;`
+    /// unless the preceding statement is block-terminated (`E_PARSE_STMT_SEP`).
+    /// Failed statements synchronize via [`Self::recover_stmt`].
     fn parse_block(&mut self) -> Option<Block> {
         let start = self.expect(&TokenKind::LBrace)?.span;
         let prev_header = self.in_header_expr;
@@ -1112,6 +1277,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Skips tokens until the next newline, semicolon, closing brace, or EOF.
     fn recover_stmt(&mut self) {
         while !matches!(
             self.kind(),
@@ -1121,6 +1287,12 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses a single statement inside a [`Block`].
+    ///
+    /// Handles `let [mut] pat[: T] = expr`, `while [let pat =] expr { ... }`,
+    /// `for pat in expr { ... }`, statement-level assignments (`place = expr`,
+    /// rejecting invalid targets with `E_ASSIGN_TARGET`), and expression
+    /// statements.
     fn parse_stmt(&mut self) -> Option<Stmt> {
         let start = self.span();
         match self.kind() {
@@ -1128,6 +1300,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let is_mut = self.eat(&TokenKind::KwMut).is_some();
                 let mut pattern = self.parse_pattern()?;
+                // Mirror leading `let mut` into a bare binding pattern so downstream passes see mutability on the node too.
                 if is_mut {
                     if let PatternKind::Binding { is_mut: b_mut, .. } = &mut pattern.kind {
                         *b_mut = true;
@@ -1194,6 +1367,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let expr = self.parse_expr()?;
+                // Assignment is statement-only (§2.4); validate the LHS as a writable place.
                 if matches!(self.kind(), TokenKind::Eq) {
                     let eq_span = self.bump().span;
                     let rhs = self.parse_expr()?;
@@ -1219,6 +1393,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses an expression with `in_header_expr` set so a bare `{` starts the following body block.
     fn parse_header_expr(&mut self) -> Option<Expr> {
         let prev = self.in_header_expr;
         self.in_header_expr = true;
@@ -1227,12 +1402,18 @@ impl<'a> Parser<'a> {
         res
     }
 
-    /// Entry point for expression parsing (flat 7-level hierarchy, LANGUAGE.md §2.3).
+    // --- Expression hierarchy (flat 7-level precedence) ---
+
+    /// Entry point for expression parsing (flat 7-level hierarchy, `LANGUAGE.md §2.3`).
     fn parse_expr(&mut self) -> Option<Expr> {
         self.parse_range()
     }
 
     /// Level 7: First-class ranges (`a..b`, `a..=b`, `a..`, `..b`, `..=b`, `..`), non-associative.
+    ///
+    /// Rejects inclusive ranges (`..=`) without an upper bound with
+    /// `E_PARSE_RANGE`, and delegates chained range detection to
+    /// [`Self::reject_chained_range`].
     fn parse_range(&mut self) -> Option<Expr> {
         // Prefix/bare ranges: `..`, `..hi`, `..=hi`
         if matches!(self.kind(), TokenKind::DotDot | TokenKind::DotDotEq) {
@@ -1302,6 +1483,11 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Returns `true` if the current token can begin the upper bound of a range.
+    ///
+    /// Suppresses `{` when `in_header_expr` is set so `for x in a.. { ... }`
+    /// treats `{` as the loop body, and rejects range operators to catch
+    /// adjacent forms like `a.. ..b`.
     fn starts_range_endpoint(&self) -> bool {
         if self.in_header_expr && matches!(self.kind(), TokenKind::LBrace) {
             return false;
@@ -1313,6 +1499,7 @@ impl<'a> Parser<'a> {
         self.starts_expr()
     }
 
+    /// Emits `E_NON_ASSOC_RANGE` and consumes a trailing chained range operator and operand.
     fn reject_chained_range(&mut self) {
         if matches!(self.kind(), TokenKind::DotDot | TokenKind::DotDotEq) {
             let op_span = self.bump().span;
@@ -1346,9 +1533,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Level 5: `and` / `or` — left-associative, but mixing `and` and `or` without parentheses
-    /// is a compile-time error (`E_MIXED_LOGIC_OP`) per LANGUAGE.md §2.3.
+    /// is a compile-time error (`E_MIXED_LOGIC_OP`) per `LANGUAGE.md §2.3`.
     fn parse_logic(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_cmp()?;
+        // Records the first logical operator in the chain to catch unparenthesized mixing.
         let mut chain_op: Option<BinaryOp> = None;
 
         loop {
@@ -1385,6 +1573,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Level 4: Comparisons — strictly non-associative (`a < b < c` -> `E_NON_ASSOC_CMP`).
+    ///
+    /// Additional chained comparisons are still parsed into the AST after
+    /// emitting the diagnostic so downstream recovery has a complete tree.
     fn parse_cmp(&mut self) -> Option<Expr> {
         let lhs = self.parse_add()?;
         let Some(op) = self.peek_cmp_op() else {
@@ -1424,6 +1615,7 @@ impl<'a> Parser<'a> {
         Some(expr)
     }
 
+    /// Maps the current token to its comparison [`BinaryOp`], if any.
     fn peek_cmp_op(&self) -> Option<BinaryOp> {
         match self.kind() {
             TokenKind::EqEq => Some(BinaryOp::Eq),
@@ -1517,8 +1709,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Level 1b: Postfix `.field`, `.method[T](args)`, `[T](args)`, `(args)`, `[idx]`, `?`.
-    /// Note: Newlines before `(` or `[` are NOT skipped here so §2.2 statement termination holds.
+    /// Level 1b: Postfix `.0`, `.field`, `.method[T](args)`, `?.` optional chaining variants,
+    /// `[T](args)`, `(args)`, `[idx]`, and `?`.
+    ///
+    /// Newlines before `(` or `[` are intentionally NOT skipped here so
+    /// `LANGUAGE.md §2.2` statement termination holds.
     fn parse_postfix(&mut self) -> Option<Expr> {
         let mut expr = self.parse_primary()?;
         loop {
@@ -1686,8 +1881,13 @@ impl<'a> Parser<'a> {
         Some(expr)
     }
 
-    /// Disambiguates generic call `foo[T](args)` from indexing `arr[i]` per LANGUAGE.md §9:
+    // --- Lookahead disambiguators ---
+
+    /// Disambiguates generic call `foo[T](args)` from indexing `arr[i]` per `LANGUAGE.md §9`:
     /// scans forward from `[` across balanced `[...]` and checks whether `(` immediately follows `]`.
+    ///
+    /// Does not validate the tokens inside `[...]`; malformed type arguments are
+    /// diagnosed once [`Self::parse_type_arg_list`] consumes the list.
     fn looks_like_type_args_call(&self) -> bool {
         if !matches!(self.kind(), TokenKind::LBracket) {
             return false;
@@ -1715,6 +1915,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Checks if `[` starts a balanced `[...]` type-arg list immediately followed by `.`.
+    ///
+    /// Used to recognize generic associated-function paths like `Matrix[Int, 2, 3].zeros()`.
     fn looks_like_type_args_dot(&self) -> bool {
         if !matches!(self.kind(), TokenKind::LBracket) {
             return false;
@@ -1742,6 +1944,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Checks if `[` starts a balanced `[...]` type-arg list immediately followed by `{`.
+    ///
+    /// Used to recognize generic nominal record literals like `Box[Int] { val: 1 }`.
     fn looks_like_type_args_brace(&self) -> bool {
         if !matches!(self.kind(), TokenKind::LBracket) {
             return false;
@@ -1769,6 +1973,7 @@ impl<'a> Parser<'a> {
     }
 
     /// LL(2) / lookahead disambiguation for `{ ... }` as anonymous record literal vs block.
+    ///
     /// Empty `{}` is ALWAYS a block returning `Unit` (`LANGUAGE.md §2.2`).
     /// `{ ident: expr, ... }` and `{ ..base, ident: expr, ... }` are record literals.
     fn looks_like_record_lit(&self) -> bool {
@@ -1814,7 +2019,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // --- Literals, const expressions, generic & call arguments ---
+
     /// Parses `{ (..base,)? (ident: expr,)* }` (allowing empty `{}` for nominal records with all optional fields).
+    ///
+    /// Returns `(optional_base_expr, fields, closing_brace_span)`.
     fn parse_record_lit_body(&mut self) -> Option<(Option<Box<Expr>>, Vec<RecordLitField>, Span)> {
         self.expect(&TokenKind::LBrace)?;
         self.skip_newlines();
@@ -1848,11 +2057,12 @@ impl<'a> Parser<'a> {
         Some((base, fields, end))
     }
 
-    /// Parses a compile-time `ConstExpr` used in `[T; N + 1]`, `[val; N]`, and `TypeArgs`.
+    /// Parses a compile-time [`ConstExpr`] used in `[T; N + 1]`, `[val; N]`, and generic `TypeArg`s.
     fn parse_const_expr(&mut self) -> Option<ConstExpr> {
         self.parse_const_add()
     }
 
+    /// Parses left-associative additive const arithmetic (`+`, `-`).
     fn parse_const_add(&mut self) -> Option<ConstExpr> {
         let mut lhs = self.parse_const_mul()?;
         loop {
@@ -1876,6 +2086,7 @@ impl<'a> Parser<'a> {
         Some(lhs)
     }
 
+    /// Parses left-associative multiplicative const arithmetic (`*`, `/`, `%`).
     fn parse_const_mul(&mut self) -> Option<ConstExpr> {
         let mut lhs = self.parse_const_unary()?;
         loop {
@@ -1900,6 +2111,7 @@ impl<'a> Parser<'a> {
         Some(lhs)
     }
 
+    /// Parses prefix unary negation (`-`) in a const expression.
     fn parse_const_unary(&mut self) -> Option<ConstExpr> {
         let start = self.span();
         if self.eat(&TokenKind::Minus).is_some() {
@@ -1916,6 +2128,9 @@ impl<'a> Parser<'a> {
         self.parse_const_primary()
     }
 
+    /// Parses an atomic const expression: integer literal, path, or parenthesized const expression.
+    ///
+    /// Emits `E_PARSE_TYPE` on any other token.
     fn parse_const_primary(&mut self) -> Option<ConstExpr> {
         let tok = self.cur().clone();
         match tok.kind {
@@ -1960,7 +2175,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Lookahead deciding whether a generic argument in `[...]` is a `ConstExpr` rather than a `TypeExpr`.
+    /// Lookahead deciding whether a generic argument in `[...]` is a [`ConstExpr`] rather than a [`TypeExpr`].
+    ///
+    /// Classifies integer literals, leading `-`, parenthesized arithmetic
+    /// expressions (distinguished from tuple/unit types via comma vs. operator
+    /// lookahead), and paths immediately followed by an arithmetic operator as
+    /// const arguments.
     fn looks_like_const_type_arg(&self) -> bool {
         match self.kind() {
             TokenKind::IntLit(_) | TokenKind::Minus => true,
@@ -2025,6 +2245,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses a single generic argument: an effect row `<e1, e2>`, a [`ConstExpr`], or a [`TypeExpr`].
     fn parse_type_arg(&mut self) -> Option<TypeArg> {
         if matches!(self.kind(), TokenKind::Lt) {
             let start = self.bump().span;
@@ -2052,6 +2273,7 @@ impl<'a> Parser<'a> {
         Some(TypeArg::Type(self.parse_type_expr()?))
     }
 
+    /// Parses a bracketed, comma-separated list of generic [`TypeArg`]s (`[arg1, arg2]`).
     fn parse_type_arg_list(&mut self) -> Option<Vec<TypeArg>> {
         self.expect(&TokenKind::LBracket)?;
         let mut args = Vec::new();
@@ -2070,6 +2292,10 @@ impl<'a> Parser<'a> {
         Some(args)
     }
 
+    /// Parses the remainder of a call argument list after `(`, allowing optional `mut` per argument.
+    ///
+    /// Temporarily clears `in_header_expr` so record literals and ranges inside
+    /// call arguments are unconstrained. Returns `(args, closing_paren_span)`.
     fn parse_call_arg_list(&mut self) -> Option<(Vec<CallArg>, Span)> {
         let prev_header = self.in_header_expr;
         self.in_header_expr = false;
@@ -2097,6 +2323,9 @@ impl<'a> Parser<'a> {
         Some((args, rp.span))
     }
 
+    /// Parses the remainder of a plain expression argument list after `(` (e.g., `#Tag(a, b)`).
+    ///
+    /// Temporarily clears `in_header_expr` and returns `(args, closing_paren_span)`.
     fn parse_expr_arg_list(&mut self) -> Option<(Vec<Expr>, Span)> {
         let prev_header = self.in_header_expr;
         self.in_header_expr = false;
@@ -2121,6 +2350,16 @@ impl<'a> Parser<'a> {
         Some((args, rp.span))
     }
 
+    /// Parses a primary expression at the bottom of the precedence hierarchy.
+    ///
+    /// Covers scalar/string/bytes/null literals, interpolated strings (rejecting
+    /// empty `{}` or unclosed splices with `E_PARSE_INTERP`), `spawn`/`try_spawn`,
+    /// closures, qualified/unqualified paths, type references, nominal and
+    /// anonymous record literals (respecting `in_header_expr`), `#Tag` variants,
+    /// unit/parenthesized/tuple expressions, array list/repeat literals, blocks,
+    /// `if`/`if let`, `match`, `loop`, `break`, `continue`, and `return`.
+    ///
+    /// Emits `E_PARSE_EXPR` and advances one token on an unexpected starter.
     fn parse_primary(&mut self) -> Option<Expr> {
         let tok = self.cur().clone();
         match tok.kind {
@@ -2241,6 +2480,7 @@ impl<'a> Parser<'a> {
                     end = seg.span;
                     parts.push(seg.node);
                 }
+                // Suppress nominal record literals inside control-flow headers so `{` opens the body.
                 if !self.in_header_expr {
                     if matches!(self.kind(), TokenKind::LBrace) {
                         let (base, fields, rb_span) = self.parse_record_lit_body()?;
@@ -2301,6 +2541,7 @@ impl<'a> Parser<'a> {
                         end = seg.span;
                         parts.push(seg.node);
                     }
+                    // Classify `mod::Type` as a type path when the final segment begins uppercase.
                     let is_type_path = parts
                         .last()
                         .and_then(|s| s.chars().next())
@@ -2397,6 +2638,7 @@ impl<'a> Parser<'a> {
                 let prev_header = self.in_header_expr;
                 self.in_header_expr = false;
                 let inner = self.parse_expr()?;
+                // A comma distinguishes tuple literals (including 1-tuples `(x,)`) from grouping `(x)`.
                 if self.eat(&TokenKind::Comma).is_some() {
                     let mut elems = vec![inner];
                     if !matches!(self.kind(), TokenKind::RParen) {
@@ -2543,6 +2785,10 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses a `spawn` or `try_spawn` expression with optional `(inbox[, cap: expr])` clause.
+    ///
+    /// Emits `E_SPAWN_CAP` if a second argument key other than the contextual
+    /// `cap` label is supplied.
     fn parse_spawn(&mut self) -> Option<Expr> {
         let start = self.span();
         let fallible = matches!(self.bump().kind, TokenKind::KwTrySpawn);
@@ -2573,6 +2819,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses an anonymous closure expression (`[effect[<...>] ] fn([mut] param[: T], ...) [-> R] { ... }`).
     fn parse_closure(&mut self) -> Option<Expr> {
         let start = self.span();
         let effect = if matches!(self.kind(), TokenKind::KwEffect) {
@@ -2627,6 +2874,10 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Returns `true` if the current token is in the FIRST set of expressions.
+    ///
+    /// Used for optional operands such as bare `return`, bare `break`, and
+    /// range upper bounds.
     fn starts_expr(&self) -> bool {
         matches!(
             self.kind(),
@@ -2662,6 +2913,9 @@ impl<'a> Parser<'a> {
         )
     }
 
+    // --- Control flow & patterns ---
+
+    /// Parses an `if` or `if let` expression with an optional `else` / `else if` branch.
     fn parse_if(&mut self) -> Option<Expr> {
         let start = self.expect(&TokenKind::KwIf)?.span;
         if self.eat(&TokenKind::KwLet).is_some() {
@@ -2702,6 +2956,10 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses an optional `else { ... }` or `else if ...` clause across newlines.
+    ///
+    /// Restores the cursor position when no `else` follows so a newline after
+    /// `}` remains available as a statement separator in the enclosing block.
     fn parse_optional_else(&mut self) -> Option<Option<Box<Expr>>> {
         // Allow `else` on the same line or immediately following a newline after `}`.
         let saved = self.pos;
@@ -2724,6 +2982,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses a `match scrutinee { pattern [if guard] => body, ... }` expression.
     fn parse_match(&mut self) -> Option<Expr> {
         let start = self.expect(&TokenKind::KwMatch)?.span;
         let scrutinee = self.parse_header_expr()?;
@@ -2762,6 +3021,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses an atomic pattern or a `|`-separated or-pattern (`p1 | p2 | ...`).
     fn parse_pattern(&mut self) -> Option<Pattern> {
         let first = self.parse_atom_pattern()?;
         if !matches!(self.kind(), TokenKind::Pipe) {
@@ -2779,6 +3039,9 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses `{ ([mut] field[: pat],)* (..,)? }` for structural and nominal record patterns.
+    ///
+    /// Returns `(fields, has_rest, closing_brace_span)`.
     fn parse_record_pat_body(&mut self) -> Option<(Vec<RecordPatField>, bool, Span)> {
         self.expect(&TokenKind::LBrace)?;
         self.skip_newlines();
@@ -2818,6 +3081,14 @@ impl<'a> Parser<'a> {
         Some((fields, has_rest, end))
     }
 
+    /// Parses a single non-alternation pattern.
+    ///
+    /// Recognizes wildcards (`_`), mutable/immutable bindings, qualified and
+    /// uppercase path patterns (via [`Self::finish_path_pattern`]), numeric
+    /// (including negated `-int`/`-float`), boolean, char, string, and null
+    /// literals, unit/grouped/tuple patterns, record patterns, array patterns
+    /// (with optional `..` / `..rest`), and `#Tag` variant patterns. Emits
+    /// `E_PARSE_PATTERN` on invalid pattern tokens.
     fn parse_atom_pattern(&mut self) -> Option<Pattern> {
         let tok = self.cur().clone();
         match tok.kind {
@@ -3057,6 +3328,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Completes a path-headed pattern as a nominal tuple (`P(...)`), nominal record (`P { ... }`), or constant path (`P`).
     fn finish_path_pattern(&mut self, start: Span, end: Span, path: Vec<String>) -> Option<Pattern> {
         if self.eat(&TokenKind::LParen).is_some() {
             let mut args = Vec::new();
@@ -3095,6 +3367,13 @@ impl<'a> Parser<'a> {
     }
 }
 
+// --- Place lowering & statement-termination helpers ---
+
+/// Converts a parsed LHS expression into an assignable [`Place`], or returns `None` if invalid.
+///
+/// Accepts a base identifier followed by any chain of field accesses (`.f`),
+/// tuple indices (`.0`), and index operations (`[i]`). Projections are
+/// gathered while walking outer-to-inner and reversed to match evaluation order.
 fn expr_to_place(expr: &Expr) -> Option<Place> {
     let mut projs = Vec::new();
     let mut cur = expr;
@@ -3125,6 +3404,7 @@ fn expr_to_place(expr: &Expr) -> Option<Place> {
     }
 }
 
+/// Returns `true` if `stmt` ends with a closing `}` block and therefore needs no trailing separator.
 fn stmt_ends_with_block(stmt: &Stmt) -> bool {
     match &stmt.kind {
         StmtKind::While { .. } | StmtKind::WhileLet { .. } | StmtKind::For { .. } => true,
@@ -3133,6 +3413,10 @@ fn stmt_ends_with_block(stmt: &Stmt) -> bool {
     }
 }
 
+/// Returns `true` if `expr` is syntactically terminated by a closing `}` block.
+///
+/// For `if` / `if let` expressions with an `else` branch, recurses into the
+/// trailing branch so `else if ...` chains are handled accurately.
 fn expr_ends_with_block(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Block(_)
