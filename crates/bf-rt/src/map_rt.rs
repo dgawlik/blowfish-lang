@@ -1,10 +1,41 @@
-//! Perceus CoW `Map[K, V]` runtime (`LANGUAGE.md §3.1 & §8.2`).
+//! Perceus copy-on-write `Map[K, V]` runtime (`LANGUAGE.md §3.1 & §8.2`).
 //!
-//! Single-allocation open-addressing linear-probing hash table with backward-shift deletion
-//! (zero tombstones) and per-process SipHash-1-3 hashing:
-//! `[ header: i64 | cap: usize | len: usize | states: u8[cap] | <pad> | keys: K[cap] | <pad> | vals: V[cap] ]`.
-//! - `cap` is always `0` (immortal empty sentinel) or a power of two (`>= 8`).
-//! - In-place mutation when `header == 1`, automatic CoW clone when `header != 1`.
+//! Provides a generic, single-allocation open-addressing hash table parameterized by runtime
+//! [`TypeOps`] descriptors for keys and values, consumed both by generated code
+//! (`bf-codegen::rt_abi`) and by [`type_ops::make_map_ops`](crate::type_ops::make_map_ops).
+//!
+//! # Memory Layout
+//! Each non-empty map lives in a single `mimalloc` allocation laid out by [`map_layout`]:
+//!
+//! ```text
+//! [ header: i64 | cap: usize | len: usize | states: u8[cap] | <pad> | keys: K[cap] | <pad> | vals: V[cap] ]
+//! ```
+//!
+//! The layout helper and read-only slot pointer helpers (`state_ptr`, `key_ptr`, `val_ptr`) are
+//! `pub(crate)` so [`crate::transfer`] can traverse live map entries during cross-thread value
+//! tracing without duplicating offset arithmetic.
+//!
+//! # Structural Invariants
+//! - `cap` is either `0` (the immortal [`EMPTY_BUF_SENTINEL`](crate::mem::EMPTY_BUF_SENTINEL)) or
+//!   a power of two `>= 8`, allowing bucket indexing via bitmask `hash & (cap - 1)`.
+//! - Each `states[i]` byte is `0` (empty) or `1` (occupied). Deletions use backward-shift
+//!   compaction with zero tombstones, so linear probing can stop at the first empty slot.
+//! - On growth, capacity is sized to maintain a load factor `<= 70%` (`len * 10 <= cap * 7`),
+//!   guaranteeing at least one empty slot exists for probing to terminate.
+//! - Hashing uses the per-process random SipHash-1-3 key initialized in `bf_rt_init`.
+//!
+//! # Reference-Count & CoW Invariant
+//! Buffer headers use the biased Perceus RC encoding read via [`crate::weak::header`]:
+//! - `header == 1`: uniquely owned thread-local buffer (mutated in place).
+//! - `header > 1`: shared thread-local buffer (CoW-cloned on mutation).
+//! - `header == 0`: immortal static `.rodata` sentinel (never mutated or freed).
+//! - `header < 0`: shared-immutable atomic or sidecar-table RC (CoW-cloned on mutation).
+//!
+//! # ABI Conventions
+//! All `#[unsafe(no_mangle)] extern "C"` functions form the runtime C ABI. Fallible lookup and
+//! removal operations return `u8` (`1` for hit / `#Ok`, `0` for miss / `#Missing`). Unrecoverable
+//! errors (missing key in [`bf_rt_map_index`], capacity overflow, OOM) abort via
+//! [`crate::panic_str`].
 
 use crate::hash::{SipHash13, bf_rt_hash_combine};
 use crate::mem::{BfBufHeader, align_up, bf_alloc, bf_free, empty_buf_ptr};
@@ -12,16 +43,31 @@ use crate::str_rt::{alloc_str_from_rust, bf_rt_str_drop, str_as_rust};
 use crate::type_ops::TypeOps;
 use std::ptr;
 
+/// Byte size of the 24-byte [`BfBufHeader`] prefix preceding the state-byte array.
 const HDR_SIZE: usize = std::mem::size_of::<BfBufHeader>();
 
+/// Precomputed byte offsets, allocation size, and alignment for a `Map[K, V]` buffer.
+///
+/// Computed on demand from `(cap, k_ops, v_ops)` rather than stored in the header, keeping
+/// every collection header uniformly 24 bytes ([`BfBufHeader`]).
 pub(crate) struct MapLayout {
+    /// Byte offset from the buffer header to the `states: u8[cap]` array.
     states_off: usize,
+    /// Byte offset from the buffer header to the aligned `keys: K[cap]` array.
     keys_off: usize,
+    /// Byte offset from the buffer header to the aligned `vals: V[cap]` array.
     vals_off: usize,
+    /// Total allocation size in bytes, rounded up to [`Self::align`].
     total_size: usize,
+    /// Allocation alignment in bytes (at least 8 to satisfy [`BfBufHeader`]).
     align: usize,
 }
 
+/// Computes the single-allocation [`MapLayout`] for `cap` slots given key and value [`TypeOps`].
+///
+/// Alignment is clamped to at least `1` for each element array (guarding against degenerate
+/// zero-alignment descriptors) and at least `8` overall so [`BfBufHeader`] remains properly
+/// aligned. `total_size` is rounded up to `align` to satisfy the `bf_alloc`/`bf_free` contract.
 pub(crate) fn map_layout(cap: usize, k_ops: &TypeOps, v_ops: &TypeOps) -> MapLayout {
     let states_off = HDR_SIZE;
     let keys_off = align_up(states_off + cap, k_ops.align.max(1));
@@ -37,14 +83,31 @@ pub(crate) fn map_layout(cap: usize, k_ops: &TypeOps, v_ops: &TypeOps) -> MapLay
     }
 }
 
+/// Returns a const pointer to the occupancy state byte (`0` = empty, `1` = occupied) at `idx`.
+///
+/// # Safety
+/// `m` must point to a valid map buffer laid out by `lay`, and `idx < (*m).cap`.
 #[inline]
 pub(crate) unsafe fn state_ptr(m: *const BfBufHeader, idx: usize, lay: &MapLayout) -> *const u8 {
     unsafe { (m as *const u8).add(lay.states_off + idx) }
 }
+
+/// Returns a mutable pointer to the occupancy state byte at `idx`.
+///
+/// # Safety
+/// `m` must point to a uniquely owned map buffer laid out by `lay`, and `idx < (*m).cap`.
 #[inline]
 unsafe fn state_ptr_mut(m: *mut BfBufHeader, idx: usize, lay: &MapLayout) -> *mut u8 {
     unsafe { (m as *mut u8).add(lay.states_off + idx) }
 }
+
+/// Returns a const pointer to key slot `idx` (stride `k_ops.size`).
+///
+/// For zero-sized keys (`k_ops.size == 0`), all indices alias `lay.keys_off`; callers guard
+/// raw byte copies with `k_ops.size > 0`.
+///
+/// # Safety
+/// `m` must point to a valid map buffer laid out by `lay` for `k_ops`, and `idx < (*m).cap`.
 #[inline]
 pub(crate) unsafe fn key_ptr(
     m: *const BfBufHeader,
@@ -54,10 +117,24 @@ pub(crate) unsafe fn key_ptr(
 ) -> *const u8 {
     unsafe { (m as *const u8).add(lay.keys_off + idx * k_ops.size) }
 }
+
+/// Returns a mutable pointer to key slot `idx` (stride `k_ops.size`).
+///
+/// # Safety
+/// `m` must point to a uniquely owned map buffer laid out by `lay` for `k_ops`, and
+/// `idx < (*m).cap`.
 #[inline]
 unsafe fn key_ptr_mut(m: *mut BfBufHeader, idx: usize, lay: &MapLayout, k_ops: &TypeOps) -> *mut u8 {
     unsafe { (m as *mut u8).add(lay.keys_off + idx * k_ops.size) }
 }
+
+/// Returns a const pointer to value slot `idx` (stride `v_ops.size`).
+///
+/// For zero-sized values (`v_ops.size == 0`), all indices alias `lay.vals_off`; callers guard
+/// raw byte copies with `v_ops.size > 0`.
+///
+/// # Safety
+/// `m` must point to a valid map buffer laid out by `lay` for `v_ops`, and `idx < (*m).cap`.
 #[inline]
 pub(crate) unsafe fn val_ptr(
     m: *const BfBufHeader,
@@ -67,11 +144,29 @@ pub(crate) unsafe fn val_ptr(
 ) -> *const u8 {
     unsafe { (m as *const u8).add(lay.vals_off + idx * v_ops.size) }
 }
+
+/// Returns a mutable pointer to value slot `idx` (stride `v_ops.size`).
+///
+/// # Safety
+/// `m` must point to a uniquely owned map buffer laid out by `lay` for `v_ops`, and
+/// `idx < (*m).cap`.
 #[inline]
 unsafe fn val_ptr_mut(m: *mut BfBufHeader, idx: usize, lay: &MapLayout, v_ops: &TypeOps) -> *mut u8 {
     unsafe { (m as *mut u8).add(lay.vals_off + idx * v_ops.size) }
 }
 
+/// Allocates a fresh uniquely owned (`header = 1`) map buffer with `cap` empty slots.
+///
+/// Returns the immortal [`empty_buf_ptr`] sentinel without allocating when `cap == 0`.
+/// Only the `states[0..cap]` array is zeroed; key and value slots remain uninitialized until
+/// their corresponding state byte is set to `1`.
+///
+/// # Safety
+/// `cap` must be `0` or a power of two `>= 8`, and `k_ops`/`v_ops` must accurately describe the
+/// stored key and value types.
+///
+/// # Panics
+/// Aborts the process via [`bf_alloc`] / [`crate::panic_str`] on out-of-memory.
 unsafe fn alloc_map_buf(cap: usize, k_ops: &TypeOps, v_ops: &TypeOps) -> *mut BfBufHeader {
     if cap == 0 {
         return empty_buf_ptr();
@@ -88,17 +183,33 @@ unsafe fn alloc_map_buf(cap: usize, k_ops: &TypeOps, v_ops: &TypeOps) -> *mut Bf
     hdr
 }
 
+/// Returns an empty `Map[K, V]` handle backed by the immortal static empty sentinel.
+///
+/// Performs no heap allocation; the returned pointer is non-null so the `Map?` null niche
+/// remains distinct from an empty map.
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_map_new() -> *mut BfBufHeader {
     empty_buf_ptr()
 }
 
+/// Returns the number of occupied entries in `m`, or `0` if `m` is null (`Map?` niche).
+///
+/// # Safety
+/// `m` must be null or point to a valid map [`BfBufHeader`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_len(m: *const BfBufHeader) -> usize {
     if m.is_null() { 0 } else { unsafe { (*m).len } }
 }
 
 /// Drops one strong reference to `Map[K, V]`, dropping all occupied `(K, V)` entries before freeing.
+///
+/// Null pointers and immortal sentinels (`header == 0`, which includes all `cap == 0` maps) are
+/// no-ops handled inside [`crate::weak::release`], so the destructor closure only runs on
+/// heap-allocated maps whose final strong reference has been released.
+///
+/// # Safety
+/// `m` must be null or a valid map [`BfBufHeader`] matching `k_ops` and `v_ops`, and the caller
+/// must own one strong reference to `m`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_drop(
     m: *mut BfBufHeader,
@@ -114,6 +225,7 @@ pub unsafe extern "C" fn bf_rt_map_drop(
             let k_ops = &*k_ops;
             let v_ops = &*v_ops;
             let lay = map_layout(hdr.cap, k_ops, v_ops);
+            // Skip scanning every slot when neither keys nor values need destructors.
             if k_ops.drop_fn.is_some() || v_ops.drop_fn.is_some() {
                 for i in 0..hdr.cap {
                     if *state_ptr(m, i, &lay) != 0 {
@@ -127,6 +239,15 @@ pub unsafe extern "C" fn bf_rt_map_drop(
     }
 }
 
+/// Locates the occupied slot containing `key` via linear probing.
+///
+/// Returns `Some(slot)` on a match or `None` when `cap == 0` or the probe chain terminates at an
+/// empty slot (`0`). Relies on backward-shift deletion keeping probe chains tombstone-free; the
+/// `0..cap` loop bound additionally guarantees termination even if invariants were broken.
+///
+/// # Safety
+/// `m` must point to a valid map [`BfBufHeader`] with `cap == 0` or a power-of-two capacity
+/// matching `k_ops` and `v_ops`, and `key` must point to a valid borrowed `K`.
 #[inline]
 unsafe fn find_slot(
     m: *const BfBufHeader,
@@ -154,6 +275,16 @@ unsafe fn find_slot(
 }
 
 /// Inserts an owned `(key, val)` pair into a unique `Map` that is guaranteed to have spare room.
+///
+/// If an equal key already occupies a slot, both the old key and old value are dropped before
+/// overwriting with the incoming bytes (dropping the old key matters because equal keys can hold
+/// distinct owned allocations or RC handles, such as `Str`, `Bytes`, or canonicalized floats).
+/// Otherwise the first empty slot on the probe chain is marked occupied and `len` is incremented.
+///
+/// # Safety
+/// `m` must be uniquely owned (`header == 1`), have at least one empty slot (`cap > len`), and
+/// match `k_ops`/`v_ops`. `key` and `val` must be valid, owned values of `k_ops`/`v_ops` that
+/// do not alias slots inside `m`.
 unsafe fn insert_unique_no_grow(
     m: *mut BfBufHeader,
     key: *const u8,
@@ -200,6 +331,21 @@ unsafe fn insert_unique_no_grow(
 }
 
 /// Ensures `m` is unique (`header == 1`) and has capacity for `min_entries` at <= 70% load factor.
+///
+/// Returns `m` unchanged when it is already uniquely owned and satisfies
+/// `min_entries * 10 <= cap * 7`. Otherwise allocates a fresh power-of-two buffer (`>= 8`) and:
+/// - **Unique grow** (`header == 1`): moves occupied `(key, val)` bytes verbatim into the new
+///   buffer without `dup`/`drop` traffic and frees the old buffer directly.
+/// - **Shared CoW clone** (`header != 1`, including immortal `header == 0` and negative
+///   atomic/sidecar RC): retains each occupied `(key, val)` for the new buffer and drops the
+///   caller's strong reference to `m`.
+///
+/// # Safety
+/// `m` must be a valid map [`BfBufHeader`] matching `k_ops` and `v_ops`, and the caller must own
+/// one strong reference to `m`.
+///
+/// # Panics
+/// Aborts via [`crate::panic_str`] on capacity overflow or out-of-memory.
 unsafe fn ensure_unique_map(
     m: *mut BfBufHeader,
     min_entries: usize,
@@ -261,6 +407,14 @@ unsafe fn ensure_unique_map(
 }
 
 /// Inserts owned `(key, val)` into `m`, returning updated `Map` handle.
+///
+/// Consumes ownership of `m`, `key`, and `val`. Mutates `m` in place when it is uniquely owned
+/// and has spare room; otherwise CoW-clones and/or grows first. Requests room for `old_len + 1`
+/// even on key overwrite to guarantee space in a single probe pass.
+///
+/// # Safety
+/// `m` must be a valid map [`BfBufHeader`] matching `k_ops` and `v_ops`. `key` and `val` must be
+/// valid owned values of `k_ops`/`v_ops`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_insert(
     m: *mut BfBufHeader,
@@ -278,6 +432,16 @@ pub unsafe extern "C" fn bf_rt_map_insert(
 }
 
 /// Removes `key` (borrowed), moving removed value into `out_val` (`1` = `#Ok(V)`, `0` = `#Missing`).
+///
+/// Probes before ensuring uniqueness so removing a missing key from a shared map returns `0`
+/// without triggering a CoW clone. On a hit, drops the stored key, moves the value bytes into
+/// `out_val` (transferring ownership to the caller), updates `*m_inout`, and compacts subsequent
+/// entries using backward-shift deletion to preserve tombstone-free linear probing.
+///
+/// # Safety
+/// `m_inout` must be a valid pointer to an owned map [`BfBufHeader`] matching `k_ops` and
+/// `v_ops`. `key` must point to a valid borrowed `K`, and `out_val` must be writable for
+/// `v_ops.size` bytes when the key is found.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_remove(
     m_inout: *mut *mut BfBufHeader,
@@ -289,6 +453,7 @@ pub unsafe extern "C" fn bf_rt_map_remove(
     let k_ops = unsafe { &*k_ops };
     let v_ops = unsafe { &*v_ops };
     let m = unsafe { *m_inout };
+    // Check existence before CoW-cloning so missing-key removals stay allocation-free.
     if unsafe { find_slot(m, key, k_ops, v_ops) }.is_none() {
         return 0;
     }
@@ -312,6 +477,8 @@ pub unsafe extern "C" fn bf_rt_map_remove(
         let mut cur = (slot + 1) & mask;
         while *state_ptr(m, cur, &lay) != 0 {
             let home = (k_ops.hash_elem(key_ptr(m, cur, &lay, k_ops)) as usize) & mask;
+            // Shift `cur` into `hole` iff doing so strictly reduces its forward probe distance
+            // modulo `cap`, which prevents pulling an entry backward past its `home` bucket.
             let dist_cur = cur.wrapping_sub(home) & mask;
             let dist_hole = hole.wrapping_sub(home) & mask;
             if dist_hole < dist_cur {
@@ -341,12 +508,16 @@ pub unsafe extern "C" fn bf_rt_map_remove(
     1
 }
 
-/// Lookup for byte keys and plain 64-bit integer values. Both signed and
-/// unsigned values have the same layout and require no ownership operations.
-/// Use the ordinary probe so insertion, removal and lookup always agree.
+/// Fast-path lookup for `Bytes` keys and plain 64-bit integer values.
+///
+/// Both signed (`i64`) and unsigned (`u64`) values share the same 8-byte layout and require no
+/// ownership operations, avoiding indirect `TypeOps` calls. Delegates to [`find_slot`] with
+/// [`crate::OPS_BYTES`] and [`crate::OPS_U64`] so insertion, removal, and lookup always share
+/// identical layout and probing logic. Returns `1` on hit (writing the value to `out`) or `0` on
+/// miss.
 ///
 /// # Safety
-/// The map and borrowed key must have these layouts and out must be writable.
+/// The map and borrowed key must match `OPS_BYTES`/`OPS_U64` layouts, and `out` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_get_bytes_word(
     m: *const BfBufHeader,
@@ -365,6 +536,14 @@ pub unsafe extern "C" fn bf_rt_map_get_bytes_word(
     1
 }
 
+/// Looks up borrowed `key` in `m`, writing an owned clone of its value into `out_val`.
+///
+/// Returns `1` on hit (after calling `v_ops.dup_elem` on the copied value) or `0` on miss
+/// (leaving `out_val` untouched).
+///
+/// # Safety
+/// `m` must be a valid map [`BfBufHeader`] matching `k_ops` and `v_ops`. `key` must point to a
+/// valid borrowed `K`, and `out_val` must be writable for `v_ops.size` bytes on hit.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_get(
     m: *const BfBufHeader,
@@ -388,6 +567,13 @@ pub unsafe extern "C" fn bf_rt_map_get(
     1
 }
 
+/// Returns `1` if `m` contains borrowed `key`, or `0` otherwise.
+///
+/// Performs no allocation and does not retain or clone the associated value.
+///
+/// # Safety
+/// `m` must be a valid map [`BfBufHeader`] matching `k_ops` and `v_ops`, and `key` must point to
+/// a valid borrowed `K`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_contains_key(
     m: *const BfBufHeader,
@@ -404,6 +590,14 @@ pub unsafe extern "C" fn bf_rt_map_contains_key(
     }
 }
 
+/// Checked lookup for `m[key]`, writing an owned clone of the value into `out_val`.
+///
+/// # Safety
+/// Same safety requirements as [`bf_rt_map_get`].
+///
+/// # Panics
+/// Formats the missing key via `k_ops.to_str_elem`, releases the temporary string, and aborts via
+/// [`crate::panic_str`] when `key` is not present in `m`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_index(
     m: *const BfBufHeader,
@@ -421,6 +615,16 @@ pub unsafe extern "C" fn bf_rt_map_index(
     }
 }
 
+/// Removes all entries from `m`, returning the emptied `Map` handle.
+///
+/// Consumes one strong reference to `m`. When `m` is uniquely owned (`header == 1`), drops every
+/// occupied `(K, V)` pair in place, clears the state bytes, resets `len` to `0`, and retains the
+/// existing capacity for reuse. Otherwise drops the caller's reference and returns the immortal
+/// empty sentinel without allocating.
+///
+/// # Safety
+/// `m` must be a valid map [`BfBufHeader`] matching `k_ops` and `v_ops`, and the caller must own
+/// one strong reference to `m`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_clear(
     m: *mut BfBufHeader,
@@ -449,6 +653,14 @@ pub unsafe extern "C" fn bf_rt_map_clear(
     }
 }
 
+/// Checks structural equality between maps `a` and `b`, returning `1` if equal or `0` otherwise.
+///
+/// Fast-paths pointer identity, mismatched lengths, and empty maps before verifying that every
+/// key in `a` exists in `b` with an equal value according to `v_ops.eq_elem`. Independent of
+/// table capacity and bucket placement.
+///
+/// # Safety
+/// `a` and `b` must be valid map [`BfBufHeader`] pointers matching `k_ops` and `v_ops`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_eq(
     a: *const BfBufHeader,
@@ -491,6 +703,13 @@ pub unsafe extern "C" fn bf_rt_map_eq(
 }
 
 /// Order-independent structural hash for `Map[K, V]` so `a == b => hash(a) == hash(b)`.
+///
+/// Accumulates per-entry hashes with wrapping addition (commutative and associative, so the
+/// result does not depend on insertion order, capacity, or bucket layout), then mixes `len` and
+/// the accumulator through [`SipHash13`] keyed with the per-process seed.
+///
+/// # Safety
+/// `m` must be a valid map [`BfBufHeader`] matching `k_ops` and `v_ops`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_hash(
     m: *const BfBufHeader,
@@ -516,6 +735,15 @@ pub unsafe extern "C" fn bf_rt_map_hash(
     h.finish()
 }
 
+/// Formats `m` as a deterministic Blowfish `Str` of the form `{k1: v1, k2: v2, ...}`.
+///
+/// Releases each temporary key and value string immediately after formatting its pair, then
+/// sorts the rendered entries lexicographically so output is stable across runs despite
+/// randomized per-process SipHash seeds. Returns a newly allocated owned `Str` handle (or the
+/// immortal empty sentinel only if empty — note `"{}"` is non-empty).
+///
+/// # Safety
+/// `m` must be a valid map [`BfBufHeader`] matching `k_ops` and `v_ops`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_map_to_str(
     m: *const BfBufHeader,
