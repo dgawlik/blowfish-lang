@@ -1,5 +1,25 @@
-//! Full Sprint 3 pattern typechecking, or-pattern binding validation, open-variant row narrowing,
-//! and Maranget pattern-matrix exhaustiveness & unreachability analysis (`LANGUAGE.md §3.5`).
+//! Pattern type checking, flow-sensitive narrowing, and Maranget exhaustiveness analysis
+//! (`LANGUAGE.md §3.5`).
+//!
+//! This module implements the `TypeChecker` routines responsible for validating Blowfish
+//! patterns across `match`, `if let`, `while let`, and destructuring `let` statements:
+//!
+//! - **Pattern checking & binding validation** ([`TypeChecker::check_pattern`]): verifies
+//!   patterns against expected types, auto-unwraps non-`null` structural patterns against
+//!   nullable scrutinees (`T?` -> `Some(inner)`), enforces nominal encapsulation rules, and
+//!   ensures all branches of an or-pattern (`|`) bind the exact same variables with matching
+//!   mutability, types, and shared [`LocalId`]s.
+//! - **Flow-sensitive narrowing**: tracks `null` coverage and unconditionally covered `#Tag`
+//!   arms across unguarded `match` arms so a subsequent bare binding narrows `T?` to `T` or
+//!   narrows a variant row via `TypeSubst::fresh_narrowed_variant_row`.
+//! - **Control-flow entry points**: [`TypeChecker::check_general_match`],
+//!   [`TypeChecker::check_general_if_let`], [`TypeChecker::check_while_let_stmt`], and
+//!   [`TypeChecker::check_let_stmt`] coordinate scoping, guard smart-casts, inferred
+//!   open-variant (and mailbox `#Msg`) row sealing, and lowering to typed HIR-ready AST nodes.
+//! - **Exhaustiveness & unreachability**: lowers checked [`TypedPattern`]s into an internal
+//!   constructor algebra ([`ExhPat`] / [`ExhCtor`]) and runs Maranget's pattern-matrix
+//!   usefulness and witness-generation algorithms to emit `W_UNREACHABLE_PATTERN` and
+//!   `E_NON_EXHAUSTIVE_MATCH` diagnostics.
 
 use crate::const_eval::ConstDim;
 use crate::{
@@ -11,11 +31,32 @@ use bf_hir::{HirConstVal, HirType, IntKind, LocalId};
 use bf_syntax::ast;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Tracks variable bindings collected while checking a single pattern (for duplicate & or-pattern checks).
+/// Variable bindings collected while checking a single pattern.
+///
+/// Maps each bound identifier to `(local_id, is_mut, bound_ty, binding_span)`.
+/// Using a [`BTreeMap`] keeps iteration order deterministic when inserting bindings
+/// into scopes or emitting diagnostics. This table serves both duplicate-binding checks
+/// within a pattern and cross-branch compatibility checks for `|` or-patterns.
 pub(crate) type PatBindings = BTreeMap<String, (LocalId, bool, Ty, Span)>;
 
 impl<'a> TypeChecker<'a> {
-    /// Checks whether a pattern is irrefutable (always matches any value of its type).
+    /// Checks whether a typed pattern is irrefutable (always matches any value of its type).
+    ///
+    /// Used to enforce irrefutability in destructuring `let` statements
+    /// (`E_REFUTABLE_LET_PATTERN`) and to decide whether a variant `#Tag(...)` arm
+    /// unconditionally eliminates that tag for subsequent open-variant row narrowing.
+    ///
+    /// For [`TypedPatternKind::Array`], only element irrefutability is checked here because
+    /// exact/prefix length compatibility is already validated by [`Self::check_pattern`].
+    /// An [`TypedPatternKind::Or`] pattern is irrefutable if any alternative is irrefutable.
+    ///
+    /// # Arguments
+    ///
+    /// - `pat`: The type-checked pattern to inspect.
+    ///
+    /// # Returns
+    ///
+    /// `true` if `pat` is guaranteed to match every value of its type; `false` otherwise.
     pub(crate) fn is_pattern_irrefutable(&self, pat: &TypedPattern) -> bool {
         match &pat.kind {
             TypedPatternKind::Wildcard | TypedPatternKind::Binding { .. } | TypedPatternKind::UnitLit => true,
@@ -32,7 +73,17 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Collects variant tag names that are unconditionally & irrefutably covered by `pat`.
+    /// Collects variant tag names that are unconditionally and irrefutably covered by `pat`.
+    ///
+    /// A `#Tag(a, b, ...)` pattern contributes its tag name only when every payload
+    /// sub-pattern is irrefutable, ensuring a guarded or partially-matching tag (like
+    /// `#Ok(42)`) does not prematurely eliminate `#Ok` from later catch-all narrowing.
+    /// Recurses through [`TypedPatternKind::Or`] alternatives.
+    ///
+    /// # Arguments
+    ///
+    /// - `pat`: The checked pattern from an unguarded `match` arm.
+    /// - `out`: Accumulator receiving each unconditionally covered tag name.
     fn collect_covered_variant_tags(&self, pat: &TypedPattern, out: &mut BTreeSet<String>) {
         match &pat.kind {
             TypedPatternKind::Tag { tag, args } => {
@@ -50,6 +101,18 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Checks whether `pat` unconditionally matches `null`.
+    ///
+    /// Returns `true` for `null`, `_`, bare bindings, and any `|` or-pattern containing
+    /// at least one alternative that covers `null`. Used across unguarded `match` arms to
+    /// enable flow narrowing of a subsequent bare binding on `T?` to `Some(inner: T)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `pat`: The checked pattern from an unguarded `match` arm.
+    ///
+    /// # Returns
+    ///
+    /// `true` if `pat` always matches `null`; `false` otherwise.
     fn pattern_covers_null(&self, pat: &TypedPattern) -> bool {
         match &pat.kind {
             TypedPatternKind::NullLit | TypedPatternKind::Wildcard | TypedPatternKind::Binding { .. } => {
@@ -60,11 +123,43 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Typechecks an AST pattern against `expected_ty`, populating `bindings`.
-    /// When `reuse_ids` is `Some`, bindings reuse those `LocalId`s (for secondary branches of an `|` or-pattern).
-    /// When `null_already_handled` is true and `expected_ty` is `T?`, a top-level bare binding narrows to `T` via `Some`.
-    /// When `eliminated_tags` is non-empty and `expected_ty` is a `Variant`, a top-level bare binding narrows
-    /// to the remaining unmatched variant tags (`LANGUAGE.md §3.5` open-variant row narrowing).
+    /// Typechecks an AST pattern against `expected_ty` and records its bindings in `bindings`.
+    ///
+    /// Beyond structural unification, this routine handles several Blowfish-specific rules:
+    /// - **Nullable auto-unwrapping**: any non-`null` structural, literal, tag, or nominal
+    ///   pattern matched against `T?` is wrapped in [`TypedPatternKind::Some`] and checked
+    ///   against `T`.
+    /// - **Flow narrowing**: when `null_already_handled` is `true` on a `T?` scrutinee, a
+    ///   top-level bare binding narrows to `T` via `Some`. When `eliminated_tags` is non-empty
+    ///   on a `Ty::Variant` scrutinee, a top-level bare binding narrows to the remaining
+    ///   unmatched tags via [`Self::narrow_variant_ty`] (`LANGUAGE.md §3.5`).
+    /// - **Or-pattern consistency**: secondary alternatives reuse the [`LocalId`]s allocated
+    ///   by the first alternative via `reuse_ids`, and must match its exact binding set,
+    ///   `mut` flags, and unified types.
+    /// - **Encapsulation & open inference**: nominal patterns enforce visibility rules
+    ///   (`check_nominal_internals_accessible` / `check_nominal_row_accessible`); matching a
+    ///   `#Tag` against an unresolved `Ty::Var` infers a fresh open variant row.
+    ///
+    /// Diagnostics emitted on invalid patterns include `E_DUPLICATE_BINDING`,
+    /// `E_TYPE_MISMATCH`, `E_OR_PATTERN_BINDINGS`, `E_UNSIGNED_NEG`, `E_UNSUPPORTED_PATTERN`,
+    /// `E_UNKNOWN_IDENT`, `E_PATTERN_ARITY`, `E_UNKNOWN_TAG`, `E_UNKNOWN_FIELD`, and
+    /// `E_MISSING_PATTERN_FIELD`. Error recovery generally returns a wildcard pattern so
+    /// checking can continue.
+    ///
+    /// # Arguments
+    ///
+    /// - `pat`: Parsed AST pattern node to typecheck.
+    /// - `expected_ty`: Expected type of the value matched by `pat`.
+    /// - `bindings`: Output map accumulating variables bound within this pattern.
+    /// - `reuse_ids`: Optional map of pre-allocated [`LocalId`]s when checking secondary
+    ///   branches of an `|` or-pattern.
+    /// - `null_already_handled`: Whether earlier unguarded arms already covered `null`.
+    /// - `eliminated_tags`: Variant tag names already unconditionally covered by earlier
+    ///   unguarded arms.
+    ///
+    /// # Returns
+    ///
+    /// The resolved [`TypedPattern`] with inferred/narrowed types and allocated local IDs.
     pub(crate) fn check_pattern(
         &mut self,
         pat: &ast::Pattern,
@@ -93,7 +188,7 @@ impl<'a> TypeChecker<'a> {
                     .and_then(|m| m.get(name).copied())
                     .unwrap_or_else(|| self.alloc_local());
 
-                // Flow narrowing on nullable after `null => ...`
+                // Flow narrowing on nullable after an earlier unguarded `null => ...` arm.
                 if null_already_handled {
                     if let Some(inner) = self.unwrap_nullable_ty(&resolved_ty) {
                         bindings.insert(name.clone(), (id, *is_mut, inner.clone(), pat.span));
@@ -114,7 +209,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
 
-                // Open-variant row narrowing on catch-all binding after unconditional `#Tag` arms
+                // Open-variant row narrowing on catch-all binding after unconditional `#Tag` arms.
                 if !eliminated_tags.is_empty() {
                     if let Some(narrowed) = self.narrow_variant_ty(&resolved_ty, eliminated_tags) {
                         bindings.insert(name.clone(), (id, *is_mut, narrowed.clone(), pat.span));
@@ -173,6 +268,8 @@ impl<'a> TypeChecker<'a> {
                 );
                 checked_alts.push(first);
 
+                // Reuse the first alternative's LocalIds across remaining alternatives so
+                // downstream IR/codegen sees a single binding regardless of which branch matches.
                 let id_map: HashMap<String, LocalId> = first_bindings
                     .iter()
                     .map(|(k, (id, _, _, _))| (k.clone(), *id))
@@ -241,7 +338,9 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             // Non-null structural/literal/tag/nominal patterns on a `T?` scrutinee automatically
-            // unwrap into `Some(inner)` so `match opt { null => ..., 42 => ..., #Ok(x) => ... }` works!
+            // unwrap into `Some(inner)` so `match opt { null => ..., 42 => ..., #Ok(x) => ... }` works.
+            // This guard intentionally follows `Wildcard`, `Binding`, `NullLit`, and `Or` so those
+            // forms handle nullability and flow narrowing directly before falling through here.
             _ if self.unwrap_nullable_ty(&resolved_ty).is_some() => {
                 let inner_ty = self.unwrap_nullable_ty(&resolved_ty).unwrap();
                 let inner_pat = self.check_pattern(
@@ -349,6 +448,8 @@ impl<'a> TypeChecker<'a> {
                             pat.span,
                         );
                     }
+                    // Lower scalar constants directly to literal patterns so exhaustiveness
+                    // and codegen treat them identically to inline literals.
                     let kind = match cval {
                         HirConstVal::Int(v) => TypedPatternKind::IntLit {
                             neg: v < 0,
@@ -508,6 +609,8 @@ impl<'a> TypeChecker<'a> {
                             span: pat.span,
                         }
                     }
+                    // Infer an open variant row for unconstrained scrutinees so unannotated
+                    // functions like `fn describe(res)` derive their accepted tag set from arms.
                     Ty::Var(_) => {
                         let fresh_ps: Vec<Ty> =
                             (0..args.len()).map(|_| self.subst.fresh_var()).collect();
@@ -857,6 +960,7 @@ impl<'a> TypeChecker<'a> {
                             let field_ty = if let Some(rf) = rec_fields.get(&f.name.node) {
                                 rf.ty.clone()
                             } else if let Some(rv) = tail {
+                                // Lazily extend the open row variable with the accessed field.
                                 let ft = self.subst.fresh_var();
                                 let mut extra = BTreeMap::new();
                                 extra.insert(
@@ -892,6 +996,7 @@ impl<'a> TypeChecker<'a> {
                             let f_pat = self.check_record_field_pat(f, &field_ty, bindings, reuse_ids);
                             checked_fields.push((f.name.node.clone(), f_pat));
                         }
+                        // Open-row records may carry additional fields not listed here.
                         if !has_rest && tail.is_none() {
                             for fname in rec_fields.keys() {
                                 if !seen.contains(fname) {
@@ -1051,6 +1156,7 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
                         _ => {
+                            // Only exact (non-rest) patterns constrain an unresolved const length.
                             if rest.is_none() {
                                 if self
                                     .subst
@@ -1095,6 +1201,8 @@ impl<'a> TypeChecker<'a> {
                             .and_then(|m| m.get(&rname.node).copied())
                             .unwrap_or_else(|| self.alloc_local());
                         let rem_dim = match &len_dim {
+                            // Saturate so error recovery on an already-diagnosed over-long prefix
+                            // does not underflow.
                             ConstDim::Concrete(len) => {
                                 ConstDim::Concrete(len.saturating_sub(elems.len()))
                             }
@@ -1138,6 +1246,22 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Typechecks a single field entry inside a record or nominal-record pattern.
+    ///
+    /// Explicit sub-patterns (`field: pat`) are delegated directly to [`Self::check_pattern`];
+    /// shorthand fields (`field` or `mut field`) are desugared into a synthetic binding
+    /// pattern anchored at the field name's span.
+    ///
+    /// # Arguments
+    ///
+    /// - `f`: Parsed record pattern field entry.
+    /// - `field_ty`: Expected type of the matched field.
+    /// - `bindings`: Output map accumulating bound variables.
+    /// - `reuse_ids`: Optional [`LocalId`] reuse map for secondary or-pattern alternatives.
+    ///
+    /// # Returns
+    ///
+    /// The type-checked pattern for this field.
     fn check_record_field_pat(
         &mut self,
         f: &ast::RecordPatField,
@@ -1166,8 +1290,30 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Typechecks a general `match scrutinee { arms... }` expression with full nested patterns,
-    /// guards (with smart-casts!), or-patterns, open-variant row narrowing, and Maranget exhaustiveness!
+    /// Typechecks a general `match scrutinee { arms... }` expression.
+    ///
+    /// Supports nested structural patterns, guards with body-scoped smart-cast refinements,
+    /// `|` or-patterns, flow narrowing for `null` and open variants, reachability warnings
+    /// (`W_UNREACHABLE_PATTERN`), and Maranget exhaustiveness checking
+    /// (`E_NON_EXHAUSTIVE_MATCH`).
+    ///
+    /// Simple unguarded `CheckedOverflow` matches (`#Ok(x)` / `#Overflow`) take the legacy
+    /// `check_checked_overflow_match` fast path to emit `TypedExprKind::MatchChecked`.
+    /// When no catch-all arm is present, inferred (non-explicit) open variant rows—including
+    /// inferred `#Msg(..)` mailbox protocol rows—are closed to the matched tags before the
+    /// final exhaustiveness check.
+    ///
+    /// # Arguments
+    ///
+    /// - `scrut_t`: Already type-checked scrutinee expression.
+    /// - `arms`: Parsed match arms in source order.
+    /// - `expected`: Optional bidirectional expected result type propagated into arm bodies.
+    /// - `span`: Source span covering the entire `match` expression.
+    ///
+    /// # Returns
+    ///
+    /// A [`TypedExprKind::Match`] (or [`TypedExprKind::MatchChecked`]) expression whose type
+    /// is the join of all arm body types, or `Unit` if `arms` is empty.
     pub(crate) fn check_general_match(
         &mut self,
         scrut_t: TypedExpr,
@@ -1265,7 +1411,7 @@ impl<'a> TypeChecker<'a> {
             let guard_t = if let Some(g) = &arm.guard {
                 let gt = self.check_expr(g, Some(&Ty::bool()));
                 self.coerce_or_error(&gt.ty, &Ty::bool(), g.span);
-                // Apply smart-cast refinements from the guard (`if p != null`) inside the arm body!
+                // Apply smart-cast refinements from the guard (`if p != null`) inside the arm body.
                 let refinements = self.analyze_cond_refinements_in_scope(g);
                 self.smart_casts.apply_refinements(&refinements.when_true);
                 Some(gt)
@@ -1276,6 +1422,7 @@ impl<'a> TypeChecker<'a> {
             let body_t = self.check_expr(&arm.body, expected);
             self.pop_scope();
 
+            // Diverging arms (`Never`) cannot flow out of the match, so exclude them from the join.
             if !self.is_never(&body_t.ty) {
                 joined_sc = Some(match joined_sc {
                     None => self.smart_casts.clone(),
@@ -1309,7 +1456,7 @@ impl<'a> TypeChecker<'a> {
         self.smart_casts = joined_sc.unwrap_or(saved_sc);
 
         // If scrutinee was an inferred open variant with NO catch-all arm (e.g. `fn describe(res)`
-        // matching `#Ok`, `#Empty`, `#InvalidInt`), seal its open variant row to the matched tags!
+        // matching `#Ok`, `#Empty`, `#InvalidInt`), seal its open variant row to the matched tags.
         let final_scrut_ty = self.subst.resolve(&scrut_t.ty);
         let has_catch_all = typed_arms.iter().any(|a| {
             a.guard.is_none()
@@ -1325,7 +1472,7 @@ impl<'a> TypeChecker<'a> {
             } = &final_scrut_ty
             {
                 if !self.explicit_open_variant_rows.contains(&self.subst.find_variant_row(*oid)) {
-                    // Close inferred open variant to the matched tags so `fn describe(res)` is exhaustive!
+                    // Close inferred open variant to the matched tags so `fn describe(res)` is exhaustive.
                     self.subst.close_variant_row(*oid);
                 }
             }
@@ -1352,7 +1499,7 @@ impl<'a> TypeChecker<'a> {
         {
             self.subst.close_variant_row(*row);
         }
-        // Run Maranget exhaustiveness check!
+        // Run Maranget exhaustiveness check.
         let check_scrut_ty = self.subst.resolve(&scrut_t.ty);
         if let Some(witness) = self.find_missing_witness(&matrix, &check_scrut_ty) {
             self.diags.error(
@@ -1373,7 +1520,25 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Typechecks `if let pat = scrut { then_block } else { else_branch }` for ANY pattern!
+    /// Typechecks `if let pat = scrut { then_block } else { else_branch }` for any pattern.
+    ///
+    /// Joins smart-cast states conservatively across branches (taking the surviving branch's
+    /// state when the other diverges with `Never`). When `else_branch` is omitted, the
+    /// `then_block` is coerced to `Unit`. Lowers directly to a two-arm
+    /// [`TypedExprKind::Match`] with a wildcard fallback arm.
+    ///
+    /// # Arguments
+    ///
+    /// - `pattern`: Pattern matched against `scrutinee`.
+    /// - `scrutinee`: Expression being matched.
+    /// - `then_block`: Block evaluated when `pattern` matches, with bindings in scope.
+    /// - `else_branch`: Optional fallback expression evaluated when `pattern` does not match.
+    /// - `expected`: Optional bidirectional expected result type propagated to both branches.
+    /// - `span`: Source span of the `if let` expression.
+    ///
+    /// # Returns
+    ///
+    /// A [`TypedExprKind::Match`] representing the desugared `if let` expression.
     pub(crate) fn check_general_if_let(
         &mut self,
         pattern: &ast::Pattern,
@@ -1443,7 +1608,7 @@ impl<'a> TypeChecker<'a> {
             Ty::unit()
         };
 
-        // Lower `if let` directly to a 2-arm `TypedExprKind::Match`!
+        // Lower `if let` directly to a 2-arm `TypedExprKind::Match`.
         let arms = vec![
             TypedMatchArm {
                 pattern: typed_pat,
@@ -1475,7 +1640,23 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Typechecks `while let pat = scrut { body }`.
+    /// Typechecks a `while let pat = scrut { body }` loop statement.
+    ///
+    /// Invalidates smart-casts for variables mutated in the loop before checking `scrutinee`,
+    /// checks `body` inside a fresh loop context expecting `Unit`, and emits
+    /// `E_TYPE_MISMATCH` if any `break` supplies a non-`Unit` value. Restores the pre-body
+    /// smart-cast state on exit because loop iterations may execute zero or many times.
+    ///
+    /// # Arguments
+    ///
+    /// - `pattern`: Pattern matched on each iteration.
+    /// - `scrutinee`: Expression re-evaluated on each iteration.
+    /// - `body`: Loop body executed while `pattern` matches, with bindings in scope.
+    /// - `span`: Source span of the `while let` statement.
+    ///
+    /// # Returns
+    ///
+    /// A [`crate::TypedStmt::WhileLet`] node.
     pub(crate) fn check_while_let_stmt(
         &mut self,
         pattern: &ast::Pattern,
@@ -1483,6 +1664,8 @@ impl<'a> TypeChecker<'a> {
         body: &ast::Block,
         span: Span,
     ) -> crate::TypedStmt {
+        // Clear smart-casts for bindings mutated inside the loop before inspecting `scrutinee`
+        // so later iterations do not rely on facts invalidated by earlier iterations.
         self.invalidate_mutated_in_loop(body, Some(scrutinee));
         let scrut_t = self.check_expr(scrutinee, None);
         let scrut_ty = self.subst.resolve(&scrut_t.ty);
@@ -1534,7 +1717,28 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Typechecks a `let pat [: ty] = expr` statement (fast-pathing simple bindings to `TypedStmt::Let`).
+    /// Typechecks a `let [mut] pat [: ty] = expr` statement.
+    ///
+    /// Fast-paths simple identifier bindings and wildcards to [`crate::TypedStmt::Let`],
+    /// and checks general destructuring patterns against irrefutability
+    /// (`E_REFUTABLE_LET_PATTERN`) to produce [`crate::TypedStmt::LetPat`].
+    ///
+    /// When aliasing a same-frame `Inbox` binding (`self.local_inbox(value)`) via a bare
+    /// identifier pattern with a compatible (or omitted) annotation, this method calls
+    /// `check_expr_inner` directly so the alias does not trigger `E_INBOX_ESCAPE`.
+    ///
+    /// # Arguments
+    ///
+    /// - `is_mut`: Whether the leading `let mut` modifier was present.
+    /// - `pattern`: Binding or destructuring pattern on the left-hand side.
+    /// - `ty_ann`: Optional explicit type annotation.
+    /// - `value`: Initializer expression.
+    /// - `span`: Source span of the `let` statement.
+    ///
+    /// # Returns
+    ///
+    /// A [`crate::TypedStmt::Let`] for simple/wildcard bindings or
+    /// [`crate::TypedStmt::LetPat`] for destructuring patterns.
     pub(crate) fn check_let_stmt(
         &mut self,
         is_mut: bool,
@@ -1544,6 +1748,8 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) -> crate::TypedStmt {
         let ann_ty = ty_ann.map(|te| self.resolve_type_expr(te));
+        // Permit local aliasing of a same-frame `Inbox` handle by bypassing `check_expr`'s
+        // unconditional escape rejection.
         let val_t = if self.local_inbox(value)
             && matches!(pattern.kind, ast::PatternKind::Binding { .. })
             && ann_ty
@@ -1640,7 +1846,16 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Helper: unwrap `Ty::Nullable(inner)` / `Ty::Concrete(HirType::Nullable(inner))`.
+    /// Resolves `ty` and unwraps a single nullable layer (`Ty::Nullable` or
+    /// `Ty::Concrete(HirType::Nullable)`).
+    ///
+    /// # Arguments
+    ///
+    /// - `ty`: Type to inspect after substitution resolution.
+    ///
+    /// # Returns
+    ///
+    /// `Some(inner)` when `ty` is nullable; `None` otherwise.
     pub(crate) fn unwrap_nullable_ty(&self, ty: &Ty) -> Option<Ty> {
         match self.subst.resolve(ty) {
             Ty::Nullable(inner) => Some(*inner),
@@ -1649,7 +1864,21 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Computes narrowed variant type after unconditionally matching `eliminated` tags.
+    /// Computes a narrowed variant type after unconditionally matching `eliminated` tags.
+    ///
+    /// Removes every tag in `eliminated` from `ty`'s known arms. If `ty` carries an open
+    /// row variable, allocates a linked narrowed row via
+    /// `TypeSubst::fresh_narrowed_variant_row` so subsequent constraints stay synchronized
+    /// with the parent row without re-introducing eliminated tags.
+    ///
+    /// # Arguments
+    ///
+    /// - `ty`: Scrutinee type to narrow.
+    /// - `eliminated`: Tag names already unconditionally covered by earlier unguarded arms.
+    ///
+    /// # Returns
+    ///
+    /// `Some(narrowed)` if `ty` resolves to [`Ty::Variant`]; `None` otherwise.
     fn narrow_variant_ty(&mut self, ty: &Ty, eliminated: &BTreeSet<String>) -> Option<Ty> {
         match self.subst.resolve(ty) {
             Ty::Variant { arms, open_var } => {
@@ -1676,6 +1905,12 @@ impl<'a> TypeChecker<'a> {
     // Maranget Pattern-Matrix Usefulness & Witness Algorithm
     // =========================================================================
 
+    /// Lowers a [`TypedPattern`] into one or more constructor-algebra patterns ([`ExhPat`]).
+    ///
+    /// Or-patterns are expanded to disjunctive normal form (one entry per alternative),
+    /// record fields are aligned into [`Self::record_field_order`] with wildcards for
+    /// omitted fields, and prefix array patterns are padded with wildcards up to the
+    /// concrete array length.
     fn lower_exh_pat(&self, pat: &TypedPattern) -> Vec<ExhPat> {
         match &pat.kind {
             TypedPatternKind::Wildcard | TypedPatternKind::Binding { .. } => {
@@ -1761,6 +1996,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Computes the Cartesian product of lowered alternatives across positional sub-patterns.
+    ///
+    /// Needed whenever elements of a tuple, array, or `#Tag` payload contain nested `|`
+    /// or-patterns.
     fn expand_exh_tuple(&self, pats: &[TypedPattern]) -> Vec<Vec<ExhPat>> {
         let mut acc = vec![vec![]];
         for p in pats {
@@ -1778,6 +2017,10 @@ impl<'a> TypeChecker<'a> {
         acc
     }
 
+    /// Returns the canonical field ordering used to align record patterns into product rows.
+    ///
+    /// Anonymous records follow [`BTreeMap`] alphabetical key order; nominal records follow
+    /// their definition field order, matching [`Self::type_constructors`].
     fn record_field_order(&self, ty: &Ty) -> Vec<String> {
         match self.subst.resolve(ty) {
             Ty::Record { fields, .. } => fields.keys().cloned().collect(),
@@ -1793,6 +2036,10 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Returns `(all_constructors, is_complete_finite_set)` for a type `ty`.
+    ///
+    /// Types with open variant rows, non-concrete array lengths, arrays longer than 64
+    /// elements, or infinite scalar domains (`Int`, `Float`, `Char`, `Str`, unresolved vars)
+    /// report `is_complete_finite_set = false` so exhaustiveness requires a wildcard fallback.
     fn type_constructors(&self, ty: &Ty) -> (Vec<(ExhCtor, Vec<Ty>)>, bool) {
         match self.subst.resolve(ty) {
             Ty::Concrete(HirType::Unit) => (vec![(ExhCtor::Unit, vec![])], true),
@@ -1841,7 +2088,7 @@ impl<'a> TypeChecker<'a> {
                     _ => return (Vec::new(), false),
                 };
                 if len > 64 {
-                    // Avoid huge exhaustiveness product expansion on `[u8; 4096]`
+                    // Avoid huge exhaustiveness product expansion on `[u8; 4096]`.
                     return (Vec::new(), false);
                 }
                 (vec![(ExhCtor::Product(len), vec![*elem_ty; len])], true)
@@ -1873,11 +2120,16 @@ impl<'a> TypeChecker<'a> {
                     true,
                 ),
             },
-            // Infinite scalar domains (`Int`, `Float`, `Char`, `Str`, unresolved `Var`, etc.)
+            // Infinite scalar domains (`Int`, `Float`, `Char`, `Str`, unresolved `Var`, etc.).
             _ => (Vec::new(), false),
         }
     }
 
+    /// Computes Maranget's specialized matrix `S(ctor, matrix)`.
+    ///
+    /// Keeps rows whose leading column matches `ctor` (flattening its sub-patterns into the
+    /// front columns) or is a wildcard (expanding it into `arity` wildcards), and drops rows
+    /// headed by any other constructor.
     fn specialize_matrix(matrix: &[Vec<ExhPat>], ctor: &ExhCtor, arity: usize) -> Vec<Vec<ExhPat>> {
         let mut out = Vec::new();
         for row in matrix {
@@ -1904,6 +2156,10 @@ impl<'a> TypeChecker<'a> {
         out
     }
 
+    /// Computes Maranget's default matrix `D(matrix)`.
+    ///
+    /// Retains the tails of rows whose first column is [`ExhPat::Wild`], representing cases
+    /// that match constructors not explicitly listed in column 0.
     fn default_matrix(matrix: &[Vec<ExhPat>]) -> Vec<Vec<ExhPat>> {
         let mut out = Vec::new();
         for row in matrix {
@@ -1914,6 +2170,11 @@ impl<'a> TypeChecker<'a> {
         out
     }
 
+    /// Implements Maranget's usefulness predicate `U(matrix, row)`.
+    ///
+    /// Returns `true` if there exists at least one value matching `row` that is not already
+    /// matched by any row in `matrix`. Used in [`Self::check_general_match`] to detect
+    /// unreachable arms (`W_UNREACHABLE_PATTERN`).
     fn is_useful(&self, matrix: &[Vec<ExhPat>], row: &[ExhPat], tys: &[Ty]) -> bool {
         if row.is_empty() {
             return matrix.is_empty();
@@ -1971,11 +2232,18 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Searches for a single human-readable pattern missing from `matrix` for type `ty`.
+    ///
+    /// Returns `None` when `matrix` is exhaustive.
     fn find_missing_witness(&self, matrix: &[Vec<ExhPat>], ty: &Ty) -> Option<String> {
         let witnesses = self.find_witness_vec(matrix, std::slice::from_ref(ty))?;
         witnesses.into_iter().next()
     }
 
+    /// Constructive Maranget witness search over a multi-column pattern matrix.
+    ///
+    /// Returns a vector of formatted patterns (one per column in `tys`) describing an
+    /// uncovered value, or `None` if `matrix` exhaustively covers `tys`.
     fn find_witness_vec(&self, matrix: &[Vec<ExhPat>], tys: &[Ty]) -> Option<Vec<String>> {
         if tys.is_empty() {
             return if matrix.is_empty() {
@@ -1999,7 +2267,7 @@ impl<'a> TypeChecker<'a> {
 
         if seen_ctors.is_empty() {
             // Every row in `matrix` has `Wild` in column 0 — never expand `tys[0]` (essential
-            // for termination on recursive nominal types like `List` / `Tree` / `Node`!).
+            // for termination on recursive nominal types like `List` / `Tree` / `Node`).
             let def_m = Self::default_matrix(matrix);
             let rest_w = self.find_witness_vec(&def_m, &tys[1..])?;
             let mut res = vec![self.default_witness_for_ty(&tys[0])];
@@ -2065,7 +2333,7 @@ impl<'a> TypeChecker<'a> {
                 open_var: Some(_),
             } = self.subst.resolve(&tys[0])
             {
-                // Prefer reporting a known uncovered tag before generic `_`
+                // Prefer reporting a known uncovered tag before generic `_`.
                 if let Some((tag, ps)) = arms
                     .iter()
                     .find(|(t, ps)| !seen_ctors.contains(&ExhCtor::Tag((*t).clone(), ps.len())))
@@ -2088,6 +2356,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Returns the placeholder witness string for an unconstrained column of type `ty`
+    /// (`"()"` for `Unit`, `"_"` for all other types).
     fn default_witness_for_ty(&self, ty: &Ty) -> String {
         match self.subst.resolve(ty) {
             Ty::Concrete(HirType::Unit) => "()".to_string(),
@@ -2095,6 +2365,12 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Formats a constructor and its formatted child witnesses back into Blowfish pattern syntax.
+    ///
+    /// Uses `ty` to distinguish the various shapes represented by [`ExhCtor::Product`]
+    /// (tuples with trailing comma for arity 1, arrays, anonymous records, nominal records,
+    /// and nominal newtype/ADT wrappers). [`ExhCtor::Some`] unwraps directly to its inner
+    /// witness to match Blowfish's implicit nullable pattern syntax.
     fn format_witness_ctor(&self, ty: &Ty, ctor: &ExhCtor, args: &[String]) -> String {
         match ctor {
             ExhCtor::Unit => "()".to_string(),
@@ -2157,26 +2433,40 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
+/// Normalized constructor alphabet used by Maranget pattern-matrix exhaustiveness checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExhCtor {
+    /// Unit literal constructor `()`.
     Unit,
+    /// Boolean literal constructor (`true` or `false`).
     Bool(bool),
+    /// Nullable `null` constructor.
     Null,
+    /// Implicit non-`null` constructor wrapping the inner value of a `T?`.
     Some,
+    /// Variant tag constructor carrying `(tag_name, payload_arity)`.
     Tag(String, usize),
+    /// Uniform fixed-arity product constructor for tuples, arrays, records, and nominals.
     Product(usize),
+    /// Signed/magnitude integer literal constructor `(is_negative, abs_value)`.
     Int(bool, u128),
+    /// Floating-point literal stored as raw IEEE 754 bits (`f64::to_bits`) for exact `Eq`.
     Float(u64),
+    /// Character literal constructor.
     Char(char),
+    /// String literal constructor.
     Str(String),
 }
 
+/// Simplified pattern cell inside a Maranget exhaustiveness matrix row.
 #[derive(Debug, Clone)]
 enum ExhPat {
+    /// Irrefutable wildcard matching any value of the column's type.
     Wild,
+    /// Constructor head applied to its positional sub-patterns.
     Ctor(ExhCtor, Vec<ExhPat>),
 }
 
-/// Suppress unused imports if needed.
+/// Retains references to imports used only by sibling submodules or future checks.
 #[allow(dead_code)]
 type _PatUnused = (NominalDefId, IntKind, TypedBlock);
