@@ -1,13 +1,26 @@
-//! Foreign function ABI lowering:
-//! - `extern "C"` imports and `pub extern "C" fn` exports lower directly to the
-//!   target's native C calling convention (`SystemV`, `WindowsFastcall`, or
-//!   `AAPCS64` / `AppleAarch64`) inside Cranelift, requiring zero Rust/Cargo shims.
-//! - `extern "rust"` imports (and exports in modules that also invoke Rust bridges)
-//!   use the private slot-array adapter ABI compiled by `bf-cli::bridge`.
+//! Foreign function ABI lowering for Blowfish imports and exports.
+//!
+//! This module translates stage 4 foreign function declarations (`IrFunction` with
+//! `foreign.is_some()`) into Cranelift CLIF wrapper functions using one of two ABIs:
+//!
+//! - **Direct native C ABI** (`extern "C"` imports and `pub extern "C" fn` exports
+//!   in modules without Rust imports): lowers directly to the target platform's C
+//!   calling convention (`SystemV`, `WindowsFastcall`, or `AAPCS64` / `AppleAarch64`)
+//!   inside Cranelift with zero Rust/Cargo shims. Handles composite layout, ABI
+//!   register/stack classification, runtime invariant validation (`Bool` normalization
+//!   and non-null `RawPtr` traps), copy-on-write safety for `mut` parameters, and
+//!   Perceus reference-counting ownership across the boundary.
+//! - **Slot-array adapter ABI** (`extern "rust"` imports, and exports in modules
+//!   that also invoke Rust bridges): calls or exposes private `__bf_import_{idx}` /
+//!   `__bf_export_{idx}` symbols exchanging a flat array of pointers to Blowfish
+//!   memory slots, paired with the bridge code compiled by `bf-cli::bridge`.
 use super::*;
 use bf_hir::layout::align_up;
 use cranelift_codegen::ir::{AbiParam, ArgumentPurpose, InstBuilder, types};
 
+/// Returns the ordered sequence of types placed in the slot-array adapter ABI:
+/// all parameters, followed by the return type, followed by each `mut` parameter
+/// type for write-back.
 fn slot_types(f: &IrFunction) -> Vec<&IrType> {
     f.params
         .iter()
@@ -17,6 +30,8 @@ fn slot_types(f: &IrFunction) -> Vec<&IrType> {
         .collect()
 }
 
+/// Emits a Perceus `ops_drop` call for the value stored at `addr` if `t` is
+/// reference-counted. No-ops for non-RC types.
 fn release(
     fb: &mut FunctionBuilder,
     desc: &mut Descriptors,
@@ -31,6 +46,11 @@ fn release(
     }
 }
 
+/// Reports whether `ir` contains any `extern "rust"` import (identified by
+/// `ForeignSig::source` being `Some`).
+///
+/// When true, exports in the same module use the slot-array adapter ABI instead
+/// of direct native C lowering so the Rust bridge can coordinate cleanup.
 pub fn has_rust_imports(ir: &IrModule) -> bool {
     ir.functions
         .iter()
@@ -41,6 +61,15 @@ pub fn has_rust_imports(ir: &IrModule) -> bool {
 // Native C ABI Layout & Platform Classification
 // -----------------------------------------------------------------------------
 
+/// Computes the C ABI `(size, align)` in bytes for an FFI-compatible `IrType`.
+///
+/// Arrays and nominal records follow standard C sequential alignment and trailing
+/// padding rules.
+///
+/// # Panics
+///
+/// Panics via `unreachable!` if given a non-record nominal or a type unsupported
+/// by the native C ABI.
 fn c_layout(t: &IrType, defs: &[IrTypeDef]) -> (usize, usize) {
     match t {
         IrType::Unit => (0, 1),
@@ -80,6 +109,13 @@ fn c_layout(t: &IrType, defs: &[IrTypeDef]) -> (usize, usize) {
     }
 }
 
+/// Computes `(byte_offset, field_type)` for each field of a C-ABI nominal record,
+/// aligned according to [`c_layout`].
+///
+/// # Panics
+///
+/// Panics via `unreachable!` if `t` is not an `IrType::Nominal` backed by an
+/// `IrTypeDefKind::Record`.
 fn c_record_offsets(t: &IrType, defs: &[IrTypeDef]) -> Vec<(usize, IrType)> {
     let IrType::Nominal(n) = t else {
         unreachable!();
@@ -98,7 +134,10 @@ fn c_record_offsets(t: &IrType, defs: &[IrTypeDef]) -> Vec<(usize, IrType)> {
     out
 }
 
-/// True when Blowfish's payload memory matches the C layout byte-for-byte.
+/// Returns `true` when Blowfish's payload memory matches the C layout byte-for-byte.
+///
+/// Flat types can be bulk-copied during marshaling and, when passed as read-only
+/// `ref` arguments, can expose their payload pointer directly with zero copy.
 fn is_c_flat(t: &IrType, defs: &[IrTypeDef]) -> bool {
     match t {
         IrType::Nominal(n) => defs[n.id.0 as usize].repr_c,
@@ -107,6 +146,9 @@ fn is_c_flat(t: &IrType, defs: &[IrTypeDef]) -> bool {
     }
 }
 
+/// Returns `true` if a value crossing from C into Blowfish contains any `Bool`
+/// (requiring normalization to `0`/`1`) or non-nullable `RawPtr` (requiring a
+/// null-pointer trap).
 fn needs_c_validation(t: &IrType, defs: &[IrTypeDef]) -> bool {
     match t {
         IrType::Bool | IrType::RawPtr(_) => true,
@@ -122,13 +164,23 @@ fn needs_c_validation(t: &IrType, defs: &[IrTypeDef]) -> bool {
     }
 }
 
+/// Target C calling-convention family governing aggregate classification.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AbiFamily {
+    /// Windows x86-64 (`WindowsFastcall`): 1/2/4/8-byte aggregates in an integer
+    /// register; all other sizes passed indirectly via hidden pointer.
     WinX64,
+    /// System V AMD64: aggregates up to 16 bytes classified per eightbyte into
+    /// integer/SSE registers; larger arguments use `StructArgument`, larger
+    /// returns use `StructReturn`.
     SysVX64,
+    /// AArch64 (AAPCS64 / AppleAarch64): HFAs up to 4 elements pass in FP
+    /// registers, other aggregates up to 16 bytes pass in up to two `i64`
+    /// registers, and larger aggregates pass indirectly.
     Aarch64,
 }
 
+/// Maps a Cranelift `TargetIsa` to its corresponding [`AbiFamily`].
 fn abi_family(isa: &dyn TargetIsa) -> AbiFamily {
     if isa.name() == "aarch64" {
         AbiFamily::Aarch64
@@ -139,7 +191,12 @@ fn abi_family(isa: &dyn TargetIsa) -> AbiFamily {
     }
 }
 
-/// Collects leaf `(byte_offset, byte_size, is_float, clif_type)` for composite ABI classification.
+/// Recursively collects leaf `(byte_offset, byte_size, is_float, clif_type)`
+/// tuples for composite C ABI classification. Zero-sized `Unit` fields are skipped.
+///
+/// # Panics
+///
+/// Panics via `unreachable!` on types unsupported by the native C ABI.
 fn collect_c_leaves(
     t: &IrType,
     base: usize,
@@ -173,7 +230,10 @@ fn collect_c_leaves(
     }
 }
 
-/// Checks AArch64 Homogeneous Floating-point Aggregate (1..=4 identical `f32`/`f64`, no padding).
+/// Checks whether `t` is an AArch64 Homogeneous Floating-point Aggregate (1..=4
+/// identical `f32`/`f64` leaf fields with no internal or trailing padding).
+///
+/// Returns `Some((float_clif_type, element_count))` when `t` qualifies as an HFA.
 fn hfa_info(t: &IrType, defs: &[IrTypeDef], ptr: Type) -> Option<(Type, usize)> {
     let (size, _) = c_layout(t, defs);
     let mut leaves = Vec::new();
@@ -200,18 +260,38 @@ fn hfa_info(t: &IrType, defs: &[IrTypeDef], ptr: Type) -> Option<(Type, usize)> 
     }
 }
 
+/// Describes how a single C ABI parameter or return value is lowered across the
+/// native call boundary.
 #[derive(Clone, Debug)]
 enum CPass {
+    /// Zero-sized `Unit`; occupies no ABI parameter or return register.
     Void,
+    /// Passed or returned directly in a single scalar Cranelift register.
     Scalar(Type),
-    /// `(byte_offset, byte_len, clif_reg_type)` chunks loaded from / stored to a C buffer.
+    /// `(byte_offset, byte_len, clif_reg_type)` chunks loaded from or stored to a C buffer.
     Regs(Vec<(usize, usize, Type)>),
     /// Passed by hidden pointer to caller's aligned stack copy (or returned via `StructReturn`).
-    Indirect { size: usize, align: usize },
+    Indirect {
+        /// Byte size of the C aggregate buffer.
+        size: usize,
+        /// Required byte alignment of the C aggregate buffer.
+        align: usize,
+    },
     /// Passed on the stack via `ArgumentPurpose::StructArgument(aligned_size)` (SysV x86_64 >16B).
-    StructArg { size: usize, align: usize },
+    StructArg {
+        /// Byte size rounded up to a multiple of 8 for the SysV stack slot.
+        size: usize,
+        /// Required byte alignment (at least 8).
+        align: usize,
+    },
 }
 
+/// Classifies an `IrType` into its native [`CPass`] mechanism for the given
+/// `AbiFamily` and direction (`is_return`).
+///
+/// # Panics
+///
+/// Panics via `unreachable!` on types unsupported by the native C ABI.
 fn classify_c_type(
     t: &IrType,
     is_return: bool,
@@ -262,6 +342,8 @@ fn classify_c_type(
                             }
                         }
                     } else {
+                        // SysV AMD64 eightbyte merger: any integer leaf sharing an
+                        // 8-byte slot dominates and forces the whole eightbyte to INTEGER.
                         let mut leaves = Vec::new();
                         collect_c_leaves(t, 0, defs, ptr, &mut leaves);
                         let num_eb = size.div_ceil(8).max(1);
@@ -298,13 +380,21 @@ fn classify_c_type(
     }
 }
 
+/// Complete lowered native C signature and marshaling plan for a foreign function.
 struct CSigPlan {
+    /// Cranelift signature using the target ISA's default C calling convention.
     sig: Signature,
+    /// Return-value passing strategy; `CPass::Indirect` prepends a `StructReturn` parameter.
     ret: CPass,
     /// Per Blowfish parameter: `(is_ptr_mode, CPass)` where `is_ptr_mode` is true for `ref`/`mut`.
     params: Vec<(bool, CPass)>,
 }
 
+/// Builds a [`CSigPlan`] for `func` targeting `isa`.
+///
+/// Indirect return values insert a leading `ArgumentPurpose::StructReturn` pointer
+/// parameter, and Blowfish `mut` or `ref` parameters are lowered as raw pointers
+/// instead of by-value C arguments.
 fn build_c_signature(
     func: &IrFunction,
     defs: &[IrTypeDef],
@@ -364,6 +454,10 @@ fn build_c_signature(
 // Memory Copy, Validation & Marshaling Helpers
 // -----------------------------------------------------------------------------
 
+/// Copies `len` bytes from `src` to `dst`.
+///
+/// Uses inline descending-width loads/stores (8, 4, 2, 1 bytes) for copies up to
+/// 128 bytes and falls back to `memcpy` for larger buffers.
 fn emit_copy_bytes(
     fb: &mut FunctionBuilder,
     dst: Value,
@@ -402,6 +496,8 @@ fn emit_copy_bytes(
     }
 }
 
+/// Emits a null-pointer guard that calls `trap_ref` and aborts with user trap
+/// code `1` if `val == 0`, preserving Blowfish's non-null `RawPtr` invariant.
 fn emit_trap_if_null_ptr(
     fb: &mut FunctionBuilder,
     val: Value,
@@ -419,6 +515,10 @@ fn emit_trap_if_null_ptr(
     fb.seal_block(ok_bb);
 }
 
+/// Recursively validates and normalizes C-originating memory at `addr` in place.
+///
+/// Normalizes any non-zero `Bool` byte to `1` and traps on null non-nullable
+/// `RawPtr` values. Immediately returns if [`needs_c_validation`] is `false`.
 fn emit_validate_c_mem(
     fb: &mut FunctionBuilder,
     t: &IrType,
@@ -461,6 +561,9 @@ fn emit_validate_c_mem(
 }
 
 /// Copies a Blowfish value stored in `bf_slot` into contiguous C memory at `c_dst`.
+///
+/// Unwraps Perceus box headers when `t.is_boxed()`. Flat types are copied in bulk;
+/// non-flat arrays recurse element-by-element to bridge differing element strides.
 fn emit_bf_to_c(
     fb: &mut FunctionBuilder,
     t: &IrType,
@@ -495,8 +598,12 @@ fn emit_bf_to_c(
     }
 }
 
-/// Reads contiguous C memory at `c_src`, validates `Bool`/`RawPtr`, and stores
-/// a valid Blowfish value (allocating a Perceus box if `t.is_boxed()`) into `bf_slot`.
+/// Reads contiguous C memory at `c_src`, validates `Bool`/`RawPtr` invariants, and
+/// stores a valid Blowfish value (allocating an 8-byte-aligned Perceus box via
+/// `alloc_box` if `t.is_boxed()`) into `bf_slot`.
+///
+/// Flat types are copied in bulk and validated in place; non-flat arrays recurse
+/// element-by-element to bridge differing element strides.
 #[allow(clippy::too_many_arguments)]
 fn emit_c_to_bf(
     fb: &mut FunctionBuilder,
@@ -539,6 +646,10 @@ fn emit_c_to_bf(
     }
 }
 
+/// Loads `CPass::Regs` register chunks from `c_buf` into SSA values.
+///
+/// When a trailing chunk is narrower than its register type, bytes are staged
+/// through a zeroed 8-byte stack slot so the load never reads past `c_buf`.
 fn load_c_chunks(
     fb: &mut FunctionBuilder,
     c_buf: Value,
@@ -560,6 +671,11 @@ fn load_c_chunks(
     vals
 }
 
+/// Stores SSA values for `CPass::Regs` register chunks into `c_buf`.
+///
+/// When a trailing chunk is narrower than its register type, the register is
+/// staged through a temporary 8-byte stack slot so bytes past `off + len` remain
+/// untouched.
 fn store_c_chunks(
     fb: &mut FunctionBuilder,
     c_buf: Value,
@@ -584,6 +700,19 @@ fn store_c_chunks(
 // Direct Native `extern "C"` Import & Export
 // -----------------------------------------------------------------------------
 
+/// Lowers an `extern "C"` import directly into `ctx` using the target's native
+/// C calling convention.
+///
+/// The generated wrapper accepts Blowfish's internal `CallConv::Fast` arguments,
+/// marshals them into C ABI arguments (allocating a fresh copy for `mut` buffers
+/// to preserve copy-on-write isolation and passing flat read-only `ref` payload
+/// pointers directly), invokes the imported symbol, validates and unmarshals the
+/// return value and `mut` write-backs into multi-value Blowfish outputs, and
+/// releases `Owned` input parameters once the callee returns.
+///
+/// # Errors
+///
+/// Returns an error string if declaring the imported symbol in `module` fails.
 fn c_import(
     module: &mut impl Module,
     ctx: &mut cranelift_codegen::Context,
@@ -699,6 +828,7 @@ fn c_import(
     let call_rets = fb.inst_results(call).to_vec();
 
     // Marshal C return value back into Blowfish SSA return registers.
+    // Even scalar returns spill through `c_buf` so `emit_c_to_bf` applies validation uniformly.
     let mut out = Vec::new();
     let (ret_bf_sz, ret_bf_al) = mem_layout(&func.ret_ty);
     let (_, ret_bf_slot) = alloc_zeroed_slot(&mut fb, ret_bf_sz.max(1), ret_bf_al.max(8), ptr);
@@ -811,6 +941,19 @@ fn c_import(
     Ok(())
 }
 
+/// Declares, builds, verifies, and defines a native `extern "C"` export thunk
+/// wrapping the compiled internal Blowfish function `body`.
+///
+/// The thunk lazily initializes `libbf_rt` via `rt_init`, unmarshals and validates
+/// incoming C arguments, invokes `body`, releases `Borrowed` input boxes (since
+/// `Owned` inputs are consumed by `body`), copies `mut` write-backs and the return
+/// value into C memory/registers, drops the temporary Blowfish output boxes, and
+/// runs `object_refs` (for Windows AArch64 relocation flags) plus `verify_function`.
+///
+/// # Errors
+///
+/// Returns an error string if declaring, verifying, or defining the exported
+/// function in `module` fails.
 fn c_export(
     module: &mut impl Module,
     func: &IrFunction,
@@ -1038,6 +1181,17 @@ fn c_export(
 // Slot-Array Adapter ABI (for `extern "rust"` Bridges)
 // -----------------------------------------------------------------------------
 
+/// Lowers a foreign import function body into `ctx`.
+///
+/// Dispatches `extern "C"` imports (`foreign.source.is_none()`) directly to
+/// [`c_import`]. For `extern "rust"` imports, emits a wrapper that packs
+/// Blowfish parameters and output slots into a pointer array, invokes the
+/// imported `__bf_import_{idx}` bridge symbol, releases `Owned` input parameters,
+/// and returns the populated return and `mut` write-back values.
+///
+/// # Errors
+///
+/// Returns an error string if declaring the target import symbol fails.
 pub(super) fn import(
     module: &mut impl Module,
     ctx: &mut cranelift_codegen::Context,
@@ -1110,6 +1264,22 @@ pub(super) fn import(
     Ok(())
 }
 
+/// Declares, builds, verifies, and defines a foreign export wrapper for `body`.
+///
+/// When the module has no Rust imports ([`has_rust_imports`] is `false`),
+/// dispatches directly to [`c_export`]. Otherwise exports a two-phase
+/// `__bf_export_{idx}(slots, cleanup)` adapter for the Rust bridge:
+///
+/// - When `cleanup == 0`, loads arguments from `slots`, invokes `body`, stores
+///   the return and `mut` write-back values into the trailing slots, and releases
+///   `Borrowed` input parameters.
+/// - When `cleanup != 0`, releases the owned output boxes in the trailing slots
+///   after the host bridge has finished copying them out.
+///
+/// # Errors
+///
+/// Returns an error string if declaring, verifying, or defining the exported
+/// adapter function fails.
 pub(super) fn export(
     module: &mut impl Module,
     func: &IrFunction,
