@@ -1,27 +1,60 @@
 //! Built-in Perceus SSA IR Verifier (`LANGUAGE.md §8.3`, `RUNTIME.md §6.2`).
 //!
-//! Verifies:
-//! 1. Structural integrity (entry block `bb0`, contiguous block IDs, valid jump targets).
-//! 2. Unique SSA value definitions.
-//! 3. Exact block-parameter arity and type matching on every `jump` and `br_if` edge.
-//! 4. Instruction operand and multi-value `mut_outs` return type soundness.
-//! 5. Strict SSA dominance computed via the Cooper-Harvey-Kennedy iterative dominator algorithm.
-//! 6. Perceus RC balance (`post-rc` & `post-fbip`): no use-after-drop, no double-drop, no drop of
-//!    `borrowed` parameters, no leaked `owned` values on return, and balanced RC across CFG joins.
-//! 7. Linear `drop_reuse` / `alloc_reuse` token pairing: every reuse token is consumed exactly once
-//!    within its block by an `alloc_reuse` of matching boxed type.
+//! Validates that an [`IrModule`] or individual [`IrFunction`] satisfies the structural, typing,
+//! dominance, reference-counting, and reuse-token invariants required by Stage 4 passes and
+//! downstream code generation.
+//!
+//! # Checks Performed
+//!
+//! Always enforced (at every [`PerceusPass`]):
+//! 1. **Structural integrity**: non-empty block list, entry block `bb0` with contiguous block IDs
+//!    matching slice indices, entry-block parameter parity with [`IrFunction::params`], and valid
+//!    jump targets.
+//! 2. **SSA uniqueness**: every [`ValueId`] is defined at most once across all block parameters
+//!    and instruction outputs.
+//! 3. **Edge & signature matching**: exact block-parameter arity and type matching on every
+//!    `jump` and `br_if` edge, plus `return` value and `mut_outs` alignment.
+//! 4. **Instruction type soundness**: operand, cast, closure/vtable, weak-reference,
+//!    reuse-token, `call`/`call_indirect`, and exclusive-handle alias checks.
+//! 5. **Strict SSA dominance**: every reachable use is dominated by its definition, computed via
+//!    the Cooper-Harvey-Kennedy iterative immediate-dominator algorithm.
+//!
+//! Additionally enforced at [`PerceusPass::PostRc`] and [`PerceusPass::PostFbip`] (provided the
+//! checks above succeeded with no errors):
+//! 6. **Perceus RC balance**: abstract ownership interpretation using [`IrInst::operand_uses`] as
+//!    the single source of truth to catch use-after-drop, double-drop, dropping `borrowed`
+//!    parameters, leaked `owned` values on return, and unbalanced RC counts across CFG joins.
+//! 7. **Linear FBIP token pairing**: every `drop_reuse` token is consumed at most once and never
+//!    leaked past its defining basic block by an `alloc_reuse*` instruction whose expected
+//!    [`IrType::ReuseToken`] matches (type matching is checked in step 4; intra-block linearity
+//!    is checked in step 7).
+//!
+//! # Role in the Pipeline
+//!
+//! - `bf-codegen` gates Cranelift compilation on [`verify_module`].
+//! - `bf-cli` and Stage 4 tests use [`verify_module_at_pass`] / [`verify_function_at_pass`] to
+//!   validate intermediate snapshots before and after RC insertion and FBIP optimization.
 
 use crate::ir::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
+/// A single invariant violation reported by the Perceus SSA IR verifier.
+///
+/// Verification functions collect as many errors as possible per function rather than failing on
+/// the first issue, except where an earlier failure would produce cascading false positives (for
+/// example, an empty block list aborts immediately, and RC/token verification is skipped if
+/// structural, type, or dominance errors were found).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyError {
+    /// Name of the [`IrFunction`] in which the violation was detected.
     pub fn_name: String,
+    /// Human-readable description of the violated invariant, including block and value IDs.
     pub message: String,
 }
 
 impl fmt::Display for VerifyError {
+    /// Formats the error with its enclosing function name for diagnostic reporting.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -32,12 +65,37 @@ impl fmt::Display for VerifyError {
 }
 
 /// Verifies a full post-FBIP module (all SSA checks + Perceus RC balance + token pairing).
+///
+/// Equivalent to calling [`verify_module_at_pass`] with [`PerceusPass::PostFbip`].
+///
+/// # Arguments
+/// * `module` - Complete Stage 4 IR module to validate before code generation.
+///
+/// # Returns
+/// `Ok(())` if every function in `module` satisfies all verifier invariants.
+///
+/// # Errors
+/// Returns all accumulated [`VerifyError`] entries across every function in `module`.
 pub fn verify_module(module: &IrModule) -> Result<(), Vec<VerifyError>> {
     verify_module_at_pass(module, PerceusPass::PostFbip)
 }
 
-/// Verifies a module at a specific pipeline pass (`PreRc`/`PostBorrow` check SSA & types;
-/// `PostRc`/`PostFbip` additionally check RC balance and linear FBIP token pairing).
+/// Verifies a module at a specific pipeline pass.
+///
+/// [`PerceusPass::PreRc`] and [`PerceusPass::PostBorrow`] check structural integrity, SSA
+/// uniqueness, dominance, and instruction/edge typing. [`PerceusPass::PostRc`] and
+/// [`PerceusPass::PostFbip`] additionally verify Perceus RC balance and linear FBIP reuse-token
+/// pairing.
+///
+/// # Arguments
+/// * `module` - Stage 4 IR module to validate.
+/// * `pass` - Pipeline stage whose invariants the module is expected to satisfy.
+///
+/// # Returns
+/// `Ok(())` if every function in `module` passes verification for `pass`.
+///
+/// # Errors
+/// Returns all accumulated [`VerifyError`] entries across every function in `module`.
 pub fn verify_module_at_pass(
     module: &IrModule,
     pass: PerceusPass,
@@ -55,10 +113,50 @@ pub fn verify_module_at_pass(
     }
 }
 
+/// Verifies a single function assuming full post-FBIP invariants.
+///
+/// Equivalent to calling [`verify_function_at_pass`] with [`PerceusPass::PostFbip`].
+///
+/// # Arguments
+/// * `f` - Function to verify.
+/// * `module` - Enclosing module providing callee signatures, constant table entries, and
+///   ownership metadata for [`IrInst::operand_uses`].
+///
+/// # Returns
+/// `Ok(())` if `f` satisfies all post-FBIP verifier invariants.
+///
+/// # Errors
+/// Returns all [`VerifyError`] entries detected in `f`.
 pub fn verify_function(f: &IrFunction, module: &IrModule) -> Result<(), Vec<VerifyError>> {
     verify_function_at_pass(f, module, PerceusPass::PostFbip)
 }
 
+/// Verifies a single function against the invariants required at `pass`.
+///
+/// Runs five phases in order:
+/// 1. Block ID contiguity and entry-block (`bb0`) signature parity.
+/// 2. Global SSA definition collection and duplicate [`ValueId`] detection.
+/// 3. Reachability (RPO) and immediate-dominator computation over blocks reachable from `bb0`.
+/// 4. Per-instruction dominance, operand/vtable/call typing, terminator typing, and edge arity/type
+///    verification across all reachable blocks.
+/// 5. Abstract Perceus RC-balance and linear reuse-token verification via [`verify_rc_and_tokens`]
+///    when `pass` is [`PerceusPass::PostRc`] or [`PerceusPass::PostFbip`] and phases 1–4 reported
+///    no errors.
+///
+/// Unreachable blocks are still checked for block ID contiguity and duplicate SSA definitions
+/// (phases 1–2), but dominance, typing, and RC checks only walk blocks reachable from `bb0`.
+///
+/// # Arguments
+/// * `f` - Function to verify.
+/// * `module` - Enclosing module providing callee signatures, closure/vtable targets, constant
+///   table entries, and [`IrInst::operand_uses`] metadata.
+/// * `pass` - Pipeline stage governing whether RC balance and reuse-token checks are executed.
+///
+/// # Returns
+/// `Ok(())` if `f` satisfies every applicable invariant for `pass`.
+///
+/// # Errors
+/// Returns all [`VerifyError`] entries detected in `f`.
 pub fn verify_function_at_pass(
     f: &IrFunction,
     module: &IrModule,
@@ -102,6 +200,7 @@ pub fn verify_function_at_pass(
     }
 
     // 2. Collect all SSA definitions and detect duplicate ValueId definitions.
+    // Maps each ValueId to `(block_idx, inst_idx_or_none_for_block_param, ty)`.
     let mut defs: HashMap<ValueId, (usize, Option<usize>, IrType)> = HashMap::new();
     for (b_idx, bb) in f.blocks.iter().enumerate() {
         for (v, ty) in &bb.params {
@@ -123,6 +222,7 @@ pub fn verify_function_at_pass(
     let (rpo, rpo_pos, preds) = compute_rpo_and_preds(f);
     let idom = compute_dominators(n, &rpo, &rpo_pos, &preds);
 
+    // Walks immediate-dominator links upward from `use_bb` until reaching `def_bb` or root `bb0`.
     let dominates = |def_bb: usize, use_bb: usize| -> bool {
         if def_bb == use_bb {
             return true;
@@ -158,6 +258,8 @@ pub fn verify_function_at_pass(
                                 bb.id
                             ));
                         } else if def_bb == b_idx {
+                            // Within the same block, block params (`None`) dominate all instructions;
+                            // instruction defs (`Some(d_i)`) must strictly precede the using instruction.
                             if let Some(d_i) = def_pos
                                 && d_i >= i_idx
                             {
@@ -181,6 +283,8 @@ pub fn verify_function_at_pass(
                 IrInst::MarkShared { val, ty } => {
                     // A later use of the same handle in this block proves an
                     // external alias. Indirect graphs are checked at publication.
+                    // If `val` is a closure constructed in this module, also check its captured
+                    // exclusive handles since sharing the closure transfers them as well.
                     let mut roots = vec![(*val, ty)];
                     if let Some((b, Some(i), _)) = defs.get(val)
                         && let IrInst::MakeClosure { captures, .. } = &f.blocks[*b].insts[*i]
@@ -188,6 +292,8 @@ pub fn verify_function_at_pass(
                         roots.extend(captures.iter().map(|(v, t)| (*v, t)));
                     }
                     for (v, t) in roots {
+                        // Skip `i_idx` (this `MarkShared`) and `i_idx + 1` (the immediately
+                        // following transfer instruction consuming the published value).
                         if matches!(t, IrType::Handle(k, ..) if k.is_exclusive())
                             && bb
                                 .insts
@@ -209,6 +315,8 @@ pub fn verify_function_at_pass(
                     }
                 }
                 IrInst::WeakNew { val, target, .. } | IrInst::WeakUpgrade { val, target, .. } => {
+                    // Only heap-managed reference-counted targets supporting weak control blocks
+                    // are permitted in weak operations.
                     let allowed = matches!(
                         target,
                         IrType::Str
@@ -237,6 +345,7 @@ pub fn verify_function_at_pass(
                     }
                 }
                 IrInst::WeakDup { val, ty } | IrInst::WeakDrop { val, ty } => {
+                    // Weak RC ops accept both bare `Weak<T>` and nullable `Weak<T>?` (null is a no-op).
                     let valid = matches!(ty, IrType::Weak(_))
                         || matches!(ty, IrType::Nullable(t) if matches!(**t, IrType::Weak(_)));
                     if !valid || defs.get(val).is_some_and(|(_, _, actual)| actual != ty) {
@@ -396,6 +505,8 @@ pub fn verify_function_at_pass(
                                 bb.id
                             ));
                         }
+                        // Dynamic trait-object dispatch uses a vtable slot index rather than a
+                        // statically known `IrType::Fn` signature.
                         if matches!(cty, IrType::Dyn(_)) && slot.is_some() {
                             if args.len() != arg_tys.len() {
                                 err(format!("invalid dynamic arguments in {}", bb.id));
@@ -453,6 +564,9 @@ pub fn verify_function_at_pass(
                     ty,
                     ..
                 } => {
+                    // `Dyn` values must carry a vtable wrapping a single receiver capture, with
+                    // valid const-table metadata and all method entries pointing to closure ABIs
+                    // starting with `fn_idx`.
                     if let Some((meta, methods)) = vtable {
                         if !matches!(ty, IrType::Dyn(_))
                             || captures.len() != 1
@@ -548,6 +662,7 @@ pub fn verify_function_at_pass(
             ));
         }
 
+        // Validates that a CFG edge targets an existing block and matches its parameter arity/types.
         let mut check_edge = |target: BlockId, args: &[ValueId]| {
             let Some(t_bb) = f.blocks.get(target.0 as usize) else {
                 err(format!("edge from {} targets non-existent {target}", bb.id));
@@ -642,6 +757,7 @@ pub fn verify_function_at_pass(
     }
 
     // 5. Perceus RC balance & linear FBIP reuse token verification (`post-rc` & `post-fbip`).
+    // Skipped if earlier phases failed so undefined values or bad edges do not trigger spurious RC errors.
     if errors.is_empty() && matches!(pass, PerceusPass::PostRc | PerceusPass::PostFbip) {
         verify_rc_and_tokens(f, module, &defs, &mut errors);
     }
@@ -654,6 +770,21 @@ pub fn verify_function_at_pass(
 }
 
 /// Abstract ownership interpreter verifying exact Perceus RC balance and linear reuse-token pairing.
+///
+/// Propagates an exact per-block map of live owned reference counts (`ValueId -> count`) over the
+/// CFG reachable from `bb0` via a BFS worklist. Because Perceus requires identical owned sets on
+/// every incoming path to a join block (not a lattice join), each reachable block is simulated once
+/// and subsequent incoming edges are checked for exact [`BTreeMap`] equality.
+///
+/// Reuse tokens created by [`IrInst::DropReuse`] are tracked in an intra-block `HashSet` and must
+/// be consumed exactly once before the block ends by [`IrInst::AllocReuse`],
+/// [`IrInst::AllocReuseRecord`], or [`IrInst::AllocReuseVariant`].
+///
+/// # Arguments
+/// * `f` - Function being verified (must already have passed phases 1–4 of [`verify_function_at_pass`]).
+/// * `module` - Enclosing module queried by [`IrInst::operand_uses`] for callee parameter modes.
+/// * `defs` - Precomputed SSA definition table mapping each [`ValueId`] to its defining location and type.
+/// * `errors` - Accumulator to which any RC-balance or reuse-token errors are appended.
 fn verify_rc_and_tokens(
     f: &IrFunction,
     module: &IrModule,
@@ -676,7 +807,8 @@ fn verify_rc_and_tokens(
 
     let is_rc = |v: ValueId| defs.get(&v).is_some_and(|(_, _, t)| t.is_rc());
 
-    // Abstract state entering each block: map of `ValueId -> owned_count` (entries with 0 omitted).
+    // Abstract state entering each block: map of `ValueId -> owned_count`.
+    // Zero-count entries are removed so `BTreeMap` equality directly checks exact RC balance at joins.
     let mut entry_states: Vec<Option<BTreeMap<ValueId, i32>>> = vec![None; f.blocks.len()];
     let mut init_state = BTreeMap::new();
     for p in &f.params {
@@ -708,6 +840,8 @@ fn verify_rc_and_tokens(
         };
 
         let check_readable = |owned: &BTreeMap<ValueId, i32>, v: ValueId| -> Result<(), String> {
+            // Borrowed parameters remain readable for the duration of the function even when the
+            // caller retains ownership (`owned` count is 0).
             if borrowed_params.contains(&v) {
                 return Ok(());
             }
@@ -730,6 +864,8 @@ fn verify_rc_and_tokens(
                 }
                 IrInst::WeakDrop { val, .. } | IrInst::Drop { val, .. } => {
                     if is_rc(*val) {
+                        // Dropping a borrowed parameter is forbidden unless an explicit `dup` first
+                        // produced an owned copy (`owned[val] > 0`).
                         if borrowed_params.contains(val) && owned.get(val).copied().unwrap_or(0) == 0
                         {
                             err(format!(
@@ -840,6 +976,7 @@ fn verify_rc_and_tokens(
             }
         }
 
+        // Reuse tokens are strictly intra-block; any still live here cannot be freed or reused.
         if !live_tokens.is_empty() {
             err(format!(
                 "FBIP token leak in {}: unconsumed reuse token(s) {:?}",
@@ -848,6 +985,7 @@ fn verify_rc_and_tokens(
         }
 
         // Verify terminator consumption & propagate state to successors.
+        // Edge arguments transfer ownership into the target block's matching parameters.
         let mut propagate_edge = |target: BlockId, args: &[ValueId], state: BTreeMap<ValueId, i32>| {
             let mut edge_state = state;
             for &a in args {
@@ -923,13 +1061,26 @@ fn verify_rc_and_tokens(
     }
 }
 
-/// Computes reverse post-order (RPO) traversal from `bb0` and predecessor lists.
+/// Computes reverse post-order (RPO) traversal from `bb0` and reachable predecessor lists.
+///
+/// Only edges emanating from blocks reachable from `bb0` are recorded in `preds`, ensuring
+/// unreachable blocks cannot pollute dominator intersection in [`compute_dominators`].
+///
+/// # Arguments
+/// * `f` - Function whose control-flow graph is traversed.
+///
+/// # Returns
+/// A tuple `(rpo, rpo_pos, preds)` where:
+/// - `rpo` lists reachable block indices in reverse post-order starting with `0`.
+/// - `rpo_pos` maps each block index to `Some(position_in_rpo)` if reachable, or `None` otherwise.
+/// - `preds` lists reachable predecessor block indices for each block.
 fn compute_rpo_and_preds(f: &IrFunction) -> (Vec<usize>, Vec<Option<usize>>, Vec<Vec<usize>>) {
     let n = f.blocks.len();
     let mut visited = vec![false; n];
     let mut postorder = Vec::with_capacity(n);
     let mut preds = vec![Vec::new(); n];
 
+    /// Recursive depth-first traversal recording reachable CFG edges and post-order completion.
     fn dfs(
         u: usize,
         f: &IrFunction,
@@ -959,7 +1110,17 @@ fn compute_rpo_and_preds(f: &IrFunction) -> (Vec<usize>, Vec<Option<usize>>, Vec
     (postorder, rpo_pos, preds)
 }
 
-/// Cooper, Harvey & Kennedy (2001) iterative immediate-dominator algorithm.
+/// Computes immediate dominators using the Cooper, Harvey & Kennedy (2001) iterative algorithm.
+///
+/// # Arguments
+/// * `n` - Total number of basic blocks in the function (including any unreachable blocks).
+/// * `rpo` - Reachable block indices in reverse post-order from [`compute_rpo_and_preds`].
+/// * `rpo_pos` - Inverse index mapping block indices to their position in `rpo`.
+/// * `preds` - Reachable predecessor lists per block.
+///
+/// # Returns
+/// A vector indexed by block index containing `Some(idom_idx)` for reachable blocks (with entry
+/// block `0` mapped to itself as a sentinel) and `None` for unreachable blocks.
 fn compute_dominators(
     n: usize,
     rpo: &[usize],
@@ -967,8 +1128,10 @@ fn compute_dominators(
     preds: &[Vec<usize>],
 ) -> Vec<Option<usize>> {
     let mut idom: Vec<Option<usize>> = vec![None; n];
+    // Sentinel self-loop on entry block `bb0` guarantees `intersect` terminates at the root.
     idom[0] = Some(0);
 
+    // Finds the lowest common dominator of `b1` and `b2` by stepping the deeper RPO finger upward.
     let intersect = |mut b1: usize, mut b2: usize, idom: &[Option<usize>]| -> usize {
         while b1 != b2 {
             while rpo_pos[b1].unwrap() > rpo_pos[b2].unwrap() {
@@ -990,6 +1153,7 @@ fn compute_dominators(
             }
             let mut new_idom: Option<usize> = None;
             for &p in &preds[b] {
+                // Ignore unvisited predecessors (such as back-edges) until a later iteration sets them.
                 if idom[p].is_some() {
                     new_idom = Some(match new_idom {
                         None => p,
