@@ -1,14 +1,27 @@
-//! Verification harness for Blowfish-written standard library (`stdlib/*.bf`).
+//! End-to-end verification harness for the Blowfish standard library (`stdlib/*.bf`),
+//! compile-time reflection (`std::meta`), structural JSON codecs (`std::json`), and
+//! CLI tooling around stdlib resolution and auditing.
+//!
+//! Each test invokes the compiled `bf` binary as a subprocess—either against the
+//! repository's `tests/stdlib` suite or against isolated temporary source files and
+//! bundles—to verify runtime semantics, reference-counting leak freedom, HIR
+//! specialization output, static diagnostics (`E_PRIVATE_ITEM`, `E_META`), and
+//! capability audit reports.
 
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// Returns the path to the compiled `bf` CLI binary built by Cargo for this test crate.
 fn bf_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_bf"))
 }
 
+/// Resolves the repository workspace root from `crates/bf-cli`.
+///
+/// Running `bf` from the workspace root keeps relative test paths such as
+/// `tests/stdlib` independent of the caller's working directory.
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -18,6 +31,14 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Executes the `bf` CLI with `args` using [`workspace_root`] as the working directory.
+///
+/// Captures both stdout and stderr in the returned [`Output`] without asserting exit status
+/// so callers can test both successful runs and expected compiler/runtime diagnostics.
+///
+/// # Panics
+///
+/// Panics if the `bf` binary cannot be spawned.
 fn run_bf(args: &[&str]) -> Output {
     Command::new(bf_bin())
         .args(args)
@@ -26,6 +47,11 @@ fn run_bf(args: &[&str]) -> Output {
         .expect("failed to execute `bf` binary")
 }
 
+/// Runs the repository's Blowfish-written stdlib test suite with leak checking enabled.
+///
+/// Asserts that `bf test tests/stdlib --check-leaks --json` exits cleanly, executes at
+/// least the baseline core and JSON tests, reports zero failures, and finishes every test
+/// case with balanced reference-counted allocations and zero live bytes.
 #[test]
 fn stdlib_bf_test_suite_check_leaks() {
     let out = run_bf(&["test", "tests/stdlib", "--check-leaks", "--json"]);
@@ -53,6 +79,10 @@ fn stdlib_bf_test_suite_check_leaks() {
     }
 }
 
+/// Verifies that internal `std::__os` primitives cannot be imported or called by user code.
+///
+/// Both `use std::__os` and a qualified `std::__os::time_now()` call from a temporary
+/// source file outside the stdlib must fail with `E_PRIVATE_ITEM`.
 #[test]
 fn std_internal_os_primitives_are_private_to_stdlib() {
     let tmp = tempfile::tempdir().unwrap();
@@ -78,6 +108,11 @@ fn std_internal_os_primitives_are_private_to_stdlib() {
     }
 }
 
+/// Verifies that the `BF_STDLIB_DIR` environment variable overrides `std::*` resolution.
+///
+/// Places a synthetic `math.bf` module in a temporary directory, runs `bf` directly with
+/// `BF_STDLIB_DIR` pointing at it (avoiding [`run_bf`]'s workspace working directory),
+/// and confirms the program prints the overridden module's return value.
 #[test]
 fn bf_stdlib_dir_override_works() {
     let tmp = tempfile::tempdir().unwrap();
@@ -107,6 +142,12 @@ fn bf_stdlib_dir_override_works() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "777");
 }
 
+/// Verifies that structural `std::json` derivation is opt-in and enforces type opacity.
+///
+/// First dumps HIR for a program that only calls `json.parse("null")` to confirm unused
+/// encode/decode helpers are never materialized. Then checks that reflection and JSON
+/// codec calls on primitives, `opaque type` wrappers, and function values fail with
+/// `E_META` diagnostics anchored at `main.bf`.
 #[test]
 fn structural_json_is_opt_in_and_respects_opacity() {
     let dir = tempfile::tempdir().unwrap();
@@ -124,6 +165,7 @@ fn structural_json_is_opt_in_and_respects_opacity() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Parsing requires numeric decoding helpers, while structural codec helpers stay unemitted.
     assert!(hir.contains("parse_number"));
     for helper in ["encode_vec", "decode_field", "decode_f64", "to_value"] {
         assert!(!hir.contains(helper), "unused codec emitted: {helper}");
@@ -157,6 +199,11 @@ fn structural_json_is_opt_in_and_respects_opacity() {
     }
 }
 
+/// Verifies that `meta.dispatch` specializes only the matching generic visitor in HIR.
+///
+/// Calls `choose(false)` with distinct `bool` and `i64` visitors and checks that the
+/// emitted HIR retains the `Bool`-specialized `yes` function while completely dropping
+/// both the `dispatch` call and the unreachable `no` branch.
 #[test]
 fn reflection_specializes_only_the_selected_generic_visitor() {
     let dir = tempfile::tempdir().unwrap();
@@ -187,6 +234,10 @@ fn main() { let _ = choose(false) }
     );
 }
 
+/// Verifies that flat record arity uses a separate budget from recursion depth limits.
+///
+/// A 512-field record succeeds under `meta.arity`, while a 1024-field record is rejected
+/// with a `"type size limit"` diagnostic because total type nodes remain bounded.
 #[test]
 fn flat_records_have_a_separate_budget_from_recursion() {
     let dir = tempfile::tempdir().unwrap();
@@ -212,6 +263,11 @@ fn flat_records_have_a_separate_budget_from_recursion() {
     }
 }
 
+/// Stress-tests wide-record reflection and JSON round-tripping across field orderings.
+///
+/// Constructs a 128-field record with fields specified in reverse declaration order
+/// across 64 loop iterations, asserting equality after `json.try_encode`/`json.decode`
+/// and confirming `meta.fold_fields` visits all 128 fields.
 #[test]
 fn wide_record_reflection_preserves_every_field() {
     let dir = tempfile::tempdir().unwrap();
@@ -220,6 +276,7 @@ fn wide_record_reflection_preserves_every_field() {
         .map(|i| format!("f{i:03}: Str"))
         .collect::<Vec<_>>()
         .join(", ");
+    // Reverse field initialization order so canonical record ordering is exercised.
     let values = (0..128)
         .rev()
         .map(|i| format!("f{i:03}: \"v{i}-{{j}}\""))
@@ -249,6 +306,12 @@ effect fn main() {
     );
 }
 
+/// Ensures invalid static reflection arguments and opaque-type accesses report `E_META`.
+///
+/// Exercises mismatched field types, missing or non-literal field names, primitive arity,
+/// malformed `dispatch` tables, missing visitors, non-closed `try_map_fields` results,
+/// invalid tuple construction, opaque type introspection, and bad visitor signatures,
+/// verifying each emits the expected message without panicking the compiler.
 #[test]
 fn reflection_rejects_bad_static_inputs_and_opaque_access() {
     let dir = tempfile::tempdir().unwrap();
@@ -322,6 +385,12 @@ fn reflection_rejects_bad_static_inputs_and_opaque_access() {
     }
 }
 
+/// Verifies that reflection visitors resolve and type-check in their defining module.
+///
+/// Even when the caller (`main.bf`) provides a compatible `encode_bool`, invoking
+/// `wire.to_value` must fail with `E_META` pointing at the call site (`main.bf:3`) when
+/// `wire.bf`'s own `encode_bool` is missing, mistyped, mutable, effectful, or returns an
+/// incompatible variant type.
 #[test]
 fn reflection_visitors_are_checked_in_the_defining_module() {
     let dir = tempfile::tempdir().unwrap();
@@ -357,6 +426,13 @@ fn main() { let _ = wire.to_value(true) }
     }
 }
 
+/// Verifies that `bf audit` extracts network endpoints while redacting URL query strings.
+///
+/// Builds a synthetic app bundle exercising aliased and direct `std::http` methods plus
+/// `std::net::connect_tls` across HTTP, HTTPS (case-insensitive), IPv6 literals, explicit
+/// ports, and dynamic parameters. Asserts the JSON capability report lists normalized
+/// `host:port` entries and `<dynamic>`, records only real ports (excluding non-port TLS
+/// arguments like `5555`), and omits sensitive query data (`private`).
 #[test]
 fn http_audit_reports_endpoints_without_query_data() {
     let dir = tempfile::tempdir().unwrap();
@@ -419,6 +495,7 @@ effect fn main() {
     assert!(net["ports"].as_array().unwrap().contains(&Value::from(80)));
     let ports = net["ports"].as_array().unwrap();
     assert!(ports.contains(&Value::from(8443)));
+    // `5555` is the TLS timeout argument rather than a destination port.
     assert!(!ports.contains(&Value::from(5555)));
     assert!(!report.to_string().contains("private"));
 }
