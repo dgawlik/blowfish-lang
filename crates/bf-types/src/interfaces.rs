@@ -1,8 +1,34 @@
+//! Interface declaration checking, implementation expansion, and method dispatch.
+//!
 //! Interface signatures are instantiated once per implementation. Method bodies
 //! then use ordinary function inference, recursion, borrowing and code generation.
+//!
+//! Within `bf-types`, this module owns the full lifecycle of interfaces:
+//! 1. **Expansion (`expand_implementations`)**: Parses built-in [`PRELUDE`]
+//!    interfaces, validates user-declared interfaces and inheritance cycles, and
+//!    lowers each `impl` method (or default body) into a synthetic top-level
+//!    function (`$impl{head}_{method}`) stored alongside user functions.
+//! 2. **Coherence & contract checking (`check_impls`)**: Resolves `impl` heads
+//!    and associated types, enforces orphan/duplicate/specialization rules and
+//!    super-interface obligations, closes generic parameter bounds transitively,
+//!    and verifies that each expanded method matches its instantiated contract.
+//! 3. **Call & projection resolution**: Resolves dot-syntax (`interface_call`),
+//!    qualified (`qualified_method`), dynamic (`dynamic_type` / `dynamic_call`),
+//!    and deferred open-receiver (`deferred_call`) calls, and solves
+//!    associated-type projections (`projection` / `solve_projections`) after
+//!    generic instantiation.
+//! 4. **Monomorphization queries**: Exposes `select_impl`, `builtin_bound`,
+//!    [`Registry::bounds`], and [`Registry::objects`] to `bf-types::mono` for
+//!    specializing deferred dispatches and populating `dyn` vtables.
 use super::*;
 use ast::{FnDecl, Item, TypeArg, TypeExpr as Type, TypeExprKind as K, TypeParam};
 
+/// Built-in interface definitions parsed once during [`expand_implementations`]
+/// with `owner == None`.
+///
+/// Prelude interfaces bypass user-module ownership checks, participate in the
+/// orphan rule as foreign interfaces, and may be satisfied automatically by
+/// [`TypeChecker::builtin_bound`].
 const PRELUDE: &str = r#"
 interface From[S] { fn from(src:S) -> Self }
 interface Eq { fn eq(self, other:Self) -> Bool }
@@ -17,39 +43,83 @@ interface IndexMut[Idx]: Index[Idx] {
 }
 "#;
 
+/// Central registry of interface definitions, implementations, bounds, and
+/// dynamic object layouts accumulated for a compilation unit.
 #[derive(Default)]
 pub(super) struct Registry {
+    /// Inference variables representing associated-type projections, keyed by
+    /// `(type_var_id, associated_type_name)`. Shared across a signature and body
+    /// so every occurrence of `T::Item` unifies to the same variable.
     pub projections: HashMap<(u32, String), Ty>,
+    /// Ordered vtable layouts for `dyn` object types, keyed by the canonical
+    /// `" + "`-joined spelling of the object's bound list.
     pub objects: HashMap<String, Vec<ObjectMethod>>,
+    /// First `DefId` value reserved for user-defined nominal types. Any nominal
+    /// with `def_id.0 as usize >= builtin_count` is considered local for the
+    /// orphan rule in [`TypeChecker::check_impls`].
     pub builtin_count: usize,
+    /// All known interface declarations keyed by short name, paired with their
+    /// defining module (`None` for [`PRELUDE`] interfaces).
     pub defs: BTreeMap<String, (Option<ModuleId>, ast::InterfaceDecl)>,
+    /// Expanded implementation methods keyed by their global function index in
+    /// the compiler's flat function table (`fn_sigs`).
     pub methods: BTreeMap<usize, Method>,
+    /// Resolved metadata for every `impl` block, indexed by `head` ID.
     pub heads: Vec<Head>,
+    /// Transitively closed interface bounds per function index, stored as
+    /// `(type_var, interface_name, resolved_interface_args)`.
     pub bounds: HashMap<usize, Vec<(Ty, String, Vec<Ty>)>>,
 }
+
+/// Single entry in the ordered vtable layout of a `dyn` interface object.
 #[derive(Clone)]
 pub(super) struct ObjectMethod {
+    /// Name of the interface (or super-interface) declaring this method.
     pub interface: String,
+    /// Resolved interface type arguments fixed by the `dyn` bound (excluding `Self`).
     pub arguments: Vec<Ty>,
+    /// Method signature instantiated with the interface's type arguments.
     pub signature: FnDecl,
 }
+
+/// Metadata linking an expanded synthetic `$impl{head}_{method}` function back
+/// to its originating `impl` block and instantiated interface contract.
 pub(super) struct Method {
     /// A default body keeps its lexical module even when its receiver type
     /// and implementation signature are supplied by another module.
     pub default_module: Option<ModuleId>,
+    /// Unmangled method name as declared in the interface.
     pub name: String,
+    /// Index into [`Registry::heads`] for the owning `impl` block.
     pub head: usize,
+    /// Interface method signature instantiated with `Self`, interface arguments,
+    /// and associated types for this implementation.
     pub contract: FnDecl,
 }
+
+/// Resolved representation of a single `impl` block.
+///
+/// The AST declaration is captured during [`expand_implementations`], while
+/// `tuple`, `associated`, and `requirements` are populated during
+/// [`TypeChecker::check_impls`] once nominal types and generic scopes exist.
 pub(super) struct Head {
+    /// Short name of the implemented interface.
     pub interface: String,
+    /// Module containing the `impl` declaration.
     pub module: ModuleId,
+    /// Original parsed `impl` AST declaration.
     pub decl: ast::ImplDecl,
+    /// Resolved head type tuple `[Self, arg_0, arg_1, ...]`.
     pub tuple: Vec<Ty>,
+    /// Resolved associated-type bindings defined on this `impl`.
     pub associated: BTreeMap<String, Ty>,
+    /// Super-interface and associated-type bound obligations as `(interface, tuple)`.
     pub requirements: Vec<(String, Vec<Ty>)>,
 }
 
+/// Extracts the final path segment and type arguments from a named type expression.
+///
+/// Returns `("", &[])` for non-named types (tuples, functions, records, etc.).
 pub(super) fn named(t: &Type) -> (&str, &[TypeArg]) {
     if let K::Named { path, args } = &t.kind {
         (path.last().map(String::as_str).unwrap_or(""), args)
@@ -57,11 +127,19 @@ pub(super) fn named(t: &Type) -> (&str, &[TypeArg]) {
         ("", &[])
     }
 }
+
+/// Formats a syntactic type expression into its canonical string spelling.
 pub(super) fn spelling(t: &Type) -> String {
     let mut s = String::new();
     ast::fmt_type(t, &mut s);
     s
 }
+
+/// Recursively substitutes named type paths matching entries in `env` (keyed by
+/// `"::"`-joined path) throughout a syntactic type expression.
+///
+/// When a `Named` node matches `env` directly, it is replaced wholesale without
+/// recursing into the original arguments.
 fn substitute_type(t: &mut Type, env: &HashMap<String, Type>) {
     match &mut t.kind {
         K::Named { path, args } => {
@@ -104,6 +182,11 @@ fn substitute_type(t: &mut Type, env: &HashMap<String, Type>) {
         K::Unit => {}
     }
 }
+
+/// Instantiates a method declaration's parameter and return types using `env`.
+///
+/// An unannotated `self` receiver receives `env["Self"]` when present, and an
+/// omitted return type is normalized to `K::Unit`.
 fn instantiate_signature(f: &mut FnDecl, env: &HashMap<String, Type>) {
     for p in &mut f.params {
         if p.name.node == "self" && p.ty.is_none() {
@@ -122,6 +205,20 @@ fn instantiate_signature(f: &mut FnDecl, env: &HashMap<String, Type>) {
     }
 }
 
+/// Registers prelude and user interface declarations, validates the inheritance
+/// graph, and expands all `impl` methods into synthetic top-level functions.
+///
+/// # Arguments
+/// * `mods` - Parsed input modules in compilation order.
+/// * `d` - Diagnostic sink receiving interface, cycle, arity, visibility,
+///   associated-type, and method-signature errors.
+///
+/// # Returns
+/// A populated [`Registry`] alongside cloned module [`ast::Program`]s with each
+/// expanded implementation method appended as `Item::Fn("$impl{head}_{name}")`.
+///
+/// # Panics
+/// In debug builds, panics if the built-in [`PRELUDE`] fails to parse cleanly.
 pub(super) fn expand_implementations(
     mods: &[ModuleInput],
     d: &mut DiagnosticBag,
@@ -236,6 +333,8 @@ pub(super) fn expand_implementations(
         }
     }
     let mut programs = vec![];
+    // Tracks the next global function index matching the flat order in which
+    // `bf-types` collects `Item::Fn` declarations across all expanded programs.
     let mut idx = 0;
     for (m, module) in mods.iter().enumerate() {
         let mut prog = module.program.clone();
@@ -290,6 +389,8 @@ pub(super) fn expand_implementations(
                     );
                 }
             }
+            // Pull associated types from super-interface impls on the same target
+            // spelling so sub-interface signatures referencing `Self::Assoc` instantiate.
             for sup in &def.supers {
                 for candidate in mods.iter().flat_map(|m| &m.program.items) {
                     if let Item::Impl(s) = candidate
@@ -382,6 +483,8 @@ pub(super) fn expand_implementations(
                         contract,
                     },
                 );
+                // Prepend the `impl`'s type parameters so the synthetic function
+                // can be type-checked and monomorphized like a regular generic fn.
                 f.type_params.splice(0..0, i.type_params.clone());
                 f.name.node = format!("$impl{head}_{}", sig.name.node);
                 f.assoc_type = None;
@@ -394,17 +497,32 @@ pub(super) fn expand_implementations(
     (reg, programs)
 }
 
+/// Borrowed call-site context shared across interface method resolution helpers.
 struct MethodCall<'a> {
+    /// Original receiver AST expression (used for mutable-receiver checks).
     receiver: &'a ast::Expr,
+    /// Already type-checked receiver expression.
     recv: &'a TypedExpr,
+    /// Called method name (e.g., `"eq"`, `"to"`, or `"index_modify"`).
     name: &'a str,
+    /// Call arguments excluding the receiver.
     args: &'a [ast::CallArg],
+    /// Source span covering the method call expression.
     span: Span,
 }
 
 impl TypeChecker<'_> {
-    // Object layout is fixed by the ordered bound list, followed by its
-    // super-interfaces. A diamond contributes its common parent only once.
+    /// Constructs and caches the [`HirType::Dyn`] object layout for `bounds`.
+    ///
+    /// Object layout is fixed by the ordered bound list, followed by its
+    /// super-interfaces in breadth-first order. A diamond contributes its common
+    /// parent only once.
+    ///
+    /// Enforces object-safety rules: interfaces must be visible, fully applied,
+    /// free of associated types, and non-empty; methods must be unambiguously
+    /// named, take `self`, carry no extra type parameters or `mut` non-`self`
+    /// arguments, avoid `Self` outside the receiver, and declare closed effect
+    /// ceilings when effectful.
     pub(super) fn dynamic_type(&mut self, bounds: &[Type], span: Span) -> Ty {
         let key = bounds.iter().map(spelling).collect::<Vec<_>>().join(" + ");
         let mut queue = bounds.to_vec();
@@ -498,8 +616,12 @@ impl TypeChecker<'_> {
         Ty::Concrete(HirType::Dyn(key))
     }
 
-    // A projection variable is shared by every T::Item in a signature and
-    // body. Resolve it only after the call has instantiated T and the bound.
+    /// Returns the shared type variable for the associated-type projection
+    /// `(v, name)` (e.g. `T::Item`), allocating a fresh variable on first use.
+    ///
+    /// A projection variable is shared by every `T::Item` in a signature and
+    /// body. Resolve it only after the call has instantiated `T` and the bound
+    /// via [`Self::solve_projections`].
     pub(super) fn projection(&mut self, v: u32, name: &str) -> Ty {
         self.interfaces
             .projections
@@ -507,6 +629,14 @@ impl TypeChecker<'_> {
             .or_insert_with(|| self.subst.fresh_var())
             .clone()
     }
+
+    /// Resolves and unifies associated-type projections at a call to generic
+    /// function `idx` after its type variables have been instantiated in `inst`.
+    ///
+    /// For each bound recorded in [`Registry::bounds`], resolves associated
+    /// types via a chained projection variable (when the receiver is still a
+    /// type variable), the selected `impl` head, or built-in `Index` mappings,
+    /// reporting `E_ASSOC_TYPE` on mismatch.
     pub(super) fn solve_projections(&mut self, idx: usize, inst: &CallInst, span: Span) {
         let Some(bounds) = self.interfaces.bounds.get(&idx).cloned() else {
             return;
@@ -569,6 +699,18 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// Validates all `impl` heads, records transitive generic bounds, and checks
+    /// expanded method signatures against their instantiated contracts.
+    ///
+    /// Runs in three passes:
+    /// 1. Resolves each `Head`'s `tuple`, `associated` types, and `requirements`,
+    ///    enforcing the orphan rule (`E_ORPHAN_IMPL`), duplicate-head rejection
+    ///    (`E_DUPLICATE_IMPL`), and associated-type invariance across
+    ///    specializations (`E_ASSOC_TYPE_OVERRIDE`).
+    /// 2. Checks that every head's super-interface and associated-type bound
+    ///    requirements are satisfied by an `impl` head or [`Self::builtin_bound`].
+    /// 3. Registers transitive bounds for every function in `asts` and verifies
+    ///    expanded implementation methods against their [`Method::contract`].
     pub(super) fn check_impls(&mut self, asts: &[(ModuleId, &FnDecl)]) {
         for id in 0..self.interfaces.heads.len() {
             let h = &self.interfaces.heads[id];
@@ -739,10 +881,15 @@ impl TypeChecker<'_> {
                 }
             }
         }
+        // Leave the checker without a dangling generic parameter scope.
         self.type_param_scope = TypeParamScope::default();
     }
-    /// Close a parameter's obligations transitively. Substitute arguments
-    /// on each edge (a super-interface may reorder or fix type arguments).
+
+    /// Closes a parameter's obligations transitively and appends them to
+    /// [`Registry::bounds`] for function `idx`.
+    ///
+    /// Substitutes arguments on each edge (a super-interface may reorder or fix
+    /// type arguments) and deduplicates visited interfaces by short name.
     fn register_bounds(&mut self, idx: usize, variable: u32, bounds: &[Type]) {
         let mut pending = bounds.to_vec();
         let mut seen = HashSet::new();
@@ -795,6 +942,11 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// Verifies that an implementation method's resolved parameter or return type
+    /// matches its instantiated interface contract `t`.
+    ///
+    /// Function types compare effect rows structurally (ignoring fresh row var
+    /// IDs), and open record rows are accepted when mutually subsuming.
     fn check_contract(&mut self, t: &Type, actual: &Ty, span: Span) {
         let expected = self.resolve_type_expr(t);
         if let (
@@ -830,6 +982,11 @@ impl TypeChecker<'_> {
             );
         }
     }
+
+    /// Reports whether prelude interface `key` has a compiler-provided
+    /// implementation for the resolved type `tuple`.
+    ///
+    /// Always returns `false` for user-defined interfaces.
     pub(super) fn builtin_bound(&self, key: &str, tuple: &[Ty]) -> bool {
         if !self
             .interfaces
@@ -858,8 +1015,10 @@ impl TypeChecker<'_> {
         }
     }
 
-    // Subsumption checks the shape of every component. Sharing a single
-    // substitution across them preserves constraints such as (T,T) < (T,U).
+    /// Computes a shared substitution witnessing that `actual` matches `pattern`.
+    ///
+    /// Subsumption checks the shape of every component. Sharing a single
+    /// substitution across them preserves constraints such as `(T,T) < (T,U)`.
     fn bindings(
         &self,
         pattern: &[Ty],
@@ -882,9 +1041,15 @@ impl TypeChecker<'_> {
         }
         Some((tv, cv))
     }
+
+    /// Returns `true` if `pattern` subsumes `actual` under a single consistent
+    /// type/const substitution.
     fn includes(&self, pattern: &[Ty], actual: &[Ty]) -> bool {
         self.bindings(pattern, actual).is_some()
     }
+
+    /// Checks whether a specialization's associated types `special` equal the
+    /// general head's associated types `assoc` after instantiating `head` to `actual`.
     fn assoc_matches(
         &self,
         head: &[Ty],
@@ -902,6 +1067,13 @@ impl TypeChecker<'_> {
                     == Some(&self.apply_scheme_subst(t, &tv, &cv, &empty, &empty, &empty))
             })
     }
+
+    /// Selects the most specific `impl` head in [`Registry::heads`] matching
+    /// `(key, tuple)`.
+    ///
+    /// A head is eliminated when another matching head is strictly more specific.
+    /// If multiple incomparable minimal heads remain, emits `E_AMBIGUOUS_CALL`
+    /// and returns the first candidate to allow checking to continue.
     pub(super) fn select_impl(&mut self, key: &str, tuple: &[Ty], span: Span) -> Option<usize> {
         let matching: Vec<_> = self
             .interfaces
@@ -925,6 +1097,10 @@ impl TypeChecker<'_> {
         }
         Some(id)
     }
+
+    /// Resolves an unqualified method-syntax call (`receiver.name[targs](args)`).
+    ///
+    /// Returns `None` if no visible interface provides a matching method.
     pub(super) fn interface_call(
         &mut self,
         receiver: &ast::Expr,
@@ -944,6 +1120,10 @@ impl TypeChecker<'_> {
         self.resolve_method(call, targs, None)
     }
 
+    /// Resolves an interface-qualified call (`Interface::name[targs](recv, args)`).
+    ///
+    /// Type-checks the first argument as the receiver and restricts lookup to
+    /// `interface`. Returns `None` if `args` is empty or no matching method exists.
     pub(super) fn qualified_method(
         &mut self,
         interface: &str,
@@ -964,6 +1144,13 @@ impl TypeChecker<'_> {
         self.resolve_method(call, targs, Some(interface))
     }
 
+    /// Core resolver for static, `dyn`, and deferred interface method calls.
+    ///
+    /// Handles literal defaulting (`IntLit` -> `i64`, `FloatLit` -> `f64`),
+    /// immediate `dyn` vtable dispatch, module visibility/import checks, the
+    /// `From::to[T]` sugar (which swaps `Self` and `T` and dispatches to `from`),
+    /// interface type-argument inference with contextual unsuffixed integer hints,
+    /// deferred dispatch on open receivers, and concrete static calls.
     fn resolve_method(
         &mut self,
         call: MethodCall<'_>,
@@ -1023,6 +1210,8 @@ impl TypeChecker<'_> {
                 })
                 .map(|(_, _, args)| args.clone());
             let mut tuple = vec![ty.clone()];
+            // `x.to[T]()` desugars to `From[typeof(x)]::from(x) -> T`, placing
+            // the target type `T` in the `Self` slot of `tuple`.
             let method = if key == "From" && name == "to" {
                 if targs.len() != 1 || !args.is_empty() {
                     continue;
@@ -1150,6 +1339,12 @@ impl TypeChecker<'_> {
         ))
     }
 
+    /// Type-checks a method call against a `dyn` object's cached vtable layout.
+    ///
+    /// Enforces effect ceilings in pure callers, records explicit effect tags,
+    /// checks arity and argument coercions, validates mutable receivers, and
+    /// emits [`TypedExprKind::DynCall`] with a 1-based vtable slot index
+    /// (`slot + 1`).
     fn dynamic_call(
         &mut self,
         key: &str,
@@ -1213,6 +1408,13 @@ impl TypeChecker<'_> {
         });
     }
 
+    /// Type-checks an interface method call on an open receiver (type variable
+    /// or open record row) without committing to a concrete implementation yet.
+    ///
+    /// Substitutes `Self`, interface type arguments, and `Self::Assoc`
+    /// projections (preferring the general matching impl head `general` before
+    /// falling back to [`Self::projection`]), then emits
+    /// [`TypedExprKind::Dispatch`] for monomorphization to resolve.
     fn deferred_call(
         &mut self,
         key: String,
