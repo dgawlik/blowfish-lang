@@ -1,18 +1,32 @@
-//! Sprint 2 Automated Integration & Stress-Test Harness:
-//! 1. Pass-by-pass `bf dump perceus --pass=pre-rc|post-borrow|post-rc|post-fbip --json` tests.
-//! 2. `bf test tests/sprint2 --check-leaks --json` (strings, bytes, ranges, Vec, Map, RawVal FBIP,
-//!    CoW snapshot iteration, in-out `mut` multi-value returns, `expect_exit`, RC stress).
-//! 3. `bf test` worker subprocess isolation (panic exit `101` does not abort sibling tests) & `--filter`.
-//! 4. `bf run` with `main() -> [#Ok(()) | ..]` and universal `io.println` formatting.
+//! Sprint 2 automated integration and stress-test harness for the `bf` CLI.
+//!
+//! Exercises the compiled `bf` binary end-to-end against both the committed
+//! `tests/sprint2` fixtures and ephemeral temporary programs to verify:
+//! 1. Pass-by-pass Perceus IR lowering via
+//!    `bf dump perceus --pass=pre-rc|post-borrow|post-rc|post-fbip --json`.
+//! 2. Zero-leak RC execution via `bf test tests/sprint2 --check-leaks --json`
+//!    (covering strings, bytes, ranges, `Vec`, `Map`, `RawVal` FBIP, CoW
+//!    snapshot iteration, in-out `mut` multi-value returns, `expect_exit`, and
+//!    RC stress cases).
+//! 3. `bf test` worker subprocess isolation (panic exit `101` and assertion
+//!    failures do not abort sibling tests), stdout forwarding, and `--filter`.
+//! 4. `bf run` handling of variant-returning `main() -> [#Ok(()) | ..]`,
+//!    universal `io.println` formatting, and CRLF source normalization.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// Returns the path to the compiled `bf` binary provided by Cargo for this
+/// integration test target.
 fn bf_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_bf"))
 }
 
+/// Resolves the repository workspace root directory.
+///
+/// Assumes this crate lives at `<workspace>/crates/bf-cli` and walks two
+/// parent directories up from `CARGO_MANIFEST_DIR`.
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -22,6 +36,15 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Invokes the `bf` CLI binary with the given arguments and captures output.
+///
+/// Runs with `workspace_root()` as the working directory so relative fixture
+/// and standard-library paths resolve consistently regardless of where `cargo`
+/// was invoked.
+///
+/// # Panics
+///
+/// Panics if the `bf` executable cannot be spawned.
 fn run_bf(args: &[&str]) -> Output {
     Command::new(bf_bin())
         .args(args)
@@ -30,10 +53,25 @@ fn run_bf(args: &[&str]) -> Output {
         .expect("failed to execute `bf` binary")
 }
 
+/// Normalizes Windows CRLF (`\r\n`) line endings to Unix LF (`\n`).
+///
+/// Used before comparing captured stdout strings so assertions remain portable
+/// across platforms.
 fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n")
 }
 
+/// Verifies Perceus IR and JSON statistics across all four compiler passes on
+/// `tests/sprint2/perceus_passes_fixture.bf`.
+///
+/// Confirms that:
+/// - `pre-rc` leaves RC parameters `owned` with zero dup/drop operations.
+/// - `post-borrow` infers read-only `str_byte_len` as `borrowed` while keeping
+///   escaping `identity_str` as `owned`.
+/// - `post-rc` inserts explicit `drop` instructions in `inc_rawval` without
+///   FBIP reuse yet.
+/// - `post-fbip` pairs the `drop` and allocation into `drop_reuse` +
+///   `alloc_reuse` and reports `fbip_reuse_count >= 1`.
 #[test]
 fn perceus_pass_by_pass_dump_and_fbip_stats() {
     let fixture = workspace_root()
@@ -117,6 +155,12 @@ fn perceus_pass_by_pass_dump_and_fbip_stats() {
     );
 }
 
+/// Runs the full `tests/sprint2` suite with `--check-leaks --json` and asserts
+/// that every discovered test passes with balanced reference-counting stats.
+///
+/// Requires at least 15 discovered tests to guard against accidental fixture
+/// skipping, and checks that every test finishes with `live_bytes == 0` and
+/// `allocs == frees`.
 #[test]
 fn sprint2_bf_test_suite_check_leaks() {
     let dir = workspace_root().join("tests").join("sprint2");
@@ -150,8 +194,16 @@ fn sprint2_bf_test_suite_check_leaks() {
     }
 }
 
+/// Verifies `bf test` subprocess isolation, stdout capture/printing, and
+/// `--filter` selection using a temporary generated test file.
+///
+/// Ensures that a panicking test (expected exit status `101`) and an assertion
+/// failure are each reported as failures without preventing subsequent sibling
+/// tests from running and passing, that human output prints captured stdout by
+/// default, and that `--filter` can isolate a passing subset with exit code `0`.
 #[test]
 fn bf_test_worker_isolation_and_filter() {
+    // Key the scratch directory by PID to avoid collisions across parallel test binaries.
     let tmp = std::env::temp_dir().join(format!("bf_sprint2_iso_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
     let test_file = tmp.join("isolation_test.bf");
@@ -243,8 +295,20 @@ effect fn test_d_prints_stdout() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Verifies variant-returning `main` behavior, universal `io.println`
+/// formatting, and CRLF source normalization across regular and interpolated
+/// string literals.
+///
+/// Exercises three temporary programs:
+/// 1. `main` returning `#Ok(())` while printing a `Vec`, a byte literal with
+///    an escaped null byte, and a nullable `Str?` (`null`).
+/// 2. `main` propagating `#Boom("kaboom")`, which must exit with code `1` and
+///    write the formatted variant to stderr.
+/// 3. A CRLF-encoded test file verifying raw `\r\n` inside regular and
+///    interpolated string literals normalizes to `\n`.
 #[test]
 fn main_variant_return_and_universal_println() {
+    // Key the scratch directory by PID to avoid collisions across parallel test binaries.
     let tmp = std::env::temp_dir().join(format!("bf_sprint2_main_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
 
@@ -301,7 +365,8 @@ effect fn main() {
         String::from_utf8_lossy(&err_out.stderr)
     );
 
-    // 3. Explicit CRLF (`\r\n`) source normalization inside regular & interpolated strings
+    // 3. Explicit CRLF (`\r\n`) source normalization inside regular & interpolated strings.
+    // Written as raw bytes so `\r\n` is preserved verbatim regardless of host line endings.
     let crlf_file = tmp.join("crlf_strings_test.bf");
     fs::write(
         &crlf_file,
