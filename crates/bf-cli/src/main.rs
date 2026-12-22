@@ -1,6 +1,21 @@
-//! `bf` CLI for source bundles, capability auditing, JIT compilation and testing.
+//! `bf` CLI entrypoint for source bundles, capability auditing, native builds,
+//! JIT execution, IR inspection, and isolated testing.
 //!
-//! Commands:
+//! This binary wires together four sibling modules:
+//! - [`abi`] — generates Rust slot-adapter shims for foreign functions.
+//! - [`bridge`] — loads `extern "C"` libraries and compiles `extern "rust"` shims.
+//! - [`bundles`] — dispatches `audit`/`lock`/`pack` and stages bundles for execution.
+//! - [`native`] — drives Cargo-free native linking and cached object compilation.
+//!
+//! # Compilation Pipeline
+//! Subcommands that execute, dump, or test Blowfish code share
+//! [`compile_file_at_pass`]: read source bytes into a [`SourceDb`], lex and
+//! parse (optionally stripping doc tokens when `--strip-docs` is passed),
+//! recursively load local `use`-referenced modules and `bf_stdlib` modules,
+//! type-check into a [`HirProgram`], lower to Perceus [`IrModule`] at the
+//! requested [`PerceusPass`], and verify IR invariants.
+//!
+//! # Commands
 //! - `bf lock [path]`, `bf pack [path] [--locked] [-o archive.bfz]`
 //! - `bf audit [path] [--check baseline.json] [--locked] [-o report.json]`
 //! - `bf build [file.bf|path|archive.bfz] [--release] [--staticlib] [-o output]`
@@ -23,9 +38,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
+/// Retained intermediate artifacts produced by compiling a Blowfish entry point.
+///
+/// Keeping all three representations together lets `bf run`, `bf dump`, and
+/// `bf test` inspect or emit AST, HIR, and Perceus IR without re-running the
+/// front-end or lowering passes.
 struct CompiledPipeline {
+    /// Parsed syntax tree for the root source file.
     ast: Program,
+    /// Type-checked high-level IR covering the root module and all loaded dependencies.
     hir: HirProgram,
+    /// Lowered and verified Perceus IR stopped at the caller's chosen [`PerceusPass`].
     ir: IrModule,
 }
 
@@ -33,6 +56,11 @@ mod abi;
 mod bridge;
 mod bundles;
 mod native;
+
+/// Process entry point that executes [`run_cli`] on a thread with a 16 MB stack.
+///
+/// Matches `bf-analyzer` so deep recursive parsing, type checking, or IR
+/// lowering does not overflow Windows' default 1 MB main-thread stack.
 fn main() -> ExitCode {
     // Match `bf-analyzer`: give the compiler a 16 MB stack even on Windows' 1 MB default main stack.
     std::thread::Builder::new()
@@ -43,8 +71,19 @@ fn main() -> ExitCode {
         .expect("bf main thread panicked")
 }
 
+/// Parses global flags and dispatches the selected `bf` subcommand.
+///
+/// Recognizes `--strip-docs` anywhere before `--` and exports `BF_STRIP_DOCS=1`
+/// so both the current process and spawned isolated workers strip doc comments
+/// consistently. Arguments after `--` are left untouched for the target program.
+///
+/// # Returns
+/// [`ExitCode::SUCCESS`] on success, [`ExitCode::FAILURE`] (`1`) for runtime
+/// or compilation errors, and exit code `2` for unknown subcommands or invalid
+/// CLI invocations.
 fn run_cli() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Only scan for `--strip-docs` before `--` so user program arguments remain intact.
     let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
     if args[..split].iter().any(|a| a == "--strip-docs") {
         let trailing = args.split_off(split);
@@ -88,6 +127,7 @@ fn run_cli() -> ExitCode {
     }
 }
 
+/// Prints the command-line usage synopsis to standard error.
 fn print_usage() {
     eprintln!(
         "Blowfish Compiler & Runtime (bf) — Sprint 10 (all commands accept --strip-docs)\n\
@@ -100,6 +140,15 @@ fn print_usage() {
 }
 
 /// Configures environment variables consumed by `bf_rt_testing_expect_exit`.
+///
+/// Sets `BF_CURRENT_SOURCE_FILE` to the canonicalized path of `file_path`
+/// (falling back to the raw path if canonicalization fails) and `BF_EXE_PATH`
+/// to the running `bf` executable so runtime helpers can re-spawn
+/// `bf __run-thunk`.
+///
+/// # Side Effects
+/// Mutates process environment variables. Must be called before JIT code or
+/// child worker threads are started.
 fn set_runtime_env(file_path: &Path) {
     let abs = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
     // SAFETY: called on the main thread before spawning JIT code or child processes.
@@ -113,6 +162,14 @@ fn set_runtime_env(file_path: &Path) {
 
 /// Determines the File = Module root directory (`src/` ancestor if present, else the file's
 /// parent directory) and the canonical `::`-separated module name of `entry_path`.
+///
+/// # Arguments
+/// * `entry_path` - Path to the entry `.bf` source file.
+///
+/// # Returns
+/// A `(mod_root, module_name)` tuple where `mod_root` is the base directory for
+/// resolving local `use` declarations and `module_name` defaults to `"main"` if
+/// no path stem can be derived.
 fn determine_module_root_and_name(entry_path: &Path) -> (PathBuf, String) {
     let parent = entry_path.parent().unwrap_or_else(|| Path::new("."));
     let mut cur = Some(parent);
@@ -149,6 +206,18 @@ fn determine_module_root_and_name(entry_path: &Path) -> (PathBuf, String) {
 
 /// Resolves candidate `(canonical_module_name, file_path)` pairs referenced by a `use` / `pub use`
 /// declaration under `mod_root` following File = Module (`a::b` -> `<root>/a/b.bf`).
+///
+/// Imports rooted at `std` are ignored here because standard-library modules
+/// are loaded separately by `bf_stdlib::load_std_modules`.
+///
+/// # Arguments
+/// * `mod_root` - Base module directory returned by [`determine_module_root_and_name`].
+/// * `u` - Parsed `use` or `pub use` declaration whose target files should be located.
+///
+/// # Returns
+/// Existing local module `(name, path)` pairs referenced by `u`. Grouped imports
+/// check both the base file and per-item submodule files; ungrouped imports
+/// check the full path first and fall back to the longest existing prefix.
 fn resolve_use_module_files(
     mod_root: &Path,
     u: &bf_syntax::ast::UseDecl,
@@ -203,6 +272,23 @@ fn resolve_use_module_files(
     out
 }
 
+/// Recursively loads all local modules imported by `program` into `db` and `loaded`.
+///
+/// Modules are deduplicated via `visited` (preventing infinite recursion on
+/// cyclic imports) and appended to `loaded` in post-order so transitive
+/// dependencies appear before the modules that import them.
+///
+/// # Arguments
+/// * `mod_root` - Root directory for resolving `::`-separated module paths.
+/// * `program` - Parsed AST whose `Item::Use` declarations are traversed.
+/// * `db` - Source database receiving each loaded module's raw bytes.
+/// * `diags` - Diagnostic sink populated on decode, lex, or parse failures.
+/// * `visited` - Set of canonical module names already queued or loaded.
+/// * `loaded` - Output accumulator of `(canonical_name, ast)` pairs.
+///
+/// # Errors
+/// Returns a human-readable error message (or rendered diagnostics) if a module
+/// cannot be read, added to `db`, or parsed without errors.
 fn load_local_modules_recursive(
     mod_root: &Path,
     program: &Program,
@@ -235,12 +321,18 @@ fn load_local_modules_recursive(
         if diags.has_errors() {
             return Err(diags.render_all(db));
         }
+        // Recurse before pushing so dependencies precede dependents in `loaded`.
         load_local_modules_recursive(mod_root, &dep_ast, db, diags, visited, loaded)?;
         loaded.push((mod_name, dep_ast));
     }
     Ok(())
 }
 
+/// Lexes and parses a single source file registered in `db`.
+///
+/// When `BF_STRIP_DOCS` is set (from `--strip-docs`), doc comment and module
+/// doc tokens are removed prior to parsing so documentation text does not enter
+/// the AST or downstream artifacts.
 fn parse_source(db: &SourceDb, id: bf_diagnostics::SourceId, diags: &mut DiagnosticBag) -> Program {
     let mut tokens = bf_syntax::lexer::lex(db, id, diags);
     if std::env::var_os("BF_STRIP_DOCS").is_some() {
@@ -250,6 +342,24 @@ fn parse_source(db: &SourceDb, id: bf_diagnostics::SourceId, diags: &mut Diagnos
     bf_syntax::parser::parse(tokens, id, diags)
 }
 
+/// Runs the full front-end and Perceus IR pipeline for `path`, stopping at `pass`.
+///
+/// Reads `path`, parses it, recursively loads local and `std` module
+/// dependencies, type-checks into HIR, lowers to Perceus IR with the requested
+/// overflow-checking mode, and runs [`bf_ir::verify_module_at_pass`].
+///
+/// # Arguments
+/// * `path` - Entry `.bf` file to compile.
+/// * `checked_overflow` - Whether lowered integer arithmetic traps on overflow.
+/// * `pass` - Target [`PerceusPass`] at which lowering and verification stop.
+///
+/// # Returns
+/// The populated [`SourceDb`], collected [`DiagnosticBag`] (which may still
+/// contain warnings), and [`CompiledPipeline`] holding AST, HIR, and IR.
+///
+/// # Errors
+/// Returns an error string or rendered diagnostic report if reading, parsing,
+/// loading modules, type-checking, or IR verification fails.
 fn compile_file_at_pass(
     path: &Path,
     checked_overflow: bool,
@@ -289,6 +399,7 @@ fn compile_file_at_pass(
     all_user_progs.push(&ast);
     let std_modules = bf_stdlib::load_std_modules(&all_user_progs, &mut db, &mut diags)?;
 
+    // Use the fast single-file checker when no stdlib or local imports were loaded.
     let hir = if std_modules.is_empty() && dep_modules.is_empty() {
         bf_types::check_program(&ast, &mut diags)
     } else {
@@ -323,6 +434,10 @@ fn compile_file_at_pass(
     Ok((db, diags, CompiledPipeline { ast, hir, ir }))
 }
 
+/// Compiles `path` through the final Perceus pass ([`PerceusPass::PostFbip`]).
+///
+/// Convenience wrapper around [`compile_file_at_pass`] used for execution,
+/// native builds, and tests.
 fn compile_file(
     path: &Path,
     checked_overflow: bool,
@@ -330,6 +445,17 @@ fn compile_file(
     compile_file_at_pass(path, checked_overflow, PerceusPass::PostFbip)
 }
 
+/// Implements `bf run`: compiles, JIT-loads, optionally emits IR/assembly files,
+/// and executes a Blowfish program's `main` function.
+///
+/// Parses `--checked-overflow` / `--no-checked-overflow`, `--emit[=stages]`,
+/// `--locked`, an optional input path (default `.`), and trailing arguments
+/// after `--` forwarded to the program via [`bf_rt::set_args`]. Bundles are
+/// resolved and staged through [`bundles::prepare`] before compilation.
+///
+/// # Returns
+/// The target program's exit code cast to `u8`, `1` on compilation, codegen,
+/// emission, or runtime errors, and `2` on invalid CLI arguments.
 fn cmd_run(args: &[String]) -> ExitCode {
     let mut locked = false;
     let mut file: Option<PathBuf> = None;
@@ -373,6 +499,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     let mut file_path = file.unwrap_or_else(|| PathBuf::from("."));
+    // Preserve the user-supplied path so `--emit` output filenames are not derived from the staged temp dir.
     let original_path = file_path.clone();
     let stage = match bundles::prepare(&file_path, false, locked) {
         Ok(s) => s,
@@ -384,6 +511,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     if let Some(s) = &stage {
         file_path = s.entry.clone();
     }
+    // When `--` broke the loop above, `i` points at `--`; otherwise `i + 1..` is empty.
     bf_rt::set_args(args.get(i + 1..).unwrap_or_default());
 
     set_runtime_env(&file_path);
@@ -443,6 +571,18 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 }
 
+/// Implements `bf dump <stage>`: prints or writes AST, HIR, Perceus IR, CLIF,
+/// or native assembly for a file or bundle.
+///
+/// Supports `--fn <glob>` filtering via [`glob_match`], `--pass <name>` for
+/// `perceus` (`pre-rc`, `post-borrow`, `post-rc`, `post-fbip`) and `clif`
+/// (`pre-opt`, `post-opt`), `--json` structured output, `-o <out>` file output,
+/// `--locked`, and overflow-checking flags. Library bundles are accepted via
+/// [`bundles::prepare_build`] with `library = true`.
+///
+/// # Returns
+/// [`ExitCode::SUCCESS`] on success, `1` on compile/codegen/write failure, and
+/// `2` on invalid stage, pass, or flag arguments.
 fn cmd_dump(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!("error: `bf dump` requires a stage (`ast`, `hir`, `perceus`, `clif`, `asm`)");
@@ -586,6 +726,7 @@ fn cmd_dump(args: &[String]) -> ExitCode {
         "perceus" => {
             let pass_name = selected_perceus_pass.as_str();
             if as_json {
+                /// JSON representation of a single function in `bf dump perceus --json`.
                 #[derive(Serialize)]
                 struct PerceusFnJson {
                     name: String,
@@ -594,6 +735,7 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                     stats: PerceusFnStats,
                     ir: String,
                 }
+                /// Top-level JSON envelope emitted by `bf dump perceus --json`.
                 #[derive(Serialize)]
                 struct PerceusDumpJson {
                     stage: &'static str,
@@ -605,6 +747,7 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                     .functions
                     .iter()
                     .filter(|f| {
+                        // Hide compiler-generated `expect_exit` thunks unless explicitly matched via `--fn`.
                         if filter_ref.is_none() && f.name.starts_with("__bf_expect_exit_thunk_") {
                             return false;
                         }
@@ -638,6 +781,8 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                 eprintln!("error: unknown clif pass `{pass_name}` (expected pre-opt or post-opt)");
                 return ExitCode::from(2);
             }
+            // Compile assembly via `native::object` (release mode) to reuse the object cache
+            // and reflect optimized machine code; inspect CLIF directly without emitting an object.
             let listing = if stage == "asm" {
                 native::object(&db, &compiled.ir, true, checked_overflow).map(|obj| obj.clif)
             } else {
@@ -677,6 +822,7 @@ fn cmd_dump(args: &[String]) -> ExitCode {
             } else if stage == "asm" {
                 format_clif(&listing, "asm", filter_ref)
             } else if as_json {
+                /// JSON representation of a single function in `bf dump clif --json`.
                 #[derive(Serialize)]
                 struct ClifFnJson {
                     name: String,
@@ -684,6 +830,7 @@ fn cmd_dump(args: &[String]) -> ExitCode {
                     clif_inst_count: usize,
                     clif: String,
                 }
+                /// Top-level JSON envelope emitted by `bf dump clif --json`.
                 #[derive(Serialize)]
                 struct ClifDumpJson {
                     stage: &'static str,
@@ -741,29 +888,51 @@ fn cmd_dump(args: &[String]) -> ExitCode {
 // `bf test` — Isolated Worker Test Runner (`RUNTIME.md §6.1`)
 // -----------------------------------------------------------------------------
 
+/// Report entry for a single executed test function (or file-level compile failure).
 #[derive(Serialize)]
 struct TestCaseReport {
+    /// Display path of the test file (remapped to the bundle's `test_dir` when staged).
     file: String,
+    /// Test function name, or `"<compile>"` when the file failed to compile.
     name: String,
+    /// Outcome string (`"passed"` or `"failed"`).
     status: &'static str,
+    /// Wall-clock worker execution time in milliseconds (`0` for compile failures).
     duration_ms: u64,
+    /// Optional failure, leak-check, or worker-termination message.
     message: Option<String>,
+    /// Perceus reference-counting delta recorded inside the test worker, if completed.
     rc_stats: Option<RcStatsReport>,
+    /// Captured standard output from the test worker, omitted when empty or absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     stdout: Option<String>,
+    /// Captured standard error from the test worker, omitted when empty or absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     stderr: Option<String>,
 }
 
+/// Top-level JSON summary emitted by `bf test --json`.
 #[derive(Serialize)]
 struct TestSuiteReport {
+    /// Number of test cases that passed (including leak checks when enabled).
     passed: usize,
+    /// Number of failed test cases and file-level compilation failures.
     failed: usize,
+    /// Total reported entries (`passed + failed`).
     total: usize,
+    /// Whether `--check-leaks` was active for this run.
     check_leaks: bool,
+    /// Per-test outcome records in discovery order.
     tests: Vec<TestCaseReport>,
 }
 
+/// Discovers test files to execute from a file or directory root.
+///
+/// If `root` is a file, returns it directly regardless of suffix. Otherwise,
+/// recursively collects all `*_test.bf` files under `root` in sorted order.
+///
+/// # Errors
+/// Returns an error string if `root` does not exist or directory traversal fails.
 fn discover_test_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     if root.is_file() {
         return Ok(vec![root.to_path_buf()]);
@@ -777,6 +946,10 @@ fn discover_test_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// Recursively appends all `*_test.bf` files beneath `dir` to `out`.
+///
+/// Skips `target`, `.git`, and `node_modules` directories to avoid traversing
+/// build artifacts or external metadata trees.
 fn collect_test_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("failed to read directory `{}`: {e}", dir.display()))?;
@@ -799,6 +972,22 @@ fn collect_test_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()
     Ok(())
 }
 
+/// Implements `bf test`: discovers, compiles, and executes zero-argument `test_*`
+/// functions in isolated subprocess workers.
+///
+/// Each test runs in a fresh `bf __run-test` child process so crashes, panics,
+/// exit assertions, and Perceus reference-counting statistics are isolated per
+/// test case. When `--check-leaks` is set, passing tests fail if allocations
+/// or sidecar buffers remain unbalanced or `live_bytes != 0`.
+///
+/// Accepts `--filter <pat>` (substring or wildcard glob), `--check-leaks`,
+/// `--json`, `--nocapture` (ignored in JSON mode so stdout stays valid JSON),
+/// `--locked`, and an optional target path (default `.`).
+///
+/// # Returns
+/// [`ExitCode::SUCCESS`] if all tests pass, `1` if any test or compilation
+/// fails (or the current executable cannot be located), and `2` on invalid CLI
+/// arguments or missing test paths.
 fn cmd_test(args: &[String]) -> ExitCode {
     let mut target_path: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
@@ -874,6 +1063,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut worker_seq = 0usize;
 
     for file in &files {
+        // Remap staged temporary paths back to the bundle's relative `test_dir` with POSIX separators.
         let file_label = if let Some(stage) = &stage {
             stage
                 .test_dir
@@ -883,6 +1073,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         } else {
             file.to_string_lossy().to_string()
         };
+        // Tests always compile with checked integer arithmetic enabled.
         let compiled = match compile_file(file, true) {
             Ok((_, _, c)) => c,
             Err(err_msg) => {
@@ -920,6 +1111,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
 
         for fn_name in test_fns {
             worker_seq += 1;
+            // Scope the IPC result file by parent PID and counter so concurrent runs never collide.
             let result_file = std::env::temp_dir().join(format!(
                 "bf_test_res_{}_{}.json",
                 std::process::id(),
@@ -936,6 +1128,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 "--result-file",
                 &result_file.to_string_lossy(),
             ]);
+            // Keep child output piped in `--json` mode so worker prints cannot corrupt the JSON stream.
             if nocapture && !as_json {
                 cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
             } else {
@@ -973,6 +1166,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                             Ok(res) => {
                                 let mut ok = res.passed;
                                 let mut msg = res.message;
+                                // Treat any unbalanced heap/sidecar allocation or residual live bytes as a failure.
                                 if ok && check_leaks {
                                     let s = res.rc_stats;
                                     if s.allocs != s.frees
@@ -1096,6 +1290,16 @@ fn cmd_test(args: &[String]) -> ExitCode {
 }
 
 /// Internal isolated worker: `bf __run-test <file.bf> <fn_name> --result-file <path>`.
+///
+/// Compiles `file.bf` with checked overflow, JIT-executes `fn_name`, and
+/// serializes the [`TestRunResult`] (including RC stats) to `<result-file>`.
+///
+/// # Side Effects
+/// Calls [`set_runtime_env`] and best-effort writes the JSON result file.
+///
+/// # Returns
+/// [`ExitCode::SUCCESS`] when the test passes, `1` on test/compile/JIT failure,
+/// and `2` if the internal invocation shape is invalid.
 fn cmd_internal_run_test(args: &[String]) -> ExitCode {
     if args.len() < 4 || args[2] != "--result-file" {
         eprintln!("error: invalid internal `__run-test` invocation");
@@ -1141,6 +1345,14 @@ fn cmd_internal_run_test(args: &[String]) -> ExitCode {
 }
 
 /// Internal isolated worker for `testing.expect_exit`: `bf __run-thunk <file.bf> <thunk_id>`.
+///
+/// Compiles `file.bf` with checked overflow, JIT-executes the lifted thunk
+/// identified by `thunk_id`, and returns the thunk's exit code directly to the
+/// parent runtime helper.
+///
+/// # Returns
+/// The thunk's exit code cast to `u8`, `1` on compile/codegen/runtime error,
+/// and `2` on invalid argument count or non-integer `thunk_id`.
 fn cmd_internal_run_thunk(args: &[String]) -> ExitCode {
     if args.len() < 2 {
         eprintln!("error: invalid internal `__run-thunk` invocation");
@@ -1177,6 +1389,11 @@ fn cmd_internal_run_thunk(args: &[String]) -> ExitCode {
     }
 }
 
+/// Formats selected sections of a [`ClifDump`] with `; fn <name> (<pass>)` headers.
+///
+/// Selects `asm`, `pre-opt`, or `post-opt` text per function based on
+/// `pass_name`. Compiler-generated `__bf_expect_exit_thunk_*` functions are
+/// omitted unless an explicit `fn_filter` is provided.
 fn format_clif(
     dump: &ClifDump,
     pass_name: &str,
@@ -1212,10 +1429,14 @@ fn format_clif(
 }
 
 /// Simple `*` and `?` wildcard glob matcher for `--fn <glob>` / `--filter <pat>`.
+///
+/// Uses iterative single-star backtracking (`star_pi` / `star_ti`) instead of
+/// recursion so matching runs in bounded space without exponential blowup.
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
+    // Record the most recent `*` position and the text index where it began matching.
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
 
