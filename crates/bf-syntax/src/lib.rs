@@ -1,4 +1,23 @@
-//! Blowfish Stage 1: UTF-8 Lexer, §2.2 Line-Continuation Filter, and RD/Pratt Parser.
+//! Blowfish Stage 1 front-end: UTF-8 lexing, §2.2 line-continuation filtering, and parsing.
+//!
+//! This crate converts validated UTF-8 source files stored in [`SourceDb`] into
+//! untyped [`ast::Program`] trees consumed by downstream stages (`bf-types`,
+//! `bf-stdlib`, `bf-bundle`, `bf-analyzer`, and `bf-cli`). It is organized into
+//! four modules corresponding to the Stage 1 pipeline:
+//!
+//! - [`token`]: Token definitions and source-spanned lexical units produced by
+//!   the lexer.
+//! - [`lexer`]: Single-pass UTF-8 scanner, `LANGUAGE.md §2.2` line-continuation
+//!   filter, and contextual `spawn` keyword rewriting.
+//! - [`parser`]: Recursive-descent and flat 7-level Pratt parser enforcing
+//!   Blowfish statement-termination, associativity, and precedence invariants.
+//! - [`ast`]: Untyped Abstract Syntax Tree definitions and deterministic
+//!   pretty-printing utilities.
+//!
+//! For typical callers, [`parse_source`] runs the complete lex-filter-parse
+//! pipeline for a single source file. Lexical and syntactic errors are recorded
+//! into the caller's [`DiagnosticBag`] without aborting, allowing a best-effort
+//! [`Program`] to be returned for subsequent analysis or error reporting.
 
 pub mod ast;
 pub mod lexer;
@@ -8,7 +27,23 @@ pub mod token;
 use ast::Program;
 use bf_diagnostics::{DiagnosticBag, SourceDb, SourceId};
 
-/// Convenience entry point: lexes, applies §2.2 line-continuation filtering, and parses a file.
+/// Lexes, filters, and parses a Blowfish source file into an untyped AST.
+///
+/// This is the standard entry point for Stage 1. It runs [`lexer::lex`] (which
+/// scans raw UTF-8 text, applies `LANGUAGE.md §2.2` line-continuation rules, and
+/// rewrites contextual `spawn` tokens) and feeds the resulting token stream into
+/// [`parser::parse`].
+///
+/// # Arguments
+///
+/// * `db` - Source database containing the file to parse.
+/// * `file` - Identifier of the target source file within `db`.
+/// * `diags` - Diagnostic accumulator receiving any lexical or syntax errors.
+///
+/// # Returns
+///
+/// A [`Program`] representing the parsed file. When errors occur, they are
+/// pushed into `diags` and a partial, best-effort AST is still returned.
 pub fn parse_source(db: &SourceDb, file: SourceId, diags: &mut DiagnosticBag) -> Program {
     let tokens = lexer::lex(db, file, diags);
     parser::parse(tokens, file, diags)
@@ -16,10 +51,13 @@ pub fn parse_source(db: &SourceDb, file: SourceId, diags: &mut DiagnosticBag) ->
 
 #[cfg(test)]
 mod tests {
+    //! End-to-end Stage 1 tests covering lexing, §2.2 newline filtering, and parsing.
+
     use super::*;
     use crate::ast::{BinaryOp, Expr, ExprKind, Item, StmtKind};
     use crate::token::TokenKind;
 
+    /// Parses `src` as a synthetic `test.bf` file and asserts that no errors were emitted.
     fn parse_ok(src: &str) -> Program {
         let mut db = SourceDb::new();
         let id = db.add_str("test.bf", src);
@@ -33,6 +71,7 @@ mod tests {
         prog
     }
 
+    /// Parses `src` as a synthetic `test.bf` file and returns the emitted diagnostic codes.
     fn parse_err_codes(src: &str) -> Vec<String> {
         let mut db = SourceDb::new();
         let id = db.add_str("test.bf", src);
@@ -41,6 +80,7 @@ mod tests {
         diags.items().iter().map(|d| d.code.clone()).collect()
     }
 
+    /// Verifies leading UTF-8 BOM stripping and rejection of invalid UTF-8 byte sequences.
     #[test]
     fn utf8_bom_stripping_and_invalid_utf8() {
         let mut db = SourceDb::new();
@@ -55,6 +95,7 @@ mod tests {
         assert_eq!(bad.unwrap_err().code, "E_INVALID_UTF8");
     }
 
+    /// Verifies case-based identifier classification, `#Tag` sigils, and Unicode XID identifiers.
     #[test]
     fn ident_case_and_tags() {
         let mut db = SourceDb::new();
@@ -78,6 +119,7 @@ mod tests {
         );
     }
 
+    /// Verifies nesting depth tracking for `/* ... */` block comments and unterminated detection.
     #[test]
     fn nested_block_comments() {
         let prog = parse_ok(
@@ -89,6 +131,7 @@ mod tests {
         assert!(codes.contains(&"E_UNTERMINATED_COMMENT".to_string()));
     }
 
+    /// Verifies all four `LANGUAGE.md §2.2` implicit/explicit line-continuation contexts.
     #[test]
     fn line_continuation_rules() {
         // 1. Inside parens, 2. After binary op, 3. Before `.`, 4. Backslash continuation.
@@ -117,6 +160,7 @@ fn demo(x: Int) -> Int {
         assert!(f.body.tail_expr.is_some());
     }
 
+    /// Ensures a newline before `(` terminates the prior statement rather than parsing a call.
     #[test]
     fn asi_terminates_before_lparen() {
         // `foo()\n(1 + 2)` MUST parse as two separate items (stmt `foo()` + tail `(1 + 2)`),
@@ -142,6 +186,7 @@ fn demo() -> Int {
         ));
     }
 
+    /// Verifies rejection of chained comparisons and unparenthesized mixed `and`/`or` expressions.
     #[test]
     fn precedence_traps_rejected() {
         let cmp_codes = parse_err_codes("fn f(a: Int, b: Int, c: Int) -> Bool { a < b < c }");
@@ -155,6 +200,7 @@ fn demo() -> Int {
         parse_ok("fn f(a: Bool, b: Bool, c: Bool) -> Bool { a and b and c }");
     }
 
+    /// Ensures `42.method()` lexes as an integer followed by `.` rather than a malformed float.
     #[test]
     fn method_call_on_int_literal_not_float() {
         let prog = parse_ok("fn f() -> i32 { 42.trunc_to_i32() }");
@@ -167,6 +213,7 @@ fn demo() -> Int {
         ));
     }
 
+    /// Ensures a bare `return` followed by a newline parses with `value: None`.
     #[test]
     fn return_and_break_newline_termination() {
         let prog = parse_ok(
@@ -190,6 +237,7 @@ fn f() {
         ));
     }
 
+    /// Verifies mode-stack interpolated strings, CRLF normalization, escapes, and error cases.
     #[test]
     fn mode_stack_string_interpolation_and_escapes() {
         // Nested interpolated strings, nested `{ ... }` blocks, literal `\{`, bare `}`, CRLF -> LF.
@@ -245,6 +293,7 @@ fn f() {
         assert!(surr_codes.contains(&"E_INVALID_UNICODE_SCALAR".to_string()));
     }
 
+    /// Verifies raw `b"..."` literals disable interpolation and reject non-ASCII/Unicode escapes.
     #[test]
     fn bytes_literals_and_validation() {
         let prog = parse_ok(r#"fn f() -> Bytes { b"\xDE\xAD\xBE\xEF{not_interp}" }"#);
@@ -264,6 +313,7 @@ fn f() {
         assert!(uni_err.contains(&"E_INVALID_ESCAPE".to_string()));
     }
 
+    /// Verifies all six range expression forms, `for` loops, and invalid range rejections.
     #[test]
     fn ranges_and_for_loops() {
         let prog = parse_ok(
@@ -297,6 +347,7 @@ fn ranges(b: Bytes) {
         assert!(bad_incl.contains(&"E_PARSE_RANGE".to_string()));
     }
 
+    /// Verifies `//!`/`///` doc-comment attachment (ignoring `////`), `use` groups, and `mut` args.
     #[test]
     fn doc_comments_and_use_groups_and_mut_args() {
         let prog = parse_ok(
@@ -326,6 +377,7 @@ fn demo(mut xs: Vec[Int]) {
         assert_eq!(f.docs, vec!["Function doc line 1", "Function doc line 2"]);
     }
 
+    /// Integration test for nominal/opaque types, row lacks constraints, `?.`/`??`, and patterns.
     #[test]
     fn sprint3_nominal_types_rows_lacks_opt_chain_and_patterns() {
         let prog = parse_ok(
@@ -398,6 +450,7 @@ fn demo(x: ServerConfig?, pair: ((Int, Str), Bool), res: [#Ok(Int) | #Empty | ..
         assert!(dump.contains("[first, ..rest] => first"));
     }
 
+    /// Integration test for const generics, associated functions, `use` aliases, and effect closures.
     #[test]
     fn sprint4_const_generics_assoc_fns_use_and_closures() {
         let prog = parse_ok(
