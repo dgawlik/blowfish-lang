@@ -1,5 +1,43 @@
-//! Blowfish Runtime Support Library (`libbf_rt`) — Sprint 2 (`mimalloc`, Biased Perceus RC,
-//! RC/Leak stats, SipHash-1-3, `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `RawVal[T]`, `std::testing`).
+//! Blowfish Runtime Support Library (`libbf_rt`).
+//!
+//! This crate is the core runtime linked into JIT-executed sessions (`bf-codegen`),
+//! standalone native executables (`bf-standalone`), and static libraries. It provides
+//! the `mimalloc`-backed allocator, biased Perceus reference-counting primitives,
+//! weak/side-table references, SipHash-1-3 hashing, copy-on-write collections, runtime
+//! type descriptors, concurrency/OS support, and the C-ABI entry points emitted by
+//! `bf-codegen::rt_abi`.
+//!
+//! # Module Organization
+//! - **Memory & RC**: [`mem`] (`BfHeader`, `BfBufHeader`, `mimalloc` allocation, and
+//!   RC/leak telemetry), [`weak`] (side-table weak references and thread-safe atomic RC
+//!   headers).
+//! - **Core Values & Hashing**: [`hash`] (per-process seeded SipHash-1-3), [`str_rt`]
+//!   (`Str`), [`bytes_rt`] (sliceable CoW `Bytes`), [`vec_rt`] (`Vec[T]`), [`map_rt`]
+//!   (`Map[K, V]`), and [`rawval_rt`] (`RawVal[T]` with FBIP reuse).
+//! - **Type Metadata**: [`type_ops`] (generic C-ABI `TypeOps` vtables) and [`arena`]
+//!   (memoized descriptor construction and [`bf_rt_c_field`] marshaling).
+//! - **Concurrency & OS**: [`transfer`] (object-graph transfer verification),
+//!   [`concurrency`] (worker threads, mailboxes, ask/reply), `os` (files, sockets,
+//!   processes, CLI args), and `tls` (blocking `rustls` transport).
+//! - **Testing & FFI**: [`testing_rt`] (`std::testing` subprocess/assertion hooks) and
+//!   [`ffi_api`] (self-contained C-ABI vtable contract for generated bridge crates).
+//!
+//! Public items from all runtime submodules except [`arena`] and [`ffi_api`] are
+//! re-exported at the crate root for convenience. [`arena`] re-exports only
+//! [`bf_rt_c_field`], while [`ffi_api`] remains namespaced.
+//!
+//! # Items Defined Directly in This Module
+//! - [`FFI_API`]: Static [`ffi_api::BfRtVtable`] passed to generated FFI bridge crates so
+//!   allocations and panics remain owned by the host runtime.
+//! - **Lifecycle & Traps**: [`bf_rt_init`], [`bf_rt_panic`], [`panic_str`],
+//!   [`bf_rt_trap_overflow`], [`bf_rt_trap_div_zero`], [`bf_rt_trap_invalid_exit`], and
+//!   [`bf_rt_io_exit`]. Runtime traps exit immediately with code `101`; application exits
+//!   are restricted to `0..=99`.
+//! - **Printing Hooks**: `bf_rt_print_*` routines backing `io.println` and `io.eprintln`.
+//! - **128-bit Arithmetic & Checked Conversions**: [`bf_rt_int128_binop`],
+//!   [`bf_rt_try_f64_to_int`], [`bf_rt_f64_to_int128`], [`bf_rt_int128_to_f64`],
+//!   [`bf_rt_int128_to_f32`], and [`bf_rt_try_int_to_int`]. Values of width 128 cross
+//!   the C ABI as `(lo, hi)` `u64` pairs with out-pointers for MSVC C-ABI compatibility.
 
 pub mod bytes_rt;
 pub mod concurrency;
@@ -19,18 +57,42 @@ mod os;
 mod tls;
 pub use arena::bf_rt_c_field;
 pub mod ffi_api;
+
+/// Host-runtime callback table passed to generated FFI bridge crates.
+///
+/// Routing string, byte, and boxed allocations as well as fatal panics through this
+/// single static vtable guarantees every heap buffer belongs to the caller's `mimalloc`
+/// instance (preventing cross-allocator frees) and that panics never unwind across the
+/// C ABI boundary.
 pub static FFI_API: ffi_api::BfRtVtable = ffi_api::BfRtVtable {
     alloc_str: ffi_str,
     alloc_bytes: ffi_bytes,
     alloc_box: bf_rt_alloc_box,
     panic: bf_rt_panic,
 };
+
+/// Type-erased adapter exposing [`bf_alloc_str`] in [`FFI_API`].
+///
+/// Erasure to `*mut u8` keeps `ffi_api.rs` self-contained (free of `BfBufHeader`) so it
+/// can be embedded verbatim into standalone bridge crates.
+///
+/// # Safety
+/// `p` must be valid for reads of `n` bytes when `n > 0` and non-null.
 unsafe extern "C" fn ffi_str(p: *const u8, n: usize) -> *mut u8 {
     unsafe { bf_alloc_str(p, n).cast() }
 }
+
+/// Type-erased adapter exposing [`bf_alloc_bytes`] in [`FFI_API`].
+///
+/// Erasure to `*mut u8` keeps `ffi_api.rs` self-contained (free of `BfBufHeader`) so it
+/// can be embedded verbatim into standalone bridge crates.
+///
+/// # Safety
+/// `p` must be valid for reads of `n` bytes when `n > 0` and non-null.
 unsafe extern "C" fn ffi_bytes(p: *const u8, n: usize) -> *mut u8 {
     unsafe { bf_alloc_bytes(p, n).cast() }
 }
+
 pub use bytes_rt::*;
 pub use concurrency::*;
 pub use hash::*;
@@ -48,10 +110,14 @@ pub use weak::*;
 use std::io::{self, Write};
 use std::sync::Once;
 
+/// Synchronization guard ensuring [`bf_rt_init`] initializes global runtime state once.
 static INIT: Once = Once::new();
 
-/// Process startup runtime bootstrap (RUNTIME.md §7.1): initializes `mimalloc` and per-process
-/// random SipHash-1-3 seed.
+/// Idempotent process startup runtime bootstrap (RUNTIME.md §7.1).
+///
+/// Initializes the per-process random SipHash-1-3 key used by [`hash`], [`map_rt`], and
+/// `TypeOps` hashing callbacks. (`mimalloc` initializes itself lazily on first
+/// allocation.) Safe to call multiple times or concurrently from multiple threads.
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_init() {
     INIT.call_once(|| {
@@ -61,8 +127,13 @@ pub extern "C" fn bf_rt_init() {
 
 /// Fail-fast process-wide panic exiting with standard code `101` (RUNTIME.md §7.2–§7.3).
 ///
+/// Prints `panic: <msg>` to stderr, flushes both stderr and stdout (because
+/// [`std::process::exit`] bypasses buffer flushing), and terminates immediately without
+/// unwinding. Substitutes `"<panic>"` when `ptr` is null or `len == 0`, and
+/// `"<invalid utf-8 panic message>"` if the bytes are not valid UTF-8.
+///
 /// # Safety
-/// `ptr` must be valid for `len` UTF-8 bytes when `len > 0`.
+/// `ptr` must be valid for reads of `len` bytes when non-null and `len > 0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_panic(ptr: *const u8, len: usize) -> ! {
     let msg = if ptr.is_null() || len == 0 {
@@ -77,6 +148,10 @@ pub unsafe extern "C" fn bf_rt_panic(ptr: *const u8, len: usize) -> ! {
     std::process::exit(101);
 }
 
+/// Internal fail-fast panic helper for Rust runtime code.
+///
+/// Writes `panic: {msg}` to stderr, flushes both standard streams so buffered output is
+/// not lost on immediate termination, and exits the process with code `101`.
 pub(crate) fn panic_str(msg: &str) -> ! {
     let _ = writeln!(io::stderr(), "panic: {msg}");
     let _ = io::stderr().flush();
@@ -84,16 +159,24 @@ pub(crate) fn panic_str(msg: &str) -> ! {
     std::process::exit(101);
 }
 
+/// Traps on checked integer arithmetic overflow or signed `MIN / -1` (`MIN % -1`),
+/// exiting the process with code `101`.
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_trap_overflow() -> ! {
     panic_str("integer arithmetic overflow")
 }
 
+/// Traps on integer division or remainder by zero, exiting the process with code `101`.
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_trap_div_zero() -> ! {
     panic_str("integer division or remainder by zero")
 }
 
+/// Traps when application code passes an exit code outside `0..=99` to `io.exit`,
+/// exiting the process with code `101`.
+///
+/// # Arguments
+/// * `code` - The rejected exit code requested by the application.
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_trap_invalid_exit(code: i64) -> ! {
     panic_str(&format!(
@@ -101,7 +184,14 @@ pub extern "C" fn bf_rt_trap_invalid_exit(code: i64) -> ! {
     ))
 }
 
-/// `io.exit(code)`: exits with `0..=99`, otherwise traps with `InvalidExitCode` (exit `101`).
+/// Implements `io.exit(code)`.
+///
+/// Flushes stdout and stderr and terminates with `code` when `code` is in `0..=99`.
+/// Codes outside that range are reserved for runtime diagnostics (such as `101` for
+/// panics/traps) and trigger [`bf_rt_trap_invalid_exit`].
+///
+/// # Arguments
+/// * `code` - Desired application exit status (`0..=99`).
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_io_exit(code: i64) -> ! {
     if (0..=99).contains(&code) {
@@ -116,6 +206,8 @@ pub extern "C" fn bf_rt_io_exit(code: i64) -> ! {
 // `io.println` (`is_err == 0`) & `io.eprintln` (`is_err != 0`) print hooks
 // -----------------------------------------------------------------------------
 
+/// Writes `s` followed by a newline to stdout (`is_err == 0`) or stderr (`is_err != 0`)
+/// and flushes immediately so output remains ordered across process exits and traps.
 fn write_line(is_err: u8, s: &str) {
     if is_err != 0 {
         let _ = writeln!(io::stderr(), "{s}");
@@ -126,8 +218,18 @@ fn write_line(is_err: u8, s: &str) {
     }
 }
 
+/// Prints a UTF-8 byte slice followed by a newline to stdout or stderr.
+///
+/// Treats a null pointer or zero length as an empty line and replaces invalid UTF-8
+/// with `"<invalid utf-8>"`.
+///
+/// # Arguments
+/// * `is_err` - `0` for stdout (`io.println`), non-zero for stderr (`io.eprintln`).
+/// * `ptr` - Pointer to the UTF-8 payload bytes.
+/// * `len` - Byte length of the string.
+///
 /// # Safety
-/// `ptr` must point to `len` valid UTF-8 bytes when `len > 0`.
+/// `ptr` must point to `len` readable bytes when non-null and `len > 0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_print_str(is_err: u8, ptr: *const u8, len: usize) {
     let s = if ptr.is_null() || len == 0 {
@@ -139,49 +241,67 @@ pub unsafe extern "C" fn bf_rt_print_str(is_err: u8, ptr: *const u8, len: usize)
     write_line(is_err, s);
 }
 
+/// Prints a signed 64-bit integer followed by a newline to stdout (`is_err == 0`) or
+/// stderr (`is_err != 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_print_i64(is_err: u8, val: i64) {
     write_line(is_err, &val.to_string());
 }
 
+/// Prints an unsigned 64-bit integer followed by a newline to stdout (`is_err == 0`) or
+/// stderr (`is_err != 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_print_u64(is_err: u8, val: u64) {
     write_line(is_err, &val.to_string());
 }
 
+/// Prints a signed 128-bit integer supplied as `(lo, hi)` `u64` halves followed by a
+/// newline to stdout (`is_err == 0`) or stderr (`is_err != 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_print_i128(is_err: u8, lo: u64, hi: u64) {
     let val = ((hi as u128) << 64 | (lo as u128)) as i128;
     write_line(is_err, &val.to_string());
 }
 
+/// Prints an unsigned 128-bit integer supplied as `(lo, hi)` `u64` halves followed by a
+/// newline to stdout (`is_err == 0`) or stderr (`is_err != 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_print_u128(is_err: u8, lo: u64, hi: u64) {
     let val = (hi as u128) << 64 | (lo as u128);
     write_line(is_err, &val.to_string());
 }
 
+/// Prints a 32-bit IEEE-754 float followed by a newline to stdout (`is_err == 0`) or
+/// stderr (`is_err != 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_print_f32(is_err: u8, val: f32) {
     write_line(is_err, &val.to_string());
 }
 
+/// Prints a 64-bit IEEE-754 float followed by a newline to stdout (`is_err == 0`) or
+/// stderr (`is_err != 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_print_f64(is_err: u8, val: f64) {
     write_line(is_err, &val.to_string());
 }
 
+/// Prints `"true"` (`val != 0`) or `"false"` (`val == 0`) followed by a newline to
+/// stdout (`is_err == 0`) or stderr (`is_err != 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_print_bool(is_err: u8, val: u8) {
     write_line(is_err, if val != 0 { "true" } else { "false" });
 }
 
+/// Prints a Unicode scalar value followed by a newline to stdout (`is_err == 0`) or
+/// stderr (`is_err != 0`), substituting `U+FFFD` for invalid scalar codes.
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_print_char(is_err: u8, code: u32) {
     let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
     write_line(is_err, &ch.to_string());
 }
 
+/// Prints the unit literal `"()"` followed by a newline to stdout (`is_err == 0`) or
+/// stderr (`is_err != 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_print_unit(is_err: u8) {
     write_line(is_err, "()");
@@ -191,19 +311,35 @@ pub extern "C" fn bf_rt_print_unit(is_err: u8) {
 // 128-bit arithmetic helpers (passed via `(lo, hi)` + out-pointers for MSVC C-ABI safety)
 // -----------------------------------------------------------------------------
 
+/// Combines low and high 64-bit halves into a single 128-bit unsigned value.
 fn join_u128(lo: u64, hi: u64) -> u128 {
     ((hi as u128) << 64) | (lo as u128)
 }
 
+/// Splits a 128-bit unsigned value into `(lo, hi)` 64-bit halves.
 fn split_u128(v: u128) -> (u64, u64) {
     (v as u64, (v >> 64) as u64)
 }
 
-/// Performs 128-bit arithmetic (`op`: 0=add, 1=sub, 2=mul, 3=div, 4=rem; `signed`: 0/1; `checked`: 0/1).
-/// Writes result `(lo, hi)` into `*out_lo` / `*out_hi`. Traps with exit `101` on overflow/div-by-zero.
+/// Performs a 128-bit binary arithmetic operation and writes the `(lo, hi)` result to
+/// `*out_lo` and `*out_hi`.
+///
+/// # Arguments
+/// * `op` - Operation selector: `0` = add, `1` = sub, `2` = mul, `3` = div, `4` = rem.
+/// * `signed` - `0` for unsigned `u128` semantics, non-zero for signed `i128` semantics.
+/// * `checked` - When non-zero, add/sub/mul trap on overflow; when `0`, they wrap.
+///   Division and remainder **always** trap on division by zero and signed
+///   `i128::MIN / -1` or `i128::MIN % -1` regardless of `checked`.
+/// * `lhs_lo`, `lhs_hi` - Low and high 64-bit halves of the left operand.
+/// * `rhs_lo`, `rhs_hi` - Low and high 64-bit halves of the right operand.
+/// * `out_lo`, `out_hi` - Out-pointers receiving the low and high 64-bit result halves.
+///
+/// # Panics
+/// Terminates with exit code `101` on arithmetic overflow, division/remainder by zero,
+/// or an unrecognized `op` code.
 ///
 /// # Safety
-/// `out_lo` and `out_hi` must be valid writable pointers.
+/// `out_lo` and `out_hi` must be valid, writable, non-null pointers (they may alias).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_int128_binop(
     op: u8,
@@ -312,12 +448,27 @@ pub unsafe extern "C" fn bf_rt_int128_binop(
     }
 }
 
-/// Checked downcast from `f64` (also covers `f32` widened to `f64`) to any signed/unsigned integer
-/// target (`target_bits`: 8/16/32/64/128, `target_signed`: 0/1).
-/// Returns `1` on `#Ok` (writing two's-complement result into `out_lo`/`out_hi`) or `0` on `#Overflow`.
+/// Checked narrowing conversion from `f64` (also used for widened `f32`) to any signed
+/// or unsigned integer type.
+///
+/// Truncates `val` toward zero before checking bounds so fractional values just outside
+/// `[MIN, MAX]` (such as `-0.9` for unsigned types or `127.9` for `i8`) succeed after
+/// truncation, while `NaN`, infinities, and out-of-range magnitudes fail cleanly.
+///
+/// # Arguments
+/// * `val` - Source floating-point value.
+/// * `target_bits` - Destination integer width (`8`, `16`, `32`, `64`, or `128`).
+/// * `target_signed` - `0` for unsigned target, non-zero for signed target.
+/// * `out_lo`, `out_hi` - Out-pointers receiving the two's-complement result (or `0` on
+///   non-finite / out-of-range failure).
+///
+/// # Returns
+/// `1` on `#Ok` (with the converted integer written to `out_lo`/`out_hi`), or `0` on
+/// `#Overflow` (including unsupported `target_bits`, in which case the out-pointers are
+/// left untouched).
 ///
 /// # Safety
-/// `out_lo` and `out_hi` must be valid writable pointers.
+/// `out_lo` and `out_hi` must be valid, writable, non-null pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_try_f64_to_int(
     val: f64,
@@ -387,10 +538,17 @@ pub unsafe extern "C" fn bf_rt_try_f64_to_int(
     1
 }
 
-/// Truncating/saturating conversion from `f64` to 128-bit integer (`signed`: 0/1).
+/// Truncating/saturating conversion from `f64` to a 128-bit integer (`signed`: `0` for
+/// `u128`, non-zero for `i128`), matching Rust's `as` semantics (`NaN` maps to `0`, and
+/// out-of-range values saturate to the target bounds).
+///
+/// # Arguments
+/// * `val` - Source `f64` value.
+/// * `signed` - `0` for `u128`, non-zero for `i128`.
+/// * `out_lo`, `out_hi` - Out-pointers receiving the low and high 64-bit result halves.
 ///
 /// # Safety
-/// `out_lo` and `out_hi` must be valid writable pointers.
+/// `out_lo` and `out_hi` must be valid, writable, non-null pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_f64_to_int128(
     val: f64,
@@ -410,7 +568,8 @@ pub unsafe extern "C" fn bf_rt_f64_to_int128(
     }
 }
 
-/// Converts a 128-bit integer `(lo, hi)` (`signed`: 0/1) to `f64`.
+/// Converts a 128-bit integer supplied as `(lo, hi)` (`signed`: `0` for `u128`, non-zero
+/// for `i128`) to `f64` using standard IEEE-754 round-to-nearest-even rounding.
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_int128_to_f64(lo: u64, hi: u64, signed: u8) -> f64 {
     let u = join_u128(lo, hi);
@@ -421,7 +580,8 @@ pub extern "C" fn bf_rt_int128_to_f64(lo: u64, hi: u64, signed: u8) -> f64 {
     }
 }
 
-/// Converts a 128-bit integer `(lo, hi)` (`signed`: 0/1) to `f32`.
+/// Converts a 128-bit integer supplied as `(lo, hi)` (`signed`: `0` for `u128`, non-zero
+/// for `i128`) to `f32` using standard IEEE-754 round-to-nearest-even rounding.
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_int128_to_f32(lo: u64, hi: u64, signed: u8) -> f32 {
     let u = join_u128(lo, hi);
@@ -432,11 +592,23 @@ pub extern "C" fn bf_rt_int128_to_f32(lo: u64, hi: u64, signed: u8) -> f32 {
     }
 }
 
-/// Checked downcast between any two integers (passed as 128-bit extended `(lo, hi)` + `src_signed`).
-/// Returns `1` on `#Ok` (writing result to `out_lo`/`out_hi`) or `0` on `#Overflow`.
+/// Checked conversion between any two integer types, with the source value sign- or
+/// zero-extended to 128 bits as `(src_lo, src_hi)`.
+///
+/// # Arguments
+/// * `src_lo`, `src_hi` - Low and high 64-bit halves of the extended source integer.
+/// * `src_signed` - `0` if the source is unsigned, non-zero if signed.
+/// * `dst_bits` - Destination integer width (`8`, `16`, `32`, `64`, or `128`).
+/// * `dst_signed` - `0` if the destination is unsigned, non-zero if signed.
+/// * `out_lo`, `out_hi` - Out-pointers receiving the two's-complement result on `#Ok`,
+///   or `0` on `#Overflow`.
+///
+/// # Returns
+/// `1` on `#Ok` (value fits in the destination range), or `0` on `#Overflow` (including
+/// unsupported `dst_bits`, in which case the out-pointers are left untouched).
 ///
 /// # Safety
-/// `out_lo` and `out_hi` must be valid writable pointers.
+/// `out_lo` and `out_hi` must be valid, writable, non-null pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_rt_try_int_to_int(
     src_lo: u64,
@@ -526,6 +698,8 @@ mod tests {
     // Serialize RC-stats tests since `STAT_*` counters are process-global.
     static STATS_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Verifies that `-0.0`/`+0.0` and distinct `NaN` payloads hash identically while
+    /// distinct integers hash differently under the seeded SipHash-1-3 key.
     #[test]
     fn float_hash_canonicalization_and_siphash() {
         bf_rt_init();
@@ -537,6 +711,8 @@ mod tests {
         assert_ne!(bf_rt_hash_u64(1), bf_rt_hash_u64(2));
     }
 
+    /// Verifies zero-copy `Bytes` sub-slicing, CoW cloning on shared mutation, in-place
+    /// mutation once uniquely owned again, and zero leaked allocations.
     #[test]
     fn bytes_cow_subslice_and_in_place_truncate() {
         let _guard = STATS_LOCK.lock().unwrap();
@@ -590,6 +766,8 @@ mod tests {
         assert_eq!(delta.live_bytes, 0);
     }
 
+    /// Verifies `Vec[Str]` CoW duplication isolates mutations across aliases and frees
+    /// every nested string allocation with zero leaks.
     #[test]
     fn vec_cow_nested_strings_and_zero_leaks() {
         let _guard = STATS_LOCK.lock().unwrap();
@@ -620,6 +798,8 @@ mod tests {
         assert_eq!(delta.live_bytes, 0);
     }
 
+    /// Verifies `Map[Str, i64]` insertion, aliased CoW removal, and balanced RC teardown
+    /// with zero leaked allocations.
     #[test]
     fn map_insert_remove_cow_and_zero_leaks() {
         let _guard = STATS_LOCK.lock().unwrap();
@@ -669,6 +849,8 @@ mod tests {
         assert_eq!(delta.live_bytes, 0);
     }
 
+    /// Verifies that Perceus FBIP `drop_reuse` + `alloc_reuse` on a unique `RawVal[i64]`
+    /// reuses the same heap address with zero extra allocations and records one reuse event.
     #[test]
     fn rawval_fbip_reuse_zero_extra_allocs() {
         let _guard = STATS_LOCK.lock().unwrap();
