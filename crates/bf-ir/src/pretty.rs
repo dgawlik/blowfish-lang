@@ -1,8 +1,45 @@
 //! Canonical Perceus SSA IR pretty-printer (`bf dump perceus`).
+//!
+//! Renders Stage 4 [`IrModule`] and [`IrFunction`] values into a stable, human-readable text
+//! representation suitable for compiler dumps, snapshot tests, and debugging across every
+//! [`crate::ir::PerceusPass`] (`pre-rc`, `post-borrow`, `post-rc`, and `post-fbip`).
+//!
+//! # Output Structure
+//!
+//! A formatted module consists of:
+//! 1. An optional nominal type header table (`type nom#<id> (<name>) [size=..., align=..., boxed|unboxed]`)
+//!    when formatting an unfiltered module.
+//! 2. Function definitions with optional `effect<...>` prefixes, explicit Perceus ownership modes
+//!    (`owned`/`borrowed`) and `mut` markers on parameters, and tuple return signatures when
+//!    in-out `mut` parameters are threaded back through `mut_outs`.
+//! 3. SSA basic blocks carrying typed block parameters (`bbN(%v: T, ...):`), flat instructions,
+//!    and an explicit control-flow terminator (`jump`, `br_if`, `return`, or `unreachable`).
+//!
+//! # Design Notes
+//!
+//! Formatting writes directly into an owned `String` via `std::fmt::Write` (which is infallible
+//! for `String`, so individual `write!` results are intentionally discarded). All functions are
+//! pure and tolerate missing entries in `string_table`/`bytes_table` so partially constructed or
+//! synthetic IR can still be dumped during debugging.
 
 use crate::ir::*;
 use std::fmt::Write as _;
 
+/// Formats an entire [`IrModule`] into canonical Perceus SSA text.
+///
+/// When `fn_filter` is `None`, the output begins with the module's nominal type layout table
+/// (if non-empty) and omits internal `testing.expect_exit` thunks (`__bf_expect_exit_thunk_*`)
+/// so standard `bf dump perceus` output stays focused on user and stdlib functions. When a
+/// filter predicate is supplied, the type table header is omitted and every function—including
+/// internal thunks—is tested against `fn_filter`.
+///
+/// # Arguments
+/// * `module` - The lowered IR module whose type table, functions, and literal pools are dumped.
+/// * `fn_filter` - Optional predicate selecting which functions to include by lowered name.
+///
+/// # Returns
+/// A canonical multi-line textual representation of the selected module contents, or an empty
+/// string if no type definitions or matching functions are emitted.
 pub fn format_module(module: &IrModule, fn_filter: Option<&dyn Fn(&str) -> bool>) -> String {
     let mut out = String::new();
     if fn_filter.is_none() && !module.type_defs.is_empty() {
@@ -27,6 +64,7 @@ pub fn format_module(module: &IrModule, fn_filter: Option<&dyn Fn(&str) -> bool>
         {
             continue;
         }
+        // Separate consecutive functions with a blank line once prior output exists.
         if idx > 0 && !out.is_empty() {
             out.push('\n');
         }
@@ -35,6 +73,18 @@ pub fn format_module(module: &IrModule, fn_filter: Option<&dyn Fn(&str) -> bool>
     out
 }
 
+/// Formats a single [`IrFunction`] into a newly allocated canonical Perceus SSA string.
+///
+/// This is a convenience wrapper around [`format_function`] for callers that do not already own
+/// a reusable output buffer.
+///
+/// # Arguments
+/// * `f` - The function to format.
+/// * `string_table` - Interned UTF-8 string literals referenced by [`IrInst::ConstStr`].
+/// * `bytes_table` - Interned byte literals referenced by [`IrInst::ConstBytes`].
+///
+/// # Returns
+/// The formatted function header, basic blocks, instructions, and terminators.
 pub fn format_function_to_string(
     f: &IrFunction,
     string_table: &[String],
@@ -45,6 +95,17 @@ pub fn format_function_to_string(
     out
 }
 
+/// Appends the canonical Perceus SSA representation of `f` to `out`.
+///
+/// Emits the optional `effect<...>` prefix, parameter list with inferred ownership modes and
+/// `mut` annotations, single or tuple return signature, and each basic block's parameters,
+/// instructions, and terminator in CFG storage order.
+///
+/// # Arguments
+/// * `f` - The function to render.
+/// * `string_table` - Interned UTF-8 string literals referenced by [`IrInst::ConstStr`].
+/// * `bytes_table` - Interned byte literals referenced by [`IrInst::ConstBytes`].
+/// * `out` - Destination buffer to append formatted text into.
 pub fn format_function(
     f: &IrFunction,
     string_table: &[String],
@@ -63,6 +124,8 @@ pub fn format_function(
         let mut_kw = if p.is_mut { "mut " } else { "" };
         let _ = write!(out, "{} {mut_kw}{}: {}", p.mode, p.value, p.ty);
     }
+    // In-out `mut` parameters are returned explicitly after the primary return value in SSA,
+    // so the printed signature uses a tuple form matching `IrTerminator::Return`.
     if f.mut_param_indices.is_empty() {
         let _ = writeln!(out, ") -> {}:", f.ret_ty);
     } else {
@@ -95,6 +158,17 @@ pub fn format_function(
     }
 }
 
+/// Appends the single-line canonical text form of one [`IrInst`] (without indentation or newline).
+///
+/// Resolves interned string and byte literal IDs against `string_table` and `bytes_table`,
+/// falling back to `""` or length `0` if an ID is out of bounds so malformed or synthetic IR
+/// remains printable.
+///
+/// # Arguments
+/// * `inst` - Instruction to format.
+/// * `string_table` - Interned UTF-8 string literals for [`IrInst::ConstStr`].
+/// * `bytes_table` - Interned byte literals for [`IrInst::ConstBytes`].
+/// * `out` - Destination buffer to append formatted text into.
 fn format_inst(
     inst: &IrInst,
     string_table: &[String],
@@ -118,6 +192,7 @@ fn format_inst(
             let _ = write!(out, "{dst} = const.char {val:?}");
         }
         IrInst::ConstStr { dst, str_id } => {
+            // Fall back to empty string rather than panicking on dangling literal IDs.
             let text = string_table
                 .get(str_id.0 as usize)
                 .map(|s| s.as_str())
@@ -125,6 +200,7 @@ fn format_inst(
             let _ = write!(out, "{dst} = const.str {text:?}");
         }
         IrInst::ConstBytes { dst, bytes_id } => {
+            // Report only byte length to keep IR dumps compact; fall back to 0 if missing.
             let len = bytes_table
                 .get(bytes_id.0 as usize)
                 .map(|b| b.len())
@@ -181,6 +257,7 @@ fn format_inst(
             ty,
             observer_write,
         } => {
+            // Distinguish FBIP observer-write reuse tokens from standard drop-for-reuse.
             let mode = if *observer_write { "_write" } else { "" };
             let _ = write!(out, "{dst} = drop_reuse{mode} {val}, {ty}");
         }
@@ -293,6 +370,7 @@ fn format_inst(
             val,
             ..
         } => {
+            // Elide `idx=0` for the common single-payload variant arm.
             if *payload_idx == 0 {
                 let _ = write!(out, "{dst} = variant_payload.{payload_ty} {val} tag={tag_idx}");
             } else {
@@ -395,6 +473,7 @@ fn format_inst(
             vtable,
             captures,
         } => {
+            // Render dynamic trait-object packing distinctly from plain closure creation.
             if let Some((id, fs)) = vtable {
                 let _ = write!(out, "{dst} = make_dyn {ty} meta#{id} vtable{fs:?}(");
             } else {
@@ -441,6 +520,8 @@ fn format_inst(
             mut_out,
             ..
         } => {
+            // Dynamic-dispatch calls may thread an updated receiver alongside the return value
+            // and specify a vtable slot index instead of calling a closure code pointer directly.
             if let Some((updated, _)) = mut_out {
                 let _ = write!(out, "{updated}, ");
             }
@@ -598,6 +679,7 @@ fn format_inst(
             operand,
             checked,
         } => {
+            // Checked overflow only applies to integer negation, never floats or booleans.
             let name = match op {
                 IrUnaryOp::Neg => {
                     if *checked && ty.is_int() {
@@ -625,6 +707,7 @@ fn format_inst(
                 IrBinOp::Div => "div",
                 IrBinOp::Rem => "rem",
             };
+            // Only integer arithmetic emits checked-overflow semantics.
             let suffix = if *checked && ty.is_int() {
                 ".checked"
             } else {
@@ -691,6 +774,7 @@ fn format_inst(
             ret_ty,
             ..
         } => {
+            // Use tuple-binding syntax when a direct call returns updated in-out `mut` values.
             if mut_outs.is_empty() {
                 let _ = write!(out, "{dst} = call @{callee_name}(");
             } else {
@@ -717,6 +801,15 @@ fn format_inst(
     }
 }
 
+/// Appends the single-line canonical text form of a basic block [`IrTerminator`]
+/// (without indentation or trailing newline).
+///
+/// Formats `return` using tuple syntax whenever `mut_outs` is non-empty so returned in-out
+/// `mut` values stay visually aligned with the enclosing function's return signature.
+///
+/// # Arguments
+/// * `term` - Terminator instruction closing the basic block.
+/// * `out` - Destination buffer to append formatted text into.
 fn format_term(term: &IrTerminator, out: &mut String) {
     match term {
         IrTerminator::Jump { target, args } => {
@@ -766,6 +859,11 @@ fn format_term(term: &IrTerminator, out: &mut String) {
     }
 }
 
+/// Appends a comma-separated sequence of [`ValueId`] operands without surrounding delimiters.
+///
+/// # Arguments
+/// * `vals` - Slice of SSA values to format in order.
+/// * `out` - Destination buffer to append formatted text into.
 fn fmt_val_list(vals: &[ValueId], out: &mut String) {
     for (i, v) in vals.iter().enumerate() {
         if i > 0 {
