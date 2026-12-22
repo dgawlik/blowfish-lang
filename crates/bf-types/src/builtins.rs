@@ -1,30 +1,72 @@
-//! Sprint 2 built-in type checking: `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `RawVal[T]`,
-//! ranges, `for` loops, `T?`/`??`, `#Tag` variants & `?` propagation, universal `hash`/`to_str`,
-//! string interpolation, and `std::testing`.
+//! Type checking and desugaring for built-in types, collections, iteration, and `std::testing`.
+//!
+//! This submodule extends [`TypeChecker`] with the language's built-in surface syntax and
+//! standard container APIs:
+//!
+//! - **Collections & memory handles**: `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `[T; N]`,
+//!   `RawVal[T]`, and `Weak[T]` (associated constructors, read/`mut self` methods, slicing,
+//!   indexing, and target validity via [`TypeChecker::check_weak_target`]).
+//! - **Iteration & loops**: range loops, direct collection loops, built-in snapshot iterators
+//!   (`BuiltinIterKind`), user UFCS `iter(self)` / `next(mut self)` protocols
+//!   (`ResolvedIterStep`), and `.map`/`.filter`/`.fold` combinators.
+//! - **Places & operators**: arbitrary nested place assignment, field/module/associated-fn
+//!   access, string interpolation, first-class ranges, right-associative `??` coalescing,
+//!   structural `#Tag` construction, and postfix `?` error propagation.
+//! - **Universal & testing helpers**: `.to_str()`, `.hash()`, nominal `.inner()`,
+//!   explicit `.to[Bytes]()`, `std::testing` assertions/probes, and shared call-site checks
+//!   ([`TypeChecker::check_arity`], [`TypeChecker::reject_mut_args`],
+//!   [`TypeChecker::require_mut_receiver`]) reused across `bf-types` (`concurrency`, `os`,
+//!   `meta`, `interfaces`, and `lib`).
 
 use super::*;
 
+/// Built-in snapshot iterator backing types recognized by [`TypeChecker::builtin_iter_elem_ty`].
+///
+/// Each variant identifies one of the synthetic nominal iterator records populated in
+/// [`BuiltinIterDefs`] and determines how [`TypeChecker::build_builtin_iter_next_expr`]
+/// computes length, reads the next element, and advances the cursor `idx`.
 #[derive(Debug, Clone)]
 pub(super) enum BuiltinIterKind {
+    /// Cursor over a `Vec[T]`, indexing by element count and yielding `T`.
     Vec,
+    /// Cursor over a fixed-length array `[T; N]`, bounded by the compile-time dimension `N`.
     Array(ConstDim),
+    /// Cursor over a `Bytes` buffer, indexing by byte offset and yielding `u8`.
     Bytes,
+    /// Cursor over a UTF-8 `Str`, advancing `idx` by each decoded scalar's UTF-8 byte length.
     Str,
+    /// Cursor over a UTF-8 `Str` yielding `(byte_offset, char)` pairs.
     CharIndices,
 }
 
+/// Strategy used to emit a single `.next()` step for a resolved iterator expression.
+///
+/// Produced by [`TypeChecker::resolve_protocol_iterator`] and consumed by
+/// [`TypeChecker::build_iter_step_call`] to lower both protocol `for` loops and iterator
+/// combinators (`.map`, `.filter`, `.fold`).
 #[derive(Debug, Clone)]
 enum ResolvedIterStep {
+    /// Inline lowering to field reads, bounds check, and cursor update for a built-in iterator.
     Builtin(BuiltinIterKind),
+    /// Direct call to a resolved user UFCS `next(mut self) -> [#Next(T) | #Done]` function.
     UserFn {
+        /// Resolved callee identifier for `next`.
         fn_id: FnId,
+        /// Instantiated `mut self` parameter type expected by `next`.
         param_ty: Ty,
+        /// Instantiated return variant type (`[#Next(T) | #Done]`).
         ret_ty: Ty,
+        /// Optional generic instantiation metadata for monomorphization.
         call_inst: Option<CallInst>,
     },
 }
 
 impl<'a> TypeChecker<'a> {
+    /// Validates that `ty` is an eligible target for a non-null `Weak[T]` reference.
+    ///
+    /// Permits unresolved type variables (deferred until inference completes) and heap-managed
+    /// or handle types (`RawVal`, `Vec`, `Map`, `Thread`, `Str`, `Bytes`, `dyn`). Emits
+    /// `E_WEAK_TARGET` at `span` for any other resolved type.
     pub(super) fn check_weak_target(&mut self, ty: &Ty, span: Span) {
         match self.subst.resolve(ty) {
             Ty::Var(_)
@@ -41,9 +83,19 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks `for pat in iter { body }`: integer ranges (`a..b`, `a..=b`), CoW collections
-    /// (`[T; N]`, `Vec[T]`, `Bytes`), built-in iterators, and user `Iterable`/`Iterator` types,
-    /// with full irrefutable pattern destructuring.
+    /// Type-checks `for pattern in iter { body }` and selects the lowest-overhead lowering.
+    ///
+    /// Dispatch follows three tiers:
+    /// 1. Direct bounded range literals (`a..b`, `a..=b`) lower to [`TypedStmt::ForRange`],
+    ///    requiring matching integer bounds.
+    /// 2. Built-in collections and bounded first-class ranges (`[T; N]`, `Vec[T]`, `Bytes`,
+    ///    `Range[T]`) lower to [`TypedStmt::ForCollection`].
+    /// 3. Built-in iterators (`Str`, `*Iter`) and user UFCS `iter(self)` / `next(mut self)`
+    ///    protocols desugar into a `let mut __for_it` + `while let #Next(...)` block via
+    ///    [`Self::try_desugar_protocol_for_loop`].
+    ///
+    /// Emits `E_NOT_ITERABLE` and falls back to a unit dummy iterable if none of the tiers match,
+    /// still checking `pattern` and `body` to surface nested errors.
     pub(super) fn check_for_stmt(
         &mut self,
         pattern: &ast::Pattern,
@@ -132,6 +184,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Checks a `for`-loop body inside a fresh lexical scope and loop context.
+    ///
+    /// Simple binding and wildcard patterns bind the loop variable directly. Any compound
+    /// pattern binds a synthetic temporary `__for_elem_<id>`, validates irrefutability
+    /// (emitting `E_REFUTABLE_LET_PATTERN` otherwise), registers shadow checks for all
+    /// bound names, and prepends a [`TypedStmt::LetPat`] preamble to the checked body block.
+    ///
+    /// Returns `(loop_var_id, loop_var_name, checked_body)`.
     fn check_for_body_with_pattern(
         &mut self,
         pattern: &ast::Pattern,
@@ -207,7 +267,11 @@ impl<'a> TypeChecker<'a> {
         (var_id, var_name, body_block)
     }
 
-    /// Return the iterator kind and the element type yielded by next().
+    /// Identifies whether `ty` is one of the built-in snapshot iterator nominal types.
+    ///
+    /// Returns `Some((kind, elem_ty))` describing the iterator's stepping strategy and the
+    /// element type yielded inside `#Next(elem_ty)`, or `None` if `ty` is not a built-in
+    /// iterator (or if [`BuiltinIterDefs`] has not yet been initialized).
     pub(super) fn builtin_iter_elem_ty(&self, ty: &Ty) -> Option<(BuiltinIterKind, Ty)> {
         let defs = self.builtin_iters?;
         match self.subst.resolve(ty) {
@@ -240,8 +304,12 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Synthesizes a `.next()` expression advancing a `mut` built-in iterator local (`__it_id`)
-    /// and returning `[#Next(elem_ty) | #Done]`.
+    /// Synthesizes a block expression that advances a mutable built-in iterator local
+    /// (`it_id` / `it_name`) by one step and evaluates to `[#Next(elem_ty) | #Done]`.
+    ///
+    /// Captures the current `idx` into a temporary before checking bounds against the backing
+    /// container's length, reading the element, updating `it.idx` via
+    /// [`TypedStmt::FieldAssign`], and wrapping the result in `#Next(...)`.
     pub(super) fn build_builtin_iter_next_expr(
         &mut self,
         it_id: LocalId,
@@ -473,8 +541,15 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Resolves an iterator expression via built-in `*Iter` or user UFCS `iter(self)` / `next(mut self)`,
-    /// returning `(iterator_init_expr, next_step_builder, elem_ty)`.
+    /// Resolves `src` into an iterator initialization expression, step strategy, and element type.
+    ///
+    /// Wraps `Str` directly in a built-in `StrIter`, leaves existing built-in or user iterators
+    /// untouched, and otherwise looks up a unique immutable UFCS `iter(self)` overload. It then
+    /// resolves `.next()` on the resulting iterator type, checking effectfulness
+    /// (`E_EFFECT_IN_PURE_FN`), recording call-graph edges, and verifying that user `next`
+    /// returns a variant containing `#Next(T)` (arity 1) and `#Done`.
+    ///
+    /// Returns `None` if no unambiguous compatible `iter`/`next` pair exists.
     fn resolve_protocol_iterator(
         &mut self,
         src: TypedExpr,
@@ -574,6 +649,10 @@ impl<'a> TypeChecker<'a> {
         ))
     }
 
+    /// Looks up a unique single-parameter `next(mut self)` UFCS candidate for `recv_ty`.
+    ///
+    /// Returns `None` if no `next` candidate exists, overload resolution is ambiguous or
+    /// unmatched, or the resolved function's lone parameter is not `mut`.
     fn find_user_next_fn(&self, recv_ty: &Ty) -> Option<FnId> {
         let cands = self.lookup_fn_candidates("next");
         if cands.is_empty() {
@@ -592,6 +671,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Builds the typed expression representing one `.next()` step on mutable iterator local
+    /// `it_id` / `it_name`, dispatching to either the inline built-in stepper or a direct call
+    /// to the resolved user `next(mut self)` function.
     fn build_iter_step_call(
         &mut self,
         it_id: LocalId,
@@ -636,6 +718,11 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Desugars a protocol-based `for pattern in src { body }` loop into a block binding a
+    /// mutable iterator local (`__for_it_<id>`) followed by `while let #Next(pattern) = step`.
+    ///
+    /// Returns `None` if `src` does not resolve to a built-in or user iterator protocol.
+    /// Emits `E_REFUTABLE_LET_PATTERN` when `pattern` is refutable.
     fn try_desugar_protocol_for_loop(
         &mut self,
         pattern: &ast::Pattern,
@@ -648,8 +735,14 @@ impl<'a> TypeChecker<'a> {
         let it_id = self.alloc_local();
         let it_name = format!("__for_it_{}", it_id.0);
 
-        let next_expr =
-            self.build_iter_step_call(it_id, it_name.clone(), it_ty.clone(), &step, elem_ty.clone(), span);
+        let next_expr = self.build_iter_step_call(
+            it_id,
+            it_name.clone(),
+            it_ty.clone(),
+            &step,
+            elem_ty.clone(),
+            span,
+        );
         let next_ty = next_expr.ty.clone();
 
         self.push_scope();
@@ -726,9 +819,15 @@ impl<'a> TypeChecker<'a> {
         }))
     }
 
-    /// Checks projected place assignment:
-    /// - `target[idx] = val` on `mut Vec[T]`, `mut Bytes`, `mut Map[K, V]`, or `mut [T; N]`
-    /// - `target.f = val`, `a[i][j] = v`, `s.arr[i] = v`, `arr[i].f = v` (arbitrary nested places!)
+    /// Type-checks a projected place assignment (`target.f = val`, `target[i] = val`, or nested
+    /// combinations such as `s.arr[i].f = val`).
+    ///
+    /// Requires the root binding to be declared `let mut` (otherwise emits `E_IMMUTABLE_ASSIGN`
+    /// or `E_UNKNOWN_IDENT`). A single-step `target[idx] = val` checks for an `index_set`
+    /// interface implementation on nominal/variable receivers first and otherwise preserves the
+    /// dedicated [`TypedStmt::IndexAssign`] node. Multi-step chains walk each projection and
+    /// emit [`TypedStmt::FieldAssign`], invalidating smart casts across the mutated local or
+    /// place prefix.
     pub(super) fn check_index_assign(
         &mut self,
         target: &ast::Place,
@@ -849,6 +948,8 @@ impl<'a> TypeChecker<'a> {
         let val_t = self.check_expr(value, Some(&cur_ty));
         self.coerce_or_error(&val_t.ty, &cur_ty, value.span);
 
+        // Index steps may alias any element of the root container, so conservatively
+        // drop all smart casts on `target_id`; pure field paths narrow invalidation.
         if has_index_step {
             self.smart_casts.invalidate_local(target_id);
         } else if let Some(sp) = crate::smart_cast::extract_place_prefix(target, &|name| {
@@ -867,6 +968,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Resolves the `(index_ty, element_ty)` pair for indexing into `container_ty`.
+    ///
+    /// Supports `Vec[T]`, `[T; N]`, `Bytes`, and `Map[K, V]`. Emits `E_TYPE_MISMATCH` tailored
+    /// by `for_write` and returns fresh type variables for non-indexable types.
     fn resolve_index_elem_ty(&mut self, container_ty: &Ty, span: Span, for_write: bool) -> (Ty, Ty) {
         match self.subst.resolve(container_ty) {
             Ty::Vec(elem) | Ty::Array(elem, _) => (Ty::int(IntKind::Usize), *elem),
@@ -887,7 +992,11 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks `receiver[index]` read on `[T; N]`, `Vec[T]`, `Bytes`, `Str`, or `Map[K, V]`.
+    /// Type-checks `receiver[index]` read expressions.
+    ///
+    /// `Str` indexing lowers to [`ReadMethodOp::StrIndex`] yielding `char`. User types
+    /// implementing the `index` interface dispatch via [`Self::interface_call`] before falling
+    /// back to built-in container indexing (`[T; N]`, `Vec[T]`, `Bytes`, `Map[K, V]`).
     pub(super) fn check_index_expr(
         &mut self,
         receiver: &ast::Expr,
@@ -937,8 +1046,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks field access on `RcStats`, nominal records, and structural/row-polymorphic records,
-    /// plus module-qualified const/fn values (`mod.CONST`, `mod.func`) and associated fn values (`Type.func`).
+    /// Type-checks dot-access expressions (`receiver.field`).
+    ///
+    /// Handles three forms in priority order:
+    /// 1. Associated function values on type references (`Type.func`).
+    /// 2. Module-qualified constants or functions (`mod.CONST`, `mod.func`) when `mod` is not
+    ///    shadowed by a lexical binding, emitting `E_UNKNOWN_STD_OP` for missing `std::*` items.
+    /// 3. Value field access on `RcStats`, nominal records, and structural/row-polymorphic
+    ///    records, applying any active flow-sensitive smart cast to the resulting expression.
     pub(super) fn check_field_access(
         &mut self,
         full_ast: &ast::Expr,
@@ -1000,7 +1115,12 @@ impl<'a> TypeChecker<'a> {
         self.maybe_apply_smart_cast(full_ast, access)
     }
 
-    /// Checks interpolated string `"{expr}..."`, lowering to left-to-right `to_str` + `StrConcat`.
+    /// Type-checks an interpolated string `"{expr}..."`, folding chunks left-to-right with
+    /// [`TypedExprKind::StrConcat`].
+    ///
+    /// Expression parts prefer an interface `to_str` method if available, pass `Str` values
+    /// through unchanged, and otherwise wrap the value in universal [`TypedExprKind::ToStr`].
+    /// An empty `parts` slice yields an empty string literal.
     pub(super) fn check_interp_str(&mut self, parts: &[ast::InterpPart], span: Span) -> TypedExpr {
         if parts.is_empty() {
             return TypedExpr {
@@ -1048,7 +1168,10 @@ impl<'a> TypeChecker<'a> {
         acc.unwrap()
     }
 
-    /// Checks first-class range expressions (`a..b`, `a..=b`, `a..`, `..b`, `..=b`, `..`).
+    /// Type-checks first-class range expressions (`a..b`, `a..=b`, `a..`, `..b`, `..=b`, `..`).
+    ///
+    /// Propagates the element type from `expected` when it is already a `Ty::Range`, joins
+    /// endpoint types for bounded ranges, and enforces that any present endpoint is an integer.
     pub(super) fn check_range_expr(
         &mut self,
         start: Option<&ast::Expr>,
@@ -1110,7 +1233,11 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks right-associative null-coalescing `lhs ?? rhs`.
+    /// Type-checks right-associative null-coalescing `lhs ?? rhs`.
+    ///
+    /// Requires `lhs` to have a nullable type `T?` (constraining unresolved variables to `T?`
+    /// and emitting `E_TYPE_MISMATCH` otherwise). A diverging `rhs` (`Never`) preserves `T`;
+    /// a nullable `rhs` keeps the result nullable; otherwise joins `T` and `rhs`.
     pub(super) fn check_coalesce_expr(
         &mut self,
         lhs: &ast::Expr,
@@ -1164,7 +1291,11 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks `#Tag` / `#Tag(v1, v2, ...)` structural variant construction.
+    /// Type-checks structural variant construction (`#Tag` or `#Tag(v1, v2, ...)`).
+    ///
+    /// Propagates payload expectations from `expected` when it is a variant or
+    /// `CheckedOverflow` type, extends open variant rows, and checks tag membership and payload
+    /// arity/types against closed variants (emitting `E_TYPE_MISMATCH` on mismatch).
     pub(super) fn check_tag_ctor(
         &mut self,
         name: &str,
@@ -1172,6 +1303,8 @@ impl<'a> TypeChecker<'a> {
         expected: Option<&Ty>,
         span: Span,
     ) -> TypedExpr {
+        // Track tags constructed in private helpers so post-pass checking can emit
+        // `W_UNMATCHED_TAG` typo warnings without flagging public APIs, `main`, or tests.
         let is_private_helper = {
             let sig = &self.fn_sigs[self.cur_fn_idx];
             !sig.is_pub && sig.name != "main" && !sig.name.starts_with("test_")
@@ -1286,7 +1419,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks postfix `?` operator on `[#Ok(T) | ..r]` (`LANGUAGE.md §5.4`).
+    /// Type-checks postfix `?` error propagation on `[#Ok(T) | ..r]` and `CheckedOverflow[T]`.
+    ///
+    /// Extracts the single `#Ok` payload as the expression's result type and forwards every
+    /// other tag into the enclosing function's return type:
+    /// - Unconstrained return `Ty::Var` is bound to a fresh open variant containing the errors.
+    /// - Open variant returns merge the forwarded tags into their row variable.
+    /// - Closed variant and `CheckedOverflow` returns verify compatibility (`E_TYPE_MISMATCH`).
+    /// - Non-variant operands or return types emit `E_INVALID_TRY`.
     pub(super) fn check_try_expr(&mut self, inner: &ast::Expr, span: Span) -> TypedExpr {
         let scrut = self.check_expr(inner, None);
         let resolved = self.subst.resolve(&scrut.ty);
@@ -1450,8 +1590,13 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks associated constructor calls (`Bytes.new()`, `Vec.new[Int]()`, `Bytes.from([u8; N])`,
-    /// and user-defined flat associated functions `fn Type.func(...)`).
+    /// Type-checks associated function and constructor calls (`Type.func(...)`).
+    ///
+    /// Resolves user-defined flat associated functions (`fn Type.func(...)`) on nominal types
+    /// first, then dispatches built-in constructors for `Bytes` (`new`, `with_capacity`, `from`),
+    /// `Str` (`from_utf8`), `Int`/`Float` (`parse`), `Vec` (`new`, `with_capacity`), `Map`
+    /// (`new`), `Weak` (`new`, validated via [`Self::check_weak_target`]), and `RawVal`
+    /// (`alloc`). Emits `E_UNKNOWN_METHOD` if neither matches.
     pub(super) fn check_assoc_call(
         &mut self,
         type_path: &[String],
@@ -1756,7 +1901,11 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Validates higher-order callback effects for built-in `.map`/`.filter`/`.fold` calls.
+    /// Validates and propagates effects from a callback passed to `.map`, `.filter`, or `.fold`.
+    ///
+    /// Emits `E_EFFECT_IN_PURE_FN` if the callback carries any concrete or open effect row
+    /// while the enclosing function is pure, and records each concrete effect tag directly on
+    /// the caller.
     fn enforce_callback_effects(&mut self, fn_expr: &TypedExpr, method_name: &str, span: Span) {
         let mut concrete = EffectSet::new();
         let mut has_open = false;
@@ -1775,6 +1924,13 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Type-checks `.map(f)`, `.filter(f)`, and `.fold(init, f)` directly on built-in
+    /// collections and bounded ranges (`Vec[T]`, `Bytes`, `[T; N]`, `Range[T]`).
+    ///
+    /// Emits dedicated [`TypedExprKind::CollectionMap`], [`TypedExprKind::CollectionFilter`],
+    /// and [`TypedExprKind::CollectionFold`] nodes. Mapping an array preserves its compile-time
+    /// length `array_len`; filtering always produces a `Vec[elem_ty]`. Returns `None` for any
+    /// method name other than `map`, `filter`, or `fold`.
     fn check_collection_hof(
         &mut self,
         recv: TypedExpr,
@@ -1900,8 +2056,13 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Desugars `.map(f)`, `.filter(f)`, `.fold(init, f)` on any built-in or user `Iterator`
-    /// into a `while let #Next(x) = it.next()` loop block!
+    /// Desugars `.map(f)`, `.filter(f)`, and `.fold(init, f)` on any built-in or user iterator
+    /// into a `while let #Next(x) = step` loop block.
+    ///
+    /// Evaluates the iterator and callback once into synthetic locals before looping, checks
+    /// callback effects via [`Self::enforce_callback_effects`], and eagerly materializes
+    /// results into a `Vec` for `map`/`filter` or a mutable accumulator for `fold`. Returns
+    /// `None` if `m` is not one of those three combinators.
     fn check_iterator_hof(
         &mut self,
         recv: TypedExpr,
@@ -2298,8 +2459,22 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks built-in methods on `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `RawVal[T]`, `[T; N]`,
-    /// bounded `Range[T]`, built-in/user iterators, plus universal `.to_str()`, `.hash()`, `.inner()`, and `s.to[Bytes]()`.
+    /// Dispatches built-in and universal method calls on `recv`.
+    ///
+    /// Checks in order:
+    /// 1. Universal `.to_str()` and `.hash()` (rejecting opaque foreign types and function types
+    ///    for hashing).
+    /// 2. Container indexing protocol methods (`index`, `index_set`, `index_modify`).
+    /// 3. Nominal `.inner()` unwrapping for accessible newtypes and ADTs.
+    /// 4. `Bytes.try_to_array[N]()` and explicit `.to[Bytes]()` conversions.
+    /// 5. Built-in iterator `.next()` and `.map`/`.filter`/`.fold` combinators.
+    /// 6. Per-type methods for `Char`, `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `Weak[T]`,
+    ///    `RawVal[T]`, `[T; N]`, and bounded `Range[T]`.
+    /// 7. Fallback `.map`/`.filter`/`.fold` desugaring for user `Iterable`/`Iterator` types
+    ///    when no user UFCS function with that name is in scope.
+    ///
+    /// Returns `None` when the receiver/method combination is not handled as a built-in so the
+    /// caller can fall back to user UFCS lookup or diagnostics.
     pub(super) fn check_builtin_method(
         &mut self,
         receiver_ast: &ast::Expr,
@@ -2859,7 +3034,7 @@ impl<'a> TypeChecker<'a> {
                 self.check_collection_hof(recv, *elem_ty, None, m, args, span)
             }
             _ => {
-                // User-defined `Iterable` / `Iterator` `.map`/`.filter`/`.fold` fallback (only if no user UFCS fn named `map`/`filter`/`fold` matches)!
+                // Only fall back to protocol HOF desugaring when no user UFCS fn shadows the name.
                 if matches!(m, "map" | "filter" | "fold")
                     && self.lookup_fn_candidates(m).is_empty()
                     && let Some((it_init, step, elem_ty)) =
@@ -2872,6 +3047,12 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Walks through field, index, and tuple projections on `receiver_ast` to locate and
+    /// validate the root mutable local binding required by a `mut self` method or callback.
+    ///
+    /// Invalidates all smart casts on the resolved root local. Emits `E_IMMUTABLE_MUT_METHOD`
+    /// if the root binding is immutable or if the receiver is a temporary expression (returning
+    /// the sentinel `(LocalId(u32::MAX), "<temp>")` in the latter case).
     pub(super) fn require_mut_receiver(
         &mut self,
         receiver_ast: &ast::Expr,
@@ -2910,6 +3091,8 @@ impl<'a> TypeChecker<'a> {
         (LocalId(u32::MAX), "<temp>".to_string())
     }
 
+    /// Constructs a synthetic `{ data: recv, idx: 0 }` nominal iterator record for a buffer
+    /// type (`Str` or `Bytes`).
     fn buffer_iterator(&self, recv: TypedExpr, def_id: NominalDefId, span: Span) -> TypedExpr {
         let zero = TypedExpr {
             kind: TypedExprKind::IntLit { neg: false, raw: 0 },
@@ -2929,6 +3112,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Type-checks `Str.slice(range)` (`is_str == true`) and `Bytes.slice(range)`
+    /// (`is_str == false`), returning `[#Ok(Str | Bytes) | #OutOfBounds]`.
+    ///
+    /// Accepts any range form whose bound element type (if present) coerces to `usize`.
     fn check_buffer_slice(
         &mut self,
         recv: TypedExpr,
@@ -2981,6 +3168,12 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Type-checks read-only and `mut self` methods on `Bytes`.
+    ///
+    /// Covers length/emptiness/compaction, checked indexing, endian integer/float readers
+    /// (`read_{u16,u32,u64,f32,f64}_{be,le}`), and mutating appenders/writers
+    /// (`push`, `append`, `clear`, `truncate`, `write_{u16,u32,u64}_{be,le}`). Preserves
+    /// nested `place` expressions on [`TypedExprKind::MutMethodCall`] for aliasing checks.
     fn check_bytes_method(
         &mut self,
         receiver_ast: &ast::Expr,
@@ -3139,6 +3332,11 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
+    /// Type-checks read-only (`len`, `cap`, `is_empty`, `get`, `try_get`) and `mut self`
+    /// (`push`, `pop`, `swap_remove`, `clear`, `shrink_to_fit`) methods on `Vec[T]`.
+    ///
+    /// Preserves nested `place` expressions on [`TypedExprKind::MutMethodCall`] for aliasing
+    /// verification. Returns `None` for unrecognized method names.
     fn check_vec_method(
         &mut self,
         receiver_ast: &ast::Expr,
@@ -3226,6 +3424,11 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
+    /// Type-checks read-only (`len`, `is_empty`, `contains_key`, `get`, `try_get`) and
+    /// `mut self` (`insert`, `remove`, `clear`) methods on `Map[K, V]`.
+    ///
+    /// Preserves nested `place` expressions on [`TypedExprKind::MutMethodCall`] for aliasing
+    /// verification. Returns `None` for unrecognized method names.
     fn check_map_method(
         &mut self,
         receiver_ast: &ast::Expr,
@@ -3312,6 +3515,8 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
+    /// Type-checks `RawVal[T]` methods: read-only `read`, `into_inner`, and `clone`, plus
+    /// `mut self` `write(val)`. Returns `None` for unrecognized method names.
     fn check_rawval_method(
         &mut self,
         receiver_ast: &ast::Expr,
@@ -3387,7 +3592,13 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Checks `std::testing` module calls (`RUNTIME.md §6.1`).
+    /// Type-checks `std::testing` module calls (`assert`, `assert_eq`, `assert_ne`, `fail`,
+    /// `rc_stats`, `assert_no_leaks`, and `expect_exit`).
+    ///
+    /// Enforces equality admissibility on `assert_eq`/`assert_ne` (rejecting opaque foreign
+    /// and function types), forwards effect requirements from `rc_stats`/`assert_no_leaks`
+    /// closures to the caller, and type-checks `expect_exit` thunks in an isolated scope with
+    /// effectfulness enabled before storing them in `self.expect_exit_thunks`.
     pub(super) fn check_testing_call(
         &mut self,
         method: &str,
@@ -3574,7 +3785,8 @@ impl<'a> TypeChecker<'a> {
                         args[1].span,
                     );
                 }
-                // Check thunk body in an isolated scope so it runs cleanly in its own subprocess!
+                // Check the thunk in an isolated scope with fresh local IDs and
+                // effectfulness enabled so codegen can emit it as a standalone subprocess entry.
                 let saved_scopes = std::mem::take(&mut self.scopes);
                 let saved_loops = std::mem::take(&mut self.loops);
                 let saved_next_local = self.next_local_id;
@@ -3619,6 +3831,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Verifies that a call supplies `expected` arguments, emitting `E_ARITY_MISMATCH` otherwise.
     pub(super) fn check_arity(&mut self, name: &str, actual: usize, expected: usize, span: Span) {
         if actual != expected {
             self.diags.error(
@@ -3629,6 +3842,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Reports `E_UNEXPECTED_MUT_ARG` for any call-site argument annotated with `mut`.
     pub(super) fn reject_mut_args(&mut self, args: &[ast::CallArg]) {
         for a in args {
             if a.is_mut {
