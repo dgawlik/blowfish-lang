@@ -1,5 +1,18 @@
-//! Run both published programs through source inspection, JIT, archive
-//! resolution and standalone execution. All network traffic stays on loopback.
+//! End-to-end integration test harness for the `bf` CLI (Sprint 10).
+//!
+//! Exercises fixture programs (`players` and `weather`) and synthetic temporary
+//! bundles through the full toolchain pipeline: dependency locking, static
+//! effect/capability auditing and baseline checks, leak-checked test execution,
+//! compiler IR/assembly dumping (`perceus`, `clif`, `asm`), deterministic `.bfz`
+//! packing, standalone native release compilation, and execution across source
+//! JIT, archive JIT, and native binary modes.
+//!
+//! Additional tests validate development-dependency isolation, private-item
+//! enforcement across package boundaries, concurrent `BF_CACHE_DIR` reuse and
+//! corruption recovery (`effects`, `objects`, `ffi`), invalidation on source,
+//! dependency, or flag edits, and non-panicking CLI error handling. All network
+//! traffic stays strictly on loopback (`127.0.0.1:0`), and child `bf` processes
+//! run with `CARGO_NET_OFFLINE=true`.
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -11,14 +24,28 @@ use std::{
     time::Duration,
 };
 
+/// Returns the root directory containing the Sprint 10 test fixture bundles.
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/sprint10")
 }
+
+/// Writes UTF-8 content `s` to `p.join(file)`, creating parent directories as needed.
+///
+/// # Panics
+/// Panics if creating parent directories or writing the file fails.
 fn write(p: &Path, file: &str, s: &str) {
     let f = p.join(file);
     fs::create_dir_all(f.parent().unwrap()).unwrap();
     fs::write(f, s).unwrap()
 }
+
+/// Recursively copies the directory tree rooted at `from` into `to`.
+///
+/// Assumes `to` already exists for the top-level call; nested subdirectories are
+/// created automatically.
+///
+/// # Panics
+/// Panics if reading directory entries, creating directories, or copying files fails.
 fn copy(from: &Path, to: &Path) {
     for file in fs::read_dir(from).unwrap() {
         let e = file.unwrap();
@@ -31,11 +58,22 @@ fn copy(from: &Path, to: &Path) {
         }
     }
 }
+
+/// Constructs a `Command` for the compiled `bf` binary running inside `p`.
+///
+/// Forces `CARGO_NET_OFFLINE=true` so any underlying Cargo invocations cannot
+/// reach external networks during tests.
 fn bf(p: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_bf"));
     c.current_dir(p).env("CARGO_NET_OFFLINE", "true");
     c
 }
+
+/// Runs `c`, asserts a zero exit status, and returns stdout with CRLF normalized to LF.
+///
+/// # Panics
+/// Panics if spawning `c` fails, the process exits non-zero (printing the command,
+/// stdout, and stderr), or stdout is not valid UTF-8.
 fn checked(c: &mut Command) -> String {
     let r = c.output().unwrap();
     assert!(
@@ -46,12 +84,26 @@ fn checked(c: &mut Command) -> String {
     );
     String::from_utf8(r.stdout).unwrap().replace("\r\n", "\n")
 }
+
+/// Executes `bf` with `args` in directory `p` and returns normalized stdout.
 fn run(p: &Path, args: &[&str]) -> String {
     checked(bf(p).args(args))
 }
+
+/// Executes `bf` with `args` in directory `p` and parses stdout as JSON.
+///
+/// # Panics
+/// Panics if the command fails or its output is not valid JSON.
 fn json_run(p: &Path, args: &[&str]) -> Value {
     serde_json::from_str(&run(p, args)).unwrap()
 }
+
+/// Executes `bf` with `args` in directory `p`, asserting exit code `1` and that
+/// combined stdout/stderr contains `expected`.
+///
+/// # Panics
+/// Panics if spawning fails, the exit status code is not `Some(1)`, or `expected`
+/// does not appear in the process output.
 fn fail(p: &Path, args: &[&str], expected: &str) {
     let r = bf(p).args(args).output().unwrap();
     let msg = format!(
@@ -63,6 +115,23 @@ fn fail(p: &Path, args: &[&str], expected: &str) {
     assert!(msg.contains(expected), "{args:?} {msg}")
 }
 
+/// Drives a complete lock, audit, test, dump, pack, build, and run workflow for a
+/// staged fixture program in `p`.
+///
+/// Verifies:
+/// 1. `lock` and `audit --locked` produce consistent reports matching a saved baseline.
+/// 2. `test --check-leaks --locked --json` passes with zero live bytes and balanced allocs/frees.
+/// 3. `dump {perceus,clif,asm}` emits valid stats/IR/assembly for `main`.
+/// 4. Packing the bundle twice yields identical deterministic archive hashes.
+/// 5. Release compilation emits non-empty `.obj` and `.asm` artifacts alongside the binary.
+/// 6. Source JIT, archive JIT, and standalone native execution produce matching outputs.
+///
+/// # Arguments
+/// * `p` - Temporary directory containing a copied fixture project.
+/// * `weather` - `true` for the multi-bundle networked `weather` fixture (asserts
+///   pure bundle classification, effects, 4 bundles, and `out/forecast.txt` output);
+///   `false` for the self-contained `players` fixture (additionally asserts Perceus
+///   `mark_shared_count > 0` and checks formatted bonus/job stdout lines).
 fn end_to_end(p: &Path, weather: bool) {
     run(p, &["lock"]);
     let report = json_run(p, &["audit", "--locked"]);
@@ -96,6 +165,7 @@ fn end_to_end(p: &Path, weather: bool) {
         match stage {
             "perceus" => {
                 assert!(main["stats"]["drop_count"].as_u64().unwrap() > 0);
+                // The `players` program exercises shared-value RC transitions.
                 if !weather {
                     assert!(main["stats"]["mark_shared_count"].as_u64().unwrap() > 0)
                 }
@@ -107,6 +177,7 @@ fn end_to_end(p: &Path, weather: bool) {
             }
         }
     }
+    // Packing the same locked tree twice must produce identical archive hashes.
     let first = run(p, &["pack", "--locked", "-o", "app.bfz"]);
     assert_eq!(first, run(p, &["pack", "--locked", "-o", "copy.bfz"]));
     let out = format!("program{}", std::env::consts::EXE_SUFFIX);
@@ -125,8 +196,10 @@ fn end_to_end(p: &Path, weather: bool) {
     for ext in ["obj", "asm"] {
         assert!(p.join(&out).with_extension(ext).metadata().unwrap().len() > 0)
     }
+    // Exercise source JIT (0), archive JIT (1), and standalone native binary (2).
     for mode in 0..3 {
         let path = p.join("out/forecast.txt");
+        // Remove any prior output so each mode must regenerate the forecast file.
         if path.exists() {
             fs::remove_file(&path).unwrap()
         }
@@ -154,12 +227,22 @@ fn end_to_end(p: &Path, weather: bool) {
         }
     }
 }
+
+/// Runs the end-to-end toolchain pipeline against the self-contained `players` fixture.
 #[test]
 fn players() {
     let d = tempfile::tempdir().unwrap();
     copy(&fixtures().join("players"), d.path());
     end_to_end(d.path(), false)
 }
+
+/// Runs the end-to-end pipeline against the multi-bundle `weather` fixture using
+/// a local file-based registry and an ephemeral loopback HTTP/1.0 server.
+///
+/// Packs the `http-client`, `json`, and `weather-api` registry dependencies into a
+/// temporary `index/` directory, rewrites `http-client` to target the bound loopback
+/// port, and verifies the server handles all 4 expected requests (`bf test` plus the
+/// 3 execution modes in [`end_to_end`]).
 #[test]
 fn weather() {
     let d = tempfile::tempdir().unwrap();
@@ -177,6 +260,7 @@ fn weather() {
         fs::create_dir_all(&dir).unwrap();
         copy(&fixtures().join("registry").join(package), &dir);
         let m: Value = serde_json::from_slice(&fs::read(dir.join("bundle.json")).unwrap()).unwrap();
+        // Point the packaged client at the ephemeral loopback listener instead of port 8080.
         if package == "http-client" {
             let code = fs::read_to_string(dir.join("src/lib.bf")).unwrap();
             write(&dir, "src/lib.bf", &code.replace("127.0.0.1:8080", &addr));
@@ -191,6 +275,7 @@ fn weather() {
             &record.to_string(),
         );
     }
+    // Poll non-blockingly with a deadline so a failing CLI run cannot hang this thread forever.
     server.set_nonblocking(true).unwrap();
     let handle = thread::spawn(move || {
         let mut count = 0;
@@ -223,6 +308,17 @@ fn weather() {
     assert_eq!(handle.join().unwrap(), 4)
 }
 
+/// Verifies dev-dependency scoping, archive exclusion, visibility enforcement, and
+/// targeted lockfile/baseline staleness checks.
+///
+/// Confirms that:
+/// - Custom test directories and transitive `dev_dependencies` work under `test --locked`.
+/// - Packed `.bfz` archives exclude test config, dev dependencies, and test files when
+///   resolved with `dev = false, locked = true` via [`bf_bundle::Graph::resolve`].
+/// - Tests cannot import private items (`E_PRIVATE_ITEM`) from either the root or dev packages.
+/// - Dev-dependency manifest changes make `test --locked` stale without blocking `run --locked`.
+/// - Root source edits mark `build`, `audit`, `test`, and `pack` stale under `--locked` and
+///   cause `audit --check` to report a `direct_effects` mismatch.
 #[test]
 fn development_scope() {
     let d = tempfile::tempdir().unwrap();
@@ -256,6 +352,7 @@ fn development_scope() {
     let suite = json_run(p, &["test", "--locked", "--json", "--check-leaks"]);
     assert_eq!(suite["tests"][0]["file"], test);
     let hash = run(p, &["pack", "-o", "app.bfz"]);
+    // Resolve the archive without dev dependencies to confirm only runtime files are packaged.
     let g = bf_bundle::Graph::resolve(&p.join("app.bfz"), false, true).unwrap();
     let files = &g.packages[&g.root].files;
     assert_eq!(files.len(), 3);
@@ -265,9 +362,11 @@ fn development_scope() {
         write(p, test, &format!("use {name}\nfn test_private(){{}}"));
         fail(p, &["test", "--locked"], "E_PRIVATE_ITEM");
     }
+    // Edits restricted to test files must not alter the packed runtime archive hash.
     assert_eq!(hash, run(p, &["pack", "-o", "app.bfz"]));
     manifest["test"]["dev_dependencies"]["ac/helper"]["alias"] = json!("alternate");
     write(p, "bundle.json", &manifest.to_string());
+    // Dev-scope manifest edits invalidate `test --locked` while leaving `run --locked` intact.
     fail(p, &["test", "--locked"], "stale");
     assert_eq!(run(p, &["run", "--locked"]), "42\n");
     run(p, &["audit", "--locked", "-o", "previous.json"]);
@@ -278,16 +377,29 @@ fn development_scope() {
     fail(p, &["audit", "--check", "previous.json"], "direct_effects");
 }
 
+/// Lists all entry paths under `<p>/cache/<kind>`.
+///
+/// # Panics
+/// Panics if the cache subdirectory cannot be read.
 fn entries(p: &Path, kind: &str) -> Vec<PathBuf> {
     fs::read_dir(p.join("cache").join(kind))
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect()
 }
+
+/// Executes `bf` in `p` with `BF_CACHE_DIR` isolated to `<p>/cache`, asserting success.
 fn cached(p: &Path, args: &[&str]) -> String {
     checked(bf(p).env("BF_CACHE_DIR", p.join("cache")).args(args))
 }
 
+/// Verifies thread-safe reuse, corruption recovery, and selective invalidation of the
+/// `effects` and `objects` caches under `BF_CACHE_DIR`.
+///
+/// Races 8 scoped threads against cold and corrupted cache files, asserts mtimes remain
+/// unchanged on cache hits, verifies `--no-checked-overflow` creates a new object entry
+/// without perturbing `effects`, confirms source edits invalidate both caches, and checks
+/// `run --emit=asm` writes `out.asm`.
 #[test]
 fn parallel_cache_and_invalidation() {
     let d = tempfile::tempdir().unwrap();
@@ -308,12 +420,15 @@ fn parallel_cache_and_invalidation() {
         assert_eq!(files.len(), 1, "{kind}");
         let path = &files[0];
         let ts = fs::metadata(path).unwrap().modified().unwrap();
+        // A warm cache hit must reuse the existing entry without rewriting it.
         assert_eq!(dump(), original);
         assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), ts);
+        // Corrupt the entry and race concurrent callers to verify safe regeneration.
         fs::write(path, b"truncated").unwrap();
         race();
         assert!(fs::metadata(path).unwrap().len() > 32);
     }
+    // Overflow checking affects codegen only, so `objects` grows while `effects` stays at 1.
     cached(p, &["dump", "asm", "--locked", "--no-checked-overflow"]);
     assert_eq!(entries(p, "objects").len(), 2);
     let src = fs::read_to_string(p.join("src/main.bf")).unwrap();
@@ -328,6 +443,13 @@ fn parallel_cache_and_invalidation() {
             .contains("ret")
     );
 }
+
+/// Verifies compilation caching, corruption recovery, and transitive invalidation for
+/// Rust FFI bridges under `cache/ffi`.
+///
+/// Confirms repeated runs reuse the cached artifact (unchanged mtime), corrupted artifacts
+/// are rebuilt transparently, and editing a sibling Rust module (`ffi/helper.rs`) marks
+/// the lockfile stale until re-locked, after which a second cache entry is produced.
 #[test]
 fn bridge_cache() {
     let d = tempfile::tempdir().unwrap();
@@ -356,8 +478,10 @@ fn bridge_cache() {
     let ts = fs::metadata(&files[0]).unwrap().modified().unwrap();
     assert_eq!(call(), "11\n");
     assert_eq!(fs::metadata(&files[0]).unwrap().modified().unwrap(), ts);
+    // Corrupting the cached bridge artifact must trigger transparent rebuilding.
     fs::write(&files[0], b"bad").unwrap();
     assert_eq!(call(), "11\n");
+    // Transitive `mod helper;` edits must invalidate the lockfile.
     write(p, "ffi/helper.rs", "pub const VALUE:i64=12;");
     fail(p, &["run", "--locked"], "stale");
     cached(p, &["lock"]);
@@ -365,6 +489,13 @@ fn bridge_cache() {
     assert_eq!(entries(p, "ffi").len(), 2);
 }
 
+/// Verifies cache invalidation across path dependencies and ensures malformed CLI flag
+/// combinations fail cleanly without panicking.
+///
+/// Checks that modifying a dependency's pure function invalidates cached object code and
+/// assembly output, adding an effect (`time`) makes `audit --locked` fail as stale while
+/// unlocked `audit` reports the updated effect set, and invalid CLI argument lists exit
+/// non-zero with no panic message on stderr.
 #[test]
 fn cached_dependency_and_cli_errors() {
     let d = tempfile::tempdir().unwrap();
@@ -388,6 +519,7 @@ fn cached_dependency_and_cli_errors() {
     cached(p, &["lock"]);
     let dump = || cached(p, &["dump", "asm", "--locked", "--fn", "answer"]);
     let first = dump();
+    // Changing a dependency body must bypass the previous cached object entry.
     write(p, "base/src/lib.bf", "pub fn answer(){42}");
     assert_ne!(dump(), first);
     assert_eq!(entries(p, "objects").len(), 2);
