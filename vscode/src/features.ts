@@ -1,3 +1,15 @@
+/**
+ * @module features
+ *
+ * Implements LSP hover, go-to-definition, and completion for Blowfish source
+ * files.
+ *
+ * Rather than running a full parser on every keystroke, {@link Features} walks
+ * backward across balanced tokens in the lexical index ({@link Source} and
+ * {@link Workspace}) and overlays optional compiler-inferred expression types
+ * ({@link Site}) produced by `bf-analyzer`.
+ */
+
 import {
   CompletionItemKind as Kind,
   MarkupKind,
@@ -9,17 +21,38 @@ import { Source, Binding, identifier } from "./indexer";
 import type { Site } from "./analyzer";
 import { Workspace } from "./workspace";
 
+/** Operators that trigger member, optional-chaining, or namespace access. */
 const access = [".", "?.", "::"];
+
+/** Blowfish language keywords offered in identifier-position completions. */
 const keywords =
   "fn effect pub use as let mut if else while for in loop match break continue return true false null type alias opaque const interface impl extern dyn ref spawn try_spawn and or not".split(
     " ",
   );
+
+/**
+ * Extracts the unqualified base type name from a Blowfish type annotation.
+ *
+ * Strips a leading `dyn` qualifier, generic argument lists, optional `?`
+ * suffixes, and module path prefixes (e.g. `dyn foo::Map[Str, Int]?` -> `Map`).
+ *
+ * @param s - Raw type annotation text.
+ * @returns The trailing base type identifier.
+ */
 const typeName = (s: string) =>
   s
     .replace(/^dyn\s+/, "")
     .split(/[\[?\s]/)[0]
     .split("::")
     .at(-1)!;
+
+/**
+ * Splits top-level comma-separated generic type arguments from the outermost
+ * `[...]` bracket pair in a type annotation, respecting nested delimiters.
+ *
+ * @param s - Type annotation that may contain generic arguments.
+ * @returns Trimmed argument strings, or an empty array if no valid bracket pair exists.
+ */
 const typeArgs = (s: string) => {
   const start = s.indexOf("["),
     end = s.lastIndexOf("]");
@@ -36,6 +69,16 @@ const typeArgs = (s: string) => {
   }
   return args;
 };
+
+/**
+ * Returns a shallow copy of `item` with generic type parameter names replaced
+ * by concrete argument strings in its `type` and `signature`.
+ *
+ * @param item - Generic binding (field, method, alias, or function) to instantiate.
+ * @param params - Declared type parameter names aligned positionally with `args`.
+ * @param args - Concrete type argument texts to substitute.
+ * @returns A specialized binding copy; unmatched identifiers are left unchanged.
+ */
 function specialize(item: Binding, params: string[], args: string[]) {
   const sub = (text: string) =>
     text.replace(/\b[A-Za-z_]\w*\b/g, (x) => args[params.indexOf(x)] || x);
@@ -45,10 +88,29 @@ function specialize(item: Binding, params: string[], args: string[]) {
     signature: sub(item.signature),
   };
 }
+
+/**
+ * Deduplicates bindings by `name`, keeping the first occurrence of each name so
+ * higher-priority bindings (inner locals, local declarations, explicit impls)
+ * shadow later fallbacks.
+ *
+ * @param items - Ordered candidate bindings.
+ * @returns Filtered list containing at most one binding per identifier name.
+ */
 function unique(items: Binding[]) {
   const names = new Set<string>();
   return items.filter((b) => !names.has(b.name) && names.add(b.name));
 }
+
+/**
+ * Converts a token index in `file` to an LSP {@link Range}.
+ *
+ * Falls back to document offset `0` if the index is out of bounds.
+ *
+ * @param file - Indexed source document owning the token.
+ * @param at - Index into `file.tokens`.
+ * @returns LSP range spanning the token's UTF-16 start and end offsets.
+ */
 function range(file: Source, at: number) {
   const t = file.tokens[at];
   return Range.create(
@@ -57,10 +119,27 @@ function range(file: Source, at: number) {
   );
 }
 
+/**
+ * Per-request language-feature evaluator for a single active Blowfish document.
+ *
+ * Instances memoize expression resolution and per-file global symbol lists for
+ * the lifetime of one hover, definition, or completion query. Callers must
+ * construct a fresh instance after workspace edits or updated analyzer results.
+ */
 export class Features {
+  /** Memoized backward expression evaluations keyed by source file and token index. */
   private expressions = new Map<Source, Map<number, Binding | undefined>>();
 
+  /** Cached global symbol lists (file globals, imports, and stdlib builtins) per file. */
   private symbols = new Map<Source, Binding[]>();
+
+  /**
+   * Returns all top-level symbols visible in `file` in shadowing order: local
+   * declarations, resolved imports, and standard-library builtins.
+   *
+   * @param file - Source document whose global scope is queried.
+   * @returns Cached array of global {@link Binding} entries.
+   */
   private globals(file: Source) {
     const cached = this.symbols.get(file);
     if (cached) return cached;
@@ -69,6 +148,14 @@ export class Features {
     this.symbols.set(file, all);
     return all;
   }
+
+  /**
+   * Creates a feature evaluator bound to `file` and indexed compiler type sites.
+   *
+   * @param ws - Workspace providing module resolution, exports, and stdlib files.
+   * @param file - Target document for the current LSP request.
+   * @param sites - Optional inferred expression sites returned by `bf-analyzer`.
+   */
   constructor(
     private ws: Workspace,
     private file: Source,
@@ -80,7 +167,20 @@ export class Features {
       if (!previous || site[0] >= previous[0]) this.sites.set(site[1], site);
     }
   }
+
+  /** Map from UTF-16 token end offset to the innermost inferred {@link Site}. */
   private sites = new Map<number, Site>();
+
+  /**
+   * Overlays analyzer-inferred type and structural field metadata onto a
+   * variable binding in the active file when a {@link Site} ends at `index`.
+   *
+   * Non-variable bindings and bindings from other files are returned unchanged.
+   *
+   * @param b - Candidate variable binding.
+   * @param index - Token index in `this.file` whose end offset keys `this.sites`.
+   * @returns Original binding, or a copy enriched with inferred `type` and `fields`.
+   */
   private inferred(b: Binding, index: number): Binding {
     if (b.file !== this.file || b.kind !== Kind.Variable) return b;
     const site = this.sites.get(this.file.tokens[index]?.end);
@@ -106,24 +206,66 @@ export class Features {
           : undefined),
     };
   }
+
+  /**
+   * Ensures a local binding has analyzer-inferred type info when no explicit
+   * annotation is present, checking the binding token first and then its
+   * initializer expression (except for element bindings such as loop variables).
+   *
+   * @param b - Local variable binding to enrich.
+   * @returns Binding with any available inferred type attached.
+   */
   private typedLocal(b: Binding) {
     if (b.type) return b;
     const binding = this.inferred(b, b.at);
     if (binding.type || b.element || b.expr === undefined) return binding;
     return this.inferred(b, b.expr);
   }
+
+  /**
+   * Lists bindings visible at token `index` in `file`, ordered with innermost
+   * lexical locals first followed by global symbols.
+   *
+   * @param file - Source document being queried.
+   * @param index - Token index at which visibility is evaluated.
+   * @returns Ordered candidate bindings (may contain shadowed duplicates).
+   */
   private visible(file: Source, index: number) {
+    // Reverse locals so bindings from inner scopes appear before outer ones.
     const locals = file.locals
       .filter((l) => l.from! <= index && index <= l.until!)
       .reverse();
     return [...locals.map((b) => this.typedLocal(b)), ...this.globals(file)];
   }
+
+  /**
+   * Resolves a single identifier `name` at token `index`, checking lexical and
+   * global scopes before falling back to workspace module root names.
+   *
+   * @param file - Source document containing the reference.
+   * @param index - Token index of the identifier.
+   * @param name - Identifier text to resolve.
+   * @returns Matching binding, or `undefined` if unresolved.
+   */
   private lookup(file: Source, index: number, name: string) {
     return (
       this.visible(file, index).find((b) => b.name === name) ??
       this.ws.roots(file).get(name)
     );
   }
+
+  /**
+   * Resolves the type annotation string for `b`, following initializer
+   * expressions recursively when `b.type` is absent.
+   *
+   * For element bindings (e.g. `for x in collection`), unwraps the first
+   * generic type argument of the collection type. Guarded by a depth limit of
+   * 32 to avoid unbounded recursion through cyclic definitions.
+   *
+   * @param b - Binding whose type string is requested.
+   * @param depth - Current recursion depth.
+   * @returns Resolved type text, or an empty string if unknown.
+   */
   private type(b: Binding, depth = 0): string {
     if (depth > 32) return "";
     if (b.type) return b.type;
@@ -134,6 +276,20 @@ export class Features {
     if (b.element) return typeArgs(ty)[0] ?? ty;
     return ty;
   }
+
+  /**
+   * Memoized entry point for backward receiver/expression evaluation ending at
+   * token `i`.
+   *
+   * Inserts an `undefined` sentinel into the cache before recursing so mutual
+   * or self-referential expressions terminate cleanly, and overlays analyzer
+   * {@link Site} info for the active document.
+   *
+   * @param file - Source document containing the expression.
+   * @param i - Token index of the expression's trailing token.
+   * @param depth - Current recursion depth (capped at 32).
+   * @returns Resolved or synthetic {@link Binding}, or `undefined`.
+   */
   // Work backwards through a receiver. Matched delimiters let us step past
   // argument lists without parsing the rest of an unfinished statement.
   private expression(
@@ -148,6 +304,7 @@ export class Features {
       this.expressions.set(file, cache);
     }
     if (cache.has(i)) return cache.get(i);
+    // Sentinel breaks cycles when evaluating self-referential initializers.
     cache.set(i, undefined);
     let item = this.evaluate(file, i, depth);
     if (file === this.file && this.sites.has(file.tokens[i]?.end)) {
@@ -166,6 +323,18 @@ export class Features {
     cache.set(i, item);
     return item;
   }
+
+  /**
+   * Evaluates the trailing token of an expression by inspecting syntax forms
+   * backward: `?` unwrapping, function calls (with optional `[T, ...]` type
+   * args), indexing, struct/record literals, scalar literals, chained member or
+   * namespace access (`.`, `?.`, `::`), and bare identifier lookup.
+   *
+   * @param file - Source document containing token `i`.
+   * @param i - Trailing token index of the expression.
+   * @param depth - Current recursion depth forwarded to nested queries.
+   * @returns Resolved declaration or synthetic value binding, or `undefined`.
+   */
   private evaluate(
     file: Source,
     i: number,
@@ -186,6 +355,7 @@ export class Features {
       const result = this.expression(file, i - 1, depth + 1);
       if (!result) return;
       const t = this.type(result, depth + 1);
+      // Extract the payload of `#Ok(T)` result unions, or strip a trailing `?`.
       return value(
         t.match(/#Ok\((.+?)\)\s*(?:\||\])/)?.[1] ?? t.replace(/\?$/, ""),
         result.file,
@@ -213,6 +383,7 @@ export class Features {
       const type = this.type(recv, depth + 1);
       if (typeName(type) === "Str") return value("Char", recv.file);
       if (typeName(type) === "Bytes") return value("u8", recv.file);
+      // For generic containers (e.g. Vec[T], Map[K, V]), indexing yields the last type arg.
       return value(typeArgs(type).at(-1) ?? "", recv.file);
     }
     if (w === "}" && pair !== undefined) {
@@ -234,6 +405,29 @@ export class Features {
     }
     return this.lookup(file, i, w);
   }
+
+  /**
+   * Collects all accessible members for a module, type (static access), or
+   * value (instance access) in `context`, ordered by shadowing priority and
+   * deduplicated by name.
+   *
+   * Aggregates:
+   * - Module exports when `b` is a namespace/module binding.
+   * - Structural record fields or declared struct fields (respecting `opaque`
+   *   visibility outside the declaring file).
+   * - Target members of type aliases (after generic specialization).
+   * - Inherent and interface-impl methods (inheriting docs from the interface
+   *   declaration when the impl omits them) across the declaring file, current
+   *   context, and in-scope interface files.
+   * - Default methods declared on implemented interfaces.
+   * - Free functions whose first parameter matches the receiver type, plus the
+   *   prelude `Any.to_str` method for non-static value access.
+   *
+   * @param b - Receiver binding (module, type declaration, or value).
+   * @param context - File in which the member access is written (controls visibility).
+   * @param depth - Current recursion depth (capped at 32).
+   * @returns Deduplicated list of accessible member bindings.
+   */
   private members(b: Binding, context: Source, depth = 0): Binding[] {
     if (depth > 32) return [];
     if (b.module !== undefined) return this.ws.members(b);
@@ -351,6 +545,18 @@ export class Features {
     }
     return unique(result);
   }
+
+  /**
+   * Determines whether token `i` lies inside a `use ...` import declaration and,
+   * if so, returns the preceding path segments (stopping before `{` and
+   * omitting `::` separators).
+   *
+   * Stops scanning if it encounters a statement-starting keyword, an unexpected
+   * token, or a line break not preceded by a continuation token (`::`, `,`, `{`).
+   *
+   * @param i - Token index immediately before the queried segment or cursor.
+   * @returns Import path segments leading up to `i`, or `undefined` if not in an import.
+   */
   private inImport(i: number): string[] | undefined {
     const f = this.file;
     let j = i;
@@ -390,6 +596,18 @@ export class Features {
     }
     return parts;
   }
+
+  /**
+   * Resolves the target binding at token index `at` for hover and definition
+   * requests.
+   *
+   * Checks declarations first (inheriting interface method docs when absent),
+   * then resolved import items (preserving import doc overrides), then raw
+   * `use` path segments, and finally falls back to expression evaluation.
+   *
+   * @param at - Identifier token index in `this.file`.
+   * @returns Resolved binding, or `undefined` if nothing matches.
+   */
   private target(at: number) {
     const f = this.file;
     const declaration = f.declarations.get(at);
@@ -412,10 +630,23 @@ export class Features {
     if (path) return this.ws.resolve(f, [...path, f.word(at)]);
     return this.expression(f, at, 0);
   }
+
+  /**
+   * Formats a binding's signature and documentation as Markdown for LSP hover
+   * and completion items.
+   *
+   * Hides the right-hand definition of opaque types imported from other files,
+   * appends the inferred type for untyped variables, and falls back to module
+   * docs for module bindings without local doc comments.
+   *
+   * @param b - Binding to format.
+   * @returns LSP Markdown markup object containing a fenced `blowfish` signature block.
+   */
   private docs(b: Binding) {
     const text =
       b.docs || (b.module ? this.ws.file(b.module)?.moduleDocs : "") || "";
     const inferred = b.kind === Kind.Variable && !b.type ? this.type(b) : "";
+    // Hide implementation details of opaque types declared in another file.
     const signature =
       b.opaque && b.file !== this.file
         ? b.signature.split("=")[0].trim()
@@ -430,6 +661,14 @@ export class Features {
         (text ? "\n\n" + text : ""),
     };
   }
+
+  /**
+   * Returns the index of the identifier token touching `pos` (including when
+   * the cursor sits immediately at a token's end offset), or `-1` if none.
+   *
+   * @param pos - LSP document position.
+   * @returns Matching token index in `this.file`, or `-1`.
+   */
   private tokenAt(pos: Position) {
     const f = this.file,
       offset = f.doc.offsetAt(pos);
@@ -440,6 +679,13 @@ export class Features {
       ? i - 1
       : -1;
   }
+
+  /**
+   * Handles an LSP hover request at `pos`.
+   *
+   * @param pos - Cursor position in the active document.
+   * @returns Hover payload with Markdown documentation and token range, or `null`.
+   */
   hover(pos: Position) {
     const at = this.tokenAt(pos),
       raw = at >= 0 ? this.target(at) : undefined,
@@ -448,6 +694,16 @@ export class Features {
       ? { contents: this.docs(target), range: range(this.file, at) }
       : null;
   }
+
+  /**
+   * Handles an LSP go-to-definition request at `pos`.
+   *
+   * Resolves module bindings to the underlying module file and symbol bindings
+   * to their declaration token range.
+   *
+   * @param pos - Cursor position in the active document.
+   * @returns Target {@link Location}, or `null` if no definition is found.
+   */
   definition(pos: Position) {
     const at = this.tokenAt(pos),
       target = at >= 0 ? this.target(at) : undefined;
@@ -456,6 +712,17 @@ export class Features {
       target.module !== undefined ? this.ws.file(target.module) : target.file;
     return file ? Location.create(file.doc.uri, range(file, target.at)) : null;
   }
+
+  /**
+   * Handles an LSP completion request at `pos`.
+   *
+   * Suppresses completions inside comments and string/character literals, then
+   * dispatches between import-path completion, member completion after `.`,
+   * `?.`, or `::`, and general lexical/keyword completion.
+   *
+   * @param pos - Cursor position in the active document.
+   * @returns Deduplicated completion items with variables sorted ahead of other kinds.
+   */
   complete(pos: Position) {
     const f = this.file,
       off = f.doc.offsetAt(pos);
@@ -505,6 +772,7 @@ export class Features {
         b.kind === Kind.Keyword || (b.module !== undefined && !b.docs)
           ? undefined
           : this.docs(b),
+      // Prefix variables with "0" so local values rank ahead of types, functions, and keywords.
       sortText: (b.kind === Kind.Variable ? "0" : "1") + b.name,
     }));
   }
