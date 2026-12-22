@@ -1,24 +1,62 @@
-//! Structural reflection is expanded after row and type substitution. Only
-//! ordinary typed HIR reaches borrow analysis, Perceus and the native backends.
+//! Stage 3 expansion of structural reflection operations into ordinary typed HIR.
+//!
+//! Reflection is lowered during monomorphization, after generic type, const, and row
+//! substitutions have resolved every target and operand to a concrete [`HirType`].
+//! Expanding all reflection constructs here ensures that borrow analysis, Perceus RC
+//! insertion, and native backends only ever see standard typed HIR nodes.
+//!
+//! # Supported Operation Families
+//!
+//! - **Static type queries** (`Kind`, `Arity`, `FieldCount`, `FieldNames`, `TagNames`):
+//!   folded directly into string literals, `usize` lengths, or freshly built `Vec<Str>`
+//!   values without requiring a runtime operand.
+//! - **Shape dispatch and interface hooks** (`Dispatch`): selects a local `via`/`lift`
+//!   interface method for nominal types when available, or falls back to a visitor keyed
+//!   by shape name (with special handling for `empty_array` and `otherwise`).
+//! - **Product reflection** (`Field`, `Map`, `Build`, `Fold`): reads, maps, constructs,
+//!   or folds over transparent records and tuples in canonical layout order.
+//! - **Sum and newtype reflection** (`VisitVariant`, `BuildVariant`, `VisitInner`,
+//!   `BuildInner`): emits concrete `match` expressions or nominal wrap/unwrap operations.
+//!
+//! # Key Invariants
+//!
+//! - Visitor functions and `via`/`lift` interfaces are resolved strictly in the module
+//!   where the reflection expression appears (`tc.cur_module_id`), never in the caller.
+//! - Generated direct calls enforce exact concrete parameter and return layouts rather
+//!   than relying on row unification alone.
+//! - All reflection errors are reported under diagnostic code `"E_META"` and recover
+//!   with a dummy `UnitLit` expression so compilation can continue.
+
 use super::*;
 use crate::Reflection as R;
 use bf_hir::{HirExprKind as E, HirType as T};
 
+/// Constructs a [`HirExpr`] node with the given expression kind, concrete type, and span.
 fn expr(kind: E, ty: T, span: Span) -> HirExpr {
     HirExpr { kind, ty, span }
 }
+
+/// Emits a `usize` literal used for field indices, collection capacities, and arities.
 fn length(n: usize, span: Span) -> HirExpr {
     expr(E::UintLit(n as u128), T::Int(IntKind::Usize), span)
 }
 
+/// Shared caller context threaded through the lowering of a single reflection site.
 struct Site {
+    /// Current monomorphization recursion depth, incremented when enqueueing visitors.
     depth: usize,
+    /// Origin source span preserved across nested reflection specializations for diagnostics.
     span: Span,
-    // Same forwarding contract as an explicit '?' in the caller.
+    /// Return type of the enclosing context, used as the forwarding contract for an
+    /// explicit `?` ([`HirExprKind::Try`]) in the caller.
     ret: T,
 }
 
 impl Site {
+    /// Builds the expected return type for a fallible visitor producing `value` on success.
+    ///
+    /// Clones `self.ret` (expected to be a result-like `Variant`) and overwrites its `"Ok"`
+    /// payload with `[value]`. Falls back to `T::Unit` if `self.ret` is not a variant type.
     fn result(&self, value: T) -> T {
         let T::Variant(mut arms) = self.ret.clone() else {
             return T::Unit;
@@ -28,6 +66,7 @@ impl Site {
     }
 }
 
+/// Wraps a sequence of statements and a tail value into a typed [`HirBlock`] expression.
 fn block(stmts: Vec<HirStmt>, value: HirExpr, span: Span) -> HirExpr {
     let ty = value.ty.clone();
     expr(
@@ -42,6 +81,8 @@ fn block(stmts: Vec<HirStmt>, value: HirExpr, span: Span) -> HirExpr {
     )
 }
 
+/// Wraps a fallible visitor `call` in [`HirExprKind::Try`], yielding `ok` on success and
+/// propagating errors to the enclosing function return type `ret`.
 fn propagate(call: HirExpr, ok: T, ret: &T) -> HirExpr {
     let span = call.span;
     expr(
@@ -56,8 +97,11 @@ fn propagate(call: HirExpr, ok: T, ret: &T) -> HirExpr {
 }
 
 impl Monomorphizer<'_, '_> {
-    // Shared by field_names and object projection. Allocate exactly once,
-    // push in layout order, and keep the vector unique throughout.
+    /// Emits a block that builds a `Vec<elem>` from `items` in layout order.
+    ///
+    /// Shared by `FieldNames`, `TagNames`, and product `Map` projection. Pre-allocating
+    /// exact capacity once and pushing into a single local keeps the vector unique
+    /// throughout construction for Perceus RC and reuse analysis.
     fn reflect_vec(&mut self, elem: T, items: Vec<HirExpr>, span: Span) -> HirExpr {
         let ty = T::Vec(Box::new(elem));
         let id = self.alloc_synth_local();
@@ -105,6 +149,9 @@ impl Monomorphizer<'_, '_> {
         )
     }
 
+    /// Returns the tag-to-payload map for a structural variant or non-opaque nominal ADT.
+    ///
+    /// Opaque ADTs and non-variant types return `None` so callers can emit an `E_META` error.
     fn variant_arms<'a>(&'a self, ty: &'a T) -> Option<&'a BTreeMap<String, Vec<T>>> {
         match ty {
             T::Variant(arms) => Some(arms),
@@ -119,8 +166,20 @@ impl Monomorphizer<'_, '_> {
         }
     }
 
-    // Resolve visitors where the reflection expression was written. Row
-    // unification alone cannot establish that the generated ABI is exact.
+    /// Resolves, validates, specializes, and emits a direct call to a reflection visitor.
+    ///
+    /// Visitors are resolved strictly within `self.tc.cur_module_id`. The signature must
+    /// be a pure, non-closure function with no associated type or row variables, at most
+    /// one type parameter bound to `generic`, and a const-generic length parameter if and
+    /// only if `array_len` is `Some`. Row unification alone cannot guarantee an exact
+    /// generated ABI, so every finalized parameter and return type is compared for equality.
+    ///
+    /// # Side Effects
+    ///
+    /// Enqueues the specialized callee, preserves the originating user span in
+    /// `self.reflection_origins` (via `or_insert` so nested expansions keep the outermost
+    /// call site), and records the call-graph edge for effect propagation. Emits `E_META`
+    /// and returns `UnitLit` on resolution or signature failure.
     fn visitor_call(
         &mut self,
         name: &str,
@@ -198,6 +257,20 @@ impl Monomorphizer<'_, '_> {
         )
     }
 
+    /// Attempts to lower a `via` or `lift` dispatch hook via a local single-method interface.
+    ///
+    /// Returns `None` when no matching implementation exists for `shape` or the impl has no
+    /// method, allowing [`Self::dispatch`] to fall back to shape-based visitor cases.
+    /// When `lift` is `true`, the conversion result is wrapped in `#Ok(value)` to match the
+    /// enclosing result variant type in `site.ret`.
+    ///
+    /// # Validation
+    ///
+    /// Requires exactly one pure, non-`mut` conversion method. After unifying the source
+    /// and target types to instantiate any generic scheme variables, re-checks exact
+    /// finalized layout equality because row unification may accept a wider record than
+    /// the emitted direct call expects. Reports `E_META` and returns `Some(UnitLit)` if
+    /// an impl exists but violates these constraints.
     fn interface_call(
         &mut self,
         site: &Site,
@@ -297,8 +370,17 @@ impl Monomorphizer<'_, '_> {
         })
     }
 
-    // A runtime match is needed only for the active arm. Payload types and
-    // projections are concrete, including the tuple for a multi-value tag.
+    /// Lowers variant inspection (`VisitVariant`) and construction (`BuildVariant`) into a
+    /// `match` expression with one arm per concrete tag.
+    ///
+    /// When `build` is `None`, matches directly on `input`, unwrapping nominal ADTs with
+    /// [`HirPatternKind::NominalWrap`] and passing `(tag_str, payload)` to `visitor`.
+    /// When `build` is `Some((tag_expr, unknown_visitor, fallible))`, matches on `tag_expr`,
+    /// invokes `visitor(input)` to construct each arm's payload, wraps nominal outputs with
+    /// [`HirExprKind::WrapNominal`], and adds a wildcard arm calling `unknown_visitor(input)`.
+    ///
+    /// Payload arity is normalized uniformly: zero fields become `Unit`, one field is passed
+    /// directly, and multiple fields are packed into or projected from a concrete tuple.
     fn reflect_variant(
         &mut self,
         site: &Site,
@@ -332,6 +414,7 @@ impl Monomorphizer<'_, '_> {
                 let mut stmts = vec![];
                 let payloads = match types.len() {
                     0 => {
+                        // Still evaluate the visitor for side-free validation or fallible errors.
                         stmts.push(HirStmt::Expr(value));
                         vec![]
                     }
@@ -444,11 +527,17 @@ impl Monomorphizer<'_, '_> {
         )
     }
 
+    /// Reports a reflection error under code `"E_META"` and returns a dummy `UnitLit`.
     fn reflect_error(&mut self, msg: impl Into<String>, span: Span) -> HirExpr {
         self.tc.diags.error("E_META", msg.into(), span);
         expr(E::UnitLit, T::Unit, span)
     }
 
+    /// Returns the canonical reflection kind name for a concrete [`HirType`].
+    ///
+    /// Used both as the literal result of `R::Kind` and as the lookup key in `R::Dispatch`.
+    /// Opaque nominal types always classify as `"opaque"` so their internal representation
+    /// cannot be inspected through structural reflection.
     fn shape_name(&self, ty: &T) -> String {
         match ty {
             T::Nominal(n) => {
@@ -482,6 +571,15 @@ impl Monomorphizer<'_, '_> {
         .into()
     }
 
+    /// Lowers `R::Dispatch` by selecting an interface conversion hook or shape visitor.
+    ///
+    /// Resolution order:
+    /// 1. If `cases` specifies `"via"` or `"lift"`, verifies that the interface is owned
+    ///    by the current module and tries [`Self::interface_call`] for nominal shapes.
+    /// 2. Checks `"empty_array"` for zero-length arrays (`[T; 0]`).
+    /// 3. Looks up the type's [`Self::shape_name`], binding the inner element type (and
+    ///    const length for non-empty arrays) as the visitor's generic arguments.
+    /// 4. Falls back to `"otherwise"`, or reports `E_META` if no case matches.
     fn dispatch(
         &mut self,
         site: &Site,
@@ -522,6 +620,8 @@ impl Monomorphizer<'_, '_> {
         self.visitor_call(name, generic, vec![input], site.ret.clone(), n, site)
     }
 
+    /// Invokes a visitor whose return type is `output` (or `site.result(output)` when
+    /// `fallible`), wrapping fallible calls in [`propagate`] so errors forward via `?`.
     fn apply_visitor(
         &mut self,
         site: &Site,
@@ -544,6 +644,15 @@ impl Monomorphizer<'_, '_> {
         }
     }
 
+    /// Lowers product mapping (`R::Map`) and construction (`R::Build`) for transparent
+    /// records and tuples.
+    ///
+    /// Building a zero-length array in tuple mode short-circuits to an empty `MakeArray`.
+    /// For each field/element in canonical layout order:
+    /// - **`Build`**: passes `(input, [field_name], index, [is_nullable])` to `visitor` and
+    ///   assembles a `MakeTuple` or `MakeRecord` of type `target`.
+    /// - **`Map`**: reads the field/element from `input`, passes `([field_name], index, value)`
+    ///   to `visitor`, and collects results into a `Vec<target>` via [`Self::reflect_vec`].
     fn reflect_product(&mut self, site: &Site, op: &R, input: &HirExpr, target: &T) -> HirExpr {
         let span = site.span;
         let (build, tuple, fallible, visitor) = match op {
@@ -591,6 +700,7 @@ impl Monomorphizer<'_, '_> {
             args.push(length(index, span));
             if build {
                 if !tuple {
+                    // Expose optionality/nullability so builders can distinguish missing vs. present keys.
                     args.push(expr(E::BoolLit(matches!(t, T::Nullable(_))), T::Bool, span));
                 }
                 let value = self.apply_visitor(site, visitor, &t, args, &t, fallible);
@@ -625,6 +735,30 @@ impl Monomorphizer<'_, '_> {
         expr(kind, target.clone(), span)
     }
 
+    /// Expands a [`TypedExprKind::Reflect`] operation into ordinary concrete HIR.
+    ///
+    /// Pure type queries (`Kind`, `Arity`, `FieldCount`, `FieldNames`, `TagNames`) return
+    /// immediately without requiring an input operand. All value-level reflection operations
+    /// first snapshot `input` into an immutable synthetic local (`reflected_<id>`) so that
+    /// even zero-field products evaluate their operand exactly once and early returns from
+    /// fallible visitors have standard RC edges.
+    ///
+    /// # Arguments
+    ///
+    /// - `op`: The reflection operation kind and any statically captured visitor names or
+    ///   sub-expressions (e.g. `Fold::seed` or `BuildVariant::tag`).
+    /// - `target`: Finalized concrete target type (the inspected type for queries/dispatch,
+    ///   the accumulator type for `Fold`, the field/element output type for `Field`/`Map`,
+    ///   or the constructed type for `Build*`).
+    /// - `input`: Specialized operand expression for value-level reflection operations.
+    /// - `output`: Finalized result type of the reflection expression itself.
+    /// - `subst`: Active monomorphization substitution for specializing nested expressions.
+    /// - `depth`: Current specialization recursion depth.
+    /// - `span`: Origin source span preserved across nested reflection expansions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input` is `None` for any value-level reflection operation.
     pub(super) fn expand_reflection(
         &mut self,
         op: &R,
@@ -678,6 +812,8 @@ impl Monomorphizer<'_, '_> {
             return self.reflect_vec(T::Str, items, span);
         }
         let ret = self.tc.fn_sigs[self.active_idx].ret_ty.clone();
+        // Dispatch visitors return the reflection expression's own output type rather
+        // than forwarding errors through the enclosing function's return type.
         let site = Site {
             ret: if matches!(op, R::Dispatch(_)) {
                 output.clone()
