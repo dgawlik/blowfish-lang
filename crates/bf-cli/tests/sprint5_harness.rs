@@ -1,7 +1,25 @@
-//! End-to-end interface tests include failures that only arise after specialization.
+//! End-to-end CLI integration tests for Sprint 5 interface, dispatch, and
+//! metadata features.
+//!
+//! Invokes the compiled `bf` binary against fixtures in `tests/sprint5/` and
+//! generated temporary programs to verify behavior that only emerges after
+//! type checking, specialization, dynamic vtable construction, and Perceus IR
+//! lowering.
+
 use std::path::Path;
 use std::process::{Command, Output};
 
+/// Invokes the compiled `bf` binary with `args`, using `tests/sprint5/` as the
+/// working directory so relative fixture filenames resolve directly.
+///
+/// # Arguments
+/// * `args` - Command-line arguments forwarded verbatim to `bf`.
+///
+/// # Returns
+/// The captured process [`Output`] (exit status, stdout, and stderr).
+///
+/// # Panics
+/// Panics if the `bf` binary cannot be spawned.
 fn bf(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_bf"))
         .args(args)
@@ -10,6 +28,19 @@ fn bf(args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Runs `bf` with `args`, asserts that it exits successfully, and returns
+/// stdout with CRLF line endings normalized to LF.
+///
+/// # Arguments
+/// * `args` - Command-line arguments forwarded verbatim to `bf`.
+///
+/// # Returns
+/// Standard output decoded as UTF-8 with `\r\n` replaced by `\n` for
+/// cross-platform assertion stability.
+///
+/// # Panics
+/// Panics if spawning fails, the command exits non-zero (printing `args`,
+/// stdout, and stderr), or stdout is not valid UTF-8.
 fn run(args: &[&str]) -> String {
     let out = bf(args);
     assert!(
@@ -21,6 +52,18 @@ fn run(args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n")
 }
 
+/// Verifies static interface specialization, dynamic `dyn` dispatch, and vtable
+/// lowering across `dispatch.bf` and `dynamic.bf`.
+///
+/// Checks that:
+/// - `dispatch.bf` resolves default interface methods, open-row generics,
+///   bounded generics, and `From[Admin] for Str` conversions to the most
+///   specific `Admin` implementation.
+/// - `dynamic.bf` dispatches `dyn Label` values across both struct (`User`) and
+///   newtype (`Score`) representations, preserving docstrings by default and
+///   omitting them under `--strip-docs`.
+/// - Perceus IR for `dynamic.bf` lowers trait-object creation and method calls
+///   to `make_dyn dyn Label` and `call_indirect`.
 #[test]
 fn specialization_and_vtables() {
     assert_eq!(
@@ -39,6 +82,13 @@ fn specialization_and_vtables() {
     assert!(ir.contains("make_dyn dyn Label") && ir.contains("call_indirect"));
 }
 
+/// Verifies compile-time reflection metadata (`std::meta`) in `metadata.bf`
+/// both with docstrings retained and with `--strip-docs` enabled.
+///
+/// Ensures type names, field docs, generic function names/docs, type alias
+/// kinds (`#Alias`), and module docs are reported accurately, and that
+/// `--strip-docs` replaces only documentation text with `-` while preserving
+/// structural metadata.
 #[test]
 fn static_metadata() {
     assert_eq!(
@@ -51,6 +101,9 @@ fn static_metadata() {
     );
 }
 
+/// Runs the `tests/sprint5/` suite under `bf test --check-leaks --json` to
+/// verify that specialized and dynamically dispatched programs pass without
+/// reference-counting leaks or failures.
 #[test]
 fn leak_and_allocation_checks() {
     let report = run(&["test", ".", "--check-leaks", "--json"]);
@@ -59,6 +112,15 @@ fn leak_and_allocation_checks() {
     assert_eq!(json["failed"], 0);
 }
 
+/// Verifies that invalid interface, `impl`, effect, coherence, and dispatch
+/// programs are rejected cleanly with the expected diagnostic code and without
+/// panicking the compiler.
+///
+/// Covers duplicate types, super-interface cycles and missing/mismatched super
+/// impls, effect ceilings and pure-function effect leaks (including through
+/// specialization and `dyn` erasure), object safety, missing methods,
+/// associated type rules, orphan and duplicate impls, immutable mutating calls,
+/// unsatisfied bounds, opaque-type method resolution, and ambiguous dispatch.
 #[test]
 fn reject_invalid_programs() {
     let cases = [
@@ -160,6 +222,9 @@ impl[T] I[T] for Bool { fn f(self,x:T) {} }
 fn bad() { true.f("!") }"#,
         ),
     ];
+    // Include the process ID so concurrent test processes do not clobber the
+    // same scratch file. `dump hir` drives the pipeline through impl checking
+    // and specialization without running codegen or execution.
     let path = std::env::temp_dir().join(format!("bf_impl_check_{}.bf", std::process::id()));
     for (code, src) in cases {
         std::fs::write(&path, src).unwrap();
@@ -173,8 +238,13 @@ fn bad() { true.f("!") }"#,
     std::fs::remove_file(path).unwrap();
 }
 
-/// Every ordering of the same four heads must give the same answer through
-/// concrete, open-row, bounded and erased calls.
+/// Verifies that impl specificity precedence is independent of source
+/// declaration order.
+///
+/// Exhaustively tests all 4! = 24 permutations of four overlapping `Rank` impls
+/// (blanket `T` -> `0`, single-field open row -> `1`, two-field open row ->
+/// `2`, concrete `Point` -> `3`) and asserts identical dispatch results through
+/// concrete, open-row, bounded-generic, and `dyn Rank` erased call sites.
 #[test]
 fn declaration_order_does_not_change_dispatch() {
     let implementations = [
@@ -184,6 +254,8 @@ fn declaration_order_does_not_change_dispatch() {
         "impl Rank for Point { fn rank(self) -> Int { 3 } }",
     ];
     let path = std::env::temp_dir().join(format!("bf_rank_{}.bf", std::process::id()));
+    // Decode `n` in factoradic base to enumerate every permutation of the four
+    // impl declarations without pulling in extra dependencies.
     for mut n in 0..24 {
         let mut choices = implementations.to_vec();
         let mut source = String::from(
@@ -213,6 +285,8 @@ effect fn main() {
 "#,
         );
         std::fs::write(&path, &source).unwrap();
+        // `Point` always selects rank 3 across all four call forms; anonymous
+        // records and `false` fall back to ranks 2, 1, and 0 respectively.
         assert_eq!(
             run(&["run", path.to_str().unwrap()]),
             "3\n3\n3\n3\n2\n1\n0\n",
