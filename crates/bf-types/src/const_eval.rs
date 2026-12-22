@@ -1,26 +1,76 @@
-//! Compile-time constant dimension (`ConstDim`) algebra and checked `ConstExpr` evaluation
-//! for Sprint 4 const generics (`[T; N]`, `[T; N + 1]`) and immortal `.rodata` `const` items
-//! (`LANGUAGE.md §3.9, §9`).
+//! Compile-time constant dimension (`ConstDim`) algebra and checked constant integer
+//! evaluation for const generics (`[T; N]`, `[T; N + 1]`) and immortal `.rodata` `const`
+//! items (`LANGUAGE.md §3.9, §9`).
+//!
+//! # Role in `bf-types`
+//!
+//! - **Symbolic dimensions ([`ConstDim`])**: Represent array lengths throughout type
+//!   checking, unification, generic instantiation, and Stage 3 monomorphization:
+//!   - Unification (`Subst::unify_const_dim`) normalizes dimensions with
+//!     [`ConstDim::resolve_and_simplify`] and guards against cyclic bindings with
+//!     [`ConstDim::contains_var`].
+//!   - Generic instantiation and overload resolution freshen or remap const parameters via
+//!     [`ConstDim::substitute_vars`] and discover free parameters via
+//!     [`ConstDim::collect_vars`].
+//!   - Monomorphization (`mono`) lowers resolved dimensions to concrete `usize` values with
+//!     [`ConstDim::eval_concrete`] and validates deferred const equality constraints.
+//! - **Checked `const` integer evaluation**: [`check_signed_range`],
+//!   [`check_unsigned_range`], and [`eval_const_int_binop`] enforce target-width bounds and
+//!   trap arithmetic errors when evaluating compile-time `const` expressions.
+//!
+//! # Core Invariants
+//!
+//! - All arithmetic uses checked operations and reports errors as diagnostic messages rather
+//!   than wrapping or panicking.
+//! - Transitive variable resolution in [`ConstDim::resolve_and_simplify`] is depth-bounded
+//!   so cyclic binding chains cannot cause unbounded recursion.
+//! - `isize` and `usize` range checks assume 64-bit bounds for deterministic compilation.
 
 use bf_hir::{HirConstVal, IntKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 /// Symbolic or concrete compile-time array length (`usize`).
+///
+/// Expressions are constructed during lowering and type checking for fixed-size array types
+/// and const generic arguments. Compound nodes store boxed subexpressions so recursive
+/// arithmetic trees (`N + 1`, `2 * N + M`) can be normalized and unified before concrete
+/// values are known at monomorphization time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum ConstDim {
+    /// A known compile-time `usize` length.
     Concrete(usize),
+    /// An inference or generic const parameter identified by its numeric variable ID.
     Var(u32),
+    /// Addition (`lhs + rhs`).
     Add(Box<ConstDim>, Box<ConstDim>),
+    /// Subtraction (`lhs - rhs`), checked against `usize` underflow when evaluated.
     Sub(Box<ConstDim>, Box<ConstDim>),
+    /// Multiplication (`lhs * rhs`).
     Mul(Box<ConstDim>, Box<ConstDim>),
+    /// Truncating integer division (`lhs / rhs`), rejecting a zero divisor.
     Div(Box<ConstDim>, Box<ConstDim>),
+    /// Integer remainder (`lhs % rhs`), rejecting a zero divisor.
     Mod(Box<ConstDim>, Box<ConstDim>),
 }
 
 impl ConstDim {
-    /// Substitutes bound `ConstDim` variables from `bindings` and folds constant subexpressions
-    /// using checked `usize` arithmetic (returning `Err` on overflow/underflow/div-by-zero).
+    /// Substitutes bound `ConstDim` variables transitively from `bindings` and folds
+    /// constant or normalized subexpressions using checked `usize` arithmetic.
+    ///
+    /// # Arguments
+    ///
+    /// - `bindings`: Map from const variable ID to its unified `ConstDim` expression.
+    ///   Unbound variables remain symbolic in the returned tree.
+    ///
+    /// # Returns
+    ///
+    /// The resolved and algebraically simplified `ConstDim`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if recursion exceeds the depth bound (64), if constant
+    /// folding overflows or underflows `usize`, or if a literal zero divisor is encountered.
     pub(crate) fn resolve_and_simplify(
         &self,
         bindings: &HashMap<u32, ConstDim>,
@@ -28,6 +78,10 @@ impl ConstDim {
         self.resolve_inner(bindings, 0)
     }
 
+    /// Recursive worker for [`ConstDim::resolve_and_simplify`] with an explicit depth guard.
+    ///
+    /// Both variable indirections and AST descents increment `depth`, ensuring cyclic
+    /// binding graphs (or pathologically deep expressions) fail cleanly at depth `> 64`.
     fn resolve_inner(
         &self,
         bindings: &HashMap<u32, ConstDim>,
@@ -73,6 +127,12 @@ impl ConstDim {
         }
     }
 
+    /// Folds and canonicalizes `a + b` using checked `usize` arithmetic.
+    ///
+    /// Constants are pushed to the right (`k + X -> X + k`) and adjacent constants are
+    /// merged (`(X + k1) + k2 -> X + (k1 + k2)`) so downstream linear unification only
+    /// needs to inspect the canonical `Var ± Concrete` shape. Two bare variables are
+    /// ordered by ascending ID so `N + M` and `M + N` compare structurally equal.
     fn fold_add(a: ConstDim, b: ConstDim) -> Result<ConstDim, String> {
         match (a, b) {
             (ConstDim::Concrete(x), ConstDim::Concrete(y)) => x
@@ -93,7 +153,8 @@ impl ConstDim {
                 })?;
                 Ok(ConstDim::Add(inner, Box::new(ConstDim::Concrete(sum))))
             }
-            // `(X - k) + k` -> `X` (note: caller still validates underflow when concrete at Stage 3)
+            // Deliberately does not cancel `(X - k) + k` -> `X` so Stage 3 concrete
+            // evaluation still catches underflow when `X < k`. Canonicalize bare var order.
             (ConstDim::Var(x), ConstDim::Var(y)) if x > y => {
                 Ok(ConstDim::Add(Box::new(ConstDim::Var(y)), Box::new(ConstDim::Var(x))))
             }
@@ -101,6 +162,12 @@ impl ConstDim {
         }
     }
 
+    /// Folds and canonicalizes `a - b` using checked `usize` arithmetic.
+    ///
+    /// Eliminates `- 0` and re-associates nested constant offsets (`(X + k1) - k2` and
+    /// `(X - k1) - k2`) into a single trailing constant offset for structural equality and
+    /// linear unification. Note that Stage 3 still evaluates the normalized tree against
+    /// concrete `usize` values to check final bounds.
     fn fold_sub(a: ConstDim, b: ConstDim) -> Result<ConstDim, String> {
         match (a, b) {
             (ConstDim::Concrete(x), ConstDim::Concrete(y)) => x
@@ -137,6 +204,11 @@ impl ConstDim {
         }
     }
 
+    /// Folds and canonicalizes `a * b` using checked `usize` arithmetic.
+    ///
+    /// Applies absorbing (`0`) and identity (`1`) laws, moves scalar constants to the right
+    /// (`k * X -> X * k`), and orders bare variable operands by ascending ID for canonical
+    /// equality comparisons.
     fn fold_mul(a: ConstDim, b: ConstDim) -> Result<ConstDim, String> {
         match (a, b) {
             (ConstDim::Concrete(x), ConstDim::Concrete(y)) => x
@@ -153,6 +225,7 @@ impl ConstDim {
         }
     }
 
+    /// Folds `a / b`, unconditionally rejecting a literal zero divisor and eliminating `/ 1`.
     fn fold_div(a: ConstDim, b: ConstDim) -> Result<ConstDim, String> {
         match (a, b) {
             (_, ConstDim::Concrete(0)) => {
@@ -167,6 +240,7 @@ impl ConstDim {
         }
     }
 
+    /// Folds `a % b`, unconditionally rejecting a literal zero divisor.
     fn fold_mod(a: ConstDim, b: ConstDim) -> Result<ConstDim, String> {
         match (a, b) {
             (_, ConstDim::Concrete(0)) => {
@@ -180,6 +254,9 @@ impl ConstDim {
         }
     }
 
+    /// Returns the underlying integer value if this node is already [`ConstDim::Concrete`].
+    ///
+    /// Does not simplify compound expressions or consult any variable bindings.
     #[allow(dead_code)]
     pub(crate) fn as_concrete(&self) -> Option<usize> {
         match self {
@@ -188,6 +265,10 @@ impl ConstDim {
         }
     }
 
+    /// Inserts every distinct const variable ID referenced in this expression into `out`.
+    ///
+    /// Uses a [`BTreeSet`] so callers (such as generic signature generalization) observe
+    /// variable IDs in deterministic ascending order.
     pub(crate) fn collect_vars(&self, out: &mut BTreeSet<u32>) {
         match self {
             ConstDim::Concrete(_) => {}
@@ -205,6 +286,10 @@ impl ConstDim {
         }
     }
 
+    /// Returns `true` if `target` appears anywhere inside this expression tree.
+    ///
+    /// Used as the occurs check during const-dimension unification to reject cyclic
+    /// constraints such as `N == N + 1`.
     pub(crate) fn contains_var(&self, target: u32) -> bool {
         match self {
             ConstDim::Concrete(_) => false,
@@ -217,6 +302,11 @@ impl ConstDim {
         }
     }
 
+    /// Performs a single-pass, simultaneous substitution of const variables using `map`.
+    ///
+    /// Unlike [`ConstDim::resolve_and_simplify`], this does not chase transitive bindings,
+    /// enforce a depth limit, or fold arithmetic. Unmapped variables are preserved verbatim.
+    /// Intended for instantiating or freshening generic parameter maps.
     pub(crate) fn substitute_vars(&self, map: &HashMap<u32, ConstDim>) -> ConstDim {
         match self {
             ConstDim::Concrete(n) => ConstDim::Concrete(*n),
@@ -245,7 +335,25 @@ impl ConstDim {
     }
 
     /// Evaluates a `ConstDim` to a concrete `usize` during Stage 3 monomorphization,
-    /// using checked arithmetic and returning `Err` on underflow, overflow, div-by-zero, or unbound var.
+    /// using checked arithmetic.
+    ///
+    /// Both operands of every binary node are evaluated unconditionally (no short-circuiting),
+    /// ensuring unbound variables or invalid subexpressions are still diagnosed even under
+    /// multiplication by zero.
+    ///
+    /// # Arguments
+    ///
+    /// - `concrete_vars`: Specialization mapping from const generic variable IDs to concrete
+    ///   `usize` values.
+    ///
+    /// # Returns
+    ///
+    /// The concrete `usize` length.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message on an unbound variable (formatted as `?c{v}`), integer
+    /// overflow, underflow, division by zero, or remainder by zero.
     pub(crate) fn eval_concrete(
         &self,
         concrete_vars: &BTreeMap<u32, usize>,
@@ -291,6 +399,8 @@ impl ConstDim {
     }
 }
 
+/// Formats a `ConstDim` with fully parenthesized binary expressions and `?N{id}` variables
+/// for unambiguous diagnostics and type formatting.
 impl fmt::Display for ConstDim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -305,7 +415,15 @@ impl fmt::Display for ConstDim {
     }
 }
 
-/// Validates that a signed `i128` fits in `IntKind`.
+/// Validates that a signed `i128` fits within the representable range of `k`.
+///
+/// `IntKind::Isize` uses 64-bit bounds (`i64::MIN..=i64::MAX`) to stay consistent with
+/// 64-bit targets regardless of the host architecture.
+///
+/// # Errors
+///
+/// Returns an error message if `k` is not a signed integer kind or if `v` lies outside
+/// `[min, max]`.
 pub(crate) fn check_signed_range(v: i128, k: IntKind) -> Result<i128, String> {
     let (min, max): (i128, i128) = match k {
         IntKind::I8 => (i8::MIN as i128, i8::MAX as i128),
@@ -322,7 +440,14 @@ pub(crate) fn check_signed_range(v: i128, k: IntKind) -> Result<i128, String> {
     }
 }
 
-/// Validates that an unsigned `u128` fits in `IntKind`.
+/// Validates that an unsigned `u128` fits within the representable range of `k`.
+///
+/// `IntKind::Usize` uses 64-bit bounds (`0..=u64::MAX`) to stay consistent with 64-bit
+/// targets regardless of the host architecture.
+///
+/// # Errors
+///
+/// Returns an error message if `k` is not an unsigned integer kind or if `v` exceeds `max`.
 pub(crate) fn check_unsigned_range(v: u128, k: IntKind) -> Result<u128, String> {
     let max: u128 = match k {
         IntKind::U8 => u8::MAX as u128,
@@ -339,7 +464,32 @@ pub(crate) fn check_unsigned_range(v: u128, k: IntKind) -> Result<u128, String> 
     }
 }
 
-/// Evaluates checked binary arithmetic on two `HirConstVal` integers of the same `IntKind`.
+/// Evaluates a checked binary arithmetic or comparison operator on two `HirConstVal`
+/// integers of the same `IntKind`.
+///
+/// Arithmetic is computed at full 128-bit precision (`i128` for signed, `u128` for unsigned)
+/// using checked operations, then range-checked against `k` via [`check_signed_range`] or
+/// [`check_unsigned_range`]. Comparison operators bypass result range checking and return
+/// [`HirConstVal::Bool`] directly.
+///
+/// # Arguments
+///
+/// - `op`: Binary operator (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Eq`, `Ne`, `Lt`, `Le`, `Gt`,
+///   or `Ge`).
+/// - `lhs`, `rhs`: Constant integer operands matching the signedness of `k`.
+/// - `k`: Target integer kind governing signedness and result range checks.
+///
+/// # Returns
+///
+/// [`HirConstVal::Int`] or [`HirConstVal::Uint`] for arithmetic operators, or
+/// [`HirConstVal::Bool`] for relational/equality comparisons.
+///
+/// # Errors
+///
+/// Returns an error message if operand variants do not match `k`'s signedness, on division
+/// or remainder by zero, on 128-bit overflow/underflow (including `i128::MIN / -1` and
+/// `i128::MIN % -1`), if the arithmetic result falls outside `k`'s range, or if `op` is
+/// unsupported.
 pub(crate) fn eval_const_int_binop(
     op: bf_syntax::ast::BinaryOp,
     lhs: &HirConstVal,
