@@ -1,79 +1,155 @@
 //! Canonical hybrid memory layout computation shared across `bf-hir`, `bf-ir`, and `bf-codegen`.
 //!
-//! Enforces `LANGUAGE.md §8.2`:
+//! Enforces the hybrid value representation specified in `LANGUAGE.md §8.2` for the 64-bit target:
 //! - Scalars, small flat records, tuples, fixed arrays, and non-recursive variants with total
-//!   payload size `<= 32` bytes are **unboxed** (stack/register values).
-//! - Recursive nominal types and composites exceeding `32` bytes are **Perceus-boxed** on the
-//!   heap (`[ header: i64 | payload... ]`, 8-byte pointer handle, `0x0` null-pointer niche).
+//!   payload size `<=` [`UNBOXED_MAX_BYTES`] (32 bytes) are **unboxed** (passed and stored inline as
+//!   stack/register values).
+//! - Recursive nominal types and composites exceeding 32 bytes are **Perceus-boxed** on the heap
+//!   as `[ header: i64 | pad | payload... ]`, represented inline by an 8-byte pointer handle whose
+//!   `0x0` value serves as a zero-overhead null-pointer niche for nullable types (`T?`).
+//!
+//! # Key Abstractions
+//!
+//! - [`mem_layout`], [`is_boxed_type`], and [`type_has_rc`]: O(1)-per-nominal layout queries that
+//!   rely on cached metadata inside [`crate::HirNominalRef`] so they never recurse infinitely on
+//!   cyclic types.
+//! - [`CompositeLayout`], [`VariantLayout`], and [`ArrayLayout`]: detailed offset, alignment,
+//!   boxing, and heap-allocation descriptors returned by [`compute_composite_layout`],
+//!   [`compute_variant_layout`], and [`compute_array_layout`].
+//! - [`finalize_nominal_layouts`] and [`patch_type_refs`]: cycle detection and fixed-point layout
+//!   propagation over a program's nominal type definitions (`type_defs`) and embedded references.
+//! - `repr_c` nominal records bypass Perceus boxing headers when embedded inside other `repr_c`
+//!   records so their layout matches the C ABI directly.
+//!
+//! Downstream crates mirror these exact rules (for example, `bf-ir::ir` and `bf-rt::arena` share
+//! [`UNBOXED_MAX_BYTES`], [`HEAP_HEADER_BYTES`], and [`align_up`]) so compile-time HIR layout,
+//! IR lowering, Cranelift codegen, and runtime allocation remain strictly consistent.
 
 use crate::{FloatKind, HirNominalId, HirRecordField, HirType, HirTypeDef, HirTypeDefKind, RangeKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Maximum unboxed inline byte size for flat records, tuples, arrays, and variants (`LANGUAGE.md §8.2`).
+/// Maximum unboxed inline byte size for flat records, tuples, fixed arrays, and variants
+/// (`LANGUAGE.md §8.2`). Aggregates whose size exceeds this threshold are Perceus-boxed on the
+/// heap and represented by an 8-byte pointer handle.
 pub const UNBOXED_MAX_BYTES: usize = 32;
 
-/// Perceus heap object header size (`header: i64`).
+/// Size in bytes of the Perceus reference-count object header (`header: i64`) placed at offset `0`
+/// of every heap-boxed value before any alignment padding and payload data.
 pub const HEAP_HEADER_BYTES: usize = 8;
 
+/// Rounds `offset` up to the next multiple of `align`.
+///
+/// # Arguments
+///
+/// * `offset` - Starting byte offset or size.
+/// * `align` - Desired alignment in bytes. Values `<= 1` are treated as unaligned (no-op); values
+///   `> 1` must be powers of two.
+///
+/// # Returns
+///
+/// The smallest multiple of `align` that is greater than or equal to `offset` (or `offset` itself
+/// when `align <= 1`).
 #[inline]
 pub const fn align_up(offset: usize, align: usize) -> usize {
     if align <= 1 {
         offset
     } else {
+        // Bitmask rounding requires `align` to be a power of two.
         (offset + align - 1) & !(align - 1)
     }
 }
 
-/// Computed layout for a sequence of fields (record or tuple).
+/// Computed memory layout for a sequence of fields representing a record or tuple.
+///
+/// When [`Self::is_boxed`] is `false`, values live inline with size [`Self::payload_size`] and
+/// alignment [`Self::payload_align`], and the heap-only fields ([`Self::payload_offset`] and
+/// [`Self::alloc_size`]) are `0`. When `is_boxed` is `true`, the inline representation is an
+/// 8-byte pointer handle to a `mimalloc` block laid out as `[ header: i64 | pad | payload ]`.
 #[derive(Debug, Clone)]
 pub struct CompositeLayout {
+    /// Byte offset of each field relative to the start of the payload, matching input field order.
     pub offsets: Vec<usize>,
+    /// Total aligned size of the payload in bytes (excluding any heap header).
     pub payload_size: usize,
+    /// Maximum alignment requirement among all fields (at least `1`).
     pub payload_align: usize,
+    /// Whether this composite is Perceus-boxed on the heap rather than stored inline.
     pub is_boxed: bool,
-    /// When boxed, byte offset of payload start inside `[ header: i64 | pad | payload ]`.
+    /// When boxed, byte offset of payload start inside `[ header: i64 | pad | payload ]` (`0` if unboxed).
     pub payload_offset: usize,
-    /// When boxed, total `mimalloc` allocation size in bytes.
+    /// When boxed, total `mimalloc` allocation size in bytes, rounded up to a multiple of 8 (`0` if unboxed).
     pub alloc_size: usize,
 }
 
-/// Computed layout for a variant / ADT (`tag: u8` + union of arm payloads).
+/// Computed memory layout for a structural variant or nominal ADT (`tag: u8` + union of arm payloads).
+///
+/// Arm entries in [`Self::arm_layouts`] follow the deterministic lexicographical tag order of
+/// the input `BTreeMap`. Unboxed variants align the payload to at least 8 bytes so the layout maps
+/// directly to Cranelift `[I8, I64 * qwords]`. Boxed variants prepend the 8-byte Perceus header
+/// before the tag byte.
 #[derive(Debug, Clone)]
 pub struct VariantLayout {
-    /// Per-arm `(field_offsets, arm_size, arm_align)` in sorted tag order.
+    /// Per-arm `(field_offsets, arm_size, arm_align)` tuples in sorted tag order.
     pub arm_layouts: Vec<(Vec<usize>, usize, usize)>,
+    /// Maximum aligned payload size across all arms.
     pub max_payload_size: usize,
+    /// Maximum alignment requirement across all arm payload fields (at least `1`).
     pub max_payload_align: usize,
-    /// Byte offset of payload from the start of the tag byte (`align_up(1, align)`).
+    /// Byte offset of the arm payload relative to the start of the `tag: u8` byte
+    /// (`align_up(1, unboxed_align)`).
     pub tag_payload_offset: usize,
-    /// Unboxed size (`tag + pad + max_payload`, aligned).
+    /// Total inline size of the unboxed representation (`tag + pad + max_payload`, aligned).
     pub unboxed_size: usize,
+    /// Alignment of the unboxed representation (`max_payload_align.max(8)`).
     pub unboxed_align: usize,
+    /// Whether this variant is Perceus-boxed on the heap rather than stored inline.
     pub is_boxed: bool,
-    /// When boxed, byte offset of `tag` inside `[ header: i64 | tag | pad | payload ]` (always 8).
+    /// When boxed, byte offset of `tag: u8` inside `[ header: i64 | tag | pad | payload ]` (always `8`; `0` if unboxed).
     pub boxed_tag_offset: usize,
-    /// When boxed, byte offset of payload inside heap allocation (`align_up(9, payload_align)`).
+    /// When boxed, byte offset of the arm payload inside the heap allocation (`align_up(9, max_payload_align.max(8))`; `0` if unboxed).
     pub boxed_payload_offset: usize,
-    /// When boxed, total `mimalloc` allocation size in bytes.
+    /// When boxed, total `mimalloc` allocation size in bytes, rounded up to a multiple of 8 (`0` if unboxed).
     pub alloc_size: usize,
 }
 
-/// Computed layout for a fixed-size array `[T; N]`.
+/// Computed memory layout for a fixed-size array `[T; N]`.
+///
+/// Arrays whose total strided size is `<=` [`UNBOXED_MAX_BYTES`] are stored inline; larger arrays
+/// are Perceus-boxed on the heap with elements stored contiguously starting at [`Self::payload_offset`].
 #[derive(Debug, Clone)]
 pub struct ArrayLayout {
+    /// Size in bytes of a single element `T`.
     pub elem_size: usize,
+    /// Alignment in bytes of a single element `T` (at least `1`).
     pub elem_align: usize,
+    /// Byte distance between consecutive elements (`align_up(elem_size, elem_align)`).
     pub stride: usize,
+    /// Number of elements `N` in the array.
     pub len: usize,
+    /// Total byte size of the contiguous element buffer (`stride * len`).
     pub payload_size: usize,
+    /// Whether this array is Perceus-boxed on the heap rather than stored inline.
     pub is_boxed: bool,
-    /// When boxed (`> 32`B), byte offset of `data[0]` inside `[ header: i64 | pad | data: T[N] ]`.
+    /// When boxed (`> 32` B), byte offset of `data[0]` inside `[ header: i64 | pad | data: T[N] ]` (`0` if unboxed).
     pub payload_offset: usize,
-    /// When boxed, total `mimalloc` allocation size in bytes.
+    /// When boxed, total `mimalloc` allocation size in bytes, rounded up to a multiple of 8 (`0` if unboxed).
     pub alloc_size: usize,
 }
 
-/// Computes layout for `[T; N]` (`<= 32`B stack-inline vs `> 32`B Perceus RC heap).
+/// Computes the memory layout and boxing classification for a fixed-size array `[T; N]`.
+///
+/// Arrays with `stride * len <= UNBOXED_MAX_BYTES` remain stack-inline; larger arrays are placed
+/// behind a Perceus reference-counted heap allocation with an 8-byte-aligned total allocation size.
+///
+/// # Arguments
+///
+/// * `elem` - Concrete element type `T`.
+/// * `len` - Fixed compile-time element count `N`.
+///
+/// # Returns
+///
+/// An [`ArrayLayout`] describing element stride, total payload size, boxing flag, and (when boxed)
+/// heap header padding and `mimalloc` allocation size.
 pub fn compute_array_layout(elem: &HirType, len: usize) -> ArrayLayout {
     let (elem_size, elem_align) = mem_layout(elem);
     let elem_align = elem_align.max(1);
@@ -81,6 +157,7 @@ pub fn compute_array_layout(elem: &HirType, len: usize) -> ArrayLayout {
     let payload_size = stride * len;
     let is_boxed = payload_size > UNBOXED_MAX_BYTES;
     if is_boxed {
+        // Align `data[0]` after the 8-byte header in case elements require >8-byte alignment (e.g. `i128`).
         let payload_offset = align_up(HEAP_HEADER_BYTES, elem_align);
         let alloc_size = align_up(payload_offset + payload_size, 8);
         ArrayLayout {
@@ -107,8 +184,24 @@ pub fn compute_array_layout(elem: &HirType, len: usize) -> ArrayLayout {
     }
 }
 
-/// Returns `(size, align)` of any concrete `HirType` in memory.
-/// Because `HirType::Nominal` caches its computed `(size, align)`, this never recurses infinitely.
+/// Returns the inline `(size, align)` pair in bytes for any concrete [`HirType`] on the 64-bit target.
+///
+/// Boxed aggregates and heap-backed handles report the size and alignment of their pointer handle
+/// (`(8, 8)`), fat pointers (`Dyn`, `Fn`) report `(16, 8)`, and zero-sized types (`Unit`, `Never`,
+/// `RangeKind::Full`) report `(0, 1)`. Nullable types whose inner type supports the `0x0` null
+/// niche keep the inner layout unchanged; otherwise they prepend a 1-byte presence tag.
+///
+/// Because [`HirType::Nominal`] stores its precomputed `(size, align)` inline in
+/// [`crate::HirNominalRef`], this function never traverses `type_defs` and cannot recurse infinitely
+/// on cyclic nominal types.
+///
+/// # Arguments
+///
+/// * `ty` - Concrete HIR type to measure.
+///
+/// # Returns
+///
+/// A `(size, align)` tuple representing the type's inline byte size and alignment requirement.
 pub fn mem_layout(ty: &HirType) -> (usize, usize) {
     match ty {
         HirType::Int(k) => {
@@ -133,6 +226,7 @@ pub fn mem_layout(ty: &HirType) -> (usize, usize) {
             if inner.uses_null_niche() {
                 (isz, ialign)
             } else {
+                // Tag byte at offset 0 followed by the aligned inner value.
                 let val_off = align_up(1, ialign);
                 let sz = align_up(val_off + isz, ialign);
                 (sz, ialign.max(1))
@@ -152,6 +246,7 @@ pub fn mem_layout(ty: &HirType) -> (usize, usize) {
             (align_up(off + isz, ialign), ialign.max(1))
         }
         HirType::Record(fields) => {
+            // `BTreeMap::values()` iterates in deterministic lexicographical field-name order.
             let tys: Vec<HirType> = fields.values().cloned().collect();
             let layout = compute_composite_layout(&tys, false);
             if layout.is_boxed {
@@ -190,11 +285,26 @@ pub fn mem_layout(ty: &HirType) -> (usize, usize) {
 }
 
 /// Computes field offsets and boxed-vs-unboxed classification for a record or tuple.
+///
+/// # Arguments
+///
+/// * `fields` - Ordered slice of concrete field types. For structural records, callers must supply
+///   fields in sorted key order to match [`record_field_layouts`] and [`mem_layout`].
+/// * `force_boxed` - When `true`, forces heap boxing regardless of payload size (used for
+///   recursive nominal types).
+///
+/// # Returns
+///
+/// A [`CompositeLayout`] containing per-field byte offsets, payload metrics, and optional heap
+/// allocation sizing.
 pub fn compute_composite_layout(fields: &[HirType], force_boxed: bool) -> CompositeLayout {
     composite(fields.iter().map(mem_layout), force_boxed)
 }
 
-// A C field never contains the RC header or indirection of a standalone value.
+/// Computes raw inline C-ABI `(size, align)` for a field inside a `repr_c` record.
+///
+/// Unlike [`mem_layout`], a C struct field never embeds a Perceus RC header or boxing indirection
+/// for nested non-recursive `repr_c` nominal records or fixed-size arrays of them.
 fn inline_layout(ty: &HirType, defs: &[HirTypeDef]) -> (usize, usize) {
     match ty {
         HirType::Array(v, n) => {
@@ -216,6 +326,11 @@ fn inline_layout(ty: &HirType, defs: &[HirTypeDef]) -> (usize, usize) {
     }
 }
 
+/// Shared C-style field packing routine backing [`compute_composite_layout`] and `repr_c` layout.
+///
+/// Aligns each field sequentially, tail-pads the payload to `max_align`, and wraps it with
+/// [`HEAP_HEADER_BYTES`] (rounded to an 8-byte total allocation size) when `force_boxed` is set or
+/// `payload_size > UNBOXED_MAX_BYTES`.
 fn composite(
     fields: impl ExactSizeIterator<Item = (usize, usize)>,
     force_boxed: bool,
@@ -256,6 +371,22 @@ fn composite(
 }
 
 /// Computes arm payload layouts and boxed-vs-unboxed classification for a variant or nominal ADT.
+///
+/// Each arm's payload fields are packed using standard aligned offsets starting at byte `0` of the
+/// union payload area. Unboxed variants pad the tag-to-payload gap to at least 8 bytes so they map
+/// directly to Cranelift `[I8, I64 * qwords]`; variants whose unboxed size exceeds
+/// [`UNBOXED_MAX_BYTES`] (or with `force_boxed == true`) are heap-boxed as
+/// `[ header: i64 | tag: u8 | pad | payload ]`.
+///
+/// # Arguments
+///
+/// * `arms` - Mapping from tag name to payload field types, iterated in sorted key order.
+/// * `force_boxed` - When `true`, forces heap boxing regardless of size (used for recursive ADTs).
+///
+/// # Returns
+///
+/// A [`VariantLayout`] describing per-arm offsets, discriminant placement, boxing status, and
+/// heap allocation sizing.
 pub fn compute_variant_layout(
     arms: &BTreeMap<String, Vec<HirType>>,
     force_boxed: bool,
@@ -321,7 +452,20 @@ pub fn compute_variant_layout(
     }
 }
 
-/// Returns true if a concrete `HirType` is Perceus-boxed (`[ header: i64 | payload ]`).
+/// Returns `true` if a concrete [`HirType`] is stored as a Perceus-boxed heap object
+/// (`[ header: i64 | payload ]`) rather than inline on the stack/in registers.
+///
+/// Only nominal types (via their cached flag) and composite structural types (`Record`, `Tuple`,
+/// `Array`, `Variant`) can be boxed by this module; primitives and built-in runtime handles return
+/// `false`.
+///
+/// # Arguments
+///
+/// * `ty` - Concrete HIR type to classify.
+///
+/// # Returns
+///
+/// `true` when values of type `ty` use a Perceus-boxed composite heap allocation.
 pub fn is_boxed_type(ty: &HirType) -> bool {
     match ty {
         HirType::Nominal(n) => n.is_boxed,
@@ -339,7 +483,21 @@ pub fn is_boxed_type(ty: &HirType) -> bool {
     }
 }
 
-/// Returns true if a concrete `HirType` owns or transitively contains Perceus RC allocations.
+/// Returns `true` if a concrete [`HirType`] directly owns or transitively contains Perceus
+/// reference-counted heap allocations requiring retain/release tracking.
+///
+/// Boxed composites always return `true` because the outer box itself is RC-managed. Built-in
+/// reference types (`Str`, `Bytes`, `Vec`, `Map`, `Handle`, `Weak`, `RawVal`, `Dyn`, `Fn`) also
+/// return `true`, while zero-length arrays ignore the element type because no elements exist to
+/// retain or drop.
+///
+/// # Arguments
+///
+/// * `ty` - Concrete HIR type to inspect.
+///
+/// # Returns
+///
+/// `true` if values of type `ty` require Perceus RC operations.
 pub fn type_has_rc(ty: &HirType) -> bool {
     match ty {
         HirType::Str
@@ -366,10 +524,26 @@ pub fn type_has_rc(ty: &HirType) -> bool {
     }
 }
 
-/// Detects cyclic nominal types (ignoring heap-indirected edges like `Vec`/`Map`/`RawVal`)
-/// and populates concrete layouts (`is_recursive`, `is_boxed`, `has_rc`, `uses_null_niche`,
-/// `size`, `align`, `alloc_size`, `payload_offset`, field offsets) for all `HirTypeDef`s
-/// in fixed-point order, then patches every `HirNominalRef` inside `type_defs`.
+/// Detects cyclic nominal types and computes finalized layouts for every [`HirTypeDef`] in place.
+///
+/// Runs in three phases:
+/// 1. **Inline dependency graph**: records direct inline edges between nominal types while
+///    ignoring heap-indirected containers (`Vec`, `Map`, `RawVal`, etc.) that already break
+///    value-size cycles.
+/// 2. **Cycle detection**: runs DFS from each type; any type reachable from itself in at least one
+///    inline step is marked `is_recursive`, `is_boxed`, `has_rc`, and `uses_null_niche`, with
+///    handle layout `(8, 8)`.
+/// 3. **Fixed-point propagation**: iteratively recomputes `size`, `align`, `is_boxed`, `has_rc`,
+///    `uses_null_niche`, `payload_offset`, `alloc_size`, and record field offsets (using
+///    [`inline_layout`] for `repr_c` records) while patching embedded [`crate::HirNominalRef`]s
+///    until convergence, followed by a final patch pass across `type_defs`.
+///
+/// Callers (such as `bf_hir::finalize_program_layouts`) must still invoke [`patch_type_refs`] on
+/// types stored outside `type_defs` (function signatures, expressions, patterns, and rodata).
+///
+/// # Arguments
+///
+/// * `type_defs` - Mutable slice of all nominal type definitions indexed by `HirNominalId.0`.
 pub fn finalize_nominal_layouts(type_defs: &mut [HirTypeDef]) {
     let n = type_defs.len();
     if n == 0 {
@@ -430,11 +604,15 @@ pub fn finalize_nominal_layouts(type_defs: &mut [HirTypeDef]) {
         refs_map.insert(def.id, def.as_ref());
     }
 
+    // Snapshot definitions only when at least one `repr_c` type exists so `inline_layout` can
+    // inspect nested C record fields without conflicting with the mutable borrow below.
     let c_defs = if type_defs.iter().any(|d| d.repr_c) {
         type_defs.to_vec()
     } else {
         vec![]
     };
+    // Bounded at `n + 4` iterations: acyclic propagation converges in at most `n` passes, with
+    // headroom for coupled boxing/RC/niche updates before stopping early on `!changed`.
     for _iter in 0..(n + 4) {
         let mut changed = false;
         for def in type_defs.iter_mut() {
@@ -526,6 +704,11 @@ pub fn finalize_nominal_layouts(type_defs: &mut [HirTypeDef]) {
     }
 }
 
+/// Collects indices of nominal types reachable by direct inline containment inside `ty`.
+///
+/// Only traverses value-embedding containers (`Nullable`, `CheckedOverflow`, `Array`, `Range`,
+/// `Record`, `Tuple`, `Variant`). Pointer-indirected types (`Vec`, `Map`, `RawVal`, `Weak`,
+/// `Handle`, `Fn`, `Dyn`) already break inline-size cycles and are intentionally skipped.
 fn collect_direct_nominal_deps(ty: &HirType, out: &mut HashSet<usize>) {
     match ty {
         HirType::Nominal(n) => {
@@ -552,11 +735,21 @@ fn collect_direct_nominal_deps(ty: &HirType, out: &mut HashSet<usize>) {
                 }
             }
         }
-        // `Vec`, `Map`, `RawVal` already break inline-size cycles with an explicit heap pointer.
+        // `Vec`, `Map`, `RawVal`, etc. already break inline-size cycles with an explicit heap pointer.
         _ => {}
     }
 }
 
+/// Recursively refreshes every embedded [`crate::HirNominalRef`] inside `ty` from `refs_map`.
+///
+/// Traverses all compound type constructors—including pointer-indirected containers and function
+/// signatures—so cached `(size, align, is_boxed, has_rc, uses_null_niche)` flags stay synchronized
+/// with the finalized `type_defs` table.
+///
+/// # Arguments
+///
+/// * `ty` - Type tree to update in place.
+/// * `refs_map` - Map from [`HirNominalId`] to its finalized [`crate::HirNominalRef`].
 pub fn patch_type_refs(ty: &mut HirType, refs_map: &HashMap<HirNominalId, crate::HirNominalRef>) {
     match ty {
         HirType::Nominal(n) => {
@@ -602,6 +795,7 @@ pub fn patch_type_refs(ty: &mut HirType, refs_map: &HashMap<HirNominalId, crate:
     }
 }
 
+/// Applies [`patch_type_refs`] to every field, arm payload, or inner type owned by `def`.
 fn patch_typedef_refs(
     def: &mut HirTypeDef,
     refs_map: &HashMap<HirNominalId, crate::HirNominalRef>,
@@ -625,7 +819,20 @@ fn patch_typedef_refs(
     }
 }
 
-/// Convenience helper: converts a structural record's sorted fields into `(name, ty, offset)` tuples.
+/// Converts a structural record's sorted fields into offset-annotated [`HirRecordField`] entries
+/// alongside the record's overall [`CompositeLayout`].
+///
+/// Field ordering follows `BTreeMap`'s deterministic lexicographical key order so offsets match
+/// [`mem_layout`] and [`is_boxed_type`] for the same record.
+///
+/// # Arguments
+///
+/// * `fields` - Structural record fields keyed by field name.
+///
+/// # Returns
+///
+/// A tuple `(record_fields, layout)` where each [`HirRecordField`] carries its byte offset within
+/// the payload.
 pub fn record_field_layouts(fields: &BTreeMap<String, HirType>) -> (Vec<HirRecordField>, CompositeLayout) {
     let tys: Vec<HirType> = fields.values().cloned().collect();
     let cl = compute_composite_layout(&tys, false);
