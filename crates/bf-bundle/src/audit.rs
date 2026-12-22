@@ -1,9 +1,40 @@
-//! Audit the source token stream before reachability pruning. String contents,
-//! comments and documentation are never interpreted as program instructions.
+//! Static capability and effect auditing for Blowfish source bundles.
+//!
+//! Audits the raw source token stream before reachability pruning so dead-code
+//! elimination cannot hide side effects. String contents, comments, and
+//! documentation are never interpreted as program instructions.
+//!
+//! # Pipeline
+//! - [`scan`] inspects a single [`Package`]'s `.bf` files and manifest FFI
+//!   metadata to produce its direct capability/effect record and enforce
+//!   entry-point rules (`main` in `app` vs. `lib` packages).
+//! - [`report`] caches each package's direct [`scan`] result via
+//!   [`cache::Key`] and recomputes the transitive effect closure across the
+//!   resolved dependency graph, emitting a version-1 JSON report.
+//! - [`diff`] compares a baseline version-1 report against a newly generated
+//!   report for CI/CLI policy checks (`bf audit --check`).
+//!
+//! When a file parses cleanly and contains member accesses, [`scan`] consults
+//! [`bf_types::audit_receivers`] to distinguish OS/concurrency handle methods
+//! from user-defined methods sharing the same name (such as `read`, `close`,
+//! or `recv`).
 use super::*;
 use bf_diagnostics::{DiagnosticBag, SourceDb};
 use bf_syntax::token::TokenKind::*;
 
+/// Extracts a normalized `host:port` endpoint from an HTTP or HTTPS URL.
+///
+/// Paths, queries, and fragments are discarded because they can contain
+/// secrets. Default ports (`80` for `http`, `443` for `https`) are appended
+/// when the URL omits an explicit port.
+///
+/// # Arguments
+/// * `url` - Raw URL literal extracted from an `http` call site.
+///
+/// # Returns
+/// `Some("host:port")` for valid `http`/`https` URLs, or `None` if the scheme
+/// is unsupported, the host is empty, userinfo (`@`) is present, or a
+/// bracketed IPv6 host is malformed.
 // Report only the endpoint. Paths, queries and fragments can contain secrets.
 fn http_endpoint(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
@@ -18,6 +49,8 @@ fn http_endpoint(url: &str) -> Option<String> {
     if host.is_empty() || host.contains('@') {
         return None;
     }
+    // For bracketed IPv6 literals, only inspect after ']' so colons inside the
+    // address are not mistaken for an explicit port separator.
     let has_port = if host.starts_with('[') {
         !host.split_once(']')?.1.is_empty()
     } else {
@@ -30,6 +63,24 @@ fn http_endpoint(url: &str) -> Option<String> {
     })
 }
 
+/// Maps a `(std_module, item_name)` pair to its audit classification.
+///
+/// Covers the standard effectful modules: `io`, `fs`, `http`, `net`, `proc`,
+/// `time`, `rand`, and `conc`.
+///
+/// # Arguments
+/// * `module` - Canonical standard-library module name (aliases already resolved).
+/// * `name` - Function or operation name within `module`.
+///
+/// # Returns
+/// `Some((effect, op, target_key))` where:
+/// - `effect` is the top-level capability category (e.g., `"fs"`, `"net"`),
+/// - `op` is the normalized operation name recorded in `ops`, and
+/// - `target_key` is the JSON array field that collects extracted targets
+///   (e.g., `"paths"`, `"hosts"`, `"cmds"`), or `""` when the operation has no
+///   target list.
+///
+/// Returns `None` if the module/item does not correspond to a tracked effect.
 fn classify(module: &str, name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match module {
         "io" => (
@@ -122,6 +173,11 @@ fn classify(module: &str, name: &str) -> Option<(&'static str, &'static str, &'s
         _ => return None,
     })
 }
+
+/// Inserts `v` into the JSON array at `obj[key]` if it is not already present.
+///
+/// Initializes `obj[key]` to an empty array if it is missing or not currently
+/// an array. Deduplication compares values by JSON equality.
 fn add(obj: &mut Value, key: &str, v: Value) {
     if !obj[key].is_array() {
         obj[key] = json!([])
@@ -131,6 +187,12 @@ fn add(obj: &mut Value, key: &str, v: Value) {
         a.push(v)
     }
 }
+
+/// Recursively canonicalizes JSON arrays by sorting elements on their
+/// serialized JSON strings.
+///
+/// Used so capability reports remain byte-deterministic across source file
+/// edits that reorder independent entries.
 fn sort(v: &mut Value) {
     match v {
         Value::Array(a) => {
@@ -141,6 +203,38 @@ fn sort(v: &mut Value) {
         _ => {}
     }
 }
+
+/// Scans a single package's `.bf` source files and FFI manifest metadata to
+/// compute its direct capability and effect summary.
+///
+/// For each `.bf` file, the scan runs in two passes over the filtered token
+/// stream (excluding doc comments, newlines, and EOF):
+/// 1. Collects top-level `const` string literals (used to resolve simple
+///    literal target arguments), `use std` module/item aliases, and `extern`
+///    function declarations, marking import/`extern` spans to skip during call
+///    scanning.
+/// 2. Tracks enclosing function names and brace depth to enforce `main` entry
+///    rules and classify each call site, extracting static targets (URLs,
+///    ports, `rename` destinations, `conc::spawn` mailbox caps) or marking
+///    them `"<dynamic>"`.
+///
+/// When a file parses cleanly and contains `.` tokens, receiver tags from
+/// [`bf_types::audit_receivers`] disambiguate handle methods from user-defined
+/// methods.
+///
+/// # Arguments
+/// * `p` - Package whose in-memory files, manifest, and direct dependency map
+///   are audited.
+///
+/// # Returns
+/// A JSON object containing `kind`, `direct_effects`, `transitive_effects`
+/// (initially equal to `direct_effects` until [`report`] propagates
+/// dependencies), `capabilities`, `sites`, and `dependencies`.
+///
+/// # Errors
+/// Returns an error string if a `.bf` file is not valid UTF-8 source, fails to
+/// lex, a `"lib"` package defines a top-level `main` function, or an `"app"`
+/// package's entry file lacks a top-level `main` function.
 pub(crate) fn scan(p: &Package) -> Result<Value> {
     let mut caps = json!({});
     let mut sites = Vec::new();
@@ -158,11 +252,16 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
         }
         let mut parse_errors = DiagnosticBag::new();
         let program = bf_syntax::parser::parse(tokens.clone(), id, &mut parse_errors);
+        // Only run type-based receiver resolution when parsing succeeded and
+        // the file actually contains member accesses; otherwise fall back to
+        // conservative token-based matching below.
         let receivers = if !parse_errors.has_errors() && tokens.iter().any(|t| t.kind == Dot) {
             bf_types::audit_receivers(&program)
         } else {
             Map::new()
         };
+        // Strip trivia tokens so fixed index offsets reliably reflect adjacent
+        // syntactic tokens during both passes.
         let tokens: Vec<_> = tokens
             .iter()
             .filter(|t| !matches!(t.kind, ModuleDoc(_) | DocComment(_) | Newline | Eof))
@@ -179,6 +278,9 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
         let mut foreign = Map::new();
         let mut skip = Set::new();
         let mut constants = Map::new();
+        // Pass 1: gather string constants, `std` import aliases, and `extern`
+        // declarations. Import and extern declaration ranges are added to
+        // `skip` so their identifiers are not reported as call sites.
         for i in 0..tokens.len() {
             if *k(i) == KwConst
                 && *k(i + 2) == Eq
@@ -265,6 +367,9 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
         let mut function = "<module>";
         let mut depth = 0usize;
         let mut body = None;
+        // Pass 2: track enclosing function scope and classify call/reference
+        // sites against foreign symbols, resolved receiver handles, and stdlib
+        // aliases.
         for (i, token) in tokens.iter().enumerate() {
             if skip.contains(&i) {
                 continue;
@@ -276,6 +381,8 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
                     word(i + 1)
                 };
                 body = Some(depth);
+                // Enforce top-level `main` rules (excluding methods like
+                // `fn Type.main`).
                 if function == "main" && depth == 0 && *k(i + 2) != Dot {
                     if p.manifest.kind == "lib" {
                         return Err("library cannot define main".into());
@@ -320,6 +427,9 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
                     ("ffi", "extern_rust", "extern_rust_symbols")
                 }
             } else if let Some(tag) = resolved {
+                // Receiver type resolution overrides name-based heuristics: a
+                // `"user"` tag (non-handle receiver) falls through `_ => continue`
+                // so user methods named `read`/`close`/`recv` are not flagged.
                 match (tag, name) {
                     ("net", "send_to") => ("net", "send_to", "addrs"),
                     (
@@ -338,6 +448,9 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
                     _ => continue,
                 }
             } else if let Some(c) = classify(module, name).or_else(|| {
+                // Without type info (e.g., unresolved receiver or parse error),
+                // conservatively treat qualified calls to `send_to` or `conc`
+                // operations as effectful.
                 if qualified && *k(i + 1) == LParen {
                     if name == "send_to" {
                         classify("net", name)
@@ -355,6 +468,10 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
             let cap = &mut caps[effect];
             add(cap, "ops", json!(op));
             if effect == "conc" && op == "spawn" {
+                // Track the highest mailbox capacity requested across spawns:
+                // 0 for bare references without parens, 64 as the default when
+                // no capacity argument is supplied, an integer literal when
+                // statically visible, or "<dynamic>" which dominates numbers.
                 let value = if *k(i + 1) != LParen {
                     json!(0)
                 } else if *k(i + 3) != Comma {
@@ -374,6 +491,8 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
             }
             if !key.is_empty() {
                 if target.is_null() {
+                    // `net::send_to(sock, addr, ...)` places the destination
+                    // address in the second argument rather than the first.
                     let arg = if name == "send_to" && resolved.is_none() && module == "net" {
                         i + 4
                     } else {
@@ -392,6 +511,7 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
                         }
                     };
                     target = if module == "http" {
+                        // `http::request*` take the method before the URL.
                         let url =
                             if matches!(name, "request" | "request_timeout" | "request_with_ca") {
                                 if *k(arg + 1) == Comma {
@@ -436,6 +556,9 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
     if p.manifest.kind == "app" && !found_main {
         return Err("app entry has no main function".into());
     }
+    // Fold manifest-declared FFI inputs, build scripts, and artifact hashes
+    // into the `ffi` capability block even when no `.bf` file contains an
+    // `extern` declaration.
     let f = &p.manifest.ffi;
     let scripts: Map<_, _> = p
         .files
@@ -478,8 +601,12 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
                 .collect::<Map<_, _>>()
         );
         c["build_scripts"] = json!(scripts);
+        // External Rust crates may run arbitrary build scripts or proc macros
+        // outside Blowfish's source audit.
         c["possible_build_scripts_or_proc_macros"] = json!(!f.rust_crates.is_empty());
     }
+    // Always expose `io.env_keys` when any `io` capability is present for a
+    // consistent schema.
     if let Some(io) = caps.get_mut("io")
         && io.get("env_keys").is_none()
     {
@@ -492,6 +619,27 @@ pub(crate) fn scan(p: &Package) -> Result<Value> {
         json!({"kind":p.manifest.kind,"direct_effects":direct,"transitive_effects":direct,"capabilities":caps,"sites":sites,"dependencies":p.deps.values().collect::<Set<_>>()}),
     )
 }
+
+/// Generates a version-1 transitive audit report for a resolved package graph.
+///
+/// Each package's direct [`scan`] result is cached under [`cache::Key`] keyed
+/// by its resolved dependency map and package file contents (excluding
+/// `bundle.lock`). Transitive effects are always recomputed topologically from
+/// dependencies up to `root`.
+///
+/// # Arguments
+/// * `packages` - Map of canonical package IDs to loaded [`Package`] values.
+/// * `root` - Package ID of the root bundle whose transitive effects populate
+///   `summary.effects`.
+///
+/// # Returns
+/// A JSON object of the form
+/// `{"report_version": 1, "root": root, "summary": ..., "bundles": ...}`.
+///
+/// # Errors
+/// Returns an error string if dependency serialization fails, [`scan`] fails
+/// for any uncached package, or the package dependency graph contains a cycle
+/// (`"E_DEP_CYCLE"`).
 pub(super) fn report(packages: &Map<String, Package>, root: &str) -> Result<Value> {
     let mut bundles = json!({});
     let mut summary = json!({"pure_bundles":[],"proc_bundles":[],"ffi_bundles":[]});
@@ -501,6 +649,7 @@ pub(super) fn report(packages: &Map<String, Package>, root: &str) -> Result<Valu
         let mut key = cache::Key::new();
         key.add(serde_json::to_vec(&p.deps).map_err(err)?);
         for (name, data) in &p.files {
+            // `bundle.lock` does not affect direct source effects.
             if name != "bundle.lock" {
                 key.add(name);
                 key.add(data);
@@ -544,6 +693,8 @@ pub(super) fn report(packages: &Map<String, Package>, root: &str) -> Result<Valu
             pending.remove(id);
         }
     }
+    // A bundle is pure only if neither it nor any transitive dependency
+    // carries an effect.
     for id in packages.keys() {
         if bundles[id]["transitive_effects"] == json!([]) {
             add(&mut summary, "pure_bundles", json!(id))
@@ -552,6 +703,27 @@ pub(super) fn report(packages: &Map<String, Package>, root: &str) -> Result<Valu
     summary["effects"] = bundles[root]["transitive_effects"].clone();
     Ok(json!({"report_version":1,"root":root,"summary":summary,"bundles":bundles}))
 }
+
+/// Computes the capability and dependency diff between two version-1 audit
+/// reports.
+///
+/// Compares `kind`, `direct_effects`, `transitive_effects`, `capabilities`,
+/// and `dependencies` for every bundle ID appearing in either report. Call
+/// `sites` and `summary` are intentionally omitted so line-number shifts alone
+/// do not fail baseline checks.
+///
+/// # Arguments
+/// * `old` - Baseline version-1 audit report JSON value.
+/// * `new` - Current audit report JSON value to compare against `old`.
+///
+/// # Returns
+/// A JSON object mapping each changed bundle ID to
+/// `{ field: { "before": old_value, "after": new_value } }`, or `{}` when all
+/// compared fields match.
+///
+/// # Errors
+/// Returns `"invalid baseline"` if `old` does not have `report_version == 1`
+/// or its `bundles` field is not a JSON object.
 pub fn diff(old: &Value, new: &Value) -> Result<Value> {
     if old["report_version"] != 1 || !old["bundles"].is_object() {
         return Err("invalid baseline".into());
