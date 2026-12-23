@@ -1,0 +1,129 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Perceus copy-on-write (CoW) `Vec[T]` runtime (`LANGUAGE.md §3.1 &#38; §8.2`)."><title>bf_rt::vec_rt - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_rt" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module vec_rt</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_rt/index.html">bf_rt</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module vec_rt</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#memory-layout" title="Memory Layout">Memory Layout</a></li><li><a href="#ownership--cow-invariants" title="Ownership &#38; CoW Invariants">Ownership &amp; CoW Invariants</a></li><li><a href="#key-sections" title="Key Sections">Key Sections</a></li></ul><h3><a href="#constants">Module Items</a></h3><ul class="block"><li><a href="#constants" title="Constants">Constants</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>rt</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_rt</a></div><h1>Module <span>vec_rt</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_rt/vec_rt.rs.html#1-687">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Perceus copy-on-write (CoW) <code>Vec[T]</code> runtime (<code>LANGUAGE.md §3.1 &amp; §8.2</code>).</p>
+<p>This module implements Blowfish’s generic, heap-allocated growable array representation and
+the <code>extern "C"</code> entry points wired up in <code>bf-codegen::rt_abi</code> and <code>crate::type_ops</code>.
+Element operations (<code>dup</code>, <code>drop</code>, <code>eq</code>, <code>hash</code>, <code>to_str</code>) and layout metadata (<code>size</code>,
+<code>align</code>) are supplied dynamically via <a href="../type_ops/struct.TypeOps.html" title="struct bf_rt::type_ops::TypeOps"><code>TypeOps</code></a> rather than monomorphization.</p>
+<h2 id="memory-layout"><a class="doc-anchor" href="#memory-layout">§</a>Memory Layout</h2><div class="example-wrap"><pre class="language-text"><code>[ header: i64 | cap: usize | len: usize | &lt;pad to align(T)&gt; | data: T[cap] ]</code></pre></div>
+<ul>
+<li>For <code>align(T) &lt;= 8</code> (including <code>u8</code>), element data starts immediately at byte 24—matching
+the <code>Str</code>/<code>Bytes</code> backing buffer layout so <code>Bytes.from(v: Vec[u8])</code> is zero-copy.</li>
+<li>Empty vectors with zero capacity share the immortal <a href="../mem/fn.empty_buf_ptr.html" title="fn bf_rt::mem::empty_buf_ptr"><code>empty_buf_ptr</code></a> sentinel (<code>header == 0</code>,
+<code>cap == 0</code>, <code>len == 0</code>) without allocating on the heap.</li>
+<li>Non-empty allocations are backed by <code>mimalloc</code> and grow geometrically by <code>1.5x</code> (minimum
+capacity <code>4</code>).</li>
+</ul>
+<h2 id="ownership--cow-invariants"><a class="doc-anchor" href="#ownership--cow-invariants">§</a>Ownership &amp; CoW Invariants</h2>
+<ul>
+<li><code>header == 1</code>: uniquely owned thread-local buffer; mutations, growth, and <code>clear</code> operate
+in-place without per-element <code>dup</code>/<code>drop</code>.</li>
+<li><code>header != 1</code> (shared inline RC <code>&gt; 1</code>, immortal sentinel <code>0</code>, or shared/sidecar atomic RC
+<code>&lt; 0</code>): logically immutable; mutating entry points call <a href="fn.ensure_unique_vec.html" title="fn bf_rt::vec_rt::ensure_unique_vec"><code>ensure_unique_vec</code></a> to clone
+elements into a fresh <code>header == 1</code> buffer before writing.</li>
+</ul>
+<h2 id="key-sections"><a class="doc-anchor" href="#key-sections">§</a>Key Sections</h2>
+<ul>
+<li><strong>Layout &amp; allocation helpers</strong>: <a href="fn.vec_data_offset.html" title="fn bf_rt::vec_rt::vec_data_offset"><code>vec_data_offset</code></a>, <a href="fn.vec_alloc_size.html" title="fn bf_rt::vec_rt::vec_alloc_size"><code>vec_alloc_size</code></a>, <a href="fn.vec_elem_ptr.html" title="fn bf_rt::vec_rt::vec_elem_ptr"><code>vec_elem_ptr</code></a>,
+<a href="fn.vec_elem_ptr_mut.html" title="fn bf_rt::vec_rt::vec_elem_ptr_mut"><code>vec_elem_ptr_mut</code></a>, <a href="fn.alloc_vec_buf.html" title="fn bf_rt::vec_rt::alloc_vec_buf"><code>alloc_vec_buf</code></a>.</li>
+<li><strong>Lifecycle &amp; CoW</strong>: <a href="fn.bf_rt_vec_new.html" title="fn bf_rt::vec_rt::bf_rt_vec_new"><code>bf_rt_vec_new</code></a>, <a href="fn.bf_rt_vec_with_capacity.html" title="fn bf_rt::vec_rt::bf_rt_vec_with_capacity"><code>bf_rt_vec_with_capacity</code></a>, <a href="fn.bf_rt_vec_len.html" title="fn bf_rt::vec_rt::bf_rt_vec_len"><code>bf_rt_vec_len</code></a>,
+<a href="fn.bf_rt_vec_cap.html" title="fn bf_rt::vec_rt::bf_rt_vec_cap"><code>bf_rt_vec_cap</code></a>, <a href="fn.bf_rt_vec_drop.html" title="fn bf_rt::vec_rt::bf_rt_vec_drop"><code>bf_rt_vec_drop</code></a>, <a href="fn.ensure_unique_vec.html" title="fn bf_rt::vec_rt::ensure_unique_vec"><code>ensure_unique_vec</code></a>.</li>
+<li><strong>Mutation</strong>: <a href="fn.bf_rt_vec_push.html" title="fn bf_rt::vec_rt::bf_rt_vec_push"><code>bf_rt_vec_push</code></a>, <a href="fn.bf_rt_vec_pop.html" title="fn bf_rt::vec_rt::bf_rt_vec_pop"><code>bf_rt_vec_pop</code></a>, <a href="fn.bf_rt_vec_swap_remove.html" title="fn bf_rt::vec_rt::bf_rt_vec_swap_remove"><code>bf_rt_vec_swap_remove</code></a>,
+<a href="fn.bf_rt_vec_clear.html" title="fn bf_rt::vec_rt::bf_rt_vec_clear"><code>bf_rt_vec_clear</code></a>, <a href="fn.bf_rt_vec_shrink_to_fit.html" title="fn bf_rt::vec_rt::bf_rt_vec_shrink_to_fit"><code>bf_rt_vec_shrink_to_fit</code></a>, <a href="fn.bf_rt_vec_set.html" title="fn bf_rt::vec_rt::bf_rt_vec_set"><code>bf_rt_vec_set</code></a>.</li>
+<li><strong>Access &amp; in-place borrow</strong>: <a href="fn.bf_rt_vec_get.html" title="fn bf_rt::vec_rt::bf_rt_vec_get"><code>bf_rt_vec_get</code></a>, <a href="fn.bf_rt_vec_index.html" title="fn bf_rt::vec_rt::bf_rt_vec_index"><code>bf_rt_vec_index</code></a>, <a href="fn.bf_rt_vec_take.html" title="fn bf_rt::vec_rt::bf_rt_vec_take"><code>bf_rt_vec_take</code></a>,
+<a href="fn.bf_rt_vec_restore.html" title="fn bf_rt::vec_rt::bf_rt_vec_restore"><code>bf_rt_vec_restore</code></a>.</li>
+<li><strong>Comparison, hashing &amp; formatting</strong>: <a href="fn.bf_rt_vec_eq.html" title="fn bf_rt::vec_rt::bf_rt_vec_eq"><code>bf_rt_vec_eq</code></a>, <a href="fn.bf_rt_vec_hash.html" title="fn bf_rt::vec_rt::bf_rt_vec_hash"><code>bf_rt_vec_hash</code></a>,
+<a href="fn.bf_rt_vec_to_str.html" title="fn bf_rt::vec_rt::bf_rt_vec_to_str"><code>bf_rt_vec_to_str</code></a>.</li>
+</ul>
+</div></details><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.BUF_HDR_SIZE.html" title="constant bf_rt::vec_rt::BUF_HDR_SIZE">BUF_<wbr>HDR_<wbr>SIZE</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Byte size of the leading <a href="../mem/struct.BfBufHeader.html" title="struct bf_rt::mem::BfBufHeader"><code>BfBufHeader</code></a> (<code>24</code> bytes) preceding alignment padding and data.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.alloc_vec_buf.html" title="fn bf_rt::vec_rt::alloc_vec_buf">alloc_<wbr>vec_<wbr>buf</a><span title="Restricted Visibility">&nbsp;🔒</span> <sup title="unsafe function">⚠</sup></dt><dd>Allocates a uniquely owned (<code>header == 1</code>), empty (<code>len == 0</code>) <code>Vec</code> buffer with <code>cap</code> slots.</dd><dt><a class="fn" href="fn.bf_rt_vec_cap.html" title="fn bf_rt::vec_rt::bf_rt_vec_cap">bf_<wbr>rt_<wbr>vec_<wbr>cap</a><sup title="unsafe function">⚠</sup></dt><dd>Returns the allocated element capacity of <code>v</code>, or <code>0</code> if <code>v</code> is null.</dd><dt><a class="fn" href="fn.bf_rt_vec_clear.html" title="fn bf_rt::vec_rt::bf_rt_vec_clear">bf_<wbr>rt_<wbr>vec_<wbr>clear</a><sup title="unsafe function">⚠</sup></dt><dd>Clears all elements from <code>v</code>.</dd><dt><a class="fn" href="fn.bf_rt_vec_drop.html" title="fn bf_rt::vec_rt::bf_rt_vec_drop">bf_<wbr>rt_<wbr>vec_<wbr>drop</a><sup title="unsafe function">⚠</sup></dt><dd>Drops one strong reference to a <code>Vec[T]</code>, dropping all initialized elements before freeing.</dd><dt><a class="fn" href="fn.bf_rt_vec_eq.html" title="fn bf_rt::vec_rt::bf_rt_vec_eq">bf_<wbr>rt_<wbr>vec_<wbr>eq</a><sup title="unsafe function">⚠</sup></dt><dd>Compares two <code>Vec[T]</code> values for structural element-wise equality.</dd><dt><a class="fn" href="fn.bf_rt_vec_get.html" title="fn bf_rt::vec_rt::bf_rt_vec_get">bf_<wbr>rt_<wbr>vec_<wbr>get</a><sup title="unsafe function">⚠</sup></dt><dd>Fallibly copies the element at <code>idx</code> into <code>out_item</code>, retaining RC state via <code>dup_elem</code>.</dd><dt><a class="fn" href="fn.bf_rt_vec_hash.html" title="fn bf_rt::vec_rt::bf_rt_vec_hash">bf_<wbr>rt_<wbr>vec_<wbr>hash</a><sup title="unsafe function">⚠</sup></dt><dd>Computes the intra-process SipHash-1-3 hash of a <code>Vec[T]</code> over its length and element hashes.</dd><dt><a class="fn" href="fn.bf_rt_vec_index.html" title="fn bf_rt::vec_rt::bf_rt_vec_index">bf_<wbr>rt_<wbr>vec_<wbr>index</a><sup title="unsafe function">⚠</sup></dt><dd>Bounds-checked indexing <code>v[idx]</code>, copying and retaining the element into <code>out_item</code>.</dd><dt><a class="fn" href="fn.bf_rt_vec_len.html" title="fn bf_rt::vec_rt::bf_rt_vec_len">bf_<wbr>rt_<wbr>vec_<wbr>len</a><sup title="unsafe function">⚠</sup></dt><dd>Returns the number of initialized elements in <code>v</code>, or <code>0</code> if <code>v</code> is null.</dd><dt><a class="fn" href="fn.bf_rt_vec_new.html" title="fn bf_rt::vec_rt::bf_rt_vec_new">bf_<wbr>rt_<wbr>vec_<wbr>new</a></dt><dd>Creates a new empty <code>Vec[T]</code> referencing the immortal <a href="../mem/fn.empty_buf_ptr.html" title="fn bf_rt::mem::empty_buf_ptr"><code>empty_buf_ptr</code></a> sentinel.</dd><dt><a class="fn" href="fn.bf_rt_vec_pop.html" title="fn bf_rt::vec_rt::bf_rt_vec_pop">bf_<wbr>rt_<wbr>vec_<wbr>pop</a><sup title="unsafe function">⚠</sup></dt><dd>Pops the last element of <code>*v_inout</code>, moving ownership into <code>out_item</code>.</dd><dt><a class="fn" href="fn.bf_rt_vec_push.html" title="fn bf_rt::vec_rt::bf_rt_vec_push">bf_<wbr>rt_<wbr>vec_<wbr>push</a><sup title="unsafe function">⚠</sup></dt><dd>Pushes an <strong>owned</strong> element (moved bitwise from <code>item_ptr</code>) onto <code>v</code>.</dd><dt><a class="fn" href="fn.bf_rt_vec_restore.html" title="fn bf_rt::vec_rt::bf_rt_vec_restore">bf_<wbr>rt_<wbr>vec_<wbr>restore</a><sup title="unsafe function">⚠</sup></dt><dd>Moves an owned value from <code>item</code> back into a slot previously opened by <a href="fn.bf_rt_vec_take.html" title="fn bf_rt::vec_rt::bf_rt_vec_take"><code>bf_rt_vec_take</code></a>.</dd><dt><a class="fn" href="fn.bf_rt_vec_set.html" title="fn bf_rt::vec_rt::bf_rt_vec_set">bf_<wbr>rt_<wbr>vec_<wbr>set</a><sup title="unsafe function">⚠</sup></dt><dd>Replaces <code>v[idx]</code> with the owned element at <code>item_ptr</code> (CoW-cloning if <code>v</code> is shared).</dd><dt><a class="fn" href="fn.bf_rt_vec_shrink_to_fit.html" title="fn bf_rt::vec_rt::bf_rt_vec_shrink_to_fit">bf_<wbr>rt_<wbr>vec_<wbr>shrink_<wbr>to_<wbr>fit</a><sup title="unsafe function">⚠</sup></dt><dd>Shrinks <code>v</code>’s backing capacity to exactly match its current <code>len</code>.</dd><dt><a class="fn" href="fn.bf_rt_vec_swap_remove.html" title="fn bf_rt::vec_rt::bf_rt_vec_swap_remove">bf_<wbr>rt_<wbr>vec_<wbr>swap_<wbr>remove</a><sup title="unsafe function">⚠</sup></dt><dd>Removes the element at <code>idx</code> in O(1) time by moving the last element into its slot.</dd><dt><a class="fn" href="fn.bf_rt_vec_take.html" title="fn bf_rt::vec_rt::bf_rt_vec_take">bf_<wbr>rt_<wbr>vec_<wbr>take</a><sup title="unsafe function">⚠</sup></dt><dd>Moves <code>v[idx]</code> out into <code>out</code> without <code>dup</code>/<code>drop</code> to support in-place <code>mut</code> element access.</dd><dt><a class="fn" href="fn.bf_rt_vec_to_str.html" title="fn bf_rt::vec_rt::bf_rt_vec_to_str">bf_<wbr>rt_<wbr>vec_<wbr>to_<wbr>str</a><sup title="unsafe function">⚠</sup></dt><dd>Formats <code>v</code> as a newly owned Blowfish <code>Str</code> in <code>[e0, e1, ...]</code> syntax.</dd><dt><a class="fn" href="fn.bf_rt_vec_with_capacity.html" title="fn bf_rt::vec_rt::bf_rt_vec_with_capacity">bf_<wbr>rt_<wbr>vec_<wbr>with_<wbr>capacity</a><sup title="unsafe function">⚠</sup></dt><dd>Creates a new empty <code>Vec[T]</code> with backing storage reserved for at least <code>cap</code> elements.</dd><dt><a class="fn" href="fn.ensure_unique_vec.html" title="fn bf_rt::vec_rt::ensure_unique_vec">ensure_<wbr>unique_<wbr>vec</a><span title="Restricted Visibility">&nbsp;🔒</span> <sup title="unsafe function">⚠</sup></dt><dd>Ensures <code>v</code> is uniquely owned (<code>header == 1</code>) with capacity for at least <code>min_cap</code> elements.</dd><dt><a class="fn" href="fn.vec_alloc_size.html" title="fn bf_rt::vec_rt::vec_alloc_size">vec_<wbr>alloc_<wbr>size</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Computes the total byte size of a <code>Vec</code> allocation holding <code>cap</code> elements of <code>T</code>.</dd><dt><a class="fn" href="fn.vec_data_offset.html" title="fn bf_rt::vec_rt::vec_data_offset">vec_<wbr>data_<wbr>offset</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Computes the byte offset from a <code>Vec</code> allocation base to element <code>0</code>.</dd><dt><a class="fn" href="fn.vec_elem_ptr.html" title="fn bf_rt::vec_rt::vec_elem_ptr">vec_<wbr>elem_<wbr>ptr</a><span title="Restricted Visibility">&nbsp;🔒</span> <sup title="unsafe function">⚠</sup></dt><dd>Returns a read-only pointer to the element slot at <code>idx</code>.</dd><dt><a class="fn" href="fn.vec_elem_ptr_mut.html" title="fn bf_rt::vec_rt::vec_elem_ptr_mut">vec_<wbr>elem_<wbr>ptr_<wbr>mut</a><span title="Restricted Visibility">&nbsp;🔒</span> <sup title="unsafe function">⚠</sup></dt><dd>Returns a mutable pointer to the element slot at <code>idx</code>.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

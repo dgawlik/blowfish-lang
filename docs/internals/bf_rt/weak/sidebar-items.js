@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TAG"],"fn":["bf_rt_side_drop","bf_rt_side_dup","bf_rt_weak_drop","bf_rt_weak_dup","bf_rt_weak_is_alive","bf_rt_weak_new","bf_rt_weak_upgrade","decrement","free_entry","header","increment","observer_unique","release","retain","shared_change","side"],"struct":["SideTableEntry"]};

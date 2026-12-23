@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["bf_rt_rawval_alloc","bf_rt_rawval_alloc_reuse","bf_rt_rawval_clone","bf_rt_rawval_drop","bf_rt_rawval_drop_reuse","bf_rt_rawval_eq","bf_rt_rawval_hash","bf_rt_rawval_into_inner","bf_rt_rawval_read","bf_rt_rawval_to_str","bf_rt_rawval_write_prepare","rawval_alloc_size","rawval_val_offset"]};

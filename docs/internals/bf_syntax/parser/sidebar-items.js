@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["expr_ends_with_block","expr_to_place","parse","stmt_ends_with_block"],"struct":["Parser"]};

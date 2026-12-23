@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["bf_native_descriptor"],"static":["bf_program_metadata"]};

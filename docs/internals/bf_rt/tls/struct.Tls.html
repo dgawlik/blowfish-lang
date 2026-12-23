@@ -1,0 +1,187 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Blocking TLS stream pairing an owned TCP socket with a `rustls` state machine."><title>Tls in bf_rt::tls - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_rt" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc struct"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Tls</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_rt/index.html">bf_rt</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Tls</a></h2><h3><a href="#fields">Fields</a></h3><ul class="block structfield"><li><a href="#structfield.conn" title="conn">conn</a></li><li><a href="#structfield.socket" title="socket">socket</a></li></ul><h3><a href="#implementations">Associated Functions</a></h3><ul class="block method"><li><a href="#method.connect" title="connect">connect</a></li><li><a href="#method.accept" title="accept">accept</a></li><li><a href="#method.handshake" title="handshake">handshake</a></li></ul><h3><a href="#implementations">Methods</a></h3><ul class="block method"><li><a href="#method.close" title="close">close</a></li><li><a href="#method.flush" title="flush">flush</a></li><li><a href="#method.read" title="read">read</a></li><li><a href="#method.write_all" title="write_all">write_all</a></li></ul><h3><a href="#synthetic-implementations">Auto Trait Implementations</a></h3><ul class="block synthetic-implementation"><li><a href="#impl-RefUnwindSafe-for-Tls" title="!RefUnwindSafe">!RefUnwindSafe</a></li><li><a href="#impl-UnwindSafe-for-Tls" title="!UnwindSafe">!UnwindSafe</a></li><li><a href="#impl-Freeze-for-Tls" title="Freeze">Freeze</a></li><li><a href="#impl-Send-for-Tls" title="Send">Send</a></li><li><a href="#impl-Sync-for-Tls" title="Sync">Sync</a></li><li><a href="#impl-Unpin-for-Tls" title="Unpin">Unpin</a></li><li><a href="#impl-UnsafeUnpin-for-Tls" title="UnsafeUnpin">UnsafeUnpin</a></li></ul><h3><a href="#blanket-implementations">Blanket Implementations</a></h3><ul class="block blanket-implementation"><li><a href="#impl-Any-for-T" title="Any">Any</a></li><li><a href="#impl-Borrow%3CT%3E-for-T" title="Borrow&#60;T&#62;">Borrow&#60;T&#62;</a></li><li><a href="#impl-BorrowMut%3CT%3E-for-T" title="BorrowMut&#60;T&#62;">BorrowMut&#60;T&#62;</a></li><li><a href="#impl-From%3CT%3E-for-T" title="From&#60;T&#62;">From&#60;T&#62;</a></li><li><a href="#impl-Into%3CU%3E-for-T" title="Into&#60;U&#62;">Into&#60;U&#62;</a></li><li><a href="#impl-TryFrom%3CU%3E-for-T" title="TryFrom&#60;U&#62;">TryFrom&#60;U&#62;</a></li><li><a href="#impl-TryInto%3CU%3E-for-T" title="TryInto&#60;U&#62;">TryInto&#60;U&#62;</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="index.html">In bf_<wbr>rt::<wbr>tls</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_rt</a>::<wbr><a href="index.html">tls</a></div><h1>Struct <span class="struct">Tls</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_rt/tls.rs.html#39-48">Source</a> </span></div><pre class="rust item-decl"><code>pub(crate) struct Tls {
+    pub socket: <a class="struct" href="https://doc.rust-lang.org/1.100.1/std/net/tcp/struct.TcpStream.html" title="struct std::net::tcp::TcpStream">TcpStream</a>,
+    conn: Connection,
+}</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Blocking TLS stream pairing an owned TCP socket with a <code>rustls</code> state machine.</p>
+<p>Instances are constructed only through <a href="struct.Tls.html#method.connect" title="associated function bf_rt::tls::Tls::connect"><code>Tls::connect</code></a> or <a href="struct.Tls.html#method.accept" title="associated function bf_rt::tls::Tls::accept"><code>Tls::accept</code></a>, so
+every live <code>Tls</code> value has already completed its initial TLS handshake and has
+socket read/write timeouts configured. The struct is boxed inside <code>os::Object::Tls</code>
+to keep the OS handle enum compact.</p>
+</div></details><h2 id="fields" class="fields section-header">Fields<a href="#fields" class="anchor">§</a></h2><span id="structfield.socket" class="structfield section-header"><a href="#structfield.socket" class="anchor field">§</a><code>socket: <a class="struct" href="https://doc.rust-lang.org/1.100.1/std/net/tcp/struct.TcpStream.html" title="struct std::net::tcp::TcpStream">TcpStream</a></code></span><div class="docblock"><p>Underlying TCP socket.</p>
+<p>Exposed to <code>crate::os</code> so handle operations such as <code>LocalAddr</code> and
+<code>Timeout</code> can query or update the socket directly without duplicating
+wrappers on <a href="struct.Tls.html" title="struct bf_rt::tls::Tls"><code>Tls</code></a>.</p>
+</div><span id="structfield.conn" class="structfield section-header"><a href="#structfield.conn" class="anchor field">§</a><code>conn: Connection</code></span><div class="docblock"><p>Client or server <code>rustls</code> protocol state machine driving framing and alerts.</p>
+</div><h2 id="implementations" class="section-header">Implementations<a href="#implementations" class="anchor">§</a></h2><div id="implementations-list"><details class="toggle implementors-toggle" open><summary><section id="impl-Tls" class="impl"><a class="src rightside" href="../../src/bf_rt/tls.rs.html#96-257">Source</a><a href="#impl-Tls" class="anchor">§</a><h3 class="code-header">impl <a class="struct" href="struct.Tls.html" title="struct bf_rt::tls::Tls">Tls</a></h3></section></summary><div class="impl-items"><details class="toggle method-toggle" open><summary><section id="method.connect" class="method"><a class="src rightside" href="../../src/bf_rt/tls.rs.html#115-146">Source</a><h4 class="code-header">pub fn <a href="#method.connect" class="fn">connect</a>(address: &amp;<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.str.html">str</a>, ms: <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.u64.html">u64</a>, ca: &amp;[<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.u8.html">u8</a>]) -&gt; <a class="type" href="https://doc.rust-lang.org/1.100.1/core/io/error/type.Result.html" title="type core::io::error::Result">Result</a>&lt;<a class="struct" href="https://doc.rust-lang.org/1.100.1/alloc/boxed/struct.Box.html" title="struct alloc::boxed::Box">Box</a>&lt;Self&gt;&gt;</h4></section></summary><div class="docblock"><p>Connects to <code>address</code> over TCP and completes a blocking client TLS handshake.</p>
+<h5 id="arguments"><a class="doc-anchor" href="#arguments">§</a>Arguments</h5>
+<ul>
+<li><code>address</code>: Target in <code>host:port</code> form (IPv6 literals may be wrapped in
+<code>[...]</code>). The host component is passed verbatim to <code>rustls</code> for SNI and
+certificate verification.</li>
+<li><code>ms</code>: Read/write timeout in milliseconds applied to the socket for the
+handshake and subsequent I/O. Note that the initial TCP <code>connect</code> call
+itself uses the OS default timeout.</li>
+<li><code>ca</code>: Optional PEM-encoded root certificate bundle. When empty, a
+process-wide cached [<code>ClientConfig</code>] trusting <code>webpki_roots</code> is reused.
+When non-empty, a fresh [<code>RootCertStore</code>] and [<code>ClientConfig</code>] are built
+so private trust anchors and their session cache stay local to this request.</li>
+</ul>
+<h5 id="errors"><a class="doc-anchor" href="#errors">§</a>Errors</h5>
+<p>Returns an error if <code>address</code> lacks a port, the host is not a valid DNS name
+or IP literal, <code>ca</code> is invalid or empty PEM, TCP connection fails, or the
+TLS handshake fails or times out.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.accept" class="method"><a class="src rightside" href="../../src/bf_rt/tls.rs.html#165-176">Source</a><h4 class="code-header">pub fn <a href="#method.accept" class="fn">accept</a>(
+    listener: &amp;<a class="struct" href="https://doc.rust-lang.org/1.100.1/std/net/tcp/struct.TcpListener.html" title="struct std::net::tcp::TcpListener">TcpListener</a>,
+    chain: &amp;[<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.u8.html">u8</a>],
+    key: &amp;[<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.u8.html">u8</a>],
+) -&gt; <a class="type" href="https://doc.rust-lang.org/1.100.1/core/io/error/type.Result.html" title="type core::io::error::Result">Result</a>&lt;<a class="struct" href="https://doc.rust-lang.org/1.100.1/alloc/boxed/struct.Box.html" title="struct alloc::boxed::Box">Box</a>&lt;Self&gt;&gt;</h4></section></summary><div class="docblock"><p>Accepts one TCP connection from <code>listener</code> and completes a blocking server
+TLS handshake.</p>
+<p>Uses <a href="fn.provider.html" title="fn bf_rt::tls::provider"><code>provider</code></a> with safe default protocol versions, no client
+authentication, and ALPN advertising <code>http/1.1</code>. A fixed 5,000 ms read/write
+timeout is applied to the accepted socket during <a href="struct.Tls.html#method.handshake" title="associated function bf_rt::tls::Tls::handshake"><code>Self::handshake</code></a> and
+remains active until the caller changes it via <code>self.socket</code>.</p>
+<h5 id="arguments-1"><a class="doc-anchor" href="#arguments-1">§</a>Arguments</h5>
+<ul>
+<li><code>listener</code>: Bound TCP listener awaiting an incoming peer.</li>
+<li><code>chain</code>: PEM-encoded server certificate chain.</li>
+<li><code>key</code>: PEM-encoded private key matching the leaf certificate in <code>chain</code>.</li>
+</ul>
+<h5 id="errors-1"><a class="doc-anchor" href="#errors-1">§</a>Errors</h5>
+<p>Returns an error if <code>key</code> or <code>chain</code> cannot be parsed or do not match, if
+accepting the TCP connection fails, or if the TLS handshake fails or times
+out.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.handshake" class="method"><a class="src rightside" href="../../src/bf_rt/tls.rs.html#188-196">Source</a><h4 class="code-header">fn <a href="#method.handshake" class="fn">handshake</a>(socket: <a class="struct" href="https://doc.rust-lang.org/1.100.1/std/net/tcp/struct.TcpStream.html" title="struct std::net::tcp::TcpStream">TcpStream</a>, conn: Connection, ms: <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.u64.html">u64</a>) -&gt; <a class="type" href="https://doc.rust-lang.org/1.100.1/core/io/error/type.Result.html" title="type core::io::error::Result">Result</a>&lt;<a class="struct" href="https://doc.rust-lang.org/1.100.1/alloc/boxed/struct.Box.html" title="struct alloc::boxed::Box">Box</a>&lt;Self&gt;&gt;</h4></section></summary><div class="docblock"><p>Applies symmetric socket timeouts and drives <code>conn</code> until the TLS handshake
+finishes.</p>
+<p>Both read and write timeouts are set to <code>ms</code> milliseconds and remain in
+effect on the returned <a href="struct.Tls.html#structfield.socket" title="field bf_rt::tls::Tls::socket"><code>Tls::socket</code></a>. Passing <code>0</code> propagates the OS
+<code>InvalidInput</code> error from <a href="https://doc.rust-lang.org/1.100.1/std/net/tcp/struct.TcpStream.html#method.set_read_timeout" title="method std::net::tcp::TcpStream::set_read_timeout"><code>TcpStream::set_read_timeout</code></a>.</p>
+<h5 id="errors-2"><a class="doc-anchor" href="#errors-2">§</a>Errors</h5>
+<p>Returns an error if configuring socket timeouts fails or if
+[<code>Connection::complete_io</code>] encounters an I/O, timeout, or TLS protocol error.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.read" class="method"><a class="src rightside" href="../../src/bf_rt/tls.rs.html#206-212">Source</a><h4 class="code-header">pub fn <a href="#method.read" class="fn">read</a>(&amp;mut self, buf: &amp;mut [<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.u8.html">u8</a>]) -&gt; <a class="type" href="https://doc.rust-lang.org/1.100.1/core/io/error/type.Result.html" title="type core::io::error::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.usize.html">usize</a>&gt;</h4></section></summary><div class="docblock"><p>Reads decrypted application bytes into <code>buf</code>, pulling TLS records from
+<code>self.socket</code> as needed.</p>
+<p>Returns <code>0</code> once the peer signals a clean EOF.</p>
+<h5 id="errors-3"><a class="doc-anchor" href="#errors-3">§</a>Errors</h5>
+<p>Propagates underlying socket I/O errors, read timeouts, and <code>rustls</code>
+protocol errors.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.write_all" class="method"><a class="src rightside" href="../../src/bf_rt/tls.rs.html#221-227">Source</a><h4 class="code-header">pub fn <a href="#method.write_all" class="fn">write_all</a>(&amp;mut self, data: &amp;[<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.u8.html">u8</a>]) -&gt; <a class="type" href="https://doc.rust-lang.org/1.100.1/core/io/error/type.Result.html" title="type core::io::error::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.unit.html">()</a>&gt;</h4></section></summary><div class="docblock"><p>Encrypts and writes all bytes in <code>data</code>, flushing pending TLS records to
+<code>self.socket</code> before returning.</p>
+<h5 id="errors-4"><a class="doc-anchor" href="#errors-4">§</a>Errors</h5>
+<p>Propagates socket write errors, timeouts, <a href="https://doc.rust-lang.org/1.100.1/core/io/error/enum.ErrorKind.html#variant.WriteZero" title="variant core::io::error::ErrorKind::WriteZero"><code>io::ErrorKind::WriteZero</code></a> if
+the socket accepts zero bytes while TLS data remains queued, and <code>rustls</code>
+protocol errors.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.flush" class="method"><a class="src rightside" href="../../src/bf_rt/tls.rs.html#234-241">Source</a><h4 class="code-header">fn <a href="#method.flush" class="fn">flush</a>(&amp;mut self) -&gt; <a class="type" href="https://doc.rust-lang.org/1.100.1/core/io/error/type.Result.html" title="type core::io::error::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.unit.html">()</a>&gt;</h4></section></summary><div class="docblock"><p>Drains all buffered encrypted bytes from <code>self.conn</code> into <code>self.socket</code>.</p>
+<h5 id="errors-5"><a class="doc-anchor" href="#errors-5">§</a>Errors</h5>
+<p>Returns <a href="https://doc.rust-lang.org/1.100.1/core/io/error/enum.ErrorKind.html#variant.WriteZero" title="variant core::io::error::ErrorKind::WriteZero"><code>io::ErrorKind::WriteZero</code></a> if the socket writes zero bytes while
+<code>self.conn.wants_write()</code> is still true, avoiding an unbounded retry loop.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.close" class="method"><a class="src rightside" href="../../src/bf_rt/tls.rs.html#253-256">Source</a><h4 class="code-header">pub fn <a href="#method.close" class="fn">close</a>(&amp;mut self) -&gt; <a class="type" href="https://doc.rust-lang.org/1.100.1/core/io/error/type.Result.html" title="type core::io::error::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.unit.html">()</a>&gt;</h4></section></summary><div class="docblock"><p>Sends a TLS <code>close_notify</code> alert and flushes it to the peer.</p>
+<p>This performs a half-close of the TLS send direction without waiting for the
+peer’s reciprocal <code>close_notify</code>. Callers (<code>crate::os</code>) detach the handle
+before invoking <code>close</code> so the underlying TCP socket is dropped immediately
+afterward even if flushing the alert fails.</p>
+<h5 id="errors-6"><a class="doc-anchor" href="#errors-6">§</a>Errors</h5>
+<p>Propagates any error encountered while flushing the queued <code>close_notify</code>
+record.</p>
+</div></details></div></details></div><h2 id="synthetic-implementations" class="section-header">Auto Trait Implementations<a href="#synthetic-implementations" class="anchor">§</a></h2><div id="synthetic-implementations-list"><section id="impl-RefUnwindSafe-for-Tls" class="impl"><a href="#impl-RefUnwindSafe-for-Tls" class="anchor">§</a><h3 class="code-header">impl !<a class="trait" href="https://doc.rust-lang.org/1.100.1/core/panic/unwind_safe/trait.RefUnwindSafe.html" title="trait core::panic::unwind_safe::RefUnwindSafe">RefUnwindSafe</a> for <a class="struct" href="struct.Tls.html" title="struct bf_rt::tls::Tls">Tls</a></h3></section><section id="impl-UnwindSafe-for-Tls" class="impl"><a href="#impl-UnwindSafe-for-Tls" class="anchor">§</a><h3 class="code-header">impl !<a class="trait" href="https://doc.rust-lang.org/1.100.1/core/panic/unwind_safe/trait.UnwindSafe.html" title="trait core::panic::unwind_safe::UnwindSafe">UnwindSafe</a> for <a class="struct" href="struct.Tls.html" title="struct bf_rt::tls::Tls">Tls</a></h3></section><section id="impl-Freeze-for-Tls" class="impl"><a href="#impl-Freeze-for-Tls" class="anchor">§</a><h3 class="code-header">impl <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/marker/trait.Freeze.html" title="trait core::marker::Freeze">Freeze</a> for <a class="struct" href="struct.Tls.html" title="struct bf_rt::tls::Tls">Tls</a></h3></section><section id="impl-Send-for-Tls" class="impl"><a href="#impl-Send-for-Tls" class="anchor">§</a><h3 class="code-header">impl <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/marker/trait.Send.html" title="trait core::marker::Send">Send</a> for <a class="struct" href="struct.Tls.html" title="struct bf_rt::tls::Tls">Tls</a></h3></section><section id="impl-Sync-for-Tls" class="impl"><a href="#impl-Sync-for-Tls" class="anchor">§</a><h3 class="code-header">impl <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/marker/trait.Sync.html" title="trait core::marker::Sync">Sync</a> for <a class="struct" href="struct.Tls.html" title="struct bf_rt::tls::Tls">Tls</a></h3></section><section id="impl-Unpin-for-Tls" class="impl"><a href="#impl-Unpin-for-Tls" class="anchor">§</a><h3 class="code-header">impl <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/marker/trait.Unpin.html" title="trait core::marker::Unpin">Unpin</a> for <a class="struct" href="struct.Tls.html" title="struct bf_rt::tls::Tls">Tls</a></h3></section><section id="impl-UnsafeUnpin-for-Tls" class="impl"><a href="#impl-UnsafeUnpin-for-Tls" class="anchor">§</a><h3 class="code-header">impl <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/marker/trait.UnsafeUnpin.html" title="trait core::marker::UnsafeUnpin">UnsafeUnpin</a> for <a class="struct" href="struct.Tls.html" title="struct bf_rt::tls::Tls">Tls</a></h3></section></div><h2 id="blanket-implementations" class="section-header">Blanket Implementations<a href="#blanket-implementations" class="anchor">§</a></h2><div id="blanket-implementations-list"><details class="toggle implementors-toggle"><summary><section id="impl-Any-for-T" class="impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/any.rs.html#141">Source</a><a href="#impl-Any-for-T" class="anchor">§</a><h3 class="code-header">impl&lt;T&gt; <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/any/trait.Any.html" title="trait core::any::Any">Any</a> for T<div class="where">where
+    T: 'static + ?<a class="trait" href="https://doc.rust-lang.org/1.100.1/core/marker/trait.Sized.html" title="trait core::marker::Sized">Sized</a>,</div></h3></section></summary><div class="impl-items"><details class="toggle method-toggle" open><summary><section id="method.type_id" class="method trait-impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/any.rs.html#142">Source</a><a href="#method.type_id" class="anchor">§</a><h4 class="code-header">fn <a href="https://doc.rust-lang.org/1.100.1/core/any/trait.Any.html#tymethod.type_id" class="fn">type_id</a>(&amp;self) -&gt; <a class="struct" href="https://doc.rust-lang.org/1.100.1/core/any/struct.TypeId.html" title="struct core::any::TypeId">TypeId</a></h4></section></summary><div class='docblock'>Gets the <code>TypeId</code> of <code>self</code>. <a href="https://doc.rust-lang.org/1.100.1/core/any/trait.Any.html#tymethod.type_id">Read more</a></div></details></div></details><details class="toggle implementors-toggle"><summary><section id="impl-Borrow%3CT%3E-for-T" class="impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/borrow.rs.html#212">Source</a><a href="#impl-Borrow%3CT%3E-for-T" class="anchor">§</a><h3 class="code-header">impl&lt;T&gt; <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/borrow/trait.Borrow.html" title="trait core::borrow::Borrow">Borrow</a>&lt;T&gt; for T<div class="where">where
+    T: ?<a class="trait" href="https://doc.rust-lang.org/1.100.1/core/marker/trait.Sized.html" title="trait core::marker::Sized">Sized</a>,</div></h3></section></summary><div class="impl-items"><details class="toggle method-toggle" open><summary><section id="method.borrow" class="method trait-impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/borrow.rs.html#214">Source</a><a href="#method.borrow" class="anchor">§</a><h4 class="code-header">fn <a href="https://doc.rust-lang.org/1.100.1/core/borrow/trait.Borrow.html#tymethod.borrow" class="fn">borrow</a>(&amp;self) -&gt; <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.reference.html">&amp;T</a></h4></section></summary><div class='docblock'>Immutably borrows from an owned value. <a href="https://doc.rust-lang.org/1.100.1/core/borrow/trait.Borrow.html#tymethod.borrow">Read more</a></div></details></div></details><details class="toggle implementors-toggle"><summary><section id="impl-BorrowMut%3CT%3E-for-T" class="impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/borrow.rs.html#221">Source</a><a href="#impl-BorrowMut%3CT%3E-for-T" class="anchor">§</a><h3 class="code-header">impl&lt;T&gt; <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/borrow/trait.BorrowMut.html" title="trait core::borrow::BorrowMut">BorrowMut</a>&lt;T&gt; for T<div class="where">where
+    T: ?<a class="trait" href="https://doc.rust-lang.org/1.100.1/core/marker/trait.Sized.html" title="trait core::marker::Sized">Sized</a>,</div></h3></section></summary><div class="impl-items"><details class="toggle method-toggle" open><summary><section id="method.borrow_mut" class="method trait-impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/borrow.rs.html#222">Source</a><a href="#method.borrow_mut" class="anchor">§</a><h4 class="code-header">fn <a href="https://doc.rust-lang.org/1.100.1/core/borrow/trait.BorrowMut.html#tymethod.borrow_mut" class="fn">borrow_mut</a>(&amp;mut self) -&gt; <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.reference.html">&amp;mut T</a></h4></section></summary><div class='docblock'>Mutably borrows from an owned value. <a href="https://doc.rust-lang.org/1.100.1/core/borrow/trait.BorrowMut.html#tymethod.borrow_mut">Read more</a></div></details></div></details><details class="toggle implementors-toggle"><summary><section id="impl-From%3CT%3E-for-T" class="impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/convert/mod.rs.html#787">Source</a><a href="#impl-From%3CT%3E-for-T" class="anchor">§</a><h3 class="code-header">impl&lt;T&gt; <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.From.html" title="trait core::convert::From">From</a>&lt;T&gt; for T</h3></section></summary><div class="impl-items"><details class="toggle method-toggle" open><summary><section id="method.from" class="method trait-impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/convert/mod.rs.html#790">Source</a><a href="#method.from" class="anchor">§</a><h4 class="code-header">fn <a href="https://doc.rust-lang.org/1.100.1/core/convert/trait.From.html#tymethod.from" class="fn">from</a>(t: T) -&gt; T</h4></section></summary><div class="docblock"><p>Returns the argument unchanged.</p>
+</div></details></div></details><details class="toggle implementors-toggle"><summary><section id="impl-Into%3CU%3E-for-T" class="impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/convert/mod.rs.html#769-771">Source</a><a href="#impl-Into%3CU%3E-for-T" class="anchor">§</a><h3 class="code-header">impl&lt;T, U&gt; <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.Into.html" title="trait core::convert::Into">Into</a>&lt;U&gt; for T<div class="where">where
+    U: <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.From.html" title="trait core::convert::From">From</a>&lt;T&gt;,</div></h3></section></summary><div class="impl-items"><details class="toggle method-toggle" open><summary><section id="method.into" class="method trait-impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/convert/mod.rs.html#779">Source</a><a href="#method.into" class="anchor">§</a><h4 class="code-header">fn <a href="https://doc.rust-lang.org/1.100.1/core/convert/trait.Into.html#tymethod.into" class="fn">into</a>(self) -&gt; U</h4></section></summary><div class="docblock"><p>Calls <code>U::from(self)</code>.</p>
+<p>That is, this conversion is whatever the implementation of
+<code><a href="https://doc.rust-lang.org/1.100.1/core/convert/trait.From.html" title="trait core::convert::From">From</a>&lt;T&gt; for U</code> chooses to do.</p>
+</div></details></div></details><details class="toggle implementors-toggle"><summary><section id="impl-TryFrom%3CU%3E-for-T" class="impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/convert/mod.rs.html#814-816">Source</a><a href="#impl-TryFrom%3CU%3E-for-T" class="anchor">§</a><h3 class="code-header">impl&lt;T, U&gt; <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryFrom.html" title="trait core::convert::TryFrom">TryFrom</a>&lt;U&gt; for T<div class="where">where
+    U: <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.Into.html" title="trait core::convert::Into">Into</a>&lt;T&gt;,</div></h3></section></summary><div class="impl-items"><details class="toggle" open><summary><section id="associatedtype.Error" class="associatedtype trait-impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/convert/mod.rs.html#818">Source</a><a href="#associatedtype.Error" class="anchor">§</a><h4 class="code-header">type <a href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryFrom.html#associatedtype.Error" class="associatedtype">Error</a> = <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.never.html">!</a></h4></section></summary><div class='docblock'>The type returned in the event of a conversion error.</div></details><details class="toggle method-toggle" open><summary><section id="method.try_from" class="method trait-impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/convert/mod.rs.html#821">Source</a><a href="#method.try_from" class="anchor">§</a><h4 class="code-header">fn <a href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryFrom.html#tymethod.try_from" class="fn">try_from</a>(value: U) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;T, <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.never.html">!</a>&gt;</h4></section></summary><div class='docblock'>Performs the conversion.</div></details></div></details><details class="toggle implementors-toggle"><summary><section id="impl-TryInto%3CU%3E-for-T" class="impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/convert/mod.rs.html#798-800">Source</a><a href="#impl-TryInto%3CU%3E-for-T" class="anchor">§</a><h3 class="code-header">impl&lt;T, U&gt; <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryInto.html" title="trait core::convert::TryInto">TryInto</a>&lt;U&gt; for T<div class="where">where
+    U: <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryFrom.html" title="trait core::convert::TryFrom">TryFrom</a>&lt;T&gt;,</div></h3></section></summary><div class="impl-items"><details class="toggle" open><summary><section id="associatedtype.Error-1" class="associatedtype trait-impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/convert/mod.rs.html#802">Source</a><a href="#associatedtype.Error-1" class="anchor">§</a><h4 class="code-header">type <a href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryInto.html#associatedtype.Error" class="associatedtype">Error</a> = &lt;U as <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryFrom.html" title="trait core::convert::TryFrom">TryFrom</a>&lt;T&gt;&gt;::<a class="associatedtype" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryFrom.html#associatedtype.Error" title="type core::convert::TryFrom::Error">Error</a></h4></section></summary><div class='docblock'>The type returned in the event of a conversion error.</div></details><details class="toggle method-toggle" open><summary><section id="method.try_into" class="method trait-impl"><a class="src rightside" href="https://doc.rust-lang.org/1.100.1/src/core/convert/mod.rs.html#805">Source</a><a href="#method.try_into" class="anchor">§</a><h4 class="code-header">fn <a href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryInto.html#tymethod.try_into" class="fn">try_into</a>(self) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;U, &lt;U as <a class="trait" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryFrom.html" title="trait core::convert::TryFrom">TryFrom</a>&lt;T&gt;&gt;::<a class="associatedtype" href="https://doc.rust-lang.org/1.100.1/core/convert/trait.TryFrom.html#associatedtype.Error" title="type core::convert::TryFrom::Error">Error</a>&gt;</h4></section></summary><div class='docblock'>Performs the conversion.</div></details></div></details></div></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

@@ -1,0 +1,143 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Strict subsumption partial order for UFCS &#38; free-function overload resolution and cross-module overload merging (`LANGUAGE.md §3.6`)."><title>bf_types::overload - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_types" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module overload</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_types/index.html">bf_<wbr>types</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module overload</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#role-in-bf-types" title="Role in `bf-types`">Role in <code>bf-types</code></a></li><li><a href="#two-relations-matching-vs-subsumption" title="Two Relations: Matching vs. Subsumption">Two Relations: Matching vs. Subsumption</a></li><li><a href="#specificity-hierarchy" title="Specificity Hierarchy">Specificity Hierarchy</a></li><li><a href="#core-invariants" title="Core Invariants">Core Invariants</a></li></ul><h3><a href="#enums">Module Items</a></h3><ul class="block"><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>types</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_types</a></div><h1>Module <span>overload</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_types/overload.rs.html#1-839">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Strict subsumption partial order for UFCS &amp; free-function overload resolution
+and cross-module overload merging (<code>LANGUAGE.md §3.6</code>).</p>
+<h2 id="role-in-bf-types"><a class="doc-anchor" href="#role-in-bf-types">§</a>Role in <code>bf-types</code></h2>
+<ul>
+<li><strong>Call-site dispatch</strong>: <a href="fn.resolve_overload.html" title="fn bf_types::overload::resolve_overload"><code>resolve_overload</code></a> selects the unique most-specific matching
+candidate for a receiver type, or reports ambiguity without consulting declaration order.
+<code>TypeChecker::resolve_fn_overload</code> adapts function signatures into <code>(FnId, Option&lt;Ty&gt;)</code> pairs.</li>
+<li><strong>Collision detection</strong>: <a href="fn.receiver_signatures_collide.html" title="fn bf_types::overload::receiver_signatures_collide"><code>receiver_signatures_collide</code></a> flags mutually subsuming receiver
+signatures for duplicate local definitions (<code>E_DUPLICATE_FN</code>) and conflicting cross-module
+imports (<code>E_IMPORT_COLLISION</code>).</li>
+<li><strong>Shared pattern matching</strong>: <a href="fn.match_ty.html" title="fn bf_types::overload::match_ty"><code>match_ty</code></a> provides consistency-checked type/const pattern
+matching reused by <a href="fn.receiver_matches_param.html" title="fn bf_types::overload::receiver_matches_param"><code>receiver_matches_param</code></a> and interface checking in <code>interfaces</code>.</li>
+</ul>
+<h2 id="two-relations-matching-vs-subsumption"><a class="doc-anchor" href="#two-relations-matching-vs-subsumption">§</a>Two Relations: Matching vs. Subsumption</h2>
+<ul>
+<li><strong>Matching (<a href="fn.receiver_matches_param.html" title="fn bf_types::overload::receiver_matches_param"><code>receiver_matches_param</code></a> / <a href="fn.match_ty.html" title="fn bf_types::overload::match_ty"><code>match_ty</code></a>)</strong>: Checks whether a receiver expression
+can satisfy a parameter pattern at a call site, allowing site-local lossless numeric widening
+(<code>widening::can_widen</code>), <code>T -&gt; T?</code> nullable widening, literal-to-any-width matching, and
+consistent binding of repeated parameter type/const variables.</li>
+<li><strong>Subsumption (<a href="fn.subsumes.html" title="fn bf_types::overload::subsumes"><code>subsumes</code></a>)</strong>: Computes the reflexive, transitive specificity preorder
+<code>a &lt;= b</code>, meaning every concrete receiver accepted by <code>a</code> is also accepted by <code>b</code>.
+Unlike matching, subsumption forbids implicit widening and treats unconstrained literal
+variables strictly as their default concrete types (<code>i64</code> / <code>f64</code>).</li>
+</ul>
+<h2 id="specificity-hierarchy"><a class="doc-anchor" href="#specificity-hierarchy">§</a>Specificity Hierarchy</h2>
+<p>Under strict subsumption (<code>A &lt; B</code> iff <code>A &lt;= B</code> and not <code>B &lt;= A</code>):</p>
+<ol>
+<li>Exact nominal type (<code>Admin</code>)</li>
+<li>Closed structural record (<code>{ name: Str, role: Str }</code>)</li>
+<li>More-specific open row (<code>{ name: Str, role: Str, ..r }</code> &gt; <code>{ name: Str, ..r }</code>;
+required <code>port: Int</code> &gt; optional <code>port?: Int</code>; concrete <code>Int</code> &gt; generic <code>T</code>)</li>
+<li>Less-specific open row (<code>{ name: Str, ..r }</code>)</li>
+<li>Unconstrained generic (<code>[T]</code>)</li>
+</ol>
+<h2 id="core-invariants"><a class="doc-anchor" href="#core-invariants">§</a>Core Invariants</h2>
+<ul>
+<li>Incomparable ties (e.g. <code>{ name, age, ..r }</code> vs <code>{ name, role, ..r }</code>) ALWAYS produce
+<a href="enum.OverloadResolution.html#variant.Ambiguous" title="variant bf_types::overload::OverloadResolution::Ambiguous"><code>OverloadResolution::Ambiguous</code></a> (<code>E_AMBIGUOUS_CALL</code>) rather than breaking ties by
+declaration order.</li>
+<li>Opaque nominal records never match or subsume open structural rows, preserving module
+encapsulation (<code>LANGUAGE.md §3.3</code>).</li>
+<li>None of the queries in this module mutate <a href="../struct.TypeSubst.html" title="struct bf_types::TypeSubst"><code>TypeSubst</code></a>; temporary variable bindings live
+only for the duration of a single match call.</li>
+</ul>
+</div></details><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.OverloadResolution.html" title="enum bf_types::overload::OverloadResolution">Overload<wbr>Resolution</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Outcome of resolving a receiver type against a set of overload candidates.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.const_subsumes.html" title="fn bf_types::overload::const_subsumes">const_<wbr>subsumes</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Subsumption preorder on compile-time dimensions (<code>a &lt;= b</code>).</dd><dt><a class="fn" href="fn.instantiate_nominal_record_fields.html" title="fn bf_types::overload::instantiate_nominal_record_fields">instantiate_<wbr>nominal_<wbr>record_<wbr>fields</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Instantiates a nominal record definition’s fields with concrete or symbolic generic arguments.</dd><dt><a class="fn" href="fn.match_const_dim.html" title="fn bf_types::overload::match_const_dim">match_<wbr>const_<wbr>dim</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Checks whether a receiver array/const dimension <code>actual</code> matches pattern dimension <code>param</code>.</dd><dt><a class="fn" href="fn.match_ty.html" title="fn bf_types::overload::match_ty">match_<wbr>ty</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Recursively checks whether <code>recv</code> matches pattern <code>param</code>, enforcing consistent bindings for
+repeated type and const variables in <code>param</code>.</dd><dt><a class="fn" href="fn.receiver_matches_param.html" title="fn bf_types::overload::receiver_matches_param">receiver_<wbr>matches_<wbr>param</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Checks whether a concrete or partially-inferred receiver type <code>recv</code> can match parameter
+pattern <code>param</code>.</dd><dt><a class="fn" href="fn.receiver_signatures_collide.html" title="fn bf_types::overload::receiver_signatures_collide">receiver_<wbr>signatures_<wbr>collide</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns <code>true</code> if two function receiver signatures are equivalent (mutually subsuming),
+meaning they collide and cannot coexist in the same UFCS overload set (<code>LANGUAGE.md §2.4, §3.6</code>).</dd><dt><a class="fn" href="fn.record_fields_match.html" title="fn bf_types::overload::record_fields_match">record_<wbr>fields_<wbr>match</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Matches a receiver record’s field map and openness against a parameter record pattern.</dd><dt><a class="fn" href="fn.record_subsumes.html" title="fn bf_types::overload::record_subsumes">record_<wbr>subsumes</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Checks whether record pattern <code>a</code> (with optional row-tail lack set <code>lacks_a</code>) is subsumed by
+record pattern <code>b</code> (with optional row-tail lack set <code>lacks_b</code>).</dd><dt><a class="fn" href="fn.resolve_overload.html" title="fn bf_types::overload::resolve_overload">resolve_<wbr>overload</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Resolves the most-specific matching overload among <code>candidates</code> for receiver type <code>recv_ty</code>.</dd><dt><a class="fn" href="fn.strictly_more_specific.html" title="fn bf_types::overload::strictly_more_specific">strictly_<wbr>more_<wbr>specific</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Strict subsumption <code>a &lt; b</code>: returns <code>true</code> iff <code>a &lt;= b</code> and not <code>b &lt;= a</code>.</dd><dt><a class="fn" href="fn.subst_simple_ty.html" title="fn bf_types::overload::subst_simple_ty">subst_<wbr>simple_<wbr>ty</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Resolves <code>ty</code> through <code>subst</code> and replaces free type and const variables using <code>tv_map</code> and <code>cv_map</code>.</dd><dt><a class="fn" href="fn.subsumes.html" title="fn bf_types::overload::subsumes">subsumes</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns <code>true</code> if receiver pattern <code>a</code> is subsumed by (at least as specific as) <code>b</code> (<code>a &lt;= b</code>),
+meaning every concrete type accepted by <code>a</code> is also accepted by <code>b</code>.</dd><dt><a class="fn" href="fn.types_compatible.html" title="fn bf_types::overload::types_compatible">types_<wbr>compatible</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns <code>true</code> if two types resolve to structurally identical values under <code>subst</code>.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

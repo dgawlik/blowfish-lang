@@ -1,0 +1,125 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Compile-time constant dimension (`ConstDim`) algebra and checked constant integer evaluation for const generics (`[T; N]`, `[T; N + 1]`) and immortal `.rodata` `const` items (`LANGUAGE.md §3.9, §9`)."><title>bf_types::const_eval - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_types" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module const_eval</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_types/index.html">bf_<wbr>types</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module const_<wbr>eval</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#role-in-bf-types" title="Role in `bf-types`">Role in <code>bf-types</code></a></li><li><a href="#core-invariants" title="Core Invariants">Core Invariants</a></li></ul><h3><a href="#enums">Module Items</a></h3><ul class="block"><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>types</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_types</a></div><h1>Module <span>const_<wbr>eval</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_types/const_eval.rs.html#1-569">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Compile-time constant dimension (<code>ConstDim</code>) algebra and checked constant integer
+evaluation for const generics (<code>[T; N]</code>, <code>[T; N + 1]</code>) and immortal <code>.rodata</code> <code>const</code>
+items (<code>LANGUAGE.md §3.9, §9</code>).</p>
+<h2 id="role-in-bf-types"><a class="doc-anchor" href="#role-in-bf-types">§</a>Role in <code>bf-types</code></h2>
+<ul>
+<li><strong>Symbolic dimensions (<a href="enum.ConstDim.html" title="enum bf_types::const_eval::ConstDim"><code>ConstDim</code></a>)</strong>: Represent array lengths throughout type
+checking, unification, generic instantiation, and Stage 3 monomorphization:
+<ul>
+<li>Unification (<code>Subst::unify_const_dim</code>) normalizes dimensions with
+<a href="enum.ConstDim.html#method.resolve_and_simplify" title="method bf_types::const_eval::ConstDim::resolve_and_simplify"><code>ConstDim::resolve_and_simplify</code></a> and guards against cyclic bindings with
+<a href="enum.ConstDim.html#method.contains_var" title="method bf_types::const_eval::ConstDim::contains_var"><code>ConstDim::contains_var</code></a>.</li>
+<li>Generic instantiation and overload resolution freshen or remap const parameters via
+<a href="enum.ConstDim.html#method.substitute_vars" title="method bf_types::const_eval::ConstDim::substitute_vars"><code>ConstDim::substitute_vars</code></a> and discover free parameters via
+<a href="enum.ConstDim.html#method.collect_vars" title="method bf_types::const_eval::ConstDim::collect_vars"><code>ConstDim::collect_vars</code></a>.</li>
+<li>Monomorphization (<code>mono</code>) lowers resolved dimensions to concrete <code>usize</code> values with
+<a href="enum.ConstDim.html#method.eval_concrete" title="method bf_types::const_eval::ConstDim::eval_concrete"><code>ConstDim::eval_concrete</code></a> and validates deferred const equality constraints.</li>
+</ul>
+</li>
+<li><strong>Checked <code>const</code> integer evaluation</strong>: <a href="fn.check_signed_range.html" title="fn bf_types::const_eval::check_signed_range"><code>check_signed_range</code></a>,
+<a href="fn.check_unsigned_range.html" title="fn bf_types::const_eval::check_unsigned_range"><code>check_unsigned_range</code></a>, and <a href="fn.eval_const_int_binop.html" title="fn bf_types::const_eval::eval_const_int_binop"><code>eval_const_int_binop</code></a> enforce target-width bounds and
+trap arithmetic errors when evaluating compile-time <code>const</code> expressions.</li>
+</ul>
+<h2 id="core-invariants"><a class="doc-anchor" href="#core-invariants">§</a>Core Invariants</h2>
+<ul>
+<li>All arithmetic uses checked operations and reports errors as diagnostic messages rather
+than wrapping or panicking.</li>
+<li>Transitive variable resolution in <a href="enum.ConstDim.html#method.resolve_and_simplify" title="method bf_types::const_eval::ConstDim::resolve_and_simplify"><code>ConstDim::resolve_and_simplify</code></a> is depth-bounded
+so cyclic binding chains cannot cause unbounded recursion.</li>
+<li><code>isize</code> and <code>usize</code> range checks assume 64-bit bounds for deterministic compilation.</li>
+</ul>
+</div></details><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.ConstDim.html" title="enum bf_types::const_eval::ConstDim">Const<wbr>Dim</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Symbolic or concrete compile-time array length (<code>usize</code>).</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.check_signed_range.html" title="fn bf_types::const_eval::check_signed_range">check_<wbr>signed_<wbr>range</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Validates that a signed <code>i128</code> fits within the representable range of <code>k</code>.</dd><dt><a class="fn" href="fn.check_unsigned_range.html" title="fn bf_types::const_eval::check_unsigned_range">check_<wbr>unsigned_<wbr>range</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Validates that an unsigned <code>u128</code> fits within the representable range of <code>k</code>.</dd><dt><a class="fn" href="fn.eval_const_int_binop.html" title="fn bf_types::const_eval::eval_const_int_binop">eval_<wbr>const_<wbr>int_<wbr>binop</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Evaluates a checked binary arithmetic or comparison operator on two <code>HirConstVal</code>
+integers of the same <code>IntKind</code>.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

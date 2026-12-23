@@ -1,0 +1,126 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Foreign function ABI lowering for Blowfish imports and exports."><title>bf_codegen::foreign - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_codegen" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module foreign</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_codegen/index.html">bf_<wbr>codegen</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module foreign</a></h2><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>codegen</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_codegen</a></div><h1>Module <span>foreign</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_codegen/foreign.rs.html#1-1375">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Foreign function ABI lowering for Blowfish imports and exports.</p>
+<p>This module translates stage 4 foreign function declarations (<code>IrFunction</code> with
+<code>foreign.is_some()</code>) into Cranelift CLIF wrapper functions using one of two ABIs:</p>
+<ul>
+<li><strong>Direct native C ABI</strong> (<code>extern "C"</code> imports and <code>pub extern "C" fn</code> exports
+in modules without Rust imports): lowers directly to the target platform’s C
+calling convention (<code>SystemV</code>, <code>WindowsFastcall</code>, or <code>AAPCS64</code> / <code>AppleAarch64</code>)
+inside Cranelift with zero Rust/Cargo shims. Handles composite layout, ABI
+register/stack classification, runtime invariant validation (<code>Bool</code> normalization
+and non-null <code>RawPtr</code> traps), copy-on-write safety for <code>mut</code> parameters, and
+Perceus reference-counting ownership across the boundary.</li>
+<li><strong>Slot-array adapter ABI</strong> (<code>extern "rust"</code> imports, and exports in modules
+that also invoke Rust bridges): calls or exposes private <code>__bf_import_{idx}</code> /
+<code>__bf_export_{idx}</code> symbols exchanging a flat array of pointers to Blowfish
+memory slots, paired with the bridge code compiled by <code>bf-cli::bridge</code>.</li>
+</ul>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.CSigPlan.html" title="struct bf_codegen::foreign::CSigPlan">CSig<wbr>Plan</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Complete lowered native C signature and marshaling plan for a foreign function.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.AbiFamily.html" title="enum bf_codegen::foreign::AbiFamily">AbiFamily</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Target C calling-convention family governing aggregate classification.</dd><dt><a class="enum" href="enum.CPass.html" title="enum bf_codegen::foreign::CPass">CPass</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Describes how a single C ABI parameter or return value is lowered across the
+native call boundary.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.abi_family.html" title="fn bf_codegen::foreign::abi_family">abi_<wbr>family</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Maps a Cranelift <code>TargetIsa</code> to its corresponding <a href="enum.AbiFamily.html" title="enum bf_codegen::foreign::AbiFamily"><code>AbiFamily</code></a>.</dd><dt><a class="fn" href="fn.build_c_signature.html" title="fn bf_codegen::foreign::build_c_signature">build_<wbr>c_<wbr>signature</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Builds a <a href="struct.CSigPlan.html" title="struct bf_codegen::foreign::CSigPlan"><code>CSigPlan</code></a> for <code>func</code> targeting <code>isa</code>.</dd><dt><a class="fn" href="fn.c_export.html" title="fn bf_codegen::foreign::c_export">c_<wbr>export</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Declares, builds, verifies, and defines a native <code>extern "C"</code> export thunk
+wrapping the compiled internal Blowfish function <code>body</code>.</dd><dt><a class="fn" href="fn.c_import.html" title="fn bf_codegen::foreign::c_import">c_<wbr>import</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Lowers an <code>extern "C"</code> import directly into <code>ctx</code> using the target’s native
+C calling convention.</dd><dt><a class="fn" href="fn.c_layout.html" title="fn bf_codegen::foreign::c_layout">c_<wbr>layout</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Computes the C ABI <code>(size, align)</code> in bytes for an FFI-compatible <code>IrType</code>.</dd><dt><a class="fn" href="fn.c_record_offsets.html" title="fn bf_codegen::foreign::c_record_offsets">c_<wbr>record_<wbr>offsets</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Computes <code>(byte_offset, field_type)</code> for each field of a C-ABI nominal record,
+aligned according to <a href="fn.c_layout.html" title="fn bf_codegen::foreign::c_layout"><code>c_layout</code></a>.</dd><dt><a class="fn" href="fn.classify_c_type.html" title="fn bf_codegen::foreign::classify_c_type">classify_<wbr>c_<wbr>type</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Classifies an <code>IrType</code> into its native <a href="enum.CPass.html" title="enum bf_codegen::foreign::CPass"><code>CPass</code></a> mechanism for the given
+<code>AbiFamily</code> and direction (<code>is_return</code>).</dd><dt><a class="fn" href="fn.collect_c_leaves.html" title="fn bf_codegen::foreign::collect_c_leaves">collect_<wbr>c_<wbr>leaves</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Recursively collects leaf <code>(byte_offset, byte_size, is_float, clif_type)</code>
+tuples for composite C ABI classification. Zero-sized <code>Unit</code> fields are skipped.</dd><dt><a class="fn" href="fn.emit_bf_to_c.html" title="fn bf_codegen::foreign::emit_bf_to_c">emit_<wbr>bf_<wbr>to_<wbr>c</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Copies a Blowfish value stored in <code>bf_slot</code> into contiguous C memory at <code>c_dst</code>.</dd><dt><a class="fn" href="fn.emit_c_to_bf.html" title="fn bf_codegen::foreign::emit_c_to_bf">emit_<wbr>c_<wbr>to_<wbr>bf</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Reads contiguous C memory at <code>c_src</code>, validates <code>Bool</code>/<code>RawPtr</code> invariants, and
+stores a valid Blowfish value (allocating an 8-byte-aligned Perceus box via
+<code>alloc_box</code> if <code>t.is_boxed()</code>) into <code>bf_slot</code>.</dd><dt><a class="fn" href="fn.emit_copy_bytes.html" title="fn bf_codegen::foreign::emit_copy_bytes">emit_<wbr>copy_<wbr>bytes</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Copies <code>len</code> bytes from <code>src</code> to <code>dst</code>.</dd><dt><a class="fn" href="fn.emit_trap_if_null_ptr.html" title="fn bf_codegen::foreign::emit_trap_if_null_ptr">emit_<wbr>trap_<wbr>if_<wbr>null_<wbr>ptr</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Emits a null-pointer guard that calls <code>trap_ref</code> and aborts with user trap
+code <code>1</code> if <code>val == 0</code>, preserving Blowfish’s non-null <code>RawPtr</code> invariant.</dd><dt><a class="fn" href="fn.emit_validate_c_mem.html" title="fn bf_codegen::foreign::emit_validate_c_mem">emit_<wbr>validate_<wbr>c_<wbr>mem</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Recursively validates and normalizes C-originating memory at <code>addr</code> in place.</dd><dt><a class="fn" href="fn.export.html" title="fn bf_codegen::foreign::export">export</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Declares, builds, verifies, and defines a foreign export wrapper for <code>body</code>.</dd><dt><a class="fn" href="fn.has_rust_imports.html" title="fn bf_codegen::foreign::has_rust_imports">has_<wbr>rust_<wbr>imports</a></dt><dd>Reports whether <code>ir</code> contains any <code>extern "rust"</code> import (identified by
+<code>ForeignSig::source</code> being <code>Some</code>).</dd><dt><a class="fn" href="fn.hfa_info.html" title="fn bf_codegen::foreign::hfa_info">hfa_<wbr>info</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Checks whether <code>t</code> is an AArch64 Homogeneous Floating-point Aggregate (1..=4
+identical <code>f32</code>/<code>f64</code> leaf fields with no internal or trailing padding).</dd><dt><a class="fn" href="fn.import.html" title="fn bf_codegen::foreign::import">import</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Lowers a foreign import function body into <code>ctx</code>.</dd><dt><a class="fn" href="fn.is_c_flat.html" title="fn bf_codegen::foreign::is_c_flat">is_<wbr>c_<wbr>flat</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns <code>true</code> when Blowfish’s payload memory matches the C layout byte-for-byte.</dd><dt><a class="fn" href="fn.load_c_chunks.html" title="fn bf_codegen::foreign::load_c_chunks">load_<wbr>c_<wbr>chunks</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Loads <code>CPass::Regs</code> register chunks from <code>c_buf</code> into SSA values.</dd><dt><a class="fn" href="fn.needs_c_validation.html" title="fn bf_codegen::foreign::needs_c_validation">needs_<wbr>c_<wbr>validation</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns <code>true</code> if a value crossing from C into Blowfish contains any <code>Bool</code>
+(requiring normalization to <code>0</code>/<code>1</code>) or non-nullable <code>RawPtr</code> (requiring a
+null-pointer trap).</dd><dt><a class="fn" href="fn.release.html" title="fn bf_codegen::foreign::release">release</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Emits a Perceus <code>ops_drop</code> call for the value stored at <code>addr</code> if <code>t</code> is
+reference-counted. No-ops for non-RC types.</dd><dt><a class="fn" href="fn.slot_types.html" title="fn bf_codegen::foreign::slot_types">slot_<wbr>types</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns the ordered sequence of types placed in the slot-array adapter ABI:
+all parameters, followed by the return type, followed by each <code>mut</code> parameter
+type for write-back.</dd><dt><a class="fn" href="fn.store_c_chunks.html" title="fn bf_codegen::foreign::store_c_chunks">store_<wbr>c_<wbr>chunks</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Stores SSA values for <code>CPass::Regs</code> register chunks into <code>c_buf</code>.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

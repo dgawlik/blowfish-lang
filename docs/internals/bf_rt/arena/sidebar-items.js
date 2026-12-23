@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Recipe"],"fn":["bf_rt_c_field","composite_field_offsets","mem_layout","range_eq","range_hash","range_to_str","transfer","variant_payload_layout"],"struct":["NativeDescriptors","TypeOpsArena"]};

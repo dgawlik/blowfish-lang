@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["PRELUDE"],"fn":["expand_implementations","instantiate_signature","named","spelling","substitute_type"],"struct":["Head","Method","MethodCall","ObjectMethod","Registry"]};

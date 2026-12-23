@@ -1,0 +1,126 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Weak-reference sidecar table and unified biased Perceus reference counting."><title>bf_rt::weak - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_rt" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module weak</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_rt/index.html">bf_rt</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module weak</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#weak-handle-encoding" title="Weak Handle Encoding">Weak Handle Encoding</a></li><li><a href="#lifetime--anti-resurrection-invariant" title="Lifetime &#38; Anti-Resurrection Invariant">Lifetime &amp; Anti-Resurrection Invariant</a></li><li><a href="#signed-counter-convention" title="Signed Counter Convention">Signed Counter Convention</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#constants" title="Constants">Constants</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>rt</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_rt</a></div><h1>Module <span>weak</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_rt/weak.rs.html#1-421">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Weak-reference sidecar table and unified biased Perceus reference counting.</p>
+<p>This module implements weak handles (<code>Weak[T]</code>) and the shared strong-reference
+operations (<a href="fn.retain.html" title="fn bf_rt::weak::retain"><code>retain</code></a>, <a href="fn.release.html" title="fn bf_rt::weak::release"><code>release</code></a>, <a href="fn.bf_rt_side_dup.html" title="fn bf_rt::weak::bf_rt_side_dup"><code>bf_rt_side_dup</code></a>, <a href="fn.bf_rt_side_drop.html" title="fn bf_rt::weak::bf_rt_side_drop"><code>bf_rt_side_drop</code></a>) that
+cooperate with the 8-byte <a href="../mem/struct.BfHeader.html" title="struct bf_rt::mem::BfHeader"><code>BfHeader</code></a> layout defined in <a href="../mem/index.html" title="mod bf_rt::mem"><code>crate::mem</code></a>:</p>
+<ul>
+<li><code>header &gt; 0</code> (<code>1, 2, ...</code>): thread-local inline non-atomic strong RC.</li>
+<li><code>header == 0</code>: immortal static <code>.rodata</code> sentinel (retain/release are no-ops;
+weak handles tag the object pointer directly with LSB <code>1</code>).</li>
+<li><code>header &lt; 0</code> and even (<code>-2, -4, ...</code>): shared-immutable inline atomic strong RC,
+stepped by <code>2</code> per retain/release (<code>strong = -h / 2</code>).</li>
+<li><code>header &lt; 0</code> and odd: tagged pointer to a heap-allocated <a href="struct.SideTableEntry.html" title="struct bf_rt::weak::SideTableEntry"><code>SideTableEntry</code></a>
+(<code>entry_ptr | TAG</code>).</li>
+</ul>
+<h2 id="weak-handle-encoding"><a class="doc-anchor" href="#weak-handle-encoding">§</a>Weak Handle Encoding</h2>
+<p>A C-ABI weak handle is a <code>usize</code> with three mutually exclusive representations:</p>
+<ul>
+<li><code>0</code>: null weak handle.</li>
+<li><code>w &amp; 1 != 0</code>: immortal object pointer with its low bit set (<code>obj_ptr | 1</code>);
+always alive and upgrades return <code>w &amp; !1</code> without touching any counter.</li>
+<li>non-zero even <code>w</code>: 8-byte-aligned pointer to a live <a href="struct.SideTableEntry.html" title="struct bf_rt::weak::SideTableEntry"><code>SideTableEntry</code></a>.</li>
+</ul>
+<h2 id="lifetime--anti-resurrection-invariant"><a class="doc-anchor" href="#lifetime--anti-resurrection-invariant">§</a>Lifetime &amp; Anti-Resurrection Invariant</h2>
+<p>A live object owns one implicit weak reference. A successful upgrade acquires a
+strong count before reading <code>obj_ptr</code>, so the transition of <code>strong_rc</code> to zero
+permanently excludes resurrection even while the payload destructor runs. The
+object’s implicit weak reference is held through destruction so the sidecar
+stays valid if the object drops a weak handle pointing to itself.</p>
+<h2 id="signed-counter-convention"><a class="doc-anchor" href="#signed-counter-convention">§</a>Signed Counter Convention</h2>
+<p>Inside <a href="struct.SideTableEntry.html" title="struct bf_rt::weak::SideTableEntry"><code>SideTableEntry</code></a>, both <code>strong_rc</code> and <code>weak_rc</code> mirror the inline header
+sign convention: positive counts are thread-confined and updated non-atomically,
+negative counts are shared across threads and updated atomically toward <code>0</code> (via
+<a href="../transfer/index.html" title="mod bf_rt::transfer"><code>crate::transfer</code></a> publication), and <code>0</code> denotes a dead/finalized count.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.SideTableEntry.html" title="struct bf_rt::weak::SideTableEntry">Side<wbr>Table<wbr>Entry</a></dt><dd>Heap-allocated control block tracking strong and weak owners for an observed object.</dd></dl><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.TAG.html" title="constant bf_rt::weak::TAG">TAG</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Header tag applied to a <a href="struct.SideTableEntry.html" title="struct bf_rt::weak::SideTableEntry"><code>SideTableEntry</code></a> pointer inside <a href="../mem/struct.BfHeader.html#structfield.header" title="field bf_rt::mem::BfHeader::header"><code>BfHeader::header</code></a>.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.bf_rt_side_drop.html" title="fn bf_rt::weak::bf_rt_side_drop">bf_<wbr>rt_<wbr>side_<wbr>drop</a><sup title="unsafe function">⚠</sup></dt><dd>C-ABI entrypoint that releases one strong reference on a sidecar-capable object.</dd><dt><a class="fn" href="fn.bf_rt_side_dup.html" title="fn bf_rt::weak::bf_rt_side_dup">bf_<wbr>rt_<wbr>side_<wbr>dup</a><sup title="unsafe function">⚠</sup></dt><dd>C-ABI entrypoint that retains one strong reference on a sidecar-capable object.</dd><dt><a class="fn" href="fn.bf_rt_weak_drop.html" title="fn bf_rt::weak::bf_rt_weak_drop">bf_<wbr>rt_<wbr>weak_<wbr>drop</a><sup title="unsafe function">⚠</sup></dt><dd>Releases one weak reference, freeing the <a href="struct.SideTableEntry.html" title="struct bf_rt::weak::SideTableEntry"><code>SideTableEntry</code></a> when the last weak drops.</dd><dt><a class="fn" href="fn.bf_rt_weak_dup.html" title="fn bf_rt::weak::bf_rt_weak_dup">bf_<wbr>rt_<wbr>weak_<wbr>dup</a><sup title="unsafe function">⚠</sup></dt><dd>Increments the weak reference count of a sidecar-backed weak handle.</dd><dt><a class="fn" href="fn.bf_rt_weak_is_alive.html" title="fn bf_rt::weak::bf_rt_weak_is_alive">bf_<wbr>rt_<wbr>weak_<wbr>is_<wbr>alive</a><sup title="unsafe function">⚠</sup></dt><dd>Returns <code>1</code> if the weak handle appears to reference a live object, or <code>0</code> otherwise.</dd><dt><a class="fn" href="fn.bf_rt_weak_new.html" title="fn bf_rt::weak::bf_rt_weak_new">bf_<wbr>rt_<wbr>weak_<wbr>new</a><sup title="unsafe function">⚠</sup></dt><dd>Creates or clones a weak handle referencing <code>obj</code>.</dd><dt><a class="fn" href="fn.bf_rt_weak_upgrade.html" title="fn bf_rt::weak::bf_rt_weak_upgrade">bf_<wbr>rt_<wbr>weak_<wbr>upgrade</a><sup title="unsafe function">⚠</sup></dt><dd>Attempts to upgrade a weak handle into an owned strong reference.</dd><dt><a class="fn" href="fn.decrement.html" title="fn bf_rt::weak::decrement">decrement</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Decrements a signed sidecar counter (<code>strong_rc</code> or <code>weak_rc</code>) toward zero.</dd><dt><a class="fn" href="fn.free_entry.html" title="fn bf_rt::weak::free_entry">free_<wbr>entry</a><span title="Restricted Visibility">&nbsp;🔒</span> <sup title="unsafe function">⚠</sup></dt><dd>Frees a <a href="struct.SideTableEntry.html" title="struct bf_rt::weak::SideTableEntry"><code>SideTableEntry</code></a> allocation and updates <code>STAT_SIDECARS_FREED</code> telemetry.</dd><dt><a class="fn" href="fn.header.html" title="fn bf_rt::weak::header">header</a><span title="Restricted Visibility">&nbsp;🔒</span> <sup title="unsafe function">⚠</sup></dt><dd>Loads an object’s 8-byte biased RC header with <code>Acquire</code> ordering.</dd><dt><a class="fn" href="fn.increment.html" title="fn bf_rt::weak::increment">increment</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Increments a signed sidecar counter (<code>strong_rc</code> or <code>weak_rc</code>) away from zero.</dd><dt><a class="fn" href="fn.observer_unique.html" title="fn bf_rt::weak::observer_unique">observer_<wbr>unique</a><span title="Restricted Visibility">&nbsp;🔒</span> <sup title="unsafe function">⚠</sup></dt><dd>Returns <code>true</code> if <code>obj</code> has exactly one thread-local strong owner, even if weakly observed.</dd><dt><a class="fn" href="fn.release.html" title="fn bf_rt::weak::release">release</a><span title="Restricted Visibility">&nbsp;🔒</span> <sup title="unsafe function">⚠</sup></dt><dd>Consumes one strong owner and invokes <code>destroy</code> exactly once on the winning thread.</dd><dt><a class="fn" href="fn.retain.html" title="fn bf_rt::weak::retain">retain</a><span title="Restricted Visibility">&nbsp;🔒</span> <sup title="unsafe function">⚠</sup></dt><dd>Acquires one strong reference to <code>obj</code>, supporting inline, immortal, and sidecar headers.</dd><dt><a class="fn" href="fn.shared_change.html" title="fn bf_rt::weak::shared_change">shared_<wbr>change</a><span title="Restricted Visibility">&nbsp;🔒</span> <sup title="unsafe function">⚠</sup></dt><dd>Cold path for retaining or releasing an object whose header is negative.</dd><dt><a class="fn" href="fn.side.html" title="fn bf_rt::weak::side">side</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Extracts the raw <a href="struct.SideTableEntry.html" title="struct bf_rt::weak::SideTableEntry"><code>SideTableEntry</code></a> pointer from a tagged negative header value.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ExhCtor","ExhPat"],"type":["PatBindings","_PatUnused"]};

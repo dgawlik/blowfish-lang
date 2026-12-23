@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["alloc_slot_for_type","clif_types","composite_field_offsets","int_clif_type","load_val_from_mem","mem_layout","store_val_to_mem","variant_arm_payload_offsets","variant_arms_of","variant_payload_layout","variant_payload_qwords"]};

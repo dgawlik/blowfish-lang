@@ -1,0 +1,123 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Flow-sensitive nullability smart-cast tracking with `mut` write invalidation (`LANGUAGE.md §3.2`)."><title>bf_types::smart_cast - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_types" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module smart_cast</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_types/index.html">bf_<wbr>types</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module smart_<wbr>cast</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#supported-refinements" title="Supported Refinements">Supported Refinements</a></li><li><a href="#invalidation-rules" title="Invalidation Rules">Invalidation Rules</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#functions" title="Functions">Functions</a></li><li><a href="#types" title="Type Aliases">Type Aliases</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>types</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_types</a></div><h1>Module <span>smart_<wbr>cast</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_types/smart_cast.rs.html#1-495">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Flow-sensitive nullability smart-cast tracking with <code>mut</code> write invalidation (<code>LANGUAGE.md §3.2</code>).</p>
+<p>This module provides the pure AST- and state-level building blocks used by <code>bf-types</code> to narrow
+nullable places (<code>T?</code> → <code>T</code>) along control-flow paths and to soundly revoke those narrowings
+whenever storage could be mutated. The type checker in <code>crates/bf-types/src/lib.rs</code> owns the
+active <a href="struct.SmartCastState.html" title="struct bf_types::smart_cast::SmartCastState"><code>SmartCastState</code></a>, merges branches with <a href="struct.SmartCastState.html#method.intersect" title="method bf_types::smart_cast::SmartCastState::intersect"><code>SmartCastState::intersect</code></a>, and wraps
+proven non-null reads in <code>TypedExprKind::UnwrapNullable</code>.</p>
+<h2 id="supported-refinements"><a class="doc-anchor" href="#supported-refinements">§</a>Supported Refinements</h2>
+<p><a href="fn.analyze_cond_refinements.html" title="fn bf_types::smart_cast::analyze_cond_refinements"><code>analyze_cond_refinements</code></a> extracts proven non-null places (<code>x</code>, <code>cfg.port</code>, <code>a.b.c</code>, <code>t.0</code>)
+across:</p>
+<ul>
+<li><code>p != null</code>, <code>p == null</code>, and symmetric <code>null != p</code> / <code>null == p</code></li>
+<li><code>not cond</code> (swaps true- and false-branch refinements)</li>
+<li>Short-circuit <code>and</code> / <code>or</code> (e.g., <code>x != null and x.len() &gt; 0</code>, <code>x == null or x.len() == 0</code>)</li>
+<li>Control-flow constructs driven by the caller, including early divergence (<code>return</code>, <code>break</code>,
+<code>continue</code>, <code>panic</code>, <code>io.exit</code>), <code>while</code> conditions, and <code>match</code> guards</li>
+</ul>
+<h2 id="invalidation-rules"><a class="doc-anchor" href="#invalidation-rules">§</a>Invalidation Rules</h2>
+<ul>
+<li>Any write to <code>p</code> (<code>p = ...</code>, <code>p.f = ...</code>, <code>p[i] = ...</code>), <code>mut</code> call argument <code>foo(mut p)</code>, or
+<code>mut self</code> method call <code>p.push(...)</code> invalidates every active smart-cast whose path overlaps
+<code>p</code> (prefix or extension) via <a href="struct.SmartPlace.html#method.overlaps" title="method bf_types::smart_cast::SmartPlace::overlaps"><code>SmartPlace::overlaps</code></a>.</li>
+<li>Before checking a loop header or body, callers invoke <a href="fn.collect_mutated_var_names_in_block.html" title="fn bf_types::smart_cast::collect_mutated_var_names_in_block"><code>collect_mutated_var_names_in_block</code></a>
+(and <a href="fn.collect_mutated_in_expr.html" title="fn bf_types::smart_cast::collect_mutated_in_expr"><code>collect_mutated_in_expr</code></a> for header expressions) to pre-invalidate every local that
+may be mutated anywhere in the loop, preventing a pre-loop non-null proof from leaking into
+later iterations.</li>
+</ul>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.CondRefinements.html" title="struct bf_types::smart_cast::CondRefinements">Cond<wbr>Refinements</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Non-null refinements implied by the true and false outcomes of a boolean condition expression.</dd><dt><a class="struct" href="struct.SmartCastState.html" title="struct bf_types::smart_cast::SmartCastState">Smart<wbr>Cast<wbr>State</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Active set of places statically proven non-null at the current program point.</dd><dt><a class="struct" href="struct.SmartPlace.html" title="struct bf_types::smart_cast::SmartPlace">Smart<wbr>Place</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>A statically addressable place eligible for flow-sensitive smart-casting (<code>x</code>, <code>x.a.b</code>, <code>x.0</code>).</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.analyze_cond_refinements.html" title="fn bf_types::smart_cast::analyze_cond_refinements">analyze_<wbr>cond_<wbr>refinements</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Analyzes a boolean condition AST expression to extract non-null refinements for both branches.</dd><dt><a class="fn" href="fn.collect_mutated_in_expr.html" title="fn bf_types::smart_cast::collect_mutated_in_expr">collect_<wbr>mutated_<wbr>in_<wbr>expr</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Recursively records variable names potentially mutated within an AST expression into <code>out</code>.</dd><dt><a class="fn" href="fn.collect_mutated_in_stmt.html" title="fn bf_types::smart_cast::collect_mutated_in_stmt">collect_<wbr>mutated_<wbr>in_<wbr>stmt</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Recursively records variable names potentially mutated by a single statement, including
+assignment targets and nested sub-expressions/blocks.</dd><dt><a class="fn" href="fn.collect_mutated_var_names_in_block.html" title="fn bf_types::smart_cast::collect_mutated_var_names_in_block">collect_<wbr>mutated_<wbr>var_<wbr>names_<wbr>in_<wbr>block</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Collects all local variable names potentially mutated inside an AST block.</dd><dt><a class="fn" href="fn.extract_ast_smart_place.html" title="fn bf_types::smart_cast::extract_ast_smart_place">extract_<wbr>ast_<wbr>smart_<wbr>place</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Extracts a <a href="struct.SmartPlace.html" title="struct bf_types::smart_cast::SmartPlace"><code>SmartPlace</code></a> from an AST expression if it is a pure local/field/tuple-index chain.</dd><dt><a class="fn" href="fn.extract_place_prefix.html" title="fn bf_types::smart_cast::extract_place_prefix">extract_<wbr>place_<wbr>prefix</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Extracts a <a href="struct.SmartPlace.html" title="struct bf_types::smart_cast::SmartPlace"><code>SmartPlace</code></a> prefix from an assignment target [<code>Place</code>], stopping at the first
+dynamic <code>[idx]</code> projection.</dd><dt><a class="fn" href="fn.root_ident_of_expr.html" title="fn bf_types::smart_cast::root_ident_of_expr">root_<wbr>ident_<wbr>of_<wbr>expr</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns the root local identifier name of a place-like expression, peeling off field,
+tuple-index, and array-index projections.</dd></dl><h2 id="types" class="section-header">Type Aliases<a href="#types" class="anchor">§</a></h2><dl class="item-table"><dt><a class="type" href="type._Unused.html" title="type bf_types::smart_cast::_Unused">_Unused</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Suppresses unused import warning when <code>HashMap</code> is used by callers.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

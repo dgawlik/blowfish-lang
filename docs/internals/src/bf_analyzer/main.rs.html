@@ -1,0 +1,481 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates\bf-analyzer\src\main.rs`."><title>main.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_analyzer" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">bf_analyzer/</div>main.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Persistent, source-only editor analysis worker.
+<a href=#2 id=2 data-nosnippet>2</a>//!
+<a href=#3 id=3 data-nosnippet>3</a>//! Reads newline-delimited JSON snapshots from `stdin` and writes JSON replies
+<a href=#4 id=4 data-nosnippet>4</a>//! to `stdout`. Each request carries a complete list of modules in dependency
+<a href=#5 id=5 data-nosnippet>5</a>//! order, with the final element serving as the root (active editor) module.
+<a href=#6 id=6 data-nosnippet>6</a>//! The worker performs no filesystem reads, package builds, JIT compilation, or
+<a href=#7 id=7 data-nosnippet>7</a>//! execution of user code.
+<a href=#8 id=8 data-nosnippet>8</a>//!
+<a href=#9 id=9 data-nosnippet>9</a>//! # Protocol
+<a href=#10 id=10 data-nosnippet>10</a>//! - **Request**: JSON array of [`Module`] objects (`[{"name", "text", "imports"}, ...]`).
+<a href=#11 id=11 data-nosnippet>11</a>//! - **Response**: `{"diagnostics": [...], "types": [...]}` on success, where
+<a href=#12 id=12 data-nosnippet>12</a>//!   all span offsets are UTF-16 code-unit offsets (matching VS Code), or
+<a href=#13 id=13 data-nosnippet>13</a>//!   `{"error": "&lt;message&gt;"}` on malformed input, empty snapshots, or compiler
+<a href=#14 id=14 data-nosnippet>14</a>//!   panics.
+<a href=#15 id=15 data-nosnippet>15</a>//!
+<a href=#16 id=16 data-nosnippet>16</a>//! Diagnostic severities are encoded numerically as `1` (error) and `2`
+<a href=#17 id=17 data-nosnippet>17</a>//! (warning), and `types` entries are encoded as `[start, end, name, fields]`
+<a href=#18 id=18 data-nosnippet>18</a>//! tuples for source sites in the root module.
+<a href=#19 id=19 data-nosnippet>19</a>
+<a href=#20 id=20 data-nosnippet>20</a></span><span class="kw">use </span>bf_diagnostics::{DiagnosticBag, Severity, SourceDb};
+<a href=#21 id=21 data-nosnippet>21</a><span class="kw">use </span>bf_syntax::ast::{Item, Program};
+<a href=#22 id=22 data-nosnippet>22</a><span class="kw">use </span>bf_types::ModuleInput;
+<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span>serde::Deserialize;
+<a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>serde_json::{Value, json};
+<a href=#25 id=25 data-nosnippet>25</a><span class="kw">use </span>std::collections::HashMap;
+<a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span>std::io::{<span class="self">self</span>, BufRead, Write};
+<a href=#27 id=27 data-nosnippet>27</a>
+<a href=#28 id=28 data-nosnippet>28</a><span class="doccomment">/// A single source file within an editor analysis snapshot.
+<a href=#29 id=29 data-nosnippet>29</a></span><span class="attr">#[derive(Deserialize)]
+<a href=#30 id=30 data-nosnippet>30</a></span><span class="kw">struct </span>Module {
+<a href=#31 id=31 data-nosnippet>31</a>    <span class="doccomment">/// Canonical module name used for diagnostics and cross-module resolution.
+<a href=#32 id=32 data-nosnippet>32</a>    </span>name: String,
+<a href=#33 id=33 data-nosnippet>33</a>    <span class="doccomment">/// Full UTF-8 source text of the module.
+<a href=#34 id=34 data-nosnippet>34</a>    </span>text: String,
+<a href=#35 id=35 data-nosnippet>35</a>    <span class="doccomment">/// Per-module import namespace mapping local module paths (joined by `"::"`)
+<a href=#36 id=36 data-nosnippet>36</a>    /// to canonical module names.
+<a href=#37 id=37 data-nosnippet>37</a>    ///
+<a href=#38 id=38 data-nosnippet>38</a>    /// Each package has its own import namespace. Two packages can both
+<a href=#39 id=39 data-nosnippet>39</a>    /// have a local `"model"` module without referring to the same file.
+<a href=#40 id=40 data-nosnippet>40</a>    </span>imports: HashMap&lt;String, String&gt;,
+<a href=#41 id=41 data-nosnippet>41</a>}
+<a href=#42 id=42 data-nosnippet>42</a>
+<a href=#43 id=43 data-nosnippet>43</a><span class="doccomment">/// Rewrites non-`std` `use` declarations in `program` to canonical module names
+<a href=#44 id=44 data-nosnippet>44</a>/// using the module's local `imports` map.
+<a href=#45 id=45 data-nosnippet>45</a>///
+<a href=#46 id=46 data-nosnippet>46</a>/// Grouped imports (such as `use pkg::{a, b as c}`) are flattened into
+<a href=#47 id=47 data-nosnippet>47</a>/// individual `use` items so each entry can be resolved independently. For each
+<a href=#48 id=48 data-nosnippet>48</a>/// declaration, the longest matching prefix in `imports` is replaced with its
+<a href=#49 id=49 data-nosnippet>49</a>/// target name.
+<a href=#50 id=50 data-nosnippet>50</a>///
+<a href=#51 id=51 data-nosnippet>51</a>/// # Arguments
+<a href=#52 id=52 data-nosnippet>52</a>/// - `program`: Parsed AST whose top-level `Item::Use` nodes are rewritten in place.
+<a href=#53 id=53 data-nosnippet>53</a>/// - `imports`: Map from package-local `"::"`-delimited paths to canonical module names.
+<a href=#54 id=54 data-nosnippet>54</a></span><span class="kw">fn </span>qualify(program: <span class="kw-2">&amp;mut </span>Program, imports: <span class="kw-2">&amp;</span>HashMap&lt;String, String&gt;) {
+<a href=#55 id=55 data-nosnippet>55</a>    <span class="kw">if </span>imports.is_empty() {
+<a href=#56 id=56 data-nosnippet>56</a>        <span class="kw">return</span>;
+<a href=#57 id=57 data-nosnippet>57</a>    }
+<a href=#58 id=58 data-nosnippet>58</a>    <span class="kw">let </span><span class="kw-2">mut </span>items = Vec::new();
+<a href=#59 id=59 data-nosnippet>59</a>    <span class="kw">for </span>item <span class="kw">in </span>std::mem::take(<span class="kw-2">&amp;mut </span>program.items) {
+<a href=#60 id=60 data-nosnippet>60</a>        <span class="kw">let </span>Item::Use(<span class="kw-2">mut </span>decl) = item <span class="kw">else </span>{
+<a href=#61 id=61 data-nosnippet>61</a>            items.push(item);
+<a href=#62 id=62 data-nosnippet>62</a>            <span class="kw">continue</span>;
+<a href=#63 id=63 data-nosnippet>63</a>        };
+<a href=#64 id=64 data-nosnippet>64</a>        <span class="comment">// Standard library imports resolve against the built-in `std::*`
+<a href=#65 id=65 data-nosnippet>65</a>        // namespace rather than package-local import mappings.
+<a href=#66 id=66 data-nosnippet>66</a>        </span><span class="kw">if </span>decl.path.first().is_none_or(|p| p.node == <span class="string">"std"</span>) {
+<a href=#67 id=67 data-nosnippet>67</a>            items.push(Item::Use(decl));
+<a href=#68 id=68 data-nosnippet>68</a>            <span class="kw">continue</span>;
+<a href=#69 id=69 data-nosnippet>69</a>        }
+<a href=#70 id=70 data-nosnippet>70</a>        <span class="kw">let </span>group = std::mem::take(<span class="kw-2">&amp;mut </span>decl.group);
+<a href=#71 id=71 data-nosnippet>71</a>        <span class="kw">let </span><span class="kw-2">mut </span>add = |<span class="kw-2">mut </span>u: bf_syntax::ast::UseDecl| {
+<a href=#72 id=72 data-nosnippet>72</a>            <span class="kw">let </span>path: Vec&lt;<span class="kw">_</span>&gt; = u.path.iter().map(|p| p.node.clone()).collect();
+<a href=#73 id=73 data-nosnippet>73</a>            <span class="comment">// Match the longest prefix first so more specific mappings override
+<a href=#74 id=74 data-nosnippet>74</a>            // shorter parent module aliases.
+<a href=#75 id=75 data-nosnippet>75</a>            </span><span class="kw">for </span>n <span class="kw">in </span>(<span class="number">1</span>..=path.len()).rev() {
+<a href=#76 id=76 data-nosnippet>76</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(target) = imports.get(<span class="kw-2">&amp;</span>path[..n].join(<span class="string">"::"</span>)) {
+<a href=#77 id=77 data-nosnippet>77</a>                    <span class="comment">// When rewriting the entire path without an explicit alias,
+<a href=#78 id=78 data-nosnippet>78</a>                    // preserve the original leaf segment so references in the
+<a href=#79 id=79 data-nosnippet>79</a>                    // module keep binding to the expected local name.
+<a href=#80 id=80 data-nosnippet>80</a>                    </span><span class="kw">if </span>n == path.len() &amp;&amp; u.alias.is_none() {
+<a href=#81 id=81 data-nosnippet>81</a>                        u.alias = u.path.last().cloned();
+<a href=#82 id=82 data-nosnippet>82</a>                    }
+<a href=#83 id=83 data-nosnippet>83</a>                    u.path.drain(..n - <span class="number">1</span>);
+<a href=#84 id=84 data-nosnippet>84</a>                    u.path[<span class="number">0</span>].node.clone_from(target);
+<a href=#85 id=85 data-nosnippet>85</a>                    <span class="kw">break</span>;
+<a href=#86 id=86 data-nosnippet>86</a>                }
+<a href=#87 id=87 data-nosnippet>87</a>            }
+<a href=#88 id=88 data-nosnippet>88</a>            items.push(Item::Use(u));
+<a href=#89 id=89 data-nosnippet>89</a>        };
+<a href=#90 id=90 data-nosnippet>90</a>        <span class="kw">if </span>group.is_empty() {
+<a href=#91 id=91 data-nosnippet>91</a>            add(decl);
+<a href=#92 id=92 data-nosnippet>92</a>        } <span class="kw">else </span>{
+<a href=#93 id=93 data-nosnippet>93</a>            <span class="comment">// Expand grouped imports into standalone declarations so each
+<a href=#94 id=94 data-nosnippet>94</a>            // member can match a distinct entry in `imports`.
+<a href=#95 id=95 data-nosnippet>95</a>            </span><span class="kw">for </span>member <span class="kw">in </span>group {
+<a href=#96 id=96 data-nosnippet>96</a>                <span class="kw">let </span><span class="kw-2">mut </span>u = decl.clone();
+<a href=#97 id=97 data-nosnippet>97</a>                u.path.push(member.name);
+<a href=#98 id=98 data-nosnippet>98</a>                u.alias = member.alias;
+<a href=#99 id=99 data-nosnippet>99</a>                add(u);
+<a href=#100 id=100 data-nosnippet>100</a>            }
+<a href=#101 id=101 data-nosnippet>101</a>        }
+<a href=#102 id=102 data-nosnippet>102</a>    }
+<a href=#103 id=103 data-nosnippet>103</a>    program.items = items;
+<a href=#104 id=104 data-nosnippet>104</a>}
+<a href=#105 id=105 data-nosnippet>105</a>
+<a href=#106 id=106 data-nosnippet>106</a><span class="doccomment">/// Builds a closure that converts UTF-8 byte offsets in `text` to UTF-16
+<a href=#107 id=107 data-nosnippet>107</a>/// code-unit offsets.
+<a href=#108 id=108 data-nosnippet>108</a>///
+<a href=#109 id=109 data-nosnippet>109</a>/// Compiler spans are byte ranges, whereas editors such as VS Code count UTF-16
+<a href=#110 id=110 data-nosnippet>110</a>/// code units. For ASCII inputs no lookup table is allocated; for non-ASCII
+<a href=#111 id=111 data-nosnippet>111</a>/// inputs a dense byte-indexed table (including the EOF position) is built once
+<a href=#112 id=112 data-nosnippet>112</a>/// per file. Offsets past `text.len()` are clamped to EOF.
+<a href=#113 id=113 data-nosnippet>113</a>///
+<a href=#114 id=114 data-nosnippet>114</a>/// # Arguments
+<a href=#115 id=115 data-nosnippet>115</a>/// - `text`: Source text whose byte-to-UTF-16 mapping is precomputed.
+<a href=#116 id=116 data-nosnippet>116</a>///
+<a href=#117 id=117 data-nosnippet>117</a>/// # Returns
+<a href=#118 id=118 data-nosnippet>118</a>/// A total mapping function from byte offset to UTF-16 code-unit offset.
+<a href=#119 id=119 data-nosnippet>119</a></span><span class="kw">fn </span>offsets(text: <span class="kw-2">&amp;</span>str) -&gt; <span class="kw">impl </span>Fn(usize) -&gt; usize + <span class="kw">use</span>&lt;&gt; {
+<a href=#120 id=120 data-nosnippet>120</a>    <span class="kw">let </span>len = text.len();
+<a href=#121 id=121 data-nosnippet>121</a>    <span class="kw">let </span><span class="kw-2">mut </span>table = Vec::new();
+<a href=#122 id=122 data-nosnippet>122</a>    <span class="kw">if </span>!text.is_ascii() {
+<a href=#123 id=123 data-nosnippet>123</a>        <span class="kw">let </span><span class="kw-2">mut </span>pos = <span class="number">0</span>;
+<a href=#124 id=124 data-nosnippet>124</a>        <span class="kw">for </span>c <span class="kw">in </span>text.chars() {
+<a href=#125 id=125 data-nosnippet>125</a>            table.extend(std::iter::repeat_n(pos, c.len_utf8()));
+<a href=#126 id=126 data-nosnippet>126</a>            pos += c.len_utf16();
+<a href=#127 id=127 data-nosnippet>127</a>        }
+<a href=#128 id=128 data-nosnippet>128</a>        <span class="comment">// Include the EOF position so spans ending at `text.len()` map cleanly.
+<a href=#129 id=129 data-nosnippet>129</a>        </span>table.push(pos);
+<a href=#130 id=130 data-nosnippet>130</a>    }
+<a href=#131 id=131 data-nosnippet>131</a>    <span class="comment">// For ASCII text `table` is empty and `unwrap_or(n)` acts as the clamped identity.
+<a href=#132 id=132 data-nosnippet>132</a>    </span><span class="kw">move </span>|n| {
+<a href=#133 id=133 data-nosnippet>133</a>        <span class="kw">let </span>n = n.min(len);
+<a href=#134 id=134 data-nosnippet>134</a>        table.get(n).copied().unwrap_or(n)
+<a href=#135 id=135 data-nosnippet>135</a>    }
+<a href=#136 id=136 data-nosnippet>136</a>}
+<a href=#137 id=137 data-nosnippet>137</a>
+<a href=#138 id=138 data-nosnippet>138</a><span class="doccomment">/// Parses, qualifies, and type-checks a dependency-ordered module snapshot.
+<a href=#139 id=139 data-nosnippet>139</a>///
+<a href=#140 id=140 data-nosnippet>140</a>/// The last module in `modules` is treated as the root (active editor) file.
+<a href=#141 id=141 data-nosnippet>141</a>/// When parsing produces no errors, referenced Blowfish-written `std::*`
+<a href=#142 id=142 data-nosnippet>142</a>/// modules are loaded via [`bf_stdlib::load_std_modules`] and prepended before
+<a href=#143 id=143 data-nosnippet>143</a>/// running [`bf_types::analyze_modules`].
+<a href=#144 id=144 data-nosnippet>144</a>///
+<a href=#145 id=145 data-nosnippet>145</a>/// # Arguments
+<a href=#146 id=146 data-nosnippet>146</a>/// - `modules`: Non-empty list of [`Module`] snapshots ordered from dependencies
+<a href=#147 id=147 data-nosnippet>147</a>///   to the root module.
+<a href=#148 id=148 data-nosnippet>148</a>///
+<a href=#149 id=149 data-nosnippet>149</a>/// # Returns
+<a href=#150 id=150 data-nosnippet>150</a>/// A JSON object with `"diagnostics"` (for all caller-supplied modules) and
+<a href=#151 id=151 data-nosnippet>151</a>/// `"types"` (for the root module only), or `{"error": "missing root module"}`
+<a href=#152 id=152 data-nosnippet>152</a>/// when `modules` is empty.
+<a href=#153 id=153 data-nosnippet>153</a>///
+<a href=#154 id=154 data-nosnippet>154</a>/// # Edge Conditions
+<a href=#155 id=155 data-nosnippet>155</a>/// - Any lex/parse error skips stdlib loading and type checking, returning an
+<a href=#156 id=156 data-nosnippet>156</a>///   empty `"types"` array alongside the syntax diagnostics.
+<a href=#157 id=157 data-nosnippet>157</a>/// - Errors from `load_std_modules` fall back to an empty stdlib list so
+<a href=#158 id=158 data-nosnippet>158</a>///   analysis can still report type diagnostics against user modules.
+<a href=#159 id=159 data-nosnippet>159</a></span><span class="kw">fn </span>analyze(modules: Vec&lt;Module&gt;) -&gt; Value {
+<a href=#160 id=160 data-nosnippet>160</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(root) = modules.len().checked_sub(<span class="number">1</span>) <span class="kw">else </span>{
+<a href=#161 id=161 data-nosnippet>161</a>        <span class="kw">return </span><span class="macro">json!</span>({<span class="string">"error"</span>:<span class="string">"missing root module"</span>});
+<a href=#162 id=162 data-nosnippet>162</a>    };
+<a href=#163 id=163 data-nosnippet>163</a>    <span class="kw">let </span><span class="kw-2">mut </span>db = SourceDb::new();
+<a href=#164 id=164 data-nosnippet>164</a>    <span class="kw">let </span><span class="kw-2">mut </span>diags = DiagnosticBag::new();
+<a href=#165 id=165 data-nosnippet>165</a>    <span class="kw">let </span><span class="kw-2">mut </span>programs = Vec::new();
+<a href=#166 id=166 data-nosnippet>166</a>    <span class="kw">let </span><span class="kw-2">mut </span>positions = Vec::new();
+<a href=#167 id=167 data-nosnippet>167</a>    <span class="comment">// Caller-supplied modules are registered sequentially so their `SourceId`s
+<a href=#168 id=168 data-nosnippet>168</a>    // match `0..=root`, matching indices into `positions`.
+<a href=#169 id=169 data-nosnippet>169</a>    </span><span class="kw">for </span>m <span class="kw">in </span><span class="kw-2">&amp;</span>modules {
+<a href=#170 id=170 data-nosnippet>170</a>        <span class="kw">let </span>id = db.add_str(<span class="kw-2">&amp;</span>m.name, <span class="kw-2">&amp;</span>m.text);
+<a href=#171 id=171 data-nosnippet>171</a>        positions.push(offsets(<span class="kw-2">&amp;</span>m.text));
+<a href=#172 id=172 data-nosnippet>172</a>        <span class="kw">let </span>tokens = bf_syntax::lexer::lex(<span class="kw-2">&amp;</span>db, id, <span class="kw-2">&amp;mut </span>diags);
+<a href=#173 id=173 data-nosnippet>173</a>        <span class="kw">let </span><span class="kw-2">mut </span>ast = bf_syntax::parser::parse(tokens, id, <span class="kw-2">&amp;mut </span>diags);
+<a href=#174 id=174 data-nosnippet>174</a>        qualify(<span class="kw-2">&amp;mut </span>ast, <span class="kw-2">&amp;</span>m.imports);
+<a href=#175 id=175 data-nosnippet>175</a>        programs.push(ast);
+<a href=#176 id=176 data-nosnippet>176</a>    }
+<a href=#177 id=177 data-nosnippet>177</a>    <span class="kw">let </span><span class="kw-2">mut </span>types = Vec::new();
+<a href=#178 id=178 data-nosnippet>178</a>    <span class="kw">if </span>!diags.has_errors() {
+<a href=#179 id=179 data-nosnippet>179</a>        <span class="kw">let </span>user_refs: Vec&lt;<span class="kw-2">&amp;</span>Program&gt; = programs.iter().collect();
+<a href=#180 id=180 data-nosnippet>180</a>        <span class="kw">let </span>std_modules =
+<a href=#181 id=181 data-nosnippet>181</a>            bf_stdlib::load_std_modules(<span class="kw-2">&amp;</span>user_refs, <span class="kw-2">&amp;mut </span>db, <span class="kw-2">&amp;mut </span>diags).unwrap_or_default();
+<a href=#182 id=182 data-nosnippet>182</a>        <span class="comment">// Skip bundled stdlib modules that are already supplied in `modules` so
+<a href=#183 id=183 data-nosnippet>183</a>        // in-editor edits to `stdlib/*.bf` shadow the embedded copies.
+<a href=#184 id=184 data-nosnippet>184</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>inputs: Vec&lt;ModuleInput&lt;<span class="lifetime">'_</span>&gt;&gt; = std_modules
+<a href=#185 id=185 data-nosnippet>185</a>            .iter()
+<a href=#186 id=186 data-nosnippet>186</a>            .filter(|(name, <span class="kw">_</span>)| !modules.iter().any(|m| <span class="kw-2">&amp;</span>m.name == name))
+<a href=#187 id=187 data-nosnippet>187</a>            .map(|(name, program)| ModuleInput {
+<a href=#188 id=188 data-nosnippet>188</a>                name: name.clone(),
+<a href=#189 id=189 data-nosnippet>189</a>                program,
+<a href=#190 id=190 data-nosnippet>190</a>            })
+<a href=#191 id=191 data-nosnippet>191</a>            .collect();
+<a href=#192 id=192 data-nosnippet>192</a>        inputs.extend(
+<a href=#193 id=193 data-nosnippet>193</a>            modules
+<a href=#194 id=194 data-nosnippet>194</a>                .iter()
+<a href=#195 id=195 data-nosnippet>195</a>                .zip(<span class="kw-2">&amp;</span>programs)
+<a href=#196 id=196 data-nosnippet>196</a>                .map(|(m, program)| ModuleInput {
+<a href=#197 id=197 data-nosnippet>197</a>                    name: m.name.clone(),
+<a href=#198 id=198 data-nosnippet>198</a>                    program,
+<a href=#199 id=199 data-nosnippet>199</a>                }),
+<a href=#200 id=200 data-nosnippet>200</a>        );
+<a href=#201 id=201 data-nosnippet>201</a>        <span class="kw">for </span>t <span class="kw">in </span>bf_types::analyze_modules(<span class="kw-2">&amp;</span>inputs, <span class="kw-2">&amp;mut </span>diags) {
+<a href=#202 id=202 data-nosnippet>202</a>            <span class="kw">if </span>t.span.file.<span class="number">0 </span><span class="kw">as </span>usize == root {
+<a href=#203 id=203 data-nosnippet>203</a>                <span class="kw">let </span>pos = <span class="kw-2">&amp;</span>positions[root];
+<a href=#204 id=204 data-nosnippet>204</a>                types.push(<span class="macro">json!</span>([
+<a href=#205 id=205 data-nosnippet>205</a>                    pos(t.span.start),
+<a href=#206 id=206 data-nosnippet>206</a>                    pos(t.span.end),
+<a href=#207 id=207 data-nosnippet>207</a>                    t.name,
+<a href=#208 id=208 data-nosnippet>208</a>                    t.fields
+<a href=#209 id=209 data-nosnippet>209</a>                ]));
+<a href=#210 id=210 data-nosnippet>210</a>            }
+<a href=#211 id=211 data-nosnippet>211</a>        }
+<a href=#212 id=212 data-nosnippet>212</a>    }
+<a href=#213 id=213 data-nosnippet>213</a>    <span class="comment">// Filter out diagnostics from auto-loaded stdlib modules whose `SourceId`s
+<a href=#214 id=214 data-nosnippet>214</a>    // were appended after `root` and therefore have no entry in `positions`.
+<a href=#215 id=215 data-nosnippet>215</a>    </span><span class="kw">let </span>diagnostics: Vec&lt;<span class="kw">_</span>&gt; = diags
+<a href=#216 id=216 data-nosnippet>216</a>        .items()
+<a href=#217 id=217 data-nosnippet>217</a>        .iter()
+<a href=#218 id=218 data-nosnippet>218</a>        .filter(|d| (d.span.file.<span class="number">0 </span><span class="kw">as </span>usize) &lt;= root)
+<a href=#219 id=219 data-nosnippet>219</a>        .map(|d| {
+<a href=#220 id=220 data-nosnippet>220</a>            <span class="kw">let </span>file = d.span.file.<span class="number">0 </span><span class="kw">as </span>usize;
+<a href=#221 id=221 data-nosnippet>221</a>            <span class="kw">let </span>pos = <span class="kw-2">&amp;</span>positions[file];
+<a href=#222 id=222 data-nosnippet>222</a>            <span class="macro">json!</span>({
+<a href=#223 id=223 data-nosnippet>223</a>                <span class="string">"file"</span>:file, <span class="string">"start"</span>:pos(d.span.start),<span class="string">"end"</span>:pos(d.span.end),
+<a href=#224 id=224 data-nosnippet>224</a>                <span class="string">"severity"</span>:<span class="kw">if </span>d.severity == Severity::Error {<span class="number">1</span>} <span class="kw">else </span>{<span class="number">2</span>},
+<a href=#225 id=225 data-nosnippet>225</a>                <span class="string">"code"</span>:d.code,<span class="string">"message"</span>:d.message,<span class="string">"notes"</span>:d.notes
+<a href=#226 id=226 data-nosnippet>226</a>            })
+<a href=#227 id=227 data-nosnippet>227</a>        })
+<a href=#228 id=228 data-nosnippet>228</a>        .collect();
+<a href=#229 id=229 data-nosnippet>229</a>    <span class="macro">json!</span>({<span class="string">"diagnostics"</span>:diagnostics,<span class="string">"types"</span>:types})
+<a href=#230 id=230 data-nosnippet>230</a>}
+<a href=#231 id=231 data-nosnippet>231</a>
+<a href=#232 id=232 data-nosnippet>232</a><span class="doccomment">/// Runs the persistent stdin/stdout JSON-lines request loop until EOF.
+<a href=#233 id=233 data-nosnippet>233</a>///
+<a href=#234 id=234 data-nosnippet>234</a>/// Each line is deserialized into `Vec&lt;Module&gt;` and passed to [`analyze`].
+<a href=#235 id=235 data-nosnippet>235</a>/// Panics and JSON deserialization failures are isolated per request and
+<a href=#236 id=236 data-nosnippet>236</a>/// returned as `{"error": ...}` objects so the worker process remains alive.
+<a href=#237 id=237 data-nosnippet>237</a>///
+<a href=#238 id=238 data-nosnippet>238</a>/// # Errors
+<a href=#239 id=239 data-nosnippet>239</a>/// Returns an `io::Error` if reading from `stdin`, serializing JSON, or writing
+<a href=#240 id=240 data-nosnippet>240</a>/// and flushing `stdout` fails.
+<a href=#241 id=241 data-nosnippet>241</a></span><span class="kw">fn </span>serve() -&gt; io::Result&lt;()&gt; {
+<a href=#242 id=242 data-nosnippet>242</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = io::stdout().lock();
+<a href=#243 id=243 data-nosnippet>243</a>    <span class="kw">for </span>line <span class="kw">in </span>io::stdin().lock().lines() {
+<a href=#244 id=244 data-nosnippet>244</a>        <span class="kw">let </span>line = line<span class="question-mark">?</span>;
+<a href=#245 id=245 data-nosnippet>245</a>        <span class="comment">// Catch compiler panics so one malformed or pathological snapshot
+<a href=#246 id=246 data-nosnippet>246</a>        // cannot tear down the long-lived editor worker.
+<a href=#247 id=247 data-nosnippet>247</a>        </span><span class="kw">let </span>reply = std::panic::catch_unwind(|| <span class="kw">match </span>serde_json::from_str(<span class="kw-2">&amp;</span>line) {
+<a href=#248 id=248 data-nosnippet>248</a>            <span class="prelude-val">Ok</span>(modules) =&gt; analyze(modules),
+<a href=#249 id=249 data-nosnippet>249</a>            <span class="prelude-val">Err</span>(err) =&gt; <span class="macro">json!</span>({<span class="string">"error"</span>:err.to_string()}),
+<a href=#250 id=250 data-nosnippet>250</a>        })
+<a href=#251 id=251 data-nosnippet>251</a>        .unwrap_or_else(|<span class="kw">_</span>| <span class="macro">json!</span>({<span class="string">"error"</span>:<span class="string">"compiler failed during analysis"</span>}));
+<a href=#252 id=252 data-nosnippet>252</a>        serde_json::to_writer(<span class="kw-2">&amp;mut </span>out, <span class="kw-2">&amp;</span>reply)<span class="question-mark">?</span>;
+<a href=#253 id=253 data-nosnippet>253</a>        <span class="macro">writeln!</span>(out)<span class="question-mark">?</span>;
+<a href=#254 id=254 data-nosnippet>254</a>        <span class="comment">// Flush immediately so the editor does not block waiting on buffered output.
+<a href=#255 id=255 data-nosnippet>255</a>        </span>out.flush()<span class="question-mark">?</span>;
+<a href=#256 id=256 data-nosnippet>256</a>    }
+<a href=#257 id=257 data-nosnippet>257</a>    <span class="prelude-val">Ok</span>(())
+<a href=#258 id=258 data-nosnippet>258</a>}
+<a href=#259 id=259 data-nosnippet>259</a>
+<a href=#260 id=260 data-nosnippet>260</a><span class="doccomment">/// Process entry point that launches [`serve`] on a thread with a 16 MiB stack.
+<a href=#261 id=261 data-nosnippet>261</a>///
+<a href=#262 id=262 data-nosnippet>262</a>/// # Errors
+<a href=#263 id=263 data-nosnippet>263</a>/// Returns an `io::Error` if spawning the worker thread fails or if [`serve`]
+<a href=#264 id=264 data-nosnippet>264</a>/// encounters an I/O error.
+<a href=#265 id=265 data-nosnippet>265</a>///
+<a href=#266 id=266 data-nosnippet>266</a>/// # Panics
+<a href=#267 id=267 data-nosnippet>267</a>/// Panics if the worker thread itself panics outside [`serve`]'s per-request
+<a href=#268 id=268 data-nosnippet>268</a>/// `catch_unwind` boundary.
+<a href=#269 id=269 data-nosnippet>269</a></span><span class="kw">fn </span>main() -&gt; io::Result&lt;()&gt; {
+<a href=#270 id=270 data-nosnippet>270</a>    <span class="comment">// Match the compiler's recursion needs even on Windows' small main stack.
+<a href=#271 id=271 data-nosnippet>271</a>    </span>std::thread::Builder::new()
+<a href=#272 id=272 data-nosnippet>272</a>        .stack_size(<span class="number">16 </span>* <span class="number">1024 </span>* <span class="number">1024</span>)
+<a href=#273 id=273 data-nosnippet>273</a>        .spawn(serve)<span class="question-mark">?
+<a href=#274 id=274 data-nosnippet>274</a>        </span>.join()
+<a href=#275 id=275 data-nosnippet>275</a>        .expect(<span class="string">"analyzer thread"</span>)
+<a href=#276 id=276 data-nosnippet>276</a>}
+<a href=#277 id=277 data-nosnippet>277</a>
+<a href=#278 id=278 data-nosnippet>278</a><span class="attr">#[cfg(test)]
+<a href=#279 id=279 data-nosnippet>279</a></span><span class="kw">mod </span>tests {
+<a href=#280 id=280 data-nosnippet>280</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#281 id=281 data-nosnippet>281</a>
+<a href=#282 id=282 data-nosnippet>282</a>    <span class="doccomment">/// Constructs a [`Module`] test fixture from string slices and import pairs.
+<a href=#283 id=283 data-nosnippet>283</a>    </span><span class="kw">fn </span>module(name: <span class="kw-2">&amp;</span>str, text: <span class="kw-2">&amp;</span>str, imports: <span class="kw-2">&amp;</span>[(<span class="kw-2">&amp;</span>str, <span class="kw-2">&amp;</span>str)]) -&gt; Module {
+<a href=#284 id=284 data-nosnippet>284</a>        Module {
+<a href=#285 id=285 data-nosnippet>285</a>            name: name.into(),
+<a href=#286 id=286 data-nosnippet>286</a>            text: text.into(),
+<a href=#287 id=287 data-nosnippet>287</a>            imports: imports
+<a href=#288 id=288 data-nosnippet>288</a>                .iter()
+<a href=#289 id=289 data-nosnippet>289</a>                .map(|(a, b)| (a.to_string(), b.to_string()))
+<a href=#290 id=290 data-nosnippet>290</a>                .collect(),
+<a href=#291 id=291 data-nosnippet>291</a>        }
+<a href=#292 id=292 data-nosnippet>292</a>    }
+<a href=#293 id=293 data-nosnippet>293</a>
+<a href=#294 id=294 data-nosnippet>294</a>    <span class="attr">#[test]
+<a href=#295 id=295 data-nosnippet>295</a>    </span><span class="kw">fn </span>package_local_modules_with_identical_names_stay_distinct() {
+<a href=#296 id=296 data-nosnippet>296</a>        <span class="kw">let </span>reply = analyze(<span class="macro">vec!</span>[
+<a href=#297 id=297 data-nosnippet>297</a>            module(<span class="string">"numbers"</span>, <span class="string">"pub fn get() -&gt; Int { 42 }"</span>, <span class="kw-2">&amp;</span>[]),
+<a href=#298 id=298 data-nosnippet>298</a>            module(<span class="string">"labels"</span>, <span class="string">r#"pub fn get() -&gt; Str { "abc" }"#</span>, <span class="kw-2">&amp;</span>[]),
+<a href=#299 id=299 data-nosnippet>299</a>            module(
+<a href=#300 id=300 data-nosnippet>300</a>                <span class="string">"left"</span>,
+<a href=#301 id=301 data-nosnippet>301</a>                <span class="string">"pub use model::{get as read}"</span>,
+<a href=#302 id=302 data-nosnippet>302</a>                <span class="kw-2">&amp;</span>[(<span class="string">"model"</span>, <span class="string">"numbers"</span>)],
+<a href=#303 id=303 data-nosnippet>303</a>            ),
+<a href=#304 id=304 data-nosnippet>304</a>            module(
+<a href=#305 id=305 data-nosnippet>305</a>                <span class="string">"right"</span>,
+<a href=#306 id=306 data-nosnippet>306</a>                <span class="string">"pub use model::get as read"</span>,
+<a href=#307 id=307 data-nosnippet>307</a>                <span class="kw-2">&amp;</span>[(<span class="string">"model"</span>, <span class="string">"labels"</span>)],
+<a href=#308 id=308 data-nosnippet>308</a>            ),
+<a href=#309 id=309 data-nosnippet>309</a>            module(
+<a href=#310 id=310 data-nosnippet>310</a>                <span class="string">"main"</span>,
+<a href=#311 id=311 data-nosnippet>311</a>                <span class="string">"use a\nuse b as text\nfn f() -&gt; (Int, Str) { (a.read(),text.read()) }"</span>,
+<a href=#312 id=312 data-nosnippet>312</a>                <span class="kw-2">&amp;</span>[(<span class="string">"a"</span>, <span class="string">"left"</span>), (<span class="string">"b"</span>, <span class="string">"right"</span>)],
+<a href=#313 id=313 data-nosnippet>313</a>            ),
+<a href=#314 id=314 data-nosnippet>314</a>        ]);
+<a href=#315 id=315 data-nosnippet>315</a>        <span class="macro">assert_eq!</span>(reply[<span class="string">"diagnostics"</span>], <span class="macro">json!</span>([]));
+<a href=#316 id=316 data-nosnippet>316</a>        <span class="macro">assert!</span>(
+<a href=#317 id=317 data-nosnippet>317</a>            reply[<span class="string">"types"</span>]
+<a href=#318 id=318 data-nosnippet>318</a>                .as_array()
+<a href=#319 id=319 data-nosnippet>319</a>                .unwrap()
+<a href=#320 id=320 data-nosnippet>320</a>                .iter()
+<a href=#321 id=321 data-nosnippet>321</a>                .any(|t| t[<span class="number">2</span>] == <span class="string">"Str"</span>)
+<a href=#322 id=322 data-nosnippet>322</a>        );
+<a href=#323 id=323 data-nosnippet>323</a>    }
+<a href=#324 id=324 data-nosnippet>324</a>
+<a href=#325 id=325 data-nosnippet>325</a>    <span class="attr">#[test]
+<a href=#326 id=326 data-nosnippet>326</a>    </span><span class="kw">fn </span>unicode_and_eof_offsets_are_utf16() {
+<a href=#327 id=327 data-nosnippet>327</a>        <span class="kw">let </span>src = <span class="string">"a🐟é\r\n"</span>;
+<a href=#328 id=328 data-nosnippet>328</a>        <span class="kw">let </span>map = offsets(src);
+<a href=#329 id=329 data-nosnippet>329</a>        <span class="kw">for </span>(byte, <span class="kw">_</span>) <span class="kw">in </span>src.char_indices() {
+<a href=#330 id=330 data-nosnippet>330</a>            <span class="macro">assert_eq!</span>(map(byte), src[..byte].encode_utf16().count());
+<a href=#331 id=331 data-nosnippet>331</a>        }
+<a href=#332 id=332 data-nosnippet>332</a>        <span class="macro">assert_eq!</span>(map(src.len()), <span class="number">6</span>);
+<a href=#333 id=333 data-nosnippet>333</a>        <span class="macro">assert_eq!</span>(map(usize::MAX), <span class="number">6</span>);
+<a href=#334 id=334 data-nosnippet>334</a>    }
+<a href=#335 id=335 data-nosnippet>335</a>
+<a href=#336 id=336 data-nosnippet>336</a>    <span class="attr">#[test]
+<a href=#337 id=337 data-nosnippet>337</a>    </span><span class="kw">fn </span>syntax_errors_do_not_poison_later_snapshots() {
+<a href=#338 id=338 data-nosnippet>338</a>        <span class="kw">let </span>bad = analyze(<span class="macro">vec!</span>[module(<span class="string">"main"</span>, <span class="string">"fn foo( {"</span>, <span class="kw-2">&amp;</span>[])]);
+<a href=#339 id=339 data-nosnippet>339</a>        <span class="macro">assert!</span>(!bad[<span class="string">"diagnostics"</span>].as_array().unwrap().is_empty());
+<a href=#340 id=340 data-nosnippet>340</a>        <span class="macro">assert_eq!</span>(bad[<span class="string">"types"</span>], <span class="macro">json!</span>([]));
+<a href=#341 id=341 data-nosnippet>341</a>        <span class="kw">let </span>good = analyze(<span class="macro">vec!</span>[module(<span class="string">"main"</span>, <span class="string">"fn foo() {}"</span>, <span class="kw-2">&amp;</span>[])]);
+<a href=#342 id=342 data-nosnippet>342</a>        <span class="macro">assert_eq!</span>(good[<span class="string">"diagnostics"</span>], <span class="macro">json!</span>([]));
+<a href=#343 id=343 data-nosnippet>343</a>    }
+<a href=#344 id=344 data-nosnippet>344</a>
+<a href=#345 id=345 data-nosnippet>345</a>    <span class="attr">#[test]
+<a href=#346 id=346 data-nosnippet>346</a>    </span><span class="kw">fn </span>blowfish_written_stdlib_analyzes_cleanly() {
+<a href=#347 id=347 data-nosnippet>347</a>        <span class="kw">let </span>reply = analyze(<span class="macro">vec!</span>[module(
+<a href=#348 id=348 data-nosnippet>348</a>            <span class="string">"main"</span>,
+<a href=#349 id=349 data-nosnippet>349</a>            <span class="string">"use std::math\nuse std::path\nuse std::str\nuse std::fs\nfn demo() -&gt; Str { let g = math.gcd(12, 8); let p = path.join(\"src\", \"main.bf\"); str.trim(p) }\neffect fn check() -&gt; Bool { fs.exists(\"a.bf\") }\n"</span>,
+<a href=#350 id=350 data-nosnippet>350</a>            <span class="kw-2">&amp;</span>[],
+<a href=#351 id=351 data-nosnippet>351</a>        )]);
+<a href=#352 id=352 data-nosnippet>352</a>        <span class="macro">assert_eq!</span>(reply[<span class="string">"diagnostics"</span>], <span class="macro">json!</span>([]));
+<a href=#353 id=353 data-nosnippet>353</a>        <span class="macro">assert!</span>(
+<a href=#354 id=354 data-nosnippet>354</a>            reply[<span class="string">"types"</span>]
+<a href=#355 id=355 data-nosnippet>355</a>                .as_array()
+<a href=#356 id=356 data-nosnippet>356</a>                .unwrap()
+<a href=#357 id=357 data-nosnippet>357</a>                .iter()
+<a href=#358 id=358 data-nosnippet>358</a>                .any(|t| t[<span class="number">2</span>] == <span class="string">"Str"</span>)
+<a href=#359 id=359 data-nosnippet>359</a>        );
+<a href=#360 id=360 data-nosnippet>360</a>        <span class="comment">// Editing stdlib/*.bf directly with module name `std::fs` and `std::json` must produce zero errors.
+<a href=#361 id=361 data-nosnippet>361</a>        </span><span class="kw">let </span>std_edit = analyze(<span class="macro">vec!</span>[module(
+<a href=#362 id=362 data-nosnippet>362</a>            <span class="string">"std::fs"</span>,
+<a href=#363 id=363 data-nosnippet>363</a>            <span class="macro">include_str!</span>(<span class="string">"../../../stdlib/fs.bf"</span>),
+<a href=#364 id=364 data-nosnippet>364</a>            <span class="kw-2">&amp;</span>[],
+<a href=#365 id=365 data-nosnippet>365</a>        )]);
+<a href=#366 id=366 data-nosnippet>366</a>        <span class="macro">assert_eq!</span>(std_edit[<span class="string">"diagnostics"</span>], <span class="macro">json!</span>([]));
+<a href=#367 id=367 data-nosnippet>367</a>        <span class="kw">let </span>json_edit = analyze(<span class="macro">vec!</span>[module(
+<a href=#368 id=368 data-nosnippet>368</a>            <span class="string">"std::json"</span>,
+<a href=#369 id=369 data-nosnippet>369</a>            <span class="macro">include_str!</span>(<span class="string">"../../../stdlib/json.bf"</span>),
+<a href=#370 id=370 data-nosnippet>370</a>            <span class="kw-2">&amp;</span>[],
+<a href=#371 id=371 data-nosnippet>371</a>        )]);
+<a href=#372 id=372 data-nosnippet>372</a>        <span class="macro">assert!</span>(
+<a href=#373 id=373 data-nosnippet>373</a>            json_edit[<span class="string">"diagnostics"</span>]
+<a href=#374 id=374 data-nosnippet>374</a>                .as_array()
+<a href=#375 id=375 data-nosnippet>375</a>                .unwrap()
+<a href=#376 id=376 data-nosnippet>376</a>                .iter()
+<a href=#377 id=377 data-nosnippet>377</a>                .all(|d| d[<span class="string">"severity"</span>] != <span class="number">1</span>),
+<a href=#378 id=378 data-nosnippet>378</a>            <span class="string">"unexpected error in stdlib/json.bf: {json_edit}"
+<a href=#379 id=379 data-nosnippet>379</a>        </span>);
+<a href=#380 id=380 data-nosnippet>380</a>        <span class="kw">let </span>json_user = analyze(<span class="macro">vec!</span>[module(
+<a href=#381 id=381 data-nosnippet>381</a>            <span class="string">"main"</span>,
+<a href=#382 id=382 data-nosnippet>382</a>            <span class="string">"use std::json\nfn roundtrip(s: Str) -&gt; Str { match json.parse(s) { #Ok(v) =&gt; json.stringify(v)\n #JsonError(e) =&gt; e } }\n"</span>,
+<a href=#383 id=383 data-nosnippet>383</a>            <span class="kw-2">&amp;</span>[],
+<a href=#384 id=384 data-nosnippet>384</a>        )]);
+<a href=#385 id=385 data-nosnippet>385</a>        <span class="macro">assert_eq!</span>(json_user[<span class="string">"diagnostics"</span>], <span class="macro">json!</span>([]));
+<a href=#386 id=386 data-nosnippet>386</a>    }
+<a href=#387 id=387 data-nosnippet>387</a>}
+</code></pre></div></section></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

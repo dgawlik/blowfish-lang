@@ -1,0 +1,117 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source-only bundle model, validation, loading, and deterministic packing."><title>bf_bundle - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../" data-static-root-path="../static.files/" data-current-crate="bf_bundle" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../static.files/storage-41dd4d93.js"></script><script defer src="../crates.js"></script><script defer src="../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod crate"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Crate bf_bundle</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../bf_bundle/index.html">bf_<wbr>bundle</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><ul class="block"><li><a id="all-types" href="all.html">All Items</a></li></ul><section id="rustdoc-toc"><h3><a href="#modules">Crate Items</a></h3><ul class="block"><li><a href="#modules" title="Modules">Modules</a></li><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#functions" title="Functions">Functions</a></li><li><a href="#types" title="Type Aliases">Type Aliases</a></li></ul></section><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1>Crate <span>bf_<wbr>bundle</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/bf_bundle/lib.rs.html#1-602">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Source-only bundle model, validation, loading, and deterministic packing.</p>
+<p>Resolution, loading, and auditing never execute build scripts or bundle code.
+This crate defines the core data model shared across the Blowfish bundle
+pipeline:</p>
+<ul>
+<li><a href="struct.Manifest.html" title="struct bf_bundle::Manifest"><code>Manifest</code></a> (with <a href="struct.Test.html" title="struct bf_bundle::Test"><code>Test</code></a>) models and validates <code>bundle.json</code> (schema
+version 1), including entry points, dependency aliases, registries, and
+declared FFI metadata.</li>
+<li><a href="struct.Package.html" title="struct bf_bundle::Package"><code>Package</code></a> holds an immutable, allowlisted in-memory snapshot of a bundle’s
+files loaded either from a local directory (<a href="struct.Package.html#method.local" title="associated function bf_bundle::Package::local"><code>Package::local</code></a>) or a <code>.bfz</code>
+ZIP archive (<a href="struct.Package.html#method.archive" title="associated function bf_bundle::Package::archive"><code>Package::archive</code></a>).</li>
+<li><a href="fn.pack.html" title="fn bf_bundle::pack"><code>pack</code></a> audits a local package via <a href="audit/fn.scan.html" title="fn bf_bundle::audit::scan"><code>audit::scan</code></a> and writes a
+reproducible ZIP archive with local test configuration stripped.</li>
+<li><a href="fn.sha.html" title="fn bf_bundle::sha"><code>sha</code></a> computes lowercase hexadecimal SHA-256 digests used for archive
+pinning, lockfiles, and cache keys.</li>
+</ul>
+<p>Submodules extend this core model with static capability auditing (<a href="audit/index.html" title="mod bf_bundle::audit"><code>audit</code></a>),
+content-addressed artifact caching (<a href="cache/index.html" title="mod bf_bundle::cache"><code>cache</code></a>), isolated Cargo lockfile
+handling (<code>cargo_lock</code>, re-exporting <a href="fn.manifest_for.html" title="fn bf_bundle::manifest_for"><code>manifest_for</code></a>), dependency graph
+resolution (<a href="resolve/index.html" title="mod bf_bundle::resolve"><code>resolve</code></a>, re-exported at the crate root), and isolated source
+staging (<code>stage</code>, re-exporting <a href="struct.Stage.html" title="struct bf_bundle::Stage"><code>Stage</code></a>).</p>
+</div></details><h2 id="modules" class="section-header">Modules<a href="#modules" class="anchor">§</a></h2><dl class="item-table"><dt><a class="mod" href="audit/index.html" title="mod bf_bundle::audit">audit</a></dt><dd>Static capability and effect auditing for Blowfish source bundles.</dd><dt><a class="mod" href="cache/index.html" title="mod bf_bundle::cache">cache</a></dt><dd>Immutable, disposable, content-addressed disk cache for build artifacts.</dd><dt><a class="mod" href="cargo_lock/index.html" title="mod bf_bundle::cargo_lock">cargo_<wbr>lock</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Isolated Cargo lockfile generation and restoration for FFI Rust dependencies.</dd><dt><a class="mod" href="resolve/index.html" title="mod bf_bundle::resolve">resolve</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Dependency graph resolution, fetching, and lockfile management for bundles.</dd><dt><a class="mod" href="stage/index.html" title="mod bf_bundle::stage">stage</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Isolated source-tree staging for resolved bundle dependency graphs.</dd></dl><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.Dep.html" title="struct bf_bundle::Dep">Dep</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>A single dependency entry inside <code>dependencies</code> or <code>test.dev_dependencies</code>.</dd><dt><a class="struct" href="struct.Ffi.html" title="struct bf_bundle::Ffi">Ffi</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Native FFI configuration section (<code>"ffi"</code>) inside <code>bundle.json</code>.</dd><dt><a class="struct" href="struct.Graph.html" title="struct bf_bundle::Graph">Graph</a></dt><dd>Resolved dependency graph, audit report, and lockfile state for a bundle.</dd><dt><a class="struct" href="struct.Manifest.html" title="struct bf_bundle::Manifest">Manifest</a></dt><dd>Parsed and validated representation of a bundle’s <code>bundle.json</code> manifest
+(schema version 1).</dd><dt><a class="struct" href="struct.Package.html" title="struct bf_bundle::Package">Package</a></dt><dd>Validated in-memory snapshot of a Blowfish source bundle and its files.</dd><dt><a class="struct" href="struct.Stage.html" title="struct bf_bundle::Stage">Stage</a></dt><dd>Isolated staged source tree shared with the module loader and test subprocesses.</dd><dt><a class="struct" href="struct.Test.html" title="struct bf_bundle::Test">Test</a></dt><dd>Test configuration section (<code>"test"</code>) inside <code>bundle.json</code>.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.Source.html" title="enum bf_bundle::Source">Source</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Untagged dependency source specification in <code>bundle.json</code>.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.alias.html" title="fn bf_bundle::alias">alias</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns the import alias for dependency <code>d</code> named <code>n</code>.</dd><dt><a class="fn" href="fn.err.html" title="fn bf_bundle::err">err</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Converts any <a href="https://doc.rust-lang.org/1.100.1/core/fmt/trait.Display.html" title="trait core::fmt::Display"><code>std::fmt::Display</code></a> error into the crate’s <code>String</code> error type.</dd><dt><a class="fn" href="fn.manifest_for.html" title="fn bf_bundle::manifest_for">manifest_<wbr>for</a></dt><dd>Synthesizes a standalone, data-only <code>Cargo.toml</code> for a package’s Rust FFI crates.</dd><dt><a class="fn" href="fn.name_ok.html" title="fn bf_bundle::name_ok">name_ok</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Validates a canonical bundle name of the form <code>scope/package</code>.</dd><dt><a class="fn" href="fn.pack.html" title="fn bf_bundle::pack">pack</a></dt><dd>Audits a local bundle directory and writes a deterministic <code>.bfz</code> ZIP archive.</dd><dt><a class="fn" href="fn.reserved.html" title="fn bf_bundle::reserved">reserved</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns <code>true</code> if <code>s</code> matches a Windows reserved device filename.</dd><dt><a class="fn" href="fn.safe.html" title="fn bf_bundle::safe">safe</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Validates that a slash-separated relative path is safe across POSIX and
+Windows filesystems.</dd><dt><a class="fn" href="fn.sha.html" title="fn bf_bundle::sha">sha</a></dt><dd>Computes the lowercase hexadecimal SHA-256 digest of <code>bytes</code>.</dd></dl><h2 id="types" class="section-header">Type Aliases<a href="#types" class="anchor">§</a></h2><dl class="item-table"><dt><a class="type" href="type.Result.html" title="type bf_bundle::Result">Result</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Crate-local result alias using formatted error messages.</dd></dl><script type="text/json" id="notable-traits-data">{"IntoIter<T>":"<h3>Notable traits for <code><a class=\"struct\" href=\"https://doc.rust-lang.org/1.100.1/core/result/struct.IntoIter.html\" title=\"struct core::result::IntoIter\">IntoIter</a>&lt;T&gt;</code></h3><pre><code><div class=\"where\">impl&lt;T&gt; <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/iter/traits/iterator/trait.Iterator.html\" title=\"trait core::iter::traits::iterator::Iterator\">Iterator</a> for <a class=\"struct\" href=\"https://doc.rust-lang.org/1.100.1/core/result/struct.IntoIter.html\" title=\"struct core::result::IntoIter\">IntoIter</a>&lt;T&gt;</div><div class=\"where\">    type <a href=\"https://doc.rust-lang.org/1.100.1/core/iter/traits/iterator/trait.Iterator.html#associatedtype.Item\" class=\"associatedtype\">Item</a> = T;</div>","Iter<'_, T>":"<h3>Notable traits for <code><a class=\"struct\" href=\"https://doc.rust-lang.org/1.100.1/core/result/struct.Iter.html\" title=\"struct core::result::Iter\">Iter</a>&lt;'a, T&gt;</code></h3><pre><code><div class=\"where\">impl&lt;'a, T&gt; <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/iter/traits/iterator/trait.Iterator.html\" title=\"trait core::iter::traits::iterator::Iterator\">Iterator</a> for <a class=\"struct\" href=\"https://doc.rust-lang.org/1.100.1/core/result/struct.Iter.html\" title=\"struct core::result::Iter\">Iter</a>&lt;'a, T&gt;</div><div class=\"where\">    type <a href=\"https://doc.rust-lang.org/1.100.1/core/iter/traits/iterator/trait.Iterator.html#associatedtype.Item\" class=\"associatedtype\">Item</a> = <a class=\"primitive\" href=\"https://doc.rust-lang.org/1.100.1/std/primitive.reference.html\">&amp;'a T</a>;</div>","IterMut<'_, T>":"<h3>Notable traits for <code><a class=\"struct\" href=\"https://doc.rust-lang.org/1.100.1/core/result/struct.IterMut.html\" title=\"struct core::result::IterMut\">IterMut</a>&lt;'a, T&gt;</code></h3><pre><code><div class=\"where\">impl&lt;'a, T&gt; <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/iter/traits/iterator/trait.Iterator.html\" title=\"trait core::iter::traits::iterator::Iterator\">Iterator</a> for <a class=\"struct\" href=\"https://doc.rust-lang.org/1.100.1/core/result/struct.IterMut.html\" title=\"struct core::result::IterMut\">IterMut</a>&lt;'a, T&gt;</div><div class=\"where\">    type <a href=\"https://doc.rust-lang.org/1.100.1/core/iter/traits/iterator/trait.Iterator.html#associatedtype.Item\" class=\"associatedtype\">Item</a> = <a class=\"primitive\" href=\"https://doc.rust-lang.org/1.100.1/std/primitive.reference.html\">&amp;'a mut T</a>;</div>"}</script></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

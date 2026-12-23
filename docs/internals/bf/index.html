@@ -1,0 +1,129 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="`bf` CLI entrypoint for source bundles, capability auditing, native builds, JIT execution, IR inspection, and isolated testing."><title>bf - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../" data-static-root-path="../static.files/" data-current-crate="bf" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../static.files/storage-41dd4d93.js"></script><script defer src="../crates.js"></script><script defer src="../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod crate"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Crate bf</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../bf/index.html">bf</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><ul class="block"><li><a id="all-types" href="all.html">All Items</a></li></ul><section id="rustdoc-toc"><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#compilation-pipeline" title="Compilation Pipeline">Compilation Pipeline</a></li><li><a href="#commands" title="Commands">Commands</a></li></ul><h3><a href="#modules">Crate Items</a></h3><ul class="block"><li><a href="#modules" title="Modules">Modules</a></li><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1>Crate <span>bf</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/bf/main.rs.html#1-1463">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p><code>bf</code> CLI entrypoint for source bundles, capability auditing, native builds,
+JIT execution, IR inspection, and isolated testing.</p>
+<p>This binary wires together four sibling modules:</p>
+<ul>
+<li><a href="abi/index.html" title="mod bf::abi"><code>abi</code></a> — generates Rust slot-adapter shims for foreign functions.</li>
+<li><a href="bridge/index.html" title="mod bf::bridge"><code>bridge</code></a> — loads <code>extern "C"</code> libraries and compiles <code>extern "rust"</code> shims.</li>
+<li><a href="bundles/index.html" title="mod bf::bundles"><code>bundles</code></a> — dispatches <code>audit</code>/<code>lock</code>/<code>pack</code> and stages bundles for execution.</li>
+<li><a href="native/index.html" title="mod bf::native"><code>native</code></a> — drives Cargo-free native linking and cached object compilation.</li>
+</ul>
+<h2 id="compilation-pipeline"><a class="doc-anchor" href="#compilation-pipeline">§</a>Compilation Pipeline</h2>
+<p>Subcommands that execute, dump, or test Blowfish code share
+<a href="fn.compile_file_at_pass.html" title="fn bf::compile_file_at_pass"><code>compile_file_at_pass</code></a>: read source bytes into a [<code>SourceDb</code>], lex and
+parse (optionally stripping doc tokens when <code>--strip-docs</code> is passed),
+recursively load local <code>use</code>-referenced modules and <code>bf_stdlib</code> modules,
+type-check into a [<code>HirProgram</code>], lower to Perceus [<code>IrModule</code>] at the
+requested [<code>PerceusPass</code>], and verify IR invariants.</p>
+<h2 id="commands"><a class="doc-anchor" href="#commands">§</a>Commands</h2>
+<ul>
+<li><code>bf lock [path]</code>, <code>bf pack [path] [--locked] [-o archive.bfz]</code></li>
+<li><code>bf audit [path] [--check baseline.json] [--locked] [-o report.json]</code></li>
+<li><code>bf build [file.bf|path|archive.bfz] [--release] [--staticlib] [-o output]</code></li>
+<li><code>bf run [file.bf|path|archive.bfz] [--emit=ast,hir,perceus,clif,asm] [--checked-overflow | --no-checked-overflow]</code></li>
+<li><code>bf dump &lt;ast|hir|perceus|clif|asm&gt; [path] [--locked] [--fn &lt;glob&gt;] [--pass &lt;P&gt;] [--json] [-o &lt;out&gt;]</code></li>
+<li><code>bf test [path] [--filter &lt;pat&gt;] [--check-leaks] [--json] [--nocapture]</code></li>
+</ul>
+<p>Internal isolated worker subcommands (used by <code>bf test</code> and <code>testing.expect_exit</code>):</p>
+<ul>
+<li><code>bf __run-test &lt;file.bf&gt; &lt;fn_name&gt; --result-file &lt;path&gt;</code></li>
+<li><code>bf __run-thunk &lt;file.bf&gt; &lt;thunk_id&gt;</code></li>
+</ul>
+</div></details><h2 id="modules" class="section-header">Modules<a href="#modules" class="anchor">§</a></h2><dl class="item-table"><dt><a class="mod" href="abi/index.html" title="mod bf::abi">abi</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Generate Rust ABI adapters from the same concrete layouts as Cranelift.</dd><dt><a class="mod" href="bridge/index.html" title="mod bf::bridge">bridge</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Foreign-function symbol loading and Rust bridge compilation.</dd><dt><a class="mod" href="bundles/index.html" title="mod bf::bundles">bundles</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>CLI dispatch and staging glue between <code>bf</code> subcommands and <code>bf_bundle</code>.</dd><dt><a class="mod" href="native/index.html" title="mod bf::native">native</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Native compilation, linking, and static-library archiving driver.</dd></dl><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.CompiledPipeline.html" title="struct bf::CompiledPipeline">Compiled<wbr>Pipeline</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Retained intermediate artifacts produced by compiling a Blowfish entry point.</dd><dt><a class="struct" href="struct.TestCaseReport.html" title="struct bf::TestCaseReport">Test<wbr>Case<wbr>Report</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Report entry for a single executed test function (or file-level compile failure).</dd><dt><a class="struct" href="struct.TestSuiteReport.html" title="struct bf::TestSuiteReport">Test<wbr>Suite<wbr>Report</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Top-level JSON summary emitted by <code>bf test --json</code>.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.cmd_dump.html" title="fn bf::cmd_dump">cmd_<wbr>dump</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Implements <code>bf dump &lt;stage&gt;</code>: prints or writes AST, HIR, Perceus IR, CLIF,
+or native assembly for a file or bundle.</dd><dt><a class="fn" href="fn.cmd_internal_run_test.html" title="fn bf::cmd_internal_run_test">cmd_<wbr>internal_<wbr>run_<wbr>test</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Internal isolated worker: <code>bf __run-test &lt;file.bf&gt; &lt;fn_name&gt; --result-file &lt;path&gt;</code>.</dd><dt><a class="fn" href="fn.cmd_internal_run_thunk.html" title="fn bf::cmd_internal_run_thunk">cmd_<wbr>internal_<wbr>run_<wbr>thunk</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Internal isolated worker for <code>testing.expect_exit</code>: <code>bf __run-thunk &lt;file.bf&gt; &lt;thunk_id&gt;</code>.</dd><dt><a class="fn" href="fn.cmd_run.html" title="fn bf::cmd_run">cmd_run</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Implements <code>bf run</code>: compiles, JIT-loads, optionally emits IR/assembly files,
+and executes a Blowfish program’s <code>main</code> function.</dd><dt><a class="fn" href="fn.cmd_test.html" title="fn bf::cmd_test">cmd_<wbr>test</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Implements <code>bf test</code>: discovers, compiles, and executes zero-argument <code>test_*</code>
+functions in isolated subprocess workers.</dd><dt><a class="fn" href="fn.collect_test_files_recursive.html" title="fn bf::collect_test_files_recursive">collect_<wbr>test_<wbr>files_<wbr>recursive</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Recursively appends all <code>*_test.bf</code> files beneath <code>dir</code> to <code>out</code>.</dd><dt><a class="fn" href="fn.compile_file.html" title="fn bf::compile_file">compile_<wbr>file</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Compiles <code>path</code> through the final Perceus pass ([<code>PerceusPass::PostFbip</code>]).</dd><dt><a class="fn" href="fn.compile_file_at_pass.html" title="fn bf::compile_file_at_pass">compile_<wbr>file_<wbr>at_<wbr>pass</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Runs the full front-end and Perceus IR pipeline for <code>path</code>, stopping at <code>pass</code>.</dd><dt><a class="fn" href="fn.determine_module_root_and_name.html" title="fn bf::determine_module_root_and_name">determine_<wbr>module_<wbr>root_<wbr>and_<wbr>name</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Determines the File = Module root directory (<code>src/</code> ancestor if present, else the file’s
+parent directory) and the canonical <code>::</code>-separated module name of <code>entry_path</code>.</dd><dt><a class="fn" href="fn.discover_test_files.html" title="fn bf::discover_test_files">discover_<wbr>test_<wbr>files</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Discovers test files to execute from a file or directory root.</dd><dt><a class="fn" href="fn.format_clif.html" title="fn bf::format_clif">format_<wbr>clif</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Formats selected sections of a [<code>ClifDump</code>] with <code>; fn &lt;name&gt; (&lt;pass&gt;)</code> headers.</dd><dt><a class="fn" href="fn.glob_match.html" title="fn bf::glob_match">glob_<wbr>match</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Simple <code>*</code> and <code>?</code> wildcard glob matcher for <code>--fn &lt;glob&gt;</code> / <code>--filter &lt;pat&gt;</code>.</dd><dt><a class="fn" href="fn.load_local_modules_recursive.html" title="fn bf::load_local_modules_recursive">load_<wbr>local_<wbr>modules_<wbr>recursive</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Recursively loads all local modules imported by <code>program</code> into <code>db</code> and <code>loaded</code>.</dd><dt><a class="fn" href="fn.main.html" title="fn bf::main">main</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Process entry point that executes <a href="fn.run_cli.html" title="fn bf::run_cli"><code>run_cli</code></a> on a thread with a 16 MB stack.</dd><dt><a class="fn" href="fn.parse_source.html" title="fn bf::parse_source">parse_<wbr>source</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Lexes and parses a single source file registered in <code>db</code>.</dd><dt><a class="fn" href="fn.print_usage.html" title="fn bf::print_usage">print_<wbr>usage</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Prints the command-line usage synopsis to standard error.</dd><dt><a class="fn" href="fn.resolve_use_module_files.html" title="fn bf::resolve_use_module_files">resolve_<wbr>use_<wbr>module_<wbr>files</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Resolves candidate <code>(canonical_module_name, file_path)</code> pairs referenced by a <code>use</code> / <code>pub use</code>
+declaration under <code>mod_root</code> following File = Module (<code>a::b</code> -&gt; <code>&lt;root&gt;/a/b.bf</code>).</dd><dt><a class="fn" href="fn.run_cli.html" title="fn bf::run_cli">run_cli</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Parses global flags and dispatches the selected <code>bf</code> subcommand.</dd><dt><a class="fn" href="fn.set_runtime_env.html" title="fn bf::set_runtime_env">set_<wbr>runtime_<wbr>env</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Configures environment variables consumed by <code>bf_rt_testing_expect_exit</code>.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Object","Output"],"fn":["bf_rt_args","bf_rt_os_call","buffer","read_buffer","set_args","strings"],"static":["ARGS"],"struct":["Resource"]};

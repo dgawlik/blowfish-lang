@@ -1,0 +1,286 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates\bf-bundle\src\cargo_lock.rs`."><title>cargo_lock.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_bundle" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">bf_bundle/</div>cargo_lock.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Isolated Cargo lockfile generation and restoration for FFI Rust dependencies.
+<a href=#2 id=2 data-nosnippet>2</a>//!
+<a href=#3 id=3 data-nosnippet>3</a>//! Cargo resolution is exclusive to unlocked `bf lock`; auditing and `--locked`
+<a href=#4 id=4 data-nosnippet>4</a>//! operations never invoke Cargo. To keep dependency resolution free of untrusted
+<a href=#5 id=5 data-nosnippet>5</a>//! code execution, lockfiles are generated from a synthetic, data-only manifest
+<a href=#6 id=6 data-nosnippet>6</a>//! inside a temporary directory with an empty `src/lib.rs`, ensuring no bundle
+<a href=#7 id=7 data-nosnippet>7</a>//! bridge source or build script participates in resolution.
+<a href=#8 id=8 data-nosnippet>8</a>//!
+<a href=#9 id=9 data-nosnippet>9</a>//! Key entry points:
+<a href=#10 id=10 data-nosnippet>10</a>//! - [`manifest_for`] builds the standalone `Cargo.toml` shared by lock
+<a href=#11 id=11 data-nosnippet>11</a>//!   generation, package staging, and bridge compilation.
+<a href=#12 id=12 data-nosnippet>12</a>//! - [`restore`] carries forward integrity-checked `Cargo.lock` pins from a
+<a href=#13 id=13 data-nosnippet>13</a>//!   previous lockfile during graph resolution when dependency inputs are unchanged.
+<a href=#14 id=14 data-nosnippet>14</a>//! - [`Graph::pin_cargo`] invokes Cargo to generate and hash missing locks for
+<a href=#15 id=15 data-nosnippet>15</a>//!   packages that declare `ffi.rust_crates` without shipping `ffi/Cargo.lock`.
+<a href=#16 id=16 data-nosnippet>16</a>
+<a href=#17 id=17 data-nosnippet>17</a></span><span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#18 id=18 data-nosnippet>18</a>
+<a href=#19 id=19 data-nosnippet>19</a><span class="doccomment">/// Generates a `Cargo.lock` file by running `cargo generate-lockfile` in isolation.
+<a href=#20 id=20 data-nosnippet>20</a>///
+<a href=#21 id=21 data-nosnippet>21</a>/// Materializes a minimal crate containing only the synthesized `Cargo.toml` and
+<a href=#22 id=22 data-nosnippet>22</a>/// an empty `src/lib.rs` inside a fresh temporary directory so that no bundle
+<a href=#23 id=23 data-nosnippet>23</a>/// bridge code or build scripts exist during resolution.
+<a href=#24 id=24 data-nosnippet>24</a>///
+<a href=#25 id=25 data-nosnippet>25</a>/// # Arguments
+<a href=#26 id=26 data-nosnippet>26</a>/// * `crates` - Map of crate names to dependency specifications (version strings
+<a href=#27 id=27 data-nosnippet>27</a>///   or objects accepted by [`manifest_for`]).
+<a href=#28 id=28 data-nosnippet>28</a>///
+<a href=#29 id=29 data-nosnippet>29</a>/// # Returns
+<a href=#30 id=30 data-nosnippet>30</a>/// The UTF-8 contents of the generated `Cargo.lock`.
+<a href=#31 id=31 data-nosnippet>31</a>///
+<a href=#32 id=32 data-nosnippet>32</a>/// # Side Effects
+<a href=#33 id=33 data-nosnippet>33</a>/// Creates and removes a temporary directory and spawns the external `cargo`
+<a href=#34 id=34 data-nosnippet>34</a>/// executable (`cargo generate-lockfile`).
+<a href=#35 id=35 data-nosnippet>35</a>///
+<a href=#36 id=36 data-nosnippet>36</a>/// # Errors
+<a href=#37 id=37 data-nosnippet>37</a>/// Returns an error string if temporary directory or file I/O fails, if spawning
+<a href=#38 id=38 data-nosnippet>38</a>/// `cargo` fails, if `cargo` exits with a non-zero status (reporting its stderr),
+<a href=#39 id=39 data-nosnippet>39</a>/// or if reading the resulting `Cargo.lock` fails.
+<a href=#40 id=40 data-nosnippet>40</a></span><span class="kw">fn </span>generate(crates: <span class="kw-2">&amp;</span>Map&lt;String, Value&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;String&gt; {
+<a href=#41 id=41 data-nosnippet>41</a>    <span class="kw">let </span>tmp = tempfile::tempdir().map_err(err)<span class="question-mark">?</span>;
+<a href=#42 id=42 data-nosnippet>42</a>    <span class="kw">let </span>dir = tmp.path();
+<a href=#43 id=43 data-nosnippet>43</a>    <span class="kw">let </span>manifest = manifest_for(crates);
+<a href=#44 id=44 data-nosnippet>44</a>    <span class="comment">// Provide an empty library target so Cargo recognizes a valid package
+<a href=#45 id=45 data-nosnippet>45</a>    // without exposing any bridge code or build script to resolution.
+<a href=#46 id=46 data-nosnippet>46</a>    </span>fs::create_dir(dir.join(<span class="string">"src"</span>)).map_err(err)<span class="question-mark">?</span>;
+<a href=#47 id=47 data-nosnippet>47</a>    fs::write(dir.join(<span class="string">"src/lib.rs"</span>), <span class="string">""</span>).map_err(err)<span class="question-mark">?</span>;
+<a href=#48 id=48 data-nosnippet>48</a>    fs::write(dir.join(<span class="string">"Cargo.toml"</span>), manifest).map_err(err)<span class="question-mark">?</span>;
+<a href=#49 id=49 data-nosnippet>49</a>    <span class="kw">let </span>result = std::process::Command::new(<span class="string">"cargo"</span>)
+<a href=#50 id=50 data-nosnippet>50</a>        .arg(<span class="string">"generate-lockfile"</span>)
+<a href=#51 id=51 data-nosnippet>51</a>        .current_dir(dir)
+<a href=#52 id=52 data-nosnippet>52</a>        .output()
+<a href=#53 id=53 data-nosnippet>53</a>        .map_err(err)<span class="question-mark">?</span>;
+<a href=#54 id=54 data-nosnippet>54</a>    <span class="kw">if </span>!result.status.success() {
+<a href=#55 id=55 data-nosnippet>55</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(String::from_utf8_lossy(<span class="kw-2">&amp;</span>result.stderr).to_string());
+<a href=#56 id=56 data-nosnippet>56</a>    }
+<a href=#57 id=57 data-nosnippet>57</a>    fs::read_to_string(dir.join(<span class="string">"Cargo.lock"</span>)).map_err(err)
+<a href=#58 id=58 data-nosnippet>58</a>}
+<a href=#59 id=59 data-nosnippet>59</a>
+<a href=#60 id=60 data-nosnippet>60</a><span class="doccomment">/// Restores a previously pinned `Cargo.lock` and its SHA-256 digest when valid.
+<a href=#61 id=61 data-nosnippet>61</a>///
+<a href=#62 id=62 data-nosnippet>62</a>/// Called during dependency graph resolution (`Graph::resolve`) after checking
+<a href=#63 id=63 data-nosnippet>63</a>/// for an embedded `ffi/Cargo.lock`. If `inputs` already records a
+<a href=#64 id=64 data-nosnippet>64</a>/// `cargo_lock_sha256` or its `rust_crates` specification differs from `old`,
+<a href=#65 id=65 data-nosnippet>65</a>/// the previous lock is left unused.
+<a href=#66 id=66 data-nosnippet>66</a>///
+<a href=#67 id=67 data-nosnippet>67</a>/// # Arguments
+<a href=#68 id=68 data-nosnippet>68</a>/// * `inputs` - Mutable FFI lock entry for the current package (destined for
+<a href=#69 id=69 data-nosnippet>69</a>///   `lock["ffi_lock"][id]` or `lock["dev_bundles"][id]["ffi_lock"]`).
+<a href=#70 id=70 data-nosnippet>70</a>/// * `old` - Corresponding FFI lock entry from the prior lockfile.
+<a href=#71 id=71 data-nosnippet>71</a>/// * `locked` - When `true`, enforces strict lockfile integrity and requires a
+<a href=#72 id=72 data-nosnippet>72</a>///   pinned lock whenever `inputs["rust_crates"]` is non-empty.
+<a href=#73 id=73 data-nosnippet>73</a>///
+<a href=#74 id=74 data-nosnippet>74</a>/// # Returns
+<a href=#75 id=75 data-nosnippet>75</a>/// `Ok(())` if the lock was already pinned, dependency inputs changed, a prior
+<a href=#76 id=76 data-nosnippet>76</a>/// lock was verified and copied into `inputs`, or unlocked mode permits a
+<a href=#77 id=77 data-nosnippet>77</a>/// missing or corrupted lock to be regenerated later by `bf lock`.
+<a href=#78 id=78 data-nosnippet>78</a>///
+<a href=#79 id=79 data-nosnippet>79</a>/// # Errors
+<a href=#80 id=80 data-nosnippet>80</a>/// Returns an error if `locked` is `true` and either:
+<a href=#81 id=81 data-nosnippet>81</a>/// - the stored `old["cargo_lock"]` text does not match `old["cargo_lock_sha256"]`, or
+<a href=#82 id=82 data-nosnippet>82</a>/// - no prior `cargo_lock` exists for a package declaring non-empty `rust_crates`.
+<a href=#83 id=83 data-nosnippet>83</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>restore(inputs: <span class="kw-2">&amp;mut </span>Value, old: <span class="kw-2">&amp;</span>Value, locked: bool) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#84 id=84 data-nosnippet>84</a>    <span class="comment">// Preserve any digest already computed (e.g., from a bundled ffi/Cargo.lock)
+<a href=#85 id=85 data-nosnippet>85</a>    // and avoid reusing a lockfile whose declared crate specs have changed.
+<a href=#86 id=86 data-nosnippet>86</a>    </span><span class="kw">if </span>inputs.get(<span class="string">"cargo_lock_sha256"</span>).is_some() || inputs[<span class="string">"rust_crates"</span>] != old[<span class="string">"rust_crates"</span>] {
+<a href=#87 id=87 data-nosnippet>87</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(());
+<a href=#88 id=88 data-nosnippet>88</a>    }
+<a href=#89 id=89 data-nosnippet>89</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(s) = old[<span class="string">"cargo_lock"</span>].as_str() {
+<a href=#90 id=90 data-nosnippet>90</a>        <span class="kw">let </span>digest = sha(s.as_bytes());
+<a href=#91 id=91 data-nosnippet>91</a>        <span class="kw">if </span>old[<span class="string">"cargo_lock_sha256"</span>] != digest {
+<a href=#92 id=92 data-nosnippet>92</a>            <span class="comment">// In unlocked mode, ignore tampered/stale locks so `bf lock` can regenerate them.
+<a href=#93 id=93 data-nosnippet>93</a>            </span><span class="kw">if </span>locked {
+<a href=#94 id=94 data-nosnippet>94</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"Cargo.lock SHA-256 mismatch"</span>.into());
+<a href=#95 id=95 data-nosnippet>95</a>            }
+<a href=#96 id=96 data-nosnippet>96</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(());
+<a href=#97 id=97 data-nosnippet>97</a>        }
+<a href=#98 id=98 data-nosnippet>98</a>        inputs[<span class="string">"cargo_lock"</span>] = <span class="macro">json!</span>(s);
+<a href=#99 id=99 data-nosnippet>99</a>        inputs[<span class="string">"cargo_lock_sha256"</span>] = <span class="macro">json!</span>(digest);
+<a href=#100 id=100 data-nosnippet>100</a>    } <span class="kw">else if </span>locked
+<a href=#101 id=101 data-nosnippet>101</a>        &amp;&amp; inputs[<span class="string">"rust_crates"</span>]
+<a href=#102 id=102 data-nosnippet>102</a>            .as_object()
+<a href=#103 id=103 data-nosnippet>103</a>            .is_some_and(|o| !o.is_empty())
+<a href=#104 id=104 data-nosnippet>104</a>    {
+<a href=#105 id=105 data-nosnippet>105</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"missing Cargo lock. Run bf lock"</span>.into());
+<a href=#106 id=106 data-nosnippet>106</a>    }
+<a href=#107 id=107 data-nosnippet>107</a>    <span class="prelude-val">Ok</span>(())
+<a href=#108 id=108 data-nosnippet>108</a>}
+<a href=#109 id=109 data-nosnippet>109</a>
+<a href=#110 id=110 data-nosnippet>110</a><span class="doccomment">/// Extends [`Graph`] with isolated Cargo lockfile pinning for FFI dependencies.
+<a href=#111 id=111 data-nosnippet>111</a></span><span class="kw">impl </span>Graph {
+<a href=#112 id=112 data-nosnippet>112</a>    <span class="doccomment">/// Generates and records `Cargo.lock` pins for packages with Rust FFI crates.
+<a href=#113 id=113 data-nosnippet>113</a>    ///
+<a href=#114 id=114 data-nosnippet>114</a>    /// Iterates over every package in `self.packages` that declares non-empty
+<a href=#115 id=115 data-nosnippet>115</a>    /// `ffi.rust_crates` and does not ship its own `ffi/Cargo.lock`, runs
+<a href=#116 id=116 data-nosnippet>116</a>    /// [`generate`] in isolation, and writes both `cargo_lock` and
+<a href=#117 id=117 data-nosnippet>117</a>    /// `cargo_lock_sha256` into `self.lock`.
+<a href=#118 id=118 data-nosnippet>118</a>    ///
+<a href=#119 id=119 data-nosnippet>119</a>    /// This method should only be invoked during unlocked `bf lock`; auditing and
+<a href=#120 id=120 data-nosnippet>120</a>    /// `--locked` workflows must never call Cargo.
+<a href=#121 id=121 data-nosnippet>121</a>    ///
+<a href=#122 id=122 data-nosnippet>122</a>    /// # Returns
+<a href=#123 id=123 data-nosnippet>123</a>    /// `Ok(())` once all eligible packages have been pinned.
+<a href=#124 id=124 data-nosnippet>124</a>    ///
+<a href=#125 id=125 data-nosnippet>125</a>    /// # Side Effects
+<a href=#126 id=126 data-nosnippet>126</a>    /// Spawns `cargo generate-lockfile` once per eligible package and mutates
+<a href=#127 id=127 data-nosnippet>127</a>    /// `self.lock` in place under either `ffi_lock[id]` (production bundles) or
+<a href=#128 id=128 data-nosnippet>128</a>    /// `dev_bundles[id]["ffi_lock"]` (dev-only bundles).
+<a href=#129 id=129 data-nosnippet>129</a>    ///
+<a href=#130 id=130 data-nosnippet>130</a>    /// # Errors
+<a href=#131 id=131 data-nosnippet>131</a>    /// Propagates any error returned by [`generate`].
+<a href=#132 id=132 data-nosnippet>132</a>    </span><span class="kw">pub fn </span>pin_cargo(<span class="kw-2">&amp;mut </span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#133 id=133 data-nosnippet>133</a>        <span class="kw">for </span>(id, p) <span class="kw">in </span><span class="kw-2">&amp;</span><span class="self">self</span>.packages {
+<a href=#134 id=134 data-nosnippet>134</a>            <span class="kw">let </span>crates = <span class="kw-2">&amp;</span>p.manifest.ffi.rust_crates;
+<a href=#135 id=135 data-nosnippet>135</a>            <span class="comment">// Packages bundling ffi/Cargo.lock already have their digest recorded
+<a href=#136 id=136 data-nosnippet>136</a>            // during resolution and must not be re-resolved by Cargo.
+<a href=#137 id=137 data-nosnippet>137</a>            </span><span class="kw">if </span>crates.is_empty() || p.files.contains_key(<span class="string">"ffi/Cargo.lock"</span>) {
+<a href=#138 id=138 data-nosnippet>138</a>                <span class="kw">continue</span>;
+<a href=#139 id=139 data-nosnippet>139</a>            }
+<a href=#140 id=140 data-nosnippet>140</a>            <span class="comment">// Select the same lockfile slot populated by Graph::resolve.
+<a href=#141 id=141 data-nosnippet>141</a>            </span><span class="kw">let </span>inputs = <span class="kw">if </span><span class="self">self</span>.lock[<span class="string">"ffi_lock"</span>].get(id).is_some() {
+<a href=#142 id=142 data-nosnippet>142</a>                <span class="kw-2">&amp;mut </span><span class="self">self</span>.lock[<span class="string">"ffi_lock"</span>][id]
+<a href=#143 id=143 data-nosnippet>143</a>            } <span class="kw">else </span>{
+<a href=#144 id=144 data-nosnippet>144</a>                <span class="kw-2">&amp;mut </span><span class="self">self</span>.lock[<span class="string">"dev_bundles"</span>][id][<span class="string">"ffi_lock"</span>]
+<a href=#145 id=145 data-nosnippet>145</a>            };
+<a href=#146 id=146 data-nosnippet>146</a>            <span class="kw">let </span>lock = generate(crates)<span class="question-mark">?</span>;
+<a href=#147 id=147 data-nosnippet>147</a>            inputs[<span class="string">"cargo_lock_sha256"</span>] = <span class="macro">json!</span>(sha(lock.as_bytes()));
+<a href=#148 id=148 data-nosnippet>148</a>            inputs[<span class="string">"cargo_lock"</span>] = <span class="macro">json!</span>(lock);
+<a href=#149 id=149 data-nosnippet>149</a>        }
+<a href=#150 id=150 data-nosnippet>150</a>        <span class="prelude-val">Ok</span>(())
+<a href=#151 id=151 data-nosnippet>151</a>    }
+<a href=#152 id=152 data-nosnippet>152</a>}
+<a href=#153 id=153 data-nosnippet>153</a>
+<a href=#154 id=154 data-nosnippet>154</a><span class="doccomment">/// Synthesizes a standalone, data-only `Cargo.toml` for a package's Rust FFI crates.
+<a href=#155 id=155 data-nosnippet>155</a>///
+<a href=#156 id=156 data-nosnippet>156</a>/// The emitted manifest defines a minimal `blowfish-ffi` package (edition 2024)
+<a href=#157 id=157 data-nosnippet>157</a>/// with an empty `[workspace]` table so Cargo never attaches to an enclosing
+<a href=#158 id=158 data-nosnippet>158</a>/// workspace. It is reused for isolated lock generation, package staging, and
+<a href=#159 id=159 data-nosnippet>159</a>/// bridge compilation (which passes an empty map as a baseline manifest).
+<a href=#160 id=160 data-nosnippet>160</a>///
+<a href=#161 id=161 data-nosnippet>161</a>/// # Arguments
+<a href=#162 id=162 data-nosnippet>162</a>/// * `crates` - Map of crate names to dependency specifications. Each value must
+<a href=#163 id=163 data-nosnippet>163</a>///   be either a version string (e.g., `"1.0"`) or a JSON object containing a
+<a href=#164 id=164 data-nosnippet>164</a>///   string `"version"` field and optional `"features"` and `"default_features"`
+<a href=#165 id=165 data-nosnippet>165</a>///   fields.
+<a href=#166 id=166 data-nosnippet>166</a>///
+<a href=#167 id=167 data-nosnippet>167</a>/// # Returns
+<a href=#168 id=168 data-nosnippet>168</a>/// The rendered `Cargo.toml` contents.
+<a href=#169 id=169 data-nosnippet>169</a>///
+<a href=#170 id=170 data-nosnippet>170</a>/// # Panics
+<a href=#171 id=171 data-nosnippet>171</a>/// Panics if any dependency entry is neither a JSON string nor an object whose
+<a href=#172 id=172 data-nosnippet>172</a>/// `"version"` field is a JSON string.
+<a href=#173 id=173 data-nosnippet>173</a></span><span class="kw">pub fn </span>manifest_for(crates: <span class="kw-2">&amp;</span>Map&lt;String, Value&gt;) -&gt; String {
+<a href=#174 id=174 data-nosnippet>174</a>    <span class="comment">// An empty [workspace] table detaches this manifest from any parent workspace.
+<a href=#175 id=175 data-nosnippet>175</a>    </span><span class="kw">let </span><span class="kw-2">mut </span>manifest = String::from(
+<a href=#176 id=176 data-nosnippet>176</a>        <span class="string">"[package]\nname=\"blowfish-ffi\"\nversion=\"0.0.0\"\nedition=\"2024\"\n[workspace]\n"</span>,
+<a href=#177 id=177 data-nosnippet>177</a>    );
+<a href=#178 id=178 data-nosnippet>178</a>    <span class="kw">for </span>(name, dep) <span class="kw">in </span>crates {
+<a href=#179 id=179 data-nosnippet>179</a>        <span class="kw">let </span>version = dep
+<a href=#180 id=180 data-nosnippet>180</a>            .as_str()
+<a href=#181 id=181 data-nosnippet>181</a>            .unwrap_or_else(|| dep[<span class="string">"version"</span>].as_str().unwrap());
+<a href=#182 id=182 data-nosnippet>182</a>        manifest.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"[dependencies.{name}]\nversion=\"{version}\"\n"</span>));
+<a href=#183 id=183 data-nosnippet>183</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = dep.get(<span class="string">"features"</span>) {
+<a href=#184 id=184 data-nosnippet>184</a>            manifest.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"features={v}\n"</span>))
+<a href=#185 id=185 data-nosnippet>185</a>        }
+<a href=#186 id=186 data-nosnippet>186</a>        <span class="comment">// Bundle manifests spell this key with an underscore; Cargo expects a hyphen.
+<a href=#187 id=187 data-nosnippet>187</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(v) = dep.get(<span class="string">"default_features"</span>) {
+<a href=#188 id=188 data-nosnippet>188</a>            manifest.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"default-features={v}\n"</span>))
+<a href=#189 id=189 data-nosnippet>189</a>        }
+<a href=#190 id=190 data-nosnippet>190</a>    }
+<a href=#191 id=191 data-nosnippet>191</a>    manifest
+<a href=#192 id=192 data-nosnippet>192</a>}
+</code></pre></div></section></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

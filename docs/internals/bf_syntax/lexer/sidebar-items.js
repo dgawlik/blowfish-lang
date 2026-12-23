@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["filter_newlines","lex","lex_raw","strip_doc_space"],"struct":["Lexer"]};

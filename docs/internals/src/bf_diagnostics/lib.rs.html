@@ -1,0 +1,520 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates\bf-diagnostics\src\lib.rs`."><title>lib.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_diagnostics" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">bf_diagnostics/</div>lib.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Source file database, byte-offset spans, and structured compiler diagnostics.
+<a href=#2 id=2 data-nosnippet>2</a>//!
+<a href=#3 id=3 data-nosnippet>3</a>//! This crate forms the foundational reporting layer shared across the compiler
+<a href=#4 id=4 data-nosnippet>4</a>//! pipeline (`bf-syntax`, `bf-hir`, `bf-types`, `bf-stdlib`, `bf-bundle`,
+<a href=#5 id=5 data-nosnippet>5</a>//! `bf-analyzer`, and `bf-cli`). It groups three core abstractions:
+<a href=#6 id=6 data-nosnippet>6</a>//!
+<a href=#7 id=7 data-nosnippet>7</a>//! - **Source storage &amp; coordinates**: [`SourceId`], [`SourceFile`], [`SourceDb`],
+<a href=#8 id=8 data-nosnippet>8</a>//!   and [`LineCol`] manage UTF-8 validated source text and map byte offsets to
+<a href=#9 id=9 data-nosnippet>9</a>//!   1-based line/column positions.
+<a href=#10 id=10 data-nosnippet>10</a>//! - **Location tracking**: [`Span`] and [`Spanned`] attach half-open byte ranges
+<a href=#11 id=11 data-nosnippet>11</a>//!   to tokens, AST nodes, and IR elements.
+<a href=#12 id=12 data-nosnippet>12</a>//! - **Diagnostics**: [`Severity`], [`Diagnostic`], and [`DiagnosticBag`] collect
+<a href=#13 id=13 data-nosnippet>13</a>//!   and render structured compiler errors and warnings with stable codes.
+<a href=#14 id=14 data-nosnippet>14</a>//!
+<a href=#15 id=15 data-nosnippet>15</a>//! All core data types derive `serde::Serialize` so spans and diagnostics can be
+<a href=#16 id=16 data-nosnippet>16</a>//! emitted directly in machine-readable output formats.
+<a href=#17 id=17 data-nosnippet>17</a>
+<a href=#18 id=18 data-nosnippet>18</a></span><span class="kw">use </span>serde::Serialize;
+<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span>std::fmt;
+<a href=#20 id=20 data-nosnippet>20</a>
+<a href=#21 id=21 data-nosnippet>21</a><span class="doccomment">/// Compact, dense identifier for a source file stored in a [`SourceDb`].
+<a href=#22 id=22 data-nosnippet>22</a>///
+<a href=#23 id=23 data-nosnippet>23</a>/// Values are assigned sequentially starting from `0` in insertion order, so
+<a href=#24 id=24 data-nosnippet>24</a>/// [`Ord`] reflects registration order. A `SourceId` is only meaningful when
+<a href=#25 id=25 data-nosnippet>25</a>/// used with the [`SourceDb`] instance that issued it.
+<a href=#26 id=26 data-nosnippet>26</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+<a href=#27 id=27 data-nosnippet>27</a></span><span class="kw">pub struct </span>SourceId(<span class="kw">pub </span>u32);
+<a href=#28 id=28 data-nosnippet>28</a>
+<a href=#29 id=29 data-nosnippet>29</a><span class="doccomment">/// Half-open UTF-8 byte span `[start, end)` within a single source file.
+<a href=#30 id=30 data-nosnippet>30</a>///
+<a href=#31 id=31 data-nosnippet>31</a>/// Offsets are measured in bytes from the beginning of the normalized source
+<a href=#32 id=32 data-nosnippet>32</a>/// text stored in [`SourceDb`] (after stripping any leading UTF-8 BOM).
+<a href=#33 id=33 data-nosnippet>33</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+<a href=#34 id=34 data-nosnippet>34</a></span><span class="kw">pub struct </span>Span {
+<a href=#35 id=35 data-nosnippet>35</a>    <span class="doccomment">/// Identifier of the source file containing this range.
+<a href=#36 id=36 data-nosnippet>36</a>    </span><span class="kw">pub </span>file: SourceId,
+<a href=#37 id=37 data-nosnippet>37</a>    <span class="doccomment">/// Inclusive starting byte offset.
+<a href=#38 id=38 data-nosnippet>38</a>    </span><span class="kw">pub </span>start: usize,
+<a href=#39 id=39 data-nosnippet>39</a>    <span class="doccomment">/// Exclusive ending byte offset.
+<a href=#40 id=40 data-nosnippet>40</a>    </span><span class="kw">pub </span>end: usize,
+<a href=#41 id=41 data-nosnippet>41</a>}
+<a href=#42 id=42 data-nosnippet>42</a>
+<a href=#43 id=43 data-nosnippet>43</a><span class="kw">impl </span>Span {
+<a href=#44 id=44 data-nosnippet>44</a>    <span class="doccomment">/// Creates a new half-open byte span `[start, end)` within `file`.
+<a href=#45 id=45 data-nosnippet>45</a>    ///
+<a href=#46 id=46 data-nosnippet>46</a>    /// This constructor does not check `start &lt;= end` or validate offsets against
+<a href=#47 id=47 data-nosnippet>47</a>    /// the file's length.
+<a href=#48 id=48 data-nosnippet>48</a>    </span><span class="kw">pub const fn </span>new(file: SourceId, start: usize, end: usize) -&gt; <span class="self">Self </span>{
+<a href=#49 id=49 data-nosnippet>49</a>        <span class="self">Self </span>{ file, start, end }
+<a href=#50 id=50 data-nosnippet>50</a>    }
+<a href=#51 id=51 data-nosnippet>51</a>
+<a href=#52 id=52 data-nosnippet>52</a>    <span class="doccomment">/// Creates a zero-length placeholder span at byte offset `0` in `file`.
+<a href=#53 id=53 data-nosnippet>53</a>    ///
+<a href=#54 id=54 data-nosnippet>54</a>    /// Used when no exact source location applies, such as file-level encoding
+<a href=#55 id=55 data-nosnippet>55</a>    /// errors or synthesized compiler constructs.
+<a href=#56 id=56 data-nosnippet>56</a>    </span><span class="kw">pub const fn </span>dummy(file: SourceId) -&gt; <span class="self">Self </span>{
+<a href=#57 id=57 data-nosnippet>57</a>        <span class="self">Self </span>{
+<a href=#58 id=58 data-nosnippet>58</a>            file,
+<a href=#59 id=59 data-nosnippet>59</a>            start: <span class="number">0</span>,
+<a href=#60 id=60 data-nosnippet>60</a>            end: <span class="number">0</span>,
+<a href=#61 id=61 data-nosnippet>61</a>        }
+<a href=#62 id=62 data-nosnippet>62</a>    }
+<a href=#63 id=63 data-nosnippet>63</a>
+<a href=#64 id=64 data-nosnippet>64</a>    <span class="doccomment">/// Merges two spans from the same source file into their covering range.
+<a href=#65 id=65 data-nosnippet>65</a>    ///
+<a href=#66 id=66 data-nosnippet>66</a>    /// If the two spans are disjoint, the returned span also covers the gap
+<a href=#67 id=67 data-nosnippet>67</a>    /// between them.
+<a href=#68 id=68 data-nosnippet>68</a>    ///
+<a href=#69 id=69 data-nosnippet>69</a>    /// # Panics
+<a href=#70 id=70 data-nosnippet>70</a>    ///
+<a href=#71 id=71 data-nosnippet>71</a>    /// Panics in debug builds if `self.file != other.file`.
+<a href=#72 id=72 data-nosnippet>72</a>    </span><span class="kw">pub fn </span>merge(<span class="self">self</span>, other: Span) -&gt; Span {
+<a href=#73 id=73 data-nosnippet>73</a>        <span class="macro">debug_assert_eq!</span>(<span class="self">self</span>.file, other.file);
+<a href=#74 id=74 data-nosnippet>74</a>        Span {
+<a href=#75 id=75 data-nosnippet>75</a>            file: <span class="self">self</span>.file,
+<a href=#76 id=76 data-nosnippet>76</a>            start: <span class="self">self</span>.start.min(other.start),
+<a href=#77 id=77 data-nosnippet>77</a>            end: <span class="self">self</span>.end.max(other.end),
+<a href=#78 id=78 data-nosnippet>78</a>        }
+<a href=#79 id=79 data-nosnippet>79</a>    }
+<a href=#80 id=80 data-nosnippet>80</a>}
+<a href=#81 id=81 data-nosnippet>81</a>
+<a href=#82 id=82 data-nosnippet>82</a><span class="doccomment">/// Associates a value (such as a token, AST node, or type) with its source [`Span`].
+<a href=#83 id=83 data-nosnippet>83</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+<a href=#84 id=84 data-nosnippet>84</a></span><span class="kw">pub struct </span>Spanned&lt;T&gt; {
+<a href=#85 id=85 data-nosnippet>85</a>    <span class="doccomment">/// The wrapped syntax or IR value.
+<a href=#86 id=86 data-nosnippet>86</a>    </span><span class="kw">pub </span>node: T,
+<a href=#87 id=87 data-nosnippet>87</a>    <span class="doccomment">/// The source location from which `node` originated.
+<a href=#88 id=88 data-nosnippet>88</a>    </span><span class="kw">pub </span>span: Span,
+<a href=#89 id=89 data-nosnippet>89</a>}
+<a href=#90 id=90 data-nosnippet>90</a>
+<a href=#91 id=91 data-nosnippet>91</a><span class="kw">impl</span>&lt;T&gt; Spanned&lt;T&gt; {
+<a href=#92 id=92 data-nosnippet>92</a>    <span class="doccomment">/// Wraps `node` together with its originating source `span`.
+<a href=#93 id=93 data-nosnippet>93</a>    </span><span class="kw">pub fn </span>new(node: T, span: Span) -&gt; <span class="self">Self </span>{
+<a href=#94 id=94 data-nosnippet>94</a>        <span class="self">Self </span>{ node, span }
+<a href=#95 id=95 data-nosnippet>95</a>    }
+<a href=#96 id=96 data-nosnippet>96</a>}
+<a href=#97 id=97 data-nosnippet>97</a>
+<a href=#98 id=98 data-nosnippet>98</a><span class="doccomment">/// Human-facing 1-based line and column coordinate within a source file.
+<a href=#99 id=99 data-nosnippet>99</a>///
+<a href=#100 id=100 data-nosnippet>100</a>/// Produced by [`SourceFile::line_col`] for diagnostic formatting and editor
+<a href=#101 id=101 data-nosnippet>101</a>/// integration.
+<a href=#102 id=102 data-nosnippet>102</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+<a href=#103 id=103 data-nosnippet>103</a></span><span class="kw">pub struct </span>LineCol {
+<a href=#104 id=104 data-nosnippet>104</a>    <span class="doccomment">/// 1-based line number (delimited by `\n`).
+<a href=#105 id=105 data-nosnippet>105</a>    </span><span class="kw">pub </span>line: usize,
+<a href=#106 id=106 data-nosnippet>106</a>    <span class="doccomment">/// 1-based column measured in Unicode scalar values (`char`s) from the line start.
+<a href=#107 id=107 data-nosnippet>107</a>    </span><span class="kw">pub </span>col: usize,
+<a href=#108 id=108 data-nosnippet>108</a>}
+<a href=#109 id=109 data-nosnippet>109</a>
+<a href=#110 id=110 data-nosnippet>110</a><span class="doccomment">/// A single UTF-8 validated source file with precomputed line-start byte offsets.
+<a href=#111 id=111 data-nosnippet>111</a>///
+<a href=#112 id=112 data-nosnippet>112</a>/// Storing precomputed newline positions allows byte offsets to be converted to
+<a href=#113 id=113 data-nosnippet>113</a>/// [`LineCol`] coordinates in `O(log n)` time without rescanning the file.
+<a href=#114 id=114 data-nosnippet>114</a></span><span class="attr">#[derive(Debug, Clone)]
+<a href=#115 id=115 data-nosnippet>115</a></span><span class="kw">pub struct </span>SourceFile {
+<a href=#116 id=116 data-nosnippet>116</a>    <span class="doccomment">/// Identifier assigned by the owning [`SourceDb`].
+<a href=#117 id=117 data-nosnippet>117</a>    </span><span class="kw">pub </span>id: SourceId,
+<a href=#118 id=118 data-nosnippet>118</a>    <span class="doccomment">/// Display name or file path shown in rendered diagnostics.
+<a href=#119 id=119 data-nosnippet>119</a>    </span><span class="kw">pub </span>name: String,
+<a href=#120 id=120 data-nosnippet>120</a>    <span class="doccomment">/// Normalized UTF-8 source text (leading BOM stripped if present).
+<a href=#121 id=121 data-nosnippet>121</a>    </span><span class="kw">pub </span>content: String,
+<a href=#122 id=122 data-nosnippet>122</a>    <span class="comment">// Invariant: always contains at least `0`; each subsequent entry is the byte
+<a href=#123 id=123 data-nosnippet>123</a>    // offset immediately following a `'\n'` byte in `content`.
+<a href=#124 id=124 data-nosnippet>124</a>    </span>line_starts: Vec&lt;usize&gt;,
+<a href=#125 id=125 data-nosnippet>125</a>}
+<a href=#126 id=126 data-nosnippet>126</a>
+<a href=#127 id=127 data-nosnippet>127</a><span class="kw">impl </span>SourceFile {
+<a href=#128 id=128 data-nosnippet>128</a>    <span class="doccomment">/// Constructs a `SourceFile` and indexes the starting byte offset of every line.
+<a href=#129 id=129 data-nosnippet>129</a>    </span><span class="kw">fn </span>new(id: SourceId, name: String, content: String) -&gt; <span class="self">Self </span>{
+<a href=#130 id=130 data-nosnippet>130</a>        <span class="kw">let </span><span class="kw-2">mut </span>line_starts = <span class="macro">vec!</span>[<span class="number">0</span>];
+<a href=#131 id=131 data-nosnippet>131</a>        <span class="kw">for </span>(idx, b) <span class="kw">in </span>content.bytes().enumerate() {
+<a href=#132 id=132 data-nosnippet>132</a>            <span class="kw">if </span>b == <span class="string">b'\n' </span>{
+<a href=#133 id=133 data-nosnippet>133</a>                line_starts.push(idx + <span class="number">1</span>);
+<a href=#134 id=134 data-nosnippet>134</a>            }
+<a href=#135 id=135 data-nosnippet>135</a>        }
+<a href=#136 id=136 data-nosnippet>136</a>        <span class="self">Self </span>{
+<a href=#137 id=137 data-nosnippet>137</a>            id,
+<a href=#138 id=138 data-nosnippet>138</a>            name,
+<a href=#139 id=139 data-nosnippet>139</a>            content,
+<a href=#140 id=140 data-nosnippet>140</a>            line_starts,
+<a href=#141 id=141 data-nosnippet>141</a>        }
+<a href=#142 id=142 data-nosnippet>142</a>    }
+<a href=#143 id=143 data-nosnippet>143</a>
+<a href=#144 id=144 data-nosnippet>144</a>    <span class="doccomment">/// Maps a UTF-8 byte offset to a 1-based `(line, col)` coordinate.
+<a href=#145 id=145 data-nosnippet>145</a>    ///
+<a href=#146 id=146 data-nosnippet>146</a>    /// Offsets past the end of the file are clamped to `self.content.len()`.
+<a href=#147 id=147 data-nosnippet>147</a>    /// Column numbers count Unicode scalar values (`char`s), not raw bytes.
+<a href=#148 id=148 data-nosnippet>148</a>    ///
+<a href=#149 id=149 data-nosnippet>149</a>    /// # Panics
+<a href=#150 id=150 data-nosnippet>150</a>    ///
+<a href=#151 id=151 data-nosnippet>151</a>    /// Panics if the clamped offset does not fall on a UTF-8 character boundary.
+<a href=#152 id=152 data-nosnippet>152</a>    </span><span class="kw">pub fn </span>line_col(<span class="kw-2">&amp;</span><span class="self">self</span>, offset: usize) -&gt; LineCol {
+<a href=#153 id=153 data-nosnippet>153</a>        <span class="kw">let </span>clamped = offset.min(<span class="self">self</span>.content.len());
+<a href=#154 id=154 data-nosnippet>154</a>        <span class="comment">// Exact match means `clamped` is the first byte of a new line; otherwise
+<a href=#155 id=155 data-nosnippet>155</a>        // `i - 1` is the index of the preceding line start.
+<a href=#156 id=156 data-nosnippet>156</a>        </span><span class="kw">let </span>line_idx = <span class="kw">match </span><span class="self">self</span>.line_starts.binary_search(<span class="kw-2">&amp;</span>clamped) {
+<a href=#157 id=157 data-nosnippet>157</a>            <span class="prelude-val">Ok</span>(i) =&gt; i,
+<a href=#158 id=158 data-nosnippet>158</a>            <span class="prelude-val">Err</span>(i) =&gt; i.saturating_sub(<span class="number">1</span>),
+<a href=#159 id=159 data-nosnippet>159</a>        };
+<a href=#160 id=160 data-nosnippet>160</a>        <span class="kw">let </span>line_start = <span class="self">self</span>.line_starts[line_idx];
+<a href=#161 id=161 data-nosnippet>161</a>        <span class="kw">let </span>col = <span class="self">self</span>.content[line_start..clamped].chars().count() + <span class="number">1</span>;
+<a href=#162 id=162 data-nosnippet>162</a>        LineCol {
+<a href=#163 id=163 data-nosnippet>163</a>            line: line_idx + <span class="number">1</span>,
+<a href=#164 id=164 data-nosnippet>164</a>            col,
+<a href=#165 id=165 data-nosnippet>165</a>        }
+<a href=#166 id=166 data-nosnippet>166</a>    }
+<a href=#167 id=167 data-nosnippet>167</a>
+<a href=#168 id=168 data-nosnippet>168</a>    <span class="doccomment">/// Returns the source line text without trailing `\r` or `\n` for a 1-based line number.
+<a href=#169 id=169 data-nosnippet>169</a>    ///
+<a href=#170 id=170 data-nosnippet>170</a>    /// Handles both LF (`\n`) and CRLF (`\r\n`) line endings. Returns `""` when
+<a href=#171 id=171 data-nosnippet>171</a>    /// `line_1based` is `0` or exceeds the number of lines in the file.
+<a href=#172 id=172 data-nosnippet>172</a>    </span><span class="kw">pub fn </span>line_text(<span class="kw-2">&amp;</span><span class="self">self</span>, line_1based: usize) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#173 id=173 data-nosnippet>173</a>        <span class="kw">if </span>line_1based == <span class="number">0 </span>|| line_1based &gt; <span class="self">self</span>.line_starts.len() {
+<a href=#174 id=174 data-nosnippet>174</a>            <span class="kw">return </span><span class="string">""</span>;
+<a href=#175 id=175 data-nosnippet>175</a>        }
+<a href=#176 id=176 data-nosnippet>176</a>        <span class="kw">let </span>start = <span class="self">self</span>.line_starts[line_1based - <span class="number">1</span>];
+<a href=#177 id=177 data-nosnippet>177</a>        <span class="kw">let </span>end = <span class="kw">if </span>line_1based &lt; <span class="self">self</span>.line_starts.len() {
+<a href=#178 id=178 data-nosnippet>178</a>            <span class="self">self</span>.line_starts[line_1based]
+<a href=#179 id=179 data-nosnippet>179</a>        } <span class="kw">else </span>{
+<a href=#180 id=180 data-nosnippet>180</a>            <span class="self">self</span>.content.len()
+<a href=#181 id=181 data-nosnippet>181</a>        };
+<a href=#182 id=182 data-nosnippet>182</a>        <span class="self">self</span>.content[start..end].trim_end_matches(<span class="kw-2">&amp;</span>[<span class="string">'\r'</span>, <span class="string">'\n'</span>][..])
+<a href=#183 id=183 data-nosnippet>183</a>    }
+<a href=#184 id=184 data-nosnippet>184</a>}
+<a href=#185 id=185 data-nosnippet>185</a>
+<a href=#186 id=186 data-nosnippet>186</a><span class="doccomment">/// Central append-only store of all source files loaded during compilation.
+<a href=#187 id=187 data-nosnippet>187</a>///
+<a href=#188 id=188 data-nosnippet>188</a>/// Files are stored in a dense `Vec` indexed directly by [`SourceId`], giving
+<a href=#189 id=189 data-nosnippet>189</a>/// `O(1)` lookup and ensuring previously issued identifiers remain valid for
+<a href=#190 id=190 data-nosnippet>190</a>/// the lifetime of the database.
+<a href=#191 id=191 data-nosnippet>191</a></span><span class="attr">#[derive(Debug, Default, Clone)]
+<a href=#192 id=192 data-nosnippet>192</a></span><span class="kw">pub struct </span>SourceDb {
+<a href=#193 id=193 data-nosnippet>193</a>    files: Vec&lt;SourceFile&gt;,
+<a href=#194 id=194 data-nosnippet>194</a>}
+<a href=#195 id=195 data-nosnippet>195</a>
+<a href=#196 id=196 data-nosnippet>196</a><span class="kw">impl </span>SourceDb {
+<a href=#197 id=197 data-nosnippet>197</a>    <span class="doccomment">/// Creates an empty source database.
+<a href=#198 id=198 data-nosnippet>198</a>    </span><span class="kw">pub fn </span>new() -&gt; <span class="self">Self </span>{
+<a href=#199 id=199 data-nosnippet>199</a>        <span class="self">Self</span>::default()
+<a href=#200 id=200 data-nosnippet>200</a>    }
+<a href=#201 id=201 data-nosnippet>201</a>
+<a href=#202 id=202 data-nosnippet>202</a>    <span class="doccomment">/// Validates raw bytes as UTF-8, strips an optional leading UTF-8 BOM (`U+FEFF`)
+<a href=#203 id=203 data-nosnippet>203</a>    /// per `LANGUAGE.md §2.1`, and registers the file.
+<a href=#204 id=204 data-nosnippet>204</a>    ///
+<a href=#205 id=205 data-nosnippet>205</a>    /// # Errors
+<a href=#206 id=206 data-nosnippet>206</a>    ///
+<a href=#207 id=207 data-nosnippet>207</a>    /// Returns an `E_INVALID_UTF8` [`Diagnostic`] if `bytes` is not valid UTF-8,
+<a href=#208 id=208 data-nosnippet>208</a>    /// reporting the byte offset of the first invalid sequence. An empty
+<a href=#209 id=209 data-nosnippet>209</a>    /// placeholder entry is still inserted into the database so the diagnostic's
+<a href=#210 id=210 data-nosnippet>210</a>    /// [`Span::dummy`] resolves to the original file name when rendered.
+<a href=#211 id=211 data-nosnippet>211</a>    </span><span class="kw">pub fn </span>add_bytes(
+<a href=#212 id=212 data-nosnippet>212</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>,
+<a href=#213 id=213 data-nosnippet>213</a>        name: <span class="kw">impl </span>Into&lt;String&gt;,
+<a href=#214 id=214 data-nosnippet>214</a>        bytes: <span class="kw-2">&amp;</span>[u8],
+<a href=#215 id=215 data-nosnippet>215</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;SourceId, Diagnostic&gt; {
+<a href=#216 id=216 data-nosnippet>216</a>        <span class="kw">let </span>name = name.into();
+<a href=#217 id=217 data-nosnippet>217</a>        <span class="kw">match </span>std::str::from_utf8(bytes) {
+<a href=#218 id=218 data-nosnippet>218</a>            <span class="prelude-val">Ok</span>(s) =&gt; {
+<a href=#219 id=219 data-nosnippet>219</a>                <span class="kw">let </span>stripped = s.strip_prefix(<span class="string">'\u{FEFF}'</span>).unwrap_or(s);
+<a href=#220 id=220 data-nosnippet>220</a>                <span class="prelude-val">Ok</span>(<span class="self">self</span>.add_str(name, stripped))
+<a href=#221 id=221 data-nosnippet>221</a>            }
+<a href=#222 id=222 data-nosnippet>222</a>            <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#223 id=223 data-nosnippet>223</a>                <span class="comment">// Store an empty placeholder file so spans still reference a valid SourceId.
+<a href=#224 id=224 data-nosnippet>224</a>                </span><span class="kw">let </span>id = <span class="self">self</span>.add_str(name, <span class="string">""</span>);
+<a href=#225 id=225 data-nosnippet>225</a>                <span class="prelude-val">Err</span>(Diagnostic::error(
+<a href=#226 id=226 data-nosnippet>226</a>                    <span class="string">"E_INVALID_UTF8"</span>,
+<a href=#227 id=227 data-nosnippet>227</a>                    <span class="macro">format!</span>(
+<a href=#228 id=228 data-nosnippet>228</a>                        <span class="string">"source file is not valid UTF-8 (invalid sequence at byte offset {})"</span>,
+<a href=#229 id=229 data-nosnippet>229</a>                        err.valid_up_to()
+<a href=#230 id=230 data-nosnippet>230</a>                    ),
+<a href=#231 id=231 data-nosnippet>231</a>                    Span::dummy(id),
+<a href=#232 id=232 data-nosnippet>232</a>                ))
+<a href=#233 id=233 data-nosnippet>233</a>            }
+<a href=#234 id=234 data-nosnippet>234</a>        }
+<a href=#235 id=235 data-nosnippet>235</a>    }
+<a href=#236 id=236 data-nosnippet>236</a>
+<a href=#237 id=237 data-nosnippet>237</a>    <span class="doccomment">/// Adds an already-validated UTF-8 string to the database, stripping any
+<a href=#238 id=238 data-nosnippet>238</a>    /// leading UTF-8 BOM (`U+FEFF`).
+<a href=#239 id=239 data-nosnippet>239</a>    ///
+<a href=#240 id=240 data-nosnippet>240</a>    /// Returns the newly assigned [`SourceId`].
+<a href=#241 id=241 data-nosnippet>241</a>    </span><span class="kw">pub fn </span>add_str(<span class="kw-2">&amp;mut </span><span class="self">self</span>, name: <span class="kw">impl </span>Into&lt;String&gt;, content: <span class="kw-2">&amp;</span>str) -&gt; SourceId {
+<a href=#242 id=242 data-nosnippet>242</a>        <span class="kw">let </span>stripped = content.strip_prefix(<span class="string">'\u{FEFF}'</span>).unwrap_or(content);
+<a href=#243 id=243 data-nosnippet>243</a>        <span class="kw">let </span>id = SourceId(<span class="self">self</span>.files.len() <span class="kw">as </span>u32);
+<a href=#244 id=244 data-nosnippet>244</a>        <span class="self">self</span>.files
+<a href=#245 id=245 data-nosnippet>245</a>            .push(SourceFile::new(id, name.into(), stripped.to_string()));
+<a href=#246 id=246 data-nosnippet>246</a>        id
+<a href=#247 id=247 data-nosnippet>247</a>    }
+<a href=#248 id=248 data-nosnippet>248</a>
+<a href=#249 id=249 data-nosnippet>249</a>    <span class="doccomment">/// Iterates over the normalized source text of every registered file in insertion order.
+<a href=#250 id=250 data-nosnippet>250</a>    </span><span class="kw">pub fn </span>sources(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw">impl </span>Iterator&lt;Item = <span class="kw-2">&amp;</span>str&gt; {
+<a href=#251 id=251 data-nosnippet>251</a>        <span class="self">self</span>.files.iter().map(|f| f.content.as_str())
+<a href=#252 id=252 data-nosnippet>252</a>    }
+<a href=#253 id=253 data-nosnippet>253</a>
+<a href=#254 id=254 data-nosnippet>254</a>    <span class="doccomment">/// Returns a reference to the [`SourceFile`] associated with `id`.
+<a href=#255 id=255 data-nosnippet>255</a>    ///
+<a href=#256 id=256 data-nosnippet>256</a>    /// # Panics
+<a href=#257 id=257 data-nosnippet>257</a>    ///
+<a href=#258 id=258 data-nosnippet>258</a>    /// Panics if `id` is out of bounds (e.g., originated from a different [`SourceDb`]).
+<a href=#259 id=259 data-nosnippet>259</a>    </span><span class="kw">pub fn </span>get(<span class="kw-2">&amp;</span><span class="self">self</span>, id: SourceId) -&gt; <span class="kw-2">&amp;</span>SourceFile {
+<a href=#260 id=260 data-nosnippet>260</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.files[id.<span class="number">0 </span><span class="kw">as </span>usize]
+<a href=#261 id=261 data-nosnippet>261</a>    }
+<a href=#262 id=262 data-nosnippet>262</a>}
+<a href=#263 id=263 data-nosnippet>263</a>
+<a href=#264 id=264 data-nosnippet>264</a><span class="doccomment">/// Classification of a [`Diagnostic`]'s impact on compilation.
+<a href=#265 id=265 data-nosnippet>265</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+<a href=#266 id=266 data-nosnippet>266</a></span><span class="kw">pub enum </span>Severity {
+<a href=#267 id=267 data-nosnippet>267</a>    <span class="doccomment">/// Fatal diagnostic that prevents successful compilation.
+<a href=#268 id=268 data-nosnippet>268</a>    </span>Error,
+<a href=#269 id=269 data-nosnippet>269</a>    <span class="doccomment">/// Non-fatal diagnostic indicating a potential issue or lint finding.
+<a href=#270 id=270 data-nosnippet>270</a>    </span>Warning,
+<a href=#271 id=271 data-nosnippet>271</a>}
+<a href=#272 id=272 data-nosnippet>272</a>
+<a href=#273 id=273 data-nosnippet>273</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>Severity {
+<a href=#274 id=274 data-nosnippet>274</a>    <span class="doccomment">/// Formats the severity as lowercase `"error"` or `"warning"` for diagnostic headers.
+<a href=#275 id=275 data-nosnippet>275</a>    </span><span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
+<a href=#276 id=276 data-nosnippet>276</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#277 id=277 data-nosnippet>277</a>            Severity::Error =&gt; <span class="macro">write!</span>(f, <span class="string">"error"</span>),
+<a href=#278 id=278 data-nosnippet>278</a>            Severity::Warning =&gt; <span class="macro">write!</span>(f, <span class="string">"warning"</span>),
+<a href=#279 id=279 data-nosnippet>279</a>        }
+<a href=#280 id=280 data-nosnippet>280</a>    }
+<a href=#281 id=281 data-nosnippet>281</a>}
+<a href=#282 id=282 data-nosnippet>282</a>
+<a href=#283 id=283 data-nosnippet>283</a><span class="doccomment">/// Structured compiler diagnostic with a stable error or warning code.
+<a href=#284 id=284 data-nosnippet>284</a>///
+<a href=#285 id=285 data-nosnippet>285</a>/// Diagnostics store raw source [`Span`]s rather than pre-formatted locations so
+<a href=#286 id=286 data-nosnippet>286</a>/// they remain lightweight during analysis and can be rendered later against
+<a href=#287 id=287 data-nosnippet>287</a>/// the owning [`SourceDb`] or serialized directly to JSON.
+<a href=#288 id=288 data-nosnippet>288</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+<a href=#289 id=289 data-nosnippet>289</a></span><span class="kw">pub struct </span>Diagnostic {
+<a href=#290 id=290 data-nosnippet>290</a>    <span class="doccomment">/// Stable diagnostic identifier (e.g., `"E_INVALID_UTF8"`).
+<a href=#291 id=291 data-nosnippet>291</a>    </span><span class="kw">pub </span>code: String,
+<a href=#292 id=292 data-nosnippet>292</a>    <span class="doccomment">/// Whether this diagnostic represents an error or a warning.
+<a href=#293 id=293 data-nosnippet>293</a>    </span><span class="kw">pub </span>severity: Severity,
+<a href=#294 id=294 data-nosnippet>294</a>    <span class="doccomment">/// Primary human-readable explanation of the issue.
+<a href=#295 id=295 data-nosnippet>295</a>    </span><span class="kw">pub </span>message: String,
+<a href=#296 id=296 data-nosnippet>296</a>    <span class="doccomment">/// Primary source location associated with the diagnostic.
+<a href=#297 id=297 data-nosnippet>297</a>    </span><span class="kw">pub </span>span: Span,
+<a href=#298 id=298 data-nosnippet>298</a>    <span class="doccomment">/// Additional context or hint lines appended after the main snippet.
+<a href=#299 id=299 data-nosnippet>299</a>    </span><span class="kw">pub </span>notes: Vec&lt;String&gt;,
+<a href=#300 id=300 data-nosnippet>300</a>}
+<a href=#301 id=301 data-nosnippet>301</a>
+<a href=#302 id=302 data-nosnippet>302</a><span class="kw">impl </span>Diagnostic {
+<a href=#303 id=303 data-nosnippet>303</a>    <span class="doccomment">/// Constructs a [`Severity::Error`] diagnostic with no notes.
+<a href=#304 id=304 data-nosnippet>304</a>    </span><span class="kw">pub fn </span>error(code: <span class="kw">impl </span>Into&lt;String&gt;, message: <span class="kw">impl </span>Into&lt;String&gt;, span: Span) -&gt; <span class="self">Self </span>{
+<a href=#305 id=305 data-nosnippet>305</a>        <span class="self">Self </span>{
+<a href=#306 id=306 data-nosnippet>306</a>            code: code.into(),
+<a href=#307 id=307 data-nosnippet>307</a>            severity: Severity::Error,
+<a href=#308 id=308 data-nosnippet>308</a>            message: message.into(),
+<a href=#309 id=309 data-nosnippet>309</a>            span,
+<a href=#310 id=310 data-nosnippet>310</a>            notes: Vec::new(),
+<a href=#311 id=311 data-nosnippet>311</a>        }
+<a href=#312 id=312 data-nosnippet>312</a>    }
+<a href=#313 id=313 data-nosnippet>313</a>
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="doccomment">/// Constructs a [`Severity::Warning`] diagnostic with no notes.
+<a href=#315 id=315 data-nosnippet>315</a>    </span><span class="kw">pub fn </span>warning(code: <span class="kw">impl </span>Into&lt;String&gt;, message: <span class="kw">impl </span>Into&lt;String&gt;, span: Span) -&gt; <span class="self">Self </span>{
+<a href=#316 id=316 data-nosnippet>316</a>        <span class="self">Self </span>{
+<a href=#317 id=317 data-nosnippet>317</a>            code: code.into(),
+<a href=#318 id=318 data-nosnippet>318</a>            severity: Severity::Warning,
+<a href=#319 id=319 data-nosnippet>319</a>            message: message.into(),
+<a href=#320 id=320 data-nosnippet>320</a>            span,
+<a href=#321 id=321 data-nosnippet>321</a>            notes: Vec::new(),
+<a href=#322 id=322 data-nosnippet>322</a>        }
+<a href=#323 id=323 data-nosnippet>323</a>    }
+<a href=#324 id=324 data-nosnippet>324</a>
+<a href=#325 id=325 data-nosnippet>325</a>    <span class="doccomment">/// Appends a supplementary note line to this diagnostic and returns `self`.
+<a href=#326 id=326 data-nosnippet>326</a>    </span><span class="kw">pub fn </span>with_note(<span class="kw-2">mut </span><span class="self">self</span>, note: <span class="kw">impl </span>Into&lt;String&gt;) -&gt; <span class="self">Self </span>{
+<a href=#327 id=327 data-nosnippet>327</a>        <span class="self">self</span>.notes.push(note.into());
+<a href=#328 id=328 data-nosnippet>328</a>        <span class="self">self
+<a href=#329 id=329 data-nosnippet>329</a>    </span>}
+<a href=#330 id=330 data-nosnippet>330</a>
+<a href=#331 id=331 data-nosnippet>331</a>    <span class="doccomment">/// Renders a human-readable diagnostic with source location, single-line caret
+<a href=#332 id=332 data-nosnippet>332</a>    /// underline, and any attached notes.
+<a href=#333 id=333 data-nosnippet>333</a>    ///
+<a href=#334 id=334 data-nosnippet>334</a>    /// Omits the source snippet block when the target line is empty (for example,
+<a href=#335 id=335 data-nosnippet>335</a>    /// blank lines or placeholder entries created for invalid UTF-8 files).
+<a href=#336 id=336 data-nosnippet>336</a>    ///
+<a href=#337 id=337 data-nosnippet>337</a>    /// # Panics
+<a href=#338 id=338 data-nosnippet>338</a>    ///
+<a href=#339 id=339 data-nosnippet>339</a>    /// Panics if `self.span.file` is not present in `db` or if `self.span.start`
+<a href=#340 id=340 data-nosnippet>340</a>    /// is not on a UTF-8 character boundary.
+<a href=#341 id=341 data-nosnippet>341</a>    </span><span class="kw">pub fn </span>render(<span class="kw-2">&amp;</span><span class="self">self</span>, db: <span class="kw-2">&amp;</span>SourceDb) -&gt; String {
+<a href=#342 id=342 data-nosnippet>342</a>        <span class="kw">let </span>file = db.get(<span class="self">self</span>.span.file);
+<a href=#343 id=343 data-nosnippet>343</a>        <span class="kw">let </span>lc = file.line_col(<span class="self">self</span>.span.start);
+<a href=#344 id=344 data-nosnippet>344</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = <span class="macro">format!</span>(
+<a href=#345 id=345 data-nosnippet>345</a>            <span class="string">"{}[{}]: {}\n  --&gt; {}:{}:{}\n"</span>,
+<a href=#346 id=346 data-nosnippet>346</a>            <span class="self">self</span>.severity, <span class="self">self</span>.code, <span class="self">self</span>.message, file.name, lc.line, lc.col
+<a href=#347 id=347 data-nosnippet>347</a>        );
+<a href=#348 id=348 data-nosnippet>348</a>        <span class="kw">let </span>line_text = file.line_text(lc.line);
+<a href=#349 id=349 data-nosnippet>349</a>        <span class="kw">if </span>!line_text.is_empty() {
+<a href=#350 id=350 data-nosnippet>350</a>            <span class="kw">let </span>line_num = lc.line.to_string();
+<a href=#351 id=351 data-nosnippet>351</a>            <span class="kw">let </span>pad = <span class="string">" "</span>.repeat(line_num.len());
+<a href=#352 id=352 data-nosnippet>352</a>            <span class="kw">let </span>caret_offset = lc.col.saturating_sub(<span class="number">1</span>);
+<a href=#353 id=353 data-nosnippet>353</a>            <span class="comment">// Always draw at least one caret (for zero-width/EOF spans) and cap
+<a href=#354 id=354 data-nosnippet>354</a>            // the underline to the starting line for multi-line spans.
+<a href=#355 id=355 data-nosnippet>355</a>            </span><span class="kw">let </span>span_len = <span class="self">self
+<a href=#356 id=356 data-nosnippet>356</a>                </span>.span
+<a href=#357 id=357 data-nosnippet>357</a>                .end
+<a href=#358 id=358 data-nosnippet>358</a>                .saturating_sub(<span class="self">self</span>.span.start)
+<a href=#359 id=359 data-nosnippet>359</a>                .max(<span class="number">1</span>)
+<a href=#360 id=360 data-nosnippet>360</a>                .min(line_text.len().saturating_sub(caret_offset).max(<span class="number">1</span>));
+<a href=#361 id=361 data-nosnippet>361</a>            out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
+<a href=#362 id=362 data-nosnippet>362</a>                <span class="string">"{pad} |\n{line_num} | {line_text}\n{pad} | {}{}\n"</span>,
+<a href=#363 id=363 data-nosnippet>363</a>                <span class="string">" "</span>.repeat(caret_offset),
+<a href=#364 id=364 data-nosnippet>364</a>                <span class="string">"^"</span>.repeat(span_len)
+<a href=#365 id=365 data-nosnippet>365</a>            ));
+<a href=#366 id=366 data-nosnippet>366</a>        }
+<a href=#367 id=367 data-nosnippet>367</a>        <span class="kw">for </span>note <span class="kw">in </span><span class="kw-2">&amp;</span><span class="self">self</span>.notes {
+<a href=#368 id=368 data-nosnippet>368</a>            out.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"  = note: {note}\n"</span>));
+<a href=#369 id=369 data-nosnippet>369</a>        }
+<a href=#370 id=370 data-nosnippet>370</a>        out
+<a href=#371 id=371 data-nosnippet>371</a>    }
+<a href=#372 id=372 data-nosnippet>372</a>}
+<a href=#373 id=373 data-nosnippet>373</a>
+<a href=#374 id=374 data-nosnippet>374</a><span class="doccomment">/// Ordered accumulator for compiler errors and warnings emitted across pipeline stages.
+<a href=#375 id=375 data-nosnippet>375</a></span><span class="attr">#[derive(Debug, Default, Clone)]
+<a href=#376 id=376 data-nosnippet>376</a></span><span class="kw">pub struct </span>DiagnosticBag {
+<a href=#377 id=377 data-nosnippet>377</a>    items: Vec&lt;Diagnostic&gt;,
+<a href=#378 id=378 data-nosnippet>378</a>}
+<a href=#379 id=379 data-nosnippet>379</a>
+<a href=#380 id=380 data-nosnippet>380</a><span class="kw">impl </span>DiagnosticBag {
+<a href=#381 id=381 data-nosnippet>381</a>    <span class="doccomment">/// Creates an empty diagnostic accumulator.
+<a href=#382 id=382 data-nosnippet>382</a>    </span><span class="kw">pub fn </span>new() -&gt; <span class="self">Self </span>{
+<a href=#383 id=383 data-nosnippet>383</a>        <span class="self">Self</span>::default()
+<a href=#384 id=384 data-nosnippet>384</a>    }
+<a href=#385 id=385 data-nosnippet>385</a>
+<a href=#386 id=386 data-nosnippet>386</a>    <span class="doccomment">/// Appends a pre-constructed [`Diagnostic`] to the bag.
+<a href=#387 id=387 data-nosnippet>387</a>    </span><span class="kw">pub fn </span>push(<span class="kw-2">&amp;mut </span><span class="self">self</span>, diag: Diagnostic) {
+<a href=#388 id=388 data-nosnippet>388</a>        <span class="self">self</span>.items.push(diag);
+<a href=#389 id=389 data-nosnippet>389</a>    }
+<a href=#390 id=390 data-nosnippet>390</a>
+<a href=#391 id=391 data-nosnippet>391</a>    <span class="doccomment">/// Records a new [`Severity::Error`] diagnostic with the given code, message, and span.
+<a href=#392 id=392 data-nosnippet>392</a>    </span><span class="kw">pub fn </span>error(<span class="kw-2">&amp;mut </span><span class="self">self</span>, code: <span class="kw">impl </span>Into&lt;String&gt;, message: <span class="kw">impl </span>Into&lt;String&gt;, span: Span) {
+<a href=#393 id=393 data-nosnippet>393</a>        <span class="self">self</span>.items.push(Diagnostic::error(code, message, span));
+<a href=#394 id=394 data-nosnippet>394</a>    }
+<a href=#395 id=395 data-nosnippet>395</a>
+<a href=#396 id=396 data-nosnippet>396</a>    <span class="doccomment">/// Records a new [`Severity::Warning`] diagnostic with the given code, message, and span.
+<a href=#397 id=397 data-nosnippet>397</a>    </span><span class="kw">pub fn </span>warning(<span class="kw-2">&amp;mut </span><span class="self">self</span>, code: <span class="kw">impl </span>Into&lt;String&gt;, message: <span class="kw">impl </span>Into&lt;String&gt;, span: Span) {
+<a href=#398 id=398 data-nosnippet>398</a>        <span class="self">self</span>.items.push(Diagnostic::warning(code, message, span));
+<a href=#399 id=399 data-nosnippet>399</a>    }
+<a href=#400 id=400 data-nosnippet>400</a>
+<a href=#401 id=401 data-nosnippet>401</a>    <span class="doccomment">/// Appends all diagnostics from `other` into `self`, preserving order.
+<a href=#402 id=402 data-nosnippet>402</a>    </span><span class="kw">pub fn </span>extend(<span class="kw-2">&amp;mut </span><span class="self">self</span>, other: DiagnosticBag) {
+<a href=#403 id=403 data-nosnippet>403</a>        <span class="self">self</span>.items.extend(other.items);
+<a href=#404 id=404 data-nosnippet>404</a>    }
+<a href=#405 id=405 data-nosnippet>405</a>
+<a href=#406 id=406 data-nosnippet>406</a>    <span class="doccomment">/// Returns `true` if any recorded diagnostic has [`Severity::Error`].
+<a href=#407 id=407 data-nosnippet>407</a>    ///
+<a href=#408 id=408 data-nosnippet>408</a>    /// Warnings alone do not cause this method to return `true`.
+<a href=#409 id=409 data-nosnippet>409</a>    </span><span class="kw">pub fn </span>has_errors(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; bool {
+<a href=#410 id=410 data-nosnippet>410</a>        <span class="self">self</span>.items.iter().any(|d| d.severity == Severity::Error)
+<a href=#411 id=411 data-nosnippet>411</a>    }
+<a href=#412 id=412 data-nosnippet>412</a>
+<a href=#413 id=413 data-nosnippet>413</a>    <span class="doccomment">/// Returns a slice of all recorded diagnostics in insertion order.
+<a href=#414 id=414 data-nosnippet>414</a>    </span><span class="kw">pub fn </span>items(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>[Diagnostic] {
+<a href=#415 id=415 data-nosnippet>415</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.items
+<a href=#416 id=416 data-nosnippet>416</a>    }
+<a href=#417 id=417 data-nosnippet>417</a>
+<a href=#418 id=418 data-nosnippet>418</a>    <span class="doccomment">/// Renders all diagnostics sequentially against `db` into a single string.
+<a href=#419 id=419 data-nosnippet>419</a>    </span><span class="kw">pub fn </span>render_all(<span class="kw-2">&amp;</span><span class="self">self</span>, db: <span class="kw-2">&amp;</span>SourceDb) -&gt; String {
+<a href=#420 id=420 data-nosnippet>420</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = String::new();
+<a href=#421 id=421 data-nosnippet>421</a>        <span class="kw">for </span>d <span class="kw">in </span><span class="kw-2">&amp;</span><span class="self">self</span>.items {
+<a href=#422 id=422 data-nosnippet>422</a>            out.push_str(<span class="kw-2">&amp;</span>d.render(db));
+<a href=#423 id=423 data-nosnippet>423</a>        }
+<a href=#424 id=424 data-nosnippet>424</a>        out
+<a href=#425 id=425 data-nosnippet>425</a>    }
+<a href=#426 id=426 data-nosnippet>426</a>}
+</code></pre></div></section></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

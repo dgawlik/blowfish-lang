@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["bindings_root","compile","compile_c_static_for_jit_cargo","err","groups_filtered","has_rust_imports","is_dynamic_lib","jit","native_source","package_dir_for_module","resolve_c_libs","try_open_system_lib"],"struct":["Product"]};

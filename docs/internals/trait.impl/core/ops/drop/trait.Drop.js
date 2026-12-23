@@ -1,0 +1,9 @@
+(function() {
+    const implementors = Object.fromEntries([["bf_rt",[["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/ops/drop/trait.Drop.html\" title=\"trait core::ops::drop::Drop\">Drop</a> for <a class=\"struct\" href=\"bf_rt/concurrency/struct.Environment.html\" title=\"struct bf_rt::concurrency::Environment\">Environment</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/ops/drop/trait.Drop.html\" title=\"trait core::ops::drop::Drop\">Drop</a> for <a class=\"struct\" href=\"bf_rt/concurrency/struct.Packet.html\" title=\"struct bf_rt::concurrency::Packet\">Packet</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/ops/drop/trait.Drop.html\" title=\"trait core::ops::drop::Drop\">Drop</a> for <a class=\"struct\" href=\"bf_rt/concurrency/struct.Reply.html\" title=\"struct bf_rt::concurrency::Reply\">Reply</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/ops/drop/trait.Drop.html\" title=\"trait core::ops::drop::Drop\">Drop</a> for <a class=\"struct\" href=\"bf_rt/os/struct.Resource.html\" title=\"struct bf_rt::os::Resource\">Resource</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/ops/drop/trait.Drop.html\" title=\"trait core::ops::drop::Drop\">Drop</a> for <a class=\"struct\" href=\"bf_rt/concurrency/struct.Worker.html\" title=\"struct bf_rt::concurrency::Worker\">Worker</a>",0]]]]);
+    if (window.register_implementors) {
+        window.register_implementors(implementors);
+    } else {
+        window.pending_implementors = implementors;
+    }
+})()
+//{"start":59,"fragment_lengths":[1386]}

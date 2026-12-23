@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Parent","Projection"],"fn":["collect_assigned_in_block","collect_assigned_in_expr","collect_pattern_bindings","diff_mutated_locals","lower_function","lower_program_pre_rc","lower_type","lower_type_def","prune_and_renumber_blocks"],"struct":["FnBuilder","LoopTarget","LowerOptions"]};

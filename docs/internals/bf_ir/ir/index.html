@@ -1,0 +1,121 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Stage 4 Custom Perceus SSA Block-Parameter IR data structures."><title>bf_ir::ir - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_ir" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module ir</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_ir/index.html">bf_ir</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module ir</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#role-in-the-compiler-pipeline" title="Role in the Compiler Pipeline">Role in the Compiler Pipeline</a></li><li><a href="#key-invariants" title="Key Invariants">Key Invariants</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#constants" title="Constants">Constants</a></li><li><a href="#functions" title="Functions">Functions</a></li><li><a href="#types" title="Type Aliases">Type Aliases</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>ir</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_ir</a></div><h1>Module <span>ir</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_ir/ir.rs.html#1-2040">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Stage 4 Custom Perceus SSA Block-Parameter IR data structures.</p>
+<p>Aligns 1:1 with <code>LANGUAGE.md §8.3</code>:</p>
+<ul>
+<li>SSA basic blocks with typed block parameters (zero PHI nodes).</li>
+<li>Explicit <code>owned</code>/<code>borrowed</code> parameter modes inferred by the Borrow Inference pass.</li>
+<li>Multi-value returns for in-out <code>mut</code> parameters (<code>Call</code> / <code>Return</code> <code>mut_outs</code>).</li>
+<li>First-class Perceus RC &amp; FBIP instructions (<code>dup</code>, <code>drop</code>, <code>is_unique</code>, <code>drop_reuse</code>, <code>alloc_reuse</code>).</li>
+</ul>
+<h2 id="role-in-the-compiler-pipeline"><a class="doc-anchor" href="#role-in-the-compiler-pipeline">§</a>Role in the Compiler Pipeline</h2>
+<p>This module defines the shared representation consumed by every Stage 4 pass and downstream
+backend:</p>
+<ul>
+<li><code>lower</code> constructs an <a href="struct.IrModule.html" title="struct bf_ir::ir::IrModule"><code>IrModule</code></a> at <a href="enum.PerceusPass.html#variant.PreRc" title="variant bf_ir::ir::PerceusPass::PreRc"><code>PerceusPass::PreRc</code></a>.</li>
+<li><code>borrow</code> infers <a href="enum.ParamMode.html" title="enum bf_ir::ir::ParamMode"><code>ParamMode</code></a> annotations for non-closure functions (<a href="enum.PerceusPass.html#variant.PostBorrow" title="variant bf_ir::ir::PerceusPass::PostBorrow"><code>PerceusPass::PostBorrow</code></a>).</li>
+<li><code>rc</code> inserts balanced <a href="enum.IrInst.html#variant.Dup" title="variant bf_ir::ir::IrInst::Dup"><code>IrInst::Dup</code></a>/<a href="enum.IrInst.html#variant.Drop" title="variant bf_ir::ir::IrInst::Drop"><code>IrInst::Drop</code></a> and weak RC ops (<a href="enum.PerceusPass.html#variant.PostRc" title="variant bf_ir::ir::PerceusPass::PostRc"><code>PerceusPass::PostRc</code></a>).</li>
+<li><code>fbip</code> expands <code>RawValWrite</code> and pairs eligible drops with allocations into linear
+<code>DropReuse</code>/<code>AllocReuse*</code> reuse tokens (<a href="enum.PerceusPass.html#variant.PostFbip" title="variant bf_ir::ir::PerceusPass::PostFbip"><code>PerceusPass::PostFbip</code></a>).</li>
+<li><code>verify</code> checks SSA integrity, dominance, types, RC balance, and linear token pairing.</li>
+<li><code>pretty</code> formats modules for <code>bf dump perceus</code>, and <code>bf-codegen</code> lowers them to Cranelift IR.</li>
+</ul>
+<h2 id="key-invariants"><a class="doc-anchor" href="#key-invariants">§</a>Key Invariants</h2>
+<ul>
+<li><a href="enum.IrType.html#method.mem_layout" title="method bf_ir::ir::IrType::mem_layout"><code>IrType::mem_layout</code></a> and boxing predicates mirror <code>bf_hir::layout</code> byte-for-byte so IR
+offsets, RC insertion, and Cranelift codegen agree on every unboxed/boxed boundary.</li>
+<li><a href="enum.IrInst.html#method.operand_uses" title="method bf_ir::ir::IrInst::operand_uses"><code>IrInst::operand_uses</code></a> is the single source of truth for instruction-level ownership modes
+across borrow inference, RC insertion, and verification.</li>
+</ul>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.BlockId.html" title="struct bf_ir::ir::BlockId">BlockId</a></dt><dd>Dense function-local basic block identifier formatted as <code>bb&lt;n&gt;</code>.</dd><dt><a class="struct" href="struct.BytesId.html" title="struct bf_ir::ir::BytesId">BytesId</a></dt><dd>Interned byte-literal index into <a href="struct.IrModule.html#structfield.bytes_table" title="field bf_ir::ir::IrModule::bytes_table"><code>IrModule::bytes_table</code></a>.</dd><dt><a class="struct" href="struct.IrBlock.html" title="struct bf_ir::ir::IrBlock">IrBlock</a></dt><dd>An SSA basic block with typed block parameters (replacing PHI nodes) and a single terminator.</dd><dt><a class="struct" href="struct.IrConstEntry.html" title="struct bf_ir::ir::IrConstEntry">IrConst<wbr>Entry</a></dt><dd>Immutable <code>.rodata</code> constant entry stored in <a href="struct.IrModule.html#structfield.const_table" title="field bf_ir::ir::IrModule::const_table"><code>IrModule::const_table</code></a>.</dd><dt><a class="struct" href="struct.IrFunction.html" title="struct bf_ir::ir::IrFunction">IrFunction</a></dt><dd>A single lowered function in SSA basic-block form with Perceus parameter modes.</dd><dt><a class="struct" href="struct.IrModule.html" title="struct bf_ir::ir::IrModule">IrModule</a></dt><dd>Complete Stage 4 Perceus IR compilation unit lowered from an HIR program.</dd><dt><a class="struct" href="struct.IrParam.html" title="struct bf_ir::ir::IrParam">IrParam</a></dt><dd>Formal parameter descriptor on an <a href="struct.IrFunction.html" title="struct bf_ir::ir::IrFunction"><code>IrFunction</code></a>.</dd><dt><a class="struct" href="struct.IrRecordField.html" title="struct bf_ir::ir::IrRecordField">IrRecord<wbr>Field</a></dt><dd>A single field within an <a href="enum.IrTypeDefKind.html#variant.Record" title="variant bf_ir::ir::IrTypeDefKind::Record"><code>IrTypeDefKind::Record</code></a> definition with its computed byte offset.</dd><dt><a class="struct" href="struct.IrTypeDef.html" title="struct bf_ir::ir::IrTypeDef">IrType<wbr>Def</a></dt><dd>Complete lowered metadata and layout description for a monomorphized nominal type.</dd><dt><a class="struct" href="struct.PerceusFnStats.html" title="struct bf_ir::ir::PerceusFnStats">Perceus<wbr>FnStats</a></dt><dd>Per-function IR &amp; Perceus RC telemetry emitted by <code>bf dump perceus --json</code> (<code>RUNTIME.md §6.2</code>).</dd><dt><a class="struct" href="struct.StringId.html" title="struct bf_ir::ir::StringId">String<wbr>Id</a></dt><dd>Interned UTF-8 string index into <a href="struct.IrModule.html#structfield.string_table" title="field bf_ir::ir::IrModule::string_table"><code>IrModule::string_table</code></a>.</dd><dt><a class="struct" href="struct.ValueId.html" title="struct bf_ir::ir::ValueId">ValueId</a></dt><dd>Dense function-local SSA value identifier formatted as <code>%v&lt;n&gt;</code>.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.IrBinOp.html" title="enum bf_ir::ir::IrBinOp">IrBinOp</a></dt><dd>Binary arithmetic operator in <a href="enum.IrInst.html#variant.Binary" title="variant bf_ir::ir::IrInst::Binary"><code>IrInst::Binary</code></a>.</dd><dt><a class="enum" href="enum.IrCmpOp.html" title="enum bf_ir::ir::IrCmpOp">IrCmpOp</a></dt><dd>Relational comparison operator in <a href="enum.IrInst.html#variant.Cmp" title="variant bf_ir::ir::IrInst::Cmp"><code>IrInst::Cmp</code></a>.</dd><dt><a class="enum" href="enum.IrInst.html" title="enum bf_ir::ir::IrInst">IrInst</a></dt><dd>Primitive SSA instruction set for Stage 4 Perceus IR.</dd><dt><a class="enum" href="enum.IrTerminator.html" title="enum bf_ir::ir::IrTerminator">IrTerminator</a></dt><dd>Control-flow transfer instruction ending an <a href="struct.IrBlock.html" title="struct bf_ir::ir::IrBlock"><code>IrBlock</code></a>.</dd><dt><a class="enum" href="enum.IrType.html" title="enum bf_ir::ir::IrType">IrType</a></dt><dd>Concrete SSA value types in Perceus IR.</dd><dt><a class="enum" href="enum.IrTypeDefKind.html" title="enum bf_ir::ir::IrTypeDefKind">IrType<wbr>DefKind</a></dt><dd>Structural body of a monomorphized nominal type definition.</dd><dt><a class="enum" href="enum.IrUnaryOp.html" title="enum bf_ir::ir::IrUnaryOp">IrUnary<wbr>Op</a></dt><dd>Unary arithmetic or logical operator in <a href="enum.IrInst.html#variant.Unary" title="variant bf_ir::ir::IrInst::Unary"><code>IrInst::Unary</code></a>.</dd><dt><a class="enum" href="enum.ParamMode.html" title="enum bf_ir::ir::ParamMode">Param<wbr>Mode</a></dt><dd>Perceus parameter ownership mode (<code>LANGUAGE.md §8.3</code>).</dd><dt><a class="enum" href="enum.PerceusPass.html" title="enum bf_ir::ir::PerceusPass">Perceus<wbr>Pass</a></dt><dd>Selected Stage 4 Perceus IR pass for <code>bf dump perceus --pass=...</code> (<code>RUNTIME.md §6.2</code>).</dd></dl><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.CLOSURE_ENV_HEADER_BYTES.html" title="constant bf_ir::ir::CLOSURE_ENV_HEADER_BYTES">CLOSURE_<wbr>ENV_<wbr>HEADER_<wbr>BYTES</a></dt><dd>Byte size of <code>BfClosureEnvHeader { header: i64, env_ops: *const TypeOps, name_str: *mut BfBufHeader }</code>.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.compute_closure_env_layout.html" title="fn bf_ir::ir::compute_closure_env_layout">compute_<wbr>closure_<wbr>env_<wbr>layout</a></dt><dd>Computes <code>(capture_offsets, max_align, alloc_size)</code> for a closure environment box.</dd></dl><h2 id="types" class="section-header">Type Aliases<a href="#types" class="anchor">§</a></h2><dl class="item-table"><dt><a class="type" href="type.IrNominalId.html" title="type bf_ir::ir::IrNominalId">IrNominal<wbr>Id</a></dt><dd>Dense identifier indexing into <a href="struct.IrModule.html#structfield.type_defs" title="field bf_ir::ir::IrModule::type_defs"><code>IrModule::type_defs</code></a>, shared with HIR.</dd><dt><a class="type" href="type.IrNominalRef.html" title="type bf_ir::ir::IrNominalRef">IrNominal<wbr>Ref</a></dt><dd>Inline nominal type reference carrying precomputed layout flags to avoid cyclic recursion.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

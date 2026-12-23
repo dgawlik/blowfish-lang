@@ -1,0 +1,836 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates\bf-cli\src\bridge.rs`."><title>bridge.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">bf/</div>bridge.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Foreign-function symbol loading and Rust bridge compilation.
+<a href=#2 id=2 data-nosnippet>2</a>//!
+<a href=#3 id=3 data-nosnippet>3</a>//! Bridges Blowfish IR foreign declarations to host code for both JIT execution
+<a href=#4 id=4 data-nosnippet>4</a>//! (`bf run`, `bf test`) and ahead-of-time native builds (`bf build`):
+<a href=#5 id=5 data-nosnippet>5</a>//! - `extern "C"` imports bind directly to C ABI symbols. In JIT mode, dynamic
+<a href=#6 id=6 data-nosnippet>6</a>//!   and system libraries are opened via `libloading` first, and any remaining
+<a href=#7 id=7 data-nosnippet>7</a>//!   symbols are linked from local static archives into a temporary shared
+<a href=#8 id=8 data-nosnippet>8</a>//!   library via the bundled linker ([`native::link_c_jit_dylib`]) without
+<a href=#9 id=9 data-nosnippet>9</a>//!   invoking Cargo (with a dev-only Cargo fallback). In AOT builds without Rust
+<a href=#10 id=10 data-nosnippet>10</a>//!   imports, plain C libraries are linked directly into the final artifact.
+<a href=#11 id=11 data-nosnippet>11</a>//! - `extern "rust"` imports synthesize an isolated, content-addressed Cargo shim
+<a href=#12 id=12 data-nosnippet>12</a>//!   crate per package using [`abi::Emitter`] slot adapters and the runtime
+<a href=#13 id=13 data-nosnippet>13</a>//!   vtable ([`bf_rt::FFI_API`]), producing a `cdylib` for JIT or a `staticlib`
+<a href=#14 id=14 data-nosnippet>14</a>//!   for AOT linking.
+<a href=#15 id=15 data-nosnippet>15</a>//!
+<a href=#16 id=16 data-nosnippet>16</a>//! For JIT runs, all loaded dynamic libraries and temporary build directories
+<a href=#17 id=17 data-nosnippet>17</a>//! are returned inside an opaque lifetime guard passed to
+<a href=#18 id=18 data-nosnippet>18</a>//! [`bf_codegen::compile_with_assembly`] so code stays mapped for the lifetime
+<a href=#19 id=19 data-nosnippet>19</a>//! of the compiled module and any detached worker threads.
+<a href=#20 id=20 data-nosnippet>20</a></span><span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#21 id=21 data-nosnippet>21</a><span class="kw">use </span>abi::Emitter;
+<a href=#22 id=22 data-nosnippet>22</a><span class="kw">use </span>serde_json::Value;
+<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span>std::collections::{BTreeMap, BTreeSet};
+<a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>std::fmt::Write;
+<a href=#25 id=25 data-nosnippet>25</a>
+<a href=#26 id=26 data-nosnippet>26</a><span class="doccomment">/// Converts any displayable error into a `String` for uniform error propagation.
+<a href=#27 id=27 data-nosnippet>27</a></span><span class="kw">fn </span>err(e: <span class="kw">impl </span>std::fmt::Display) -&gt; String {
+<a href=#28 id=28 data-nosnippet>28</a>    e.to_string()
+<a href=#29 id=29 data-nosnippet>29</a>}
+<a href=#30 id=30 data-nosnippet>30</a>
+<a href=#31 id=31 data-nosnippet>31</a><span class="doccomment">/// Returns `true` if `ir` contains at least one `extern "rust"` import
+<a href=#32 id=32 data-nosnippet>32</a>/// (a non-export foreign function with a declared Rust `source`).
+<a href=#33 id=33 data-nosnippet>33</a></span><span class="kw">pub fn </span>has_rust_imports(ir: <span class="kw-2">&amp;</span>IrModule) -&gt; bool {
+<a href=#34 id=34 data-nosnippet>34</a>    ir.functions
+<a href=#35 id=35 data-nosnippet>35</a>        .iter()
+<a href=#36 id=36 data-nosnippet>36</a>        .any(|f| f.foreign.as_ref().is_some_and(|e| !e.export &amp;&amp; e.source.is_some()))
+<a href=#37 id=37 data-nosnippet>37</a>}
+<a href=#38 id=38 data-nosnippet>38</a>
+<a href=#39 id=39 data-nosnippet>39</a><span class="doccomment">/// Resolves the staged package directory under `bindings/` that owns `module`.
+<a href=#40 id=40 data-nosnippet>40</a>///
+<a href=#41 id=41 data-nosnippet>41</a>/// Modules prefixed with `bf_bundle_` map directly to `&lt;root&gt;/&lt;prefix&gt;`; all
+<a href=#42 id=42 data-nosnippet>42</a>/// other modules fall back to the root package name recorded in `&lt;root&gt;/root`.
+<a href=#43 id=43 data-nosnippet>43</a>/// Returns an empty [`PathBuf`] when `root` is `None`.
+<a href=#44 id=44 data-nosnippet>44</a></span><span class="kw">fn </span>package_dir_for_module(root: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Path&gt;, module: <span class="kw-2">&amp;</span>str) -&gt; PathBuf {
+<a href=#45 id=45 data-nosnippet>45</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(root) = root {
+<a href=#46 id=46 data-nosnippet>46</a>        <span class="kw">let </span>prefix = module.split(<span class="string">"::"</span>).next().unwrap();
+<a href=#47 id=47 data-nosnippet>47</a>        <span class="kw">if </span>prefix.starts_with(<span class="string">"bf_bundle_"</span>) {
+<a href=#48 id=48 data-nosnippet>48</a>            root.join(prefix)
+<a href=#49 id=49 data-nosnippet>49</a>        } <span class="kw">else </span>{
+<a href=#50 id=50 data-nosnippet>50</a>            root.join(fs::read_to_string(root.join(<span class="string">"root"</span>)).unwrap_or_default())
+<a href=#51 id=51 data-nosnippet>51</a>        }
+<a href=#52 id=52 data-nosnippet>52</a>    } <span class="kw">else </span>{
+<a href=#53 id=53 data-nosnippet>53</a>        PathBuf::new()
+<a href=#54 id=54 data-nosnippet>54</a>    }
+<a href=#55 id=55 data-nosnippet>55</a>}
+<a href=#56 id=56 data-nosnippet>56</a>
+<a href=#57 id=57 data-nosnippet>57</a><span class="doccomment">/// Locates the staged `bindings/` directory sibling to the enclosing `src/`
+<a href=#58 id=58 data-nosnippet>58</a>/// directory of `path`, provided it contains a `root` marker file.
+<a href=#59 id=59 data-nosnippet>59</a></span><span class="kw">fn </span>bindings_root(path: <span class="kw-2">&amp;</span>Path) -&gt; <span class="prelude-ty">Option</span>&lt;PathBuf&gt; {
+<a href=#60 id=60 data-nosnippet>60</a>    path.ancestors()
+<a href=#61 id=61 data-nosnippet>61</a>        .find(|p| p.ends_with(<span class="string">"src"</span>))
+<a href=#62 id=62 data-nosnippet>62</a>        .and_then(Path::parent)
+<a href=#63 id=63 data-nosnippet>63</a>        .map(|p| p.join(<span class="string">"bindings"</span>))
+<a href=#64 id=64 data-nosnippet>64</a>        .filter(|p| p.join(<span class="string">"root"</span>).is_file())
+<a href=#65 id=65 data-nosnippet>65</a>}
+<a href=#66 id=66 data-nosnippet>66</a>
+<a href=#67 id=67 data-nosnippet>67</a><span class="doccomment">/// Groups non-export foreign import function indices by their owning package
+<a href=#68 id=68 data-nosnippet>68</a>/// directory.
+<a href=#69 id=69 data-nosnippet>69</a>///
+<a href=#70 id=70 data-nosnippet>70</a>/// When `rust_only` is `true`, only `extern "rust"` imports (`source.is_some()`)
+<a href=#71 id=71 data-nosnippet>71</a>/// are included; when `false`, only `extern "C"` imports are included.
+<a href=#72 id=72 data-nosnippet>72</a></span><span class="kw">fn </span>groups_filtered(path: <span class="kw-2">&amp;</span>Path, ir: <span class="kw-2">&amp;</span>IrModule, rust_only: bool) -&gt; BTreeMap&lt;PathBuf, Vec&lt;usize&gt;&gt; {
+<a href=#73 id=73 data-nosnippet>73</a>    <span class="kw">let </span>root = bindings_root(path);
+<a href=#74 id=74 data-nosnippet>74</a>    <span class="kw">let </span><span class="kw-2">mut </span>groups = BTreeMap::&lt;PathBuf, Vec&lt;usize&gt;&gt;::new();
+<a href=#75 id=75 data-nosnippet>75</a>    <span class="kw">for </span>(i, f) <span class="kw">in </span>ir.functions.iter().enumerate() {
+<a href=#76 id=76 data-nosnippet>76</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(ext) = <span class="kw-2">&amp;</span>f.foreign <span class="kw">else </span>{ <span class="kw">continue </span>};
+<a href=#77 id=77 data-nosnippet>77</a>        <span class="kw">if </span>ext.export || (ext.source.is_some() != rust_only) {
+<a href=#78 id=78 data-nosnippet>78</a>            <span class="kw">continue</span>;
+<a href=#79 id=79 data-nosnippet>79</a>        }
+<a href=#80 id=80 data-nosnippet>80</a>        <span class="kw">let </span>dir = package_dir_for_module(root.as_deref(), <span class="kw-2">&amp;</span>f.module);
+<a href=#81 id=81 data-nosnippet>81</a>        groups.entry(dir).or_default().push(i);
+<a href=#82 id=82 data-nosnippet>82</a>    }
+<a href=#83 id=83 data-nosnippet>83</a>    groups
+<a href=#84 id=84 data-nosnippet>84</a>}
+<a href=#85 id=85 data-nosnippet>85</a>
+<a href=#86 id=86 data-nosnippet>86</a><span class="doccomment">/// Collects all local C library files and system library names declared in `ffi.c_libs`
+<a href=#87 id=87 data-nosnippet>87</a>/// across all packages participating in `ir` (plus the staged root package, if any).
+<a href=#88 id=88 data-nosnippet>88</a>///
+<a href=#89 id=89 data-nosnippet>89</a>/// Each manifest entry is resolved in order and deduplicated while preserving
+<a href=#90 id=90 data-nosnippet>90</a>/// first-seen order:
+<a href=#91 id=91 data-nosnippet>91</a>/// - Existing files under `&lt;pkg&gt;/source/&lt;name&gt;` are returned as local library paths.
+<a href=#92 id=92 data-nosnippet>92</a>/// - Otherwise, bare library names containing only ASCII alphanumerics, `-`, `_`,
+<a href=#93 id=93 data-nosnippet>93</a>///   or `.` are treated as system libraries to link by name.
+<a href=#94 id=94 data-nosnippet>94</a>///
+<a href=#95 id=95 data-nosnippet>95</a>/// # Arguments
+<a href=#96 id=96 data-nosnippet>96</a>/// * `path` - Entry source path used to locate the staged `bindings/` directory.
+<a href=#97 id=97 data-nosnippet>97</a>/// * `ir` - Concrete IR module whose foreign functions determine participating packages.
+<a href=#98 id=98 data-nosnippet>98</a>///
+<a href=#99 id=99 data-nosnippet>99</a>/// # Returns
+<a href=#100 id=100 data-nosnippet>100</a>/// A tuple `(local_files, system_libs)` of deduplicated local archive/dylib paths
+<a href=#101 id=101 data-nosnippet>101</a>/// and system library names.
+<a href=#102 id=102 data-nosnippet>102</a>///
+<a href=#103 id=103 data-nosnippet>103</a>/// # Errors
+<a href=#104 id=104 data-nosnippet>104</a>/// Returns an error if a `bundle.json` file cannot be read or parsed, if an
+<a href=#105 id=105 data-nosnippet>105</a>/// `ffi.c_libs` entry is not a string, or if a missing library entry contains
+<a href=#106 id=106 data-nosnippet>106</a>/// characters not valid for a system library name.
+<a href=#107 id=107 data-nosnippet>107</a></span><span class="kw">pub fn </span>resolve_c_libs(path: <span class="kw-2">&amp;</span>Path, ir: <span class="kw-2">&amp;</span>IrModule) -&gt; <span class="prelude-ty">Result</span>&lt;(Vec&lt;PathBuf&gt;, Vec&lt;String&gt;), String&gt; {
+<a href=#108 id=108 data-nosnippet>108</a>    <span class="kw">let </span>root = bindings_root(path);
+<a href=#109 id=109 data-nosnippet>109</a>    <span class="kw">let </span><span class="kw-2">mut </span>packages = BTreeSet::&lt;PathBuf&gt;::new();
+<a href=#110 id=110 data-nosnippet>110</a>    <span class="kw">for </span>f <span class="kw">in </span><span class="kw-2">&amp;</span>ir.functions {
+<a href=#111 id=111 data-nosnippet>111</a>        <span class="kw">if </span>f.foreign.is_some() {
+<a href=#112 id=112 data-nosnippet>112</a>            <span class="kw">let </span>dir = package_dir_for_module(root.as_deref(), <span class="kw-2">&amp;</span>f.module);
+<a href=#113 id=113 data-nosnippet>113</a>            <span class="kw">if </span>!dir.as_os_str().is_empty() {
+<a href=#114 id=114 data-nosnippet>114</a>                packages.insert(dir);
+<a href=#115 id=115 data-nosnippet>115</a>            }
+<a href=#116 id=116 data-nosnippet>116</a>        }
+<a href=#117 id=117 data-nosnippet>117</a>    }
+<a href=#118 id=118 data-nosnippet>118</a>    <span class="comment">// Always inspect the root package manifest too, since it may declare shared
+<a href=#119 id=119 data-nosnippet>119</a>    // C libraries even when foreign declarations originate in imported bundles.
+<a href=#120 id=120 data-nosnippet>120</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(r) = <span class="kw-2">&amp;</span>root
+<a href=#121 id=121 data-nosnippet>121</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Ok</span>(root_pkg) = fs::read_to_string(r.join(<span class="string">"root"</span>))
+<a href=#122 id=122 data-nosnippet>122</a>    {
+<a href=#123 id=123 data-nosnippet>123</a>        <span class="kw">let </span>p = r.join(root_pkg.trim());
+<a href=#124 id=124 data-nosnippet>124</a>        <span class="kw">if </span>p.is_dir() {
+<a href=#125 id=125 data-nosnippet>125</a>            packages.insert(p);
+<a href=#126 id=126 data-nosnippet>126</a>        }
+<a href=#127 id=127 data-nosnippet>127</a>    }
+<a href=#128 id=128 data-nosnippet>128</a>
+<a href=#129 id=129 data-nosnippet>129</a>    <span class="kw">let </span><span class="kw-2">mut </span>local_files = Vec::new();
+<a href=#130 id=130 data-nosnippet>130</a>    <span class="kw">let </span><span class="kw-2">mut </span>seen_files = BTreeSet::new();
+<a href=#131 id=131 data-nosnippet>131</a>    <span class="kw">let </span><span class="kw-2">mut </span>system_libs = Vec::new();
+<a href=#132 id=132 data-nosnippet>132</a>    <span class="kw">let </span><span class="kw-2">mut </span>seen_sys = BTreeSet::new();
+<a href=#133 id=133 data-nosnippet>133</a>
+<a href=#134 id=134 data-nosnippet>134</a>    <span class="kw">for </span>pkg <span class="kw">in </span>packages {
+<a href=#135 id=135 data-nosnippet>135</a>        <span class="kw">let </span>manifest_path = pkg.join(<span class="string">"bundle.json"</span>);
+<a href=#136 id=136 data-nosnippet>136</a>        <span class="kw">if </span>!manifest_path.is_file() {
+<a href=#137 id=137 data-nosnippet>137</a>            <span class="kw">continue</span>;
+<a href=#138 id=138 data-nosnippet>138</a>        }
+<a href=#139 id=139 data-nosnippet>139</a>        <span class="kw">let </span>meta: Value = serde_json::from_slice(<span class="kw-2">&amp;</span>fs::read(<span class="kw-2">&amp;</span>manifest_path).map_err(err)<span class="question-mark">?</span>)
+<a href=#140 id=140 data-nosnippet>140</a>            .map_err(err)<span class="question-mark">?</span>;
+<a href=#141 id=141 data-nosnippet>141</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(libs) = meta[<span class="string">"ffi"</span>][<span class="string">"c_libs"</span>].as_array() {
+<a href=#142 id=142 data-nosnippet>142</a>            <span class="kw">for </span>lib <span class="kw">in </span>libs {
+<a href=#143 id=143 data-nosnippet>143</a>                <span class="kw">let </span>name = lib.as_str().ok_or(<span class="string">"invalid C library entry"</span>)<span class="question-mark">?</span>;
+<a href=#144 id=144 data-nosnippet>144</a>                <span class="kw">let </span>file = pkg.join(<span class="string">"source"</span>).join(name);
+<a href=#145 id=145 data-nosnippet>145</a>                <span class="kw">if </span>file.is_file() {
+<a href=#146 id=146 data-nosnippet>146</a>                    <span class="kw">if </span>seen_files.insert(file.clone()) {
+<a href=#147 id=147 data-nosnippet>147</a>                        local_files.push(file);
+<a href=#148 id=148 data-nosnippet>148</a>                    }
+<a href=#149 id=149 data-nosnippet>149</a>                } <span class="kw">else if </span>name
+<a href=#150 id=150 data-nosnippet>150</a>                    .bytes()
+<a href=#151 id=151 data-nosnippet>151</a>                    .all(|c| c.is_ascii_alphanumeric() || <span class="macro">matches!</span>(c, <span class="string">b'-' </span>| <span class="string">b'_' </span>| <span class="string">b'.'</span>))
+<a href=#152 id=152 data-nosnippet>152</a>                {
+<a href=#153 id=153 data-nosnippet>153</a>                    <span class="kw">if </span>seen_sys.insert(name.to_owned()) {
+<a href=#154 id=154 data-nosnippet>154</a>                        system_libs.push(name.to_owned());
+<a href=#155 id=155 data-nosnippet>155</a>                    }
+<a href=#156 id=156 data-nosnippet>156</a>                } <span class="kw">else </span>{
+<a href=#157 id=157 data-nosnippet>157</a>                    <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">format!</span>(<span class="string">"missing C library {name}"</span>));
+<a href=#158 id=158 data-nosnippet>158</a>                }
+<a href=#159 id=159 data-nosnippet>159</a>            }
+<a href=#160 id=160 data-nosnippet>160</a>        }
+<a href=#161 id=161 data-nosnippet>161</a>    }
+<a href=#162 id=162 data-nosnippet>162</a>    <span class="prelude-val">Ok</span>((local_files, system_libs))
+<a href=#163 id=163 data-nosnippet>163</a>}
+<a href=#164 id=164 data-nosnippet>164</a>
+<a href=#165 id=165 data-nosnippet>165</a><span class="doccomment">/// Returns `true` if `path` refers to a dynamic/shared library rather than a
+<a href=#166 id=166 data-nosnippet>166</a>/// static archive (matching `.dll`, `.so`, `.dylib`, or versioned `.so.*` names).
+<a href=#167 id=167 data-nosnippet>167</a></span><span class="kw">fn </span>is_dynamic_lib(path: <span class="kw-2">&amp;</span>Path) -&gt; bool {
+<a href=#168 id=168 data-nosnippet>168</a>    <span class="kw">let </span>ext = path
+<a href=#169 id=169 data-nosnippet>169</a>        .extension()
+<a href=#170 id=170 data-nosnippet>170</a>        .and_then(|e| e.to_str())
+<a href=#171 id=171 data-nosnippet>171</a>        .unwrap_or(<span class="string">""</span>)
+<a href=#172 id=172 data-nosnippet>172</a>        .to_ascii_lowercase();
+<a href=#173 id=173 data-nosnippet>173</a>    <span class="macro">matches!</span>(ext.as_str(), <span class="string">"dll" </span>| <span class="string">"so" </span>| <span class="string">"dylib"</span>)
+<a href=#174 id=174 data-nosnippet>174</a>        || path
+<a href=#175 id=175 data-nosnippet>175</a>            .file_name()
+<a href=#176 id=176 data-nosnippet>176</a>            .and_then(|n| n.to_str())
+<a href=#177 id=177 data-nosnippet>177</a>            .is_some_and(|n| n.contains(<span class="string">".so."</span>))
+<a href=#178 id=178 data-nosnippet>178</a>}
+<a href=#179 id=179 data-nosnippet>179</a>
+<a href=#180 id=180 data-nosnippet>180</a><span class="doccomment">/// Compiled output of an isolated per-package Rust bridge shim crate.
+<a href=#181 id=181 data-nosnippet>181</a></span><span class="kw">struct </span>Product {
+<a href=#182 id=182 data-nosnippet>182</a>    <span class="doccomment">/// System libraries requested by the package's `ffi.c_libs` that must be
+<a href=#183 id=183 data-nosnippet>183</a>    /// forwarded to the final AOT link step.
+<a href=#184 id=184 data-nosnippet>184</a>    </span>system_libs: Vec&lt;String&gt;,
+<a href=#185 id=185 data-nosnippet>185</a>    <span class="doccomment">/// Temporary crate directory kept alive until `path` is loaded or copied out.
+<a href=#186 id=186 data-nosnippet>186</a>    </span>_dir: tempfile::TempDir,
+<a href=#187 id=187 data-nosnippet>187</a>    <span class="doccomment">/// Path to the built `cdylib` (JIT) or `staticlib` (AOT) artifact.
+<a href=#188 id=188 data-nosnippet>188</a>    </span>path: PathBuf,
+<a href=#189 id=189 data-nosnippet>189</a>    <span class="doccomment">/// Exported runtime-vtable initializer symbol (`__bf_ffi_init` for JIT,
+<a href=#190 id=190 data-nosnippet>190</a>    /// or `__bf_ffi_init_{hash}` for AOT to avoid collisions across packages).
+<a href=#191 id=191 data-nosnippet>191</a>    </span>init: String,
+<a href=#192 id=192 data-nosnippet>192</a>}
+<a href=#193 id=193 data-nosnippet>193</a>
+<a href=#194 id=194 data-nosnippet>194</a><span class="doccomment">/// Synthesizes, caches (when reproducible), and builds an isolated Cargo shim
+<a href=#195 id=195 data-nosnippet>195</a>/// crate containing [`abi::Emitter`] adapters for one package's `extern "rust"`
+<a href=#196 id=196 data-nosnippet>196</a>/// imports.
+<a href=#197 id=197 data-nosnippet>197</a>///
+<a href=#198 id=198 data-nosnippet>198</a>/// The shim crate embeds the package's `Cargo.toml`, optional `Cargo.lock`,
+<a href=#199 id=199 data-nosnippet>199</a>/// `source/` tree (when `ffi.rust_bridge` is set), and local static C archives
+<a href=#200 id=200 data-nosnippet>200</a>/// listed in `ffi.c_libs`. Content-addressed caching under the `"ffi"` namespace
+<a href=#201 id=201 data-nosnippet>201</a>/// is enabled only when builds are offline (no `ffi.rust_crates`) or lockfile-pinned.
+<a href=#202 id=202 data-nosnippet>202</a>///
+<a href=#203 id=203 data-nosnippet>203</a>/// # Arguments
+<a href=#204 id=204 data-nosnippet>204</a>/// * `package` - Staged package directory holding `Cargo.toml`, `bundle.json`, and
+<a href=#205 id=205 data-nosnippet>205</a>///   optional `Cargo.lock`/`source/`, or an empty path for synthetic/builtin imports.
+<a href=#206 id=206 data-nosnippet>206</a>/// * `ir` - Concrete IR module defining the foreign signatures and nominal layouts.
+<a href=#207 id=207 data-nosnippet>207</a>/// * `indices` - Indices into `ir.functions` belonging to this package's bridge shim.
+<a href=#208 id=208 data-nosnippet>208</a>/// * `aot` - Builds a `staticlib` with a hash-scoped init symbol when `true`, or a
+<a href=#209 id=209 data-nosnippet>209</a>///   `cdylib` with `__bf_ffi_init` when `false` (JIT).
+<a href=#210 id=210 data-nosnippet>210</a>/// * `release` - Enables Cargo `--release` profile when `true`.
+<a href=#211 id=211 data-nosnippet>211</a>///
+<a href=#212 id=212 data-nosnippet>212</a>/// # Returns
+<a href=#213 id=213 data-nosnippet>213</a>/// A [`Product`] owning the temporary build directory and pointing to the compiled
+<a href=#214 id=214 data-nosnippet>214</a>/// library artifact.
+<a href=#215 id=215 data-nosnippet>215</a>///
+<a href=#216 id=216 data-nosnippet>216</a>/// # Errors
+<a href=#217 id=217 data-nosnippet>217</a>/// Returns an error if package metadata or sources cannot be read, a referenced
+<a href=#218 id=218 data-nosnippet>218</a>/// C library is missing, an import references an undeclared `ffi.rust_crates` entry
+<a href=#219 id=219 data-nosnippet>219</a>/// or missing `ffi.rust_bridge`, or Cargo compilation fails.
+<a href=#220 id=220 data-nosnippet>220</a></span><span class="kw">fn </span>compile(
+<a href=#221 id=221 data-nosnippet>221</a>    package: <span class="kw-2">&amp;</span>Path,
+<a href=#222 id=222 data-nosnippet>222</a>    ir: <span class="kw-2">&amp;</span>IrModule,
+<a href=#223 id=223 data-nosnippet>223</a>    indices: <span class="kw-2">&amp;</span>[usize],
+<a href=#224 id=224 data-nosnippet>224</a>    aot: bool,
+<a href=#225 id=225 data-nosnippet>225</a>    release: bool,
+<a href=#226 id=226 data-nosnippet>226</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Product, String&gt; {
+<a href=#227 id=227 data-nosnippet>227</a>    <span class="kw">let </span>temp = tempfile::tempdir().map_err(err)<span class="question-mark">?</span>;
+<a href=#228 id=228 data-nosnippet>228</a>    <span class="kw">let </span>dir = temp.path();
+<a href=#229 id=229 data-nosnippet>229</a>    <span class="kw">let </span><span class="kw-2">mut </span>manifest = bf_bundle::manifest_for(<span class="kw-2">&amp;</span>BTreeMap::new());
+<a href=#230 id=230 data-nosnippet>230</a>    <span class="kw">let </span><span class="kw-2">mut </span>meta = Value::Null;
+<a href=#231 id=231 data-nosnippet>231</a>    <span class="kw">if </span>!package.as_os_str().is_empty() {
+<a href=#232 id=232 data-nosnippet>232</a>        manifest = fs::read_to_string(package.join(<span class="string">"Cargo.toml"</span>)).map_err(err)<span class="question-mark">?</span>;
+<a href=#233 id=233 data-nosnippet>233</a>        meta = serde_json::from_slice(<span class="kw-2">&amp;</span>fs::read(package.join(<span class="string">"bundle.json"</span>)).map_err(err)<span class="question-mark">?</span>)
+<a href=#234 id=234 data-nosnippet>234</a>            .map_err(err)<span class="question-mark">?</span>;
+<a href=#235 id=235 data-nosnippet>235</a>        <span class="kw">if </span>package.join(<span class="string">"Cargo.lock"</span>).exists() {
+<a href=#236 id=236 data-nosnippet>236</a>            fs::copy(package.join(<span class="string">"Cargo.lock"</span>), dir.join(<span class="string">"Cargo.lock"</span>)).map_err(err)<span class="question-mark">?</span>;
+<a href=#237 id=237 data-nosnippet>237</a>        }
+<a href=#238 id=238 data-nosnippet>238</a>    }
+<a href=#239 id=239 data-nosnippet>239</a>    <span class="comment">// Derive a short per-package/group identifier to namespace generated bridge
+<a href=#240 id=240 data-nosnippet>240</a>    // modules, crate names, and AOT init symbols without collisions.
+<a href=#241 id=241 data-nosnippet>241</a>    </span><span class="kw">let </span>hash =
+<a href=#242 id=242 data-nosnippet>242</a>        bf_bundle::sha(<span class="macro">format!</span>(<span class="string">"{}:{}:{}"</span>, meta[<span class="string">"name"</span>], meta[<span class="string">"version"</span>], indices[<span class="number">0</span>]).as_bytes())
+<a href=#243 id=243 data-nosnippet>243</a>            [..<span class="number">16</span>]
+<a href=#244 id=244 data-nosnippet>244</a>            .to_string();
+<a href=#245 id=245 data-nosnippet>245</a>    <span class="comment">// Fold compiler version, profile, lockfile, and toolchain env vars into the
+<a href=#246 id=246 data-nosnippet>246</a>    // content-addressed cache key so stale artifacts are never reused.
+<a href=#247 id=247 data-nosnippet>247</a>    </span><span class="kw">let </span><span class="kw-2">mut </span>key = bf_bundle::cache::Key::new();
+<a href=#248 id=248 data-nosnippet>248</a>    key.add([release <span class="kw">as </span>u8, aot <span class="kw">as </span>u8]);
+<a href=#249 id=249 data-nosnippet>249</a>    key.add(<span class="kw-2">&amp;</span>manifest);
+<a href=#250 id=250 data-nosnippet>250</a>    key.add(fs::read(dir.join(<span class="string">"Cargo.lock"</span>)).unwrap_or_default());
+<a href=#251 id=251 data-nosnippet>251</a>    key.add(
+<a href=#252 id=252 data-nosnippet>252</a>        Command::new(<span class="string">"rustc"</span>)
+<a href=#253 id=253 data-nosnippet>253</a>            .arg(<span class="string">"-vV"</span>)
+<a href=#254 id=254 data-nosnippet>254</a>            .output()
+<a href=#255 id=255 data-nosnippet>255</a>            .map_err(err)<span class="question-mark">?
+<a href=#256 id=256 data-nosnippet>256</a>            </span>.stdout,
+<a href=#257 id=257 data-nosnippet>257</a>    );
+<a href=#258 id=258 data-nosnippet>258</a>    <span class="kw">for </span>var <span class="kw">in </span>[
+<a href=#259 id=259 data-nosnippet>259</a>        <span class="string">"RUSTFLAGS"</span>,
+<a href=#260 id=260 data-nosnippet>260</a>        <span class="string">"CARGO_ENCODED_RUSTFLAGS"</span>,
+<a href=#261 id=261 data-nosnippet>261</a>        <span class="string">"CARGO_BUILD_TARGET"</span>,
+<a href=#262 id=262 data-nosnippet>262</a>        <span class="string">"RUSTUP_TOOLCHAIN"</span>,
+<a href=#263 id=263 data-nosnippet>263</a>        <span class="string">"RUSTC"</span>,
+<a href=#264 id=264 data-nosnippet>264</a>    ] {
+<a href=#265 id=265 data-nosnippet>265</a>        key.add(std::env::var_os(var).unwrap_or_default().as_encoded_bytes());
+<a href=#266 id=266 data-nosnippet>266</a>    }
+<a href=#267 id=267 data-nosnippet>267</a>    <span class="kw">let </span><span class="kw-2">mut </span>system_libs = Vec::new();
+<a href=#268 id=268 data-nosnippet>268</a>    <span class="kw">let </span><span class="kw-2">mut </span>emitter = Emitter::new(ir);
+<a href=#269 id=269 data-nosnippet>269</a>    <span class="kw">let </span>ffi = <span class="kw-2">&amp;</span>meta[<span class="string">"ffi"</span>];
+<a href=#270 id=270 data-nosnippet>270</a>    <span class="comment">// `BF_GENERATED_ROOT` acts as a guardrail ensuring generated build scripts
+<a href=#271 id=271 data-nosnippet>271</a>    // and sources are only compiled via `native::cargo`.
+<a href=#272 id=272 data-nosnippet>272</a>    </span><span class="kw">let </span><span class="kw-2">mut </span>build = String::from(<span class="string">"const _: &amp;str=env!(\"BF_GENERATED_ROOT\");fn main(){\n"</span>);
+<a href=#273 id=273 data-nosnippet>273</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(libs) = ffi[<span class="string">"c_libs"</span>].as_array() {
+<a href=#274 id=274 data-nosnippet>274</a>        <span class="kw">for </span>(i, lib) <span class="kw">in </span>libs.iter().enumerate() {
+<a href=#275 id=275 data-nosnippet>275</a>            <span class="kw">let </span>name = lib.as_str().ok_or(<span class="string">"invalid C library"</span>)<span class="question-mark">?</span>;
+<a href=#276 id=276 data-nosnippet>276</a>            <span class="kw">let </span>path = package.join(<span class="string">"source"</span>).join(name);
+<a href=#277 id=277 data-nosnippet>277</a>            <span class="kw">let </span>lib = <span class="kw">if </span>path.is_file() {
+<a href=#278 id=278 data-nosnippet>278</a>                <span class="kw">let </span>local = <span class="macro">format!</span>(<span class="string">"bf_c_{i}"</span>);
+<a href=#279 id=279 data-nosnippet>279</a>                <span class="kw">let </span>file = <span class="kw">if </span><span class="macro">cfg!</span>(windows) {
+<a href=#280 id=280 data-nosnippet>280</a>                    <span class="macro">format!</span>(<span class="string">"{local}.lib"</span>)
+<a href=#281 id=281 data-nosnippet>281</a>                } <span class="kw">else </span>{
+<a href=#282 id=282 data-nosnippet>282</a>                    <span class="macro">format!</span>(<span class="string">"lib{local}.a"</span>)
+<a href=#283 id=283 data-nosnippet>283</a>                };
+<a href=#284 id=284 data-nosnippet>284</a>                key.add(fs::read(<span class="kw-2">&amp;</span>path).map_err(err)<span class="question-mark">?</span>);
+<a href=#285 id=285 data-nosnippet>285</a>                fs::copy(path, dir.join(file)).map_err(err)<span class="question-mark">?</span>;
+<a href=#286 id=286 data-nosnippet>286</a>                <span class="macro">writeln!</span>(build,<span class="string">"println!(\"cargo:rustc-link-search=native={{}}\",env!(\"CARGO_MANIFEST_DIR\"));"</span>).unwrap();
+<a href=#287 id=287 data-nosnippet>287</a>                <span class="macro">format!</span>(<span class="string">"static={local}"</span>)
+<a href=#288 id=288 data-nosnippet>288</a>            } <span class="kw">else if </span>name
+<a href=#289 id=289 data-nosnippet>289</a>                .bytes()
+<a href=#290 id=290 data-nosnippet>290</a>                .all(|c| c.is_ascii_alphanumeric() || <span class="macro">matches!</span>(c, <span class="string">b'-' </span>| <span class="string">b'_' </span>| <span class="string">b'.'</span>))
+<a href=#291 id=291 data-nosnippet>291</a>            {
+<a href=#292 id=292 data-nosnippet>292</a>                system_libs.push(name.to_owned());
+<a href=#293 id=293 data-nosnippet>293</a>                name.to_owned()
+<a href=#294 id=294 data-nosnippet>294</a>            } <span class="kw">else </span>{
+<a href=#295 id=295 data-nosnippet>295</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">format!</span>(<span class="string">"missing C library {name}"</span>));
+<a href=#296 id=296 data-nosnippet>296</a>            };
+<a href=#297 id=297 data-nosnippet>297</a>            <span class="macro">writeln!</span>(build, <span class="string">"println!(\"cargo:rustc-link-lib={lib}\");"</span>).unwrap();
+<a href=#298 id=298 data-nosnippet>298</a>        }
+<a href=#299 id=299 data-nosnippet>299</a>    }
+<a href=#300 id=300 data-nosnippet>300</a>    build.push(<span class="string">'}'</span>);
+<a href=#301 id=301 data-nosnippet>301</a>    key.add(<span class="kw-2">&amp;</span>build);
+<a href=#302 id=302 data-nosnippet>302</a>    fs::write(dir.join(<span class="string">"build.rs"</span>), build).map_err(err)<span class="question-mark">?</span>;
+<a href=#303 id=303 data-nosnippet>303</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(file) = ffi[<span class="string">"rust_bridge"</span>].as_str() {
+<a href=#304 id=304 data-nosnippet>304</a>        <span class="doccomment">/// Recursively copies `src` to `dst` in sorted filename order while
+<a href=#305 id=305 data-nosnippet>305</a>        /// hashing directory structure and file bytes into `key` so the cache
+<a href=#306 id=306 data-nosnippet>306</a>        /// key is independent of filesystem enumeration order.
+<a href=#307 id=307 data-nosnippet>307</a>        </span><span class="kw">fn </span>copy_tree(
+<a href=#308 id=308 data-nosnippet>308</a>            src: <span class="kw-2">&amp;</span>Path,
+<a href=#309 id=309 data-nosnippet>309</a>            dst: <span class="kw-2">&amp;</span>Path,
+<a href=#310 id=310 data-nosnippet>310</a>            key: <span class="kw-2">&amp;mut </span>bf_bundle::cache::Key,
+<a href=#311 id=311 data-nosnippet>311</a>        ) -&gt; <span class="prelude-ty">Result</span>&lt;(), String&gt; {
+<a href=#312 id=312 data-nosnippet>312</a>            fs::create_dir_all(dst).map_err(err)<span class="question-mark">?</span>;
+<a href=#313 id=313 data-nosnippet>313</a>            <span class="kw">let </span><span class="kw-2">mut </span>entries = fs::read_dir(src)
+<a href=#314 id=314 data-nosnippet>314</a>                .map_err(err)<span class="question-mark">?
+<a href=#315 id=315 data-nosnippet>315</a>                </span>.collect::&lt;<span class="prelude-ty">Result</span>&lt;Vec&lt;<span class="kw">_</span>&gt;, <span class="kw">_</span>&gt;&gt;()
+<a href=#316 id=316 data-nosnippet>316</a>                .map_err(err)<span class="question-mark">?</span>;
+<a href=#317 id=317 data-nosnippet>317</a>            entries.sort_by_key(|e| e.file_name());
+<a href=#318 id=318 data-nosnippet>318</a>            <span class="kw">for </span>e <span class="kw">in </span>entries {
+<a href=#319 id=319 data-nosnippet>319</a>                <span class="kw">let </span>target = dst.join(e.file_name());
+<a href=#320 id=320 data-nosnippet>320</a>                key.add(e.file_name().as_encoded_bytes());
+<a href=#321 id=321 data-nosnippet>321</a>                <span class="kw">if </span>e.file_type().map_err(err)<span class="question-mark">?</span>.is_dir() {
+<a href=#322 id=322 data-nosnippet>322</a>                    key.add(<span class="string">"dir"</span>);
+<a href=#323 id=323 data-nosnippet>323</a>                    copy_tree(<span class="kw-2">&amp;</span>e.path(), <span class="kw-2">&amp;</span>target, key)<span class="question-mark">?</span>;
+<a href=#324 id=324 data-nosnippet>324</a>                    key.add(<span class="string">"end"</span>);
+<a href=#325 id=325 data-nosnippet>325</a>                } <span class="kw">else </span>{
+<a href=#326 id=326 data-nosnippet>326</a>                    <span class="kw">let </span>bytes = fs::read(e.path()).map_err(err)<span class="question-mark">?</span>;
+<a href=#327 id=327 data-nosnippet>327</a>                    key.add(<span class="string">"file"</span>);
+<a href=#328 id=328 data-nosnippet>328</a>                    key.add(<span class="kw-2">&amp;</span>bytes);
+<a href=#329 id=329 data-nosnippet>329</a>                    fs::write(target, bytes).map_err(err)<span class="question-mark">?</span>;
+<a href=#330 id=330 data-nosnippet>330</a>                }
+<a href=#331 id=331 data-nosnippet>331</a>            }
+<a href=#332 id=332 data-nosnippet>332</a>            <span class="prelude-val">Ok</span>(())
+<a href=#333 id=333 data-nosnippet>333</a>        }
+<a href=#334 id=334 data-nosnippet>334</a>        copy_tree(<span class="kw-2">&amp;</span>package.join(<span class="string">"source"</span>), <span class="kw-2">&amp;</span>dir.join(<span class="string">"source"</span>), <span class="kw-2">&amp;mut </span>key)<span class="question-mark">?</span>;
+<a href=#335 id=335 data-nosnippet>335</a>        <span class="kw">let </span>bridge = Path::new(<span class="string">"source"</span>).join(file);
+<a href=#336 id=336 data-nosnippet>336</a>        <span class="macro">writeln!</span>(emitter.code, <span class="string">"#[path={bridge:?}] pub mod bf_bridge_{hash};"</span>).unwrap();
+<a href=#337 id=337 data-nosnippet>337</a>    }
+<a href=#338 id=338 data-nosnippet>338</a>    <span class="comment">// In AOT mode, multiple staticlibs are linked into a single binary so init
+<a href=#339 id=339 data-nosnippet>339</a>    // symbols must be hash-scoped; JIT loads each cdylib into its own namespace.
+<a href=#340 id=340 data-nosnippet>340</a>    </span><span class="kw">let </span>init = <span class="kw">if </span>aot {
+<a href=#341 id=341 data-nosnippet>341</a>        <span class="macro">format!</span>(<span class="string">"__bf_ffi_init_{hash}"</span>)
+<a href=#342 id=342 data-nosnippet>342</a>    } <span class="kw">else </span>{
+<a href=#343 id=343 data-nosnippet>343</a>        <span class="string">"__bf_ffi_init"</span>.into()
+<a href=#344 id=344 data-nosnippet>344</a>    };
+<a href=#345 id=345 data-nosnippet>345</a>    <span class="macro">writeln!</span>(emitter.code,<span class="string">"#[unsafe(no_mangle)] pub unsafe extern \"C\" fn {init}(v:*const BfRtVtable){{let _=API.set(unsafe{{*v}});}}"</span>).unwrap();
+<a href=#346 id=346 data-nosnippet>346</a>    <span class="kw">for </span><span class="kw-2">&amp;</span>i <span class="kw">in </span>indices {
+<a href=#347 id=347 data-nosnippet>347</a>        <span class="comment">// Validate declared Rust sources up front to emit clear errors instead
+<a href=#348 id=348 data-nosnippet>348</a>        // of opaque rustc unresolved-module failures.
+<a href=#349 id=349 data-nosnippet>349</a>        </span><span class="kw">if let </span><span class="prelude-val">Some</span>(src) = <span class="kw-2">&amp;</span>ir.functions[i].foreign.as_ref().unwrap().source {
+<a href=#350 id=350 data-nosnippet>350</a>            <span class="kw">if </span>src == <span class="string">"bridge" </span>&amp;&amp; !ffi[<span class="string">"rust_bridge"</span>].is_string() {
+<a href=#351 id=351 data-nosnippet>351</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"extern rust from bridge needs ffi.rust_bridge"</span>.into());
+<a href=#352 id=352 data-nosnippet>352</a>            }
+<a href=#353 id=353 data-nosnippet>353</a>            <span class="kw">if </span>src != <span class="string">"bridge"
+<a href=#354 id=354 data-nosnippet>354</a>                </span>&amp;&amp; ffi[<span class="string">"rust_crates"</span>].get(src).is_none()
+<a href=#355 id=355 data-nosnippet>355</a>                &amp;&amp; !<span class="macro">matches!</span>(src.as_str(), <span class="string">"std" </span>| <span class="string">"core"</span>)
+<a href=#356 id=356 data-nosnippet>356</a>            {
+<a href=#357 id=357 data-nosnippet>357</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">format!</span>(<span class="string">"undeclared ffi.rust_crates entry for {src}"</span>));
+<a href=#358 id=358 data-nosnippet>358</a>            }
+<a href=#359 id=359 data-nosnippet>359</a>        }
+<a href=#360 id=360 data-nosnippet>360</a>        emitter.import(i, <span class="kw-2">&amp;</span>hash)<span class="question-mark">?</span>;
+<a href=#361 id=361 data-nosnippet>361</a>    }
+<a href=#362 id=362 data-nosnippet>362</a>    <span class="kw">let </span>library = <span class="macro">format!</span>(<span class="string">"blowfish_ffi_{hash}"</span>);
+<a href=#363 id=363 data-nosnippet>363</a>    <span class="kw">let </span>kind = <span class="kw">if </span>aot { <span class="string">"staticlib" </span>} <span class="kw">else </span>{ <span class="string">"cdylib" </span>};
+<a href=#364 id=364 data-nosnippet>364</a>    manifest.push_str(<span class="kw-2">&amp;</span><span class="macro">format!</span>(
+<a href=#365 id=365 data-nosnippet>365</a>        <span class="string">"[lib]\nname='{library}'\npath='lib.rs'\ncrate-type=['{kind}']\n[profile.dev]\ndebug=0\n"
+<a href=#366 id=366 data-nosnippet>366</a>    </span>));
+<a href=#367 id=367 data-nosnippet>367</a>    key.add(<span class="kw-2">&amp;</span>manifest);
+<a href=#368 id=368 data-nosnippet>368</a>    key.add(<span class="kw-2">&amp;</span>emitter.code);
+<a href=#369 id=369 data-nosnippet>369</a>    fs::write(dir.join(<span class="string">"Cargo.toml"</span>), manifest).map_err(err)<span class="question-mark">?</span>;
+<a href=#370 id=370 data-nosnippet>370</a>    fs::write(dir.join(<span class="string">"lib.rs"</span>),<span class="macro">format!</span>(<span class="string">"#![allow(dead_code,unused_variables,unused_mut,unused_parens,unsafe_op_in_unsafe_fn)]\nconst _: &amp;str=env!(\"BF_GENERATED_ROOT\");\n{}"</span>,emitter.code)).map_err(err)<span class="question-mark">?</span>;
+<a href=#371 id=371 data-nosnippet>371</a>    <span class="kw">let </span>file = <span class="kw">if </span>aot {
+<a href=#372 id=372 data-nosnippet>372</a>        <span class="kw">if </span><span class="macro">cfg!</span>(windows) {
+<a href=#373 id=373 data-nosnippet>373</a>            <span class="macro">format!</span>(<span class="string">"{library}.lib"</span>)
+<a href=#374 id=374 data-nosnippet>374</a>        } <span class="kw">else </span>{
+<a href=#375 id=375 data-nosnippet>375</a>            <span class="macro">format!</span>(<span class="string">"lib{library}.a"</span>)
+<a href=#376 id=376 data-nosnippet>376</a>        }
+<a href=#377 id=377 data-nosnippet>377</a>    } <span class="kw">else </span>{
+<a href=#378 id=378 data-nosnippet>378</a>        <span class="macro">format!</span>(
+<a href=#379 id=379 data-nosnippet>379</a>            <span class="string">"{}{library}{}"</span>,
+<a href=#380 id=380 data-nosnippet>380</a>            std::env::consts::DLL_PREFIX,
+<a href=#381 id=381 data-nosnippet>381</a>            std::env::consts::DLL_SUFFIX
+<a href=#382 id=382 data-nosnippet>382</a>        )
+<a href=#383 id=383 data-nosnippet>383</a>    };
+<a href=#384 id=384 data-nosnippet>384</a>    <span class="kw">let </span>offline = ffi[<span class="string">"rust_crates"</span>].as_object().is_none_or(|o| o.is_empty());
+<a href=#385 id=385 data-nosnippet>385</a>    <span class="comment">// Only read/publish the shared cache when dependencies are fully pinned
+<a href=#386 id=386 data-nosnippet>386</a>    // (offline or accompanied by Cargo.lock) to guarantee reproducibility.
+<a href=#387 id=387 data-nosnippet>387</a>    </span><span class="kw">let </span>pinned = offline || dir.join(<span class="string">"Cargo.lock"</span>).exists();
+<a href=#388 id=388 data-nosnippet>388</a>    <span class="kw">let </span>cache = key.entry(<span class="string">"ffi"</span>);
+<a href=#389 id=389 data-nosnippet>389</a>    <span class="kw">let </span>path = <span class="kw">if let </span><span class="prelude-val">Some</span>(bytes) = pinned.then(|| cache.read()).flatten() {
+<a href=#390 id=390 data-nosnippet>390</a>        <span class="kw">let </span>path = dir.join(<span class="kw-2">&amp;</span>file);
+<a href=#391 id=391 data-nosnippet>391</a>        fs::write(<span class="kw-2">&amp;</span>path, bytes).map_err(err)<span class="question-mark">?</span>;
+<a href=#392 id=392 data-nosnippet>392</a>        path
+<a href=#393 id=393 data-nosnippet>393</a>    } <span class="kw">else </span>{
+<a href=#394 id=394 data-nosnippet>394</a>        <span class="kw">let </span>path = native::cargo(dir, release, <span class="kw-2">&amp;</span>file, offline)<span class="question-mark">?</span>;
+<a href=#395 id=395 data-nosnippet>395</a>        <span class="kw">if </span>pinned {
+<a href=#396 id=396 data-nosnippet>396</a>            cache.publish(<span class="kw-2">&amp;</span>fs::read(<span class="kw-2">&amp;</span>path).map_err(err)<span class="question-mark">?</span>)
+<a href=#397 id=397 data-nosnippet>397</a>        }
+<a href=#398 id=398 data-nosnippet>398</a>        path
+<a href=#399 id=399 data-nosnippet>399</a>    };
+<a href=#400 id=400 data-nosnippet>400</a>    <span class="prelude-val">Ok</span>(Product {
+<a href=#401 id=401 data-nosnippet>401</a>        system_libs,
+<a href=#402 id=402 data-nosnippet>402</a>        _dir: temp,
+<a href=#403 id=403 data-nosnippet>403</a>        path,
+<a href=#404 id=404 data-nosnippet>404</a>        init,
+<a href=#405 id=405 data-nosnippet>405</a>    })
+<a href=#406 id=406 data-nosnippet>406</a>}
+<a href=#407 id=407 data-nosnippet>407</a>
+<a href=#408 id=408 data-nosnippet>408</a><span class="doccomment">/// Dev-only fallback for JIT loading static C archives when the bundled linker
+<a href=#409 id=409 data-nosnippet>409</a>/// cannot link an MSVC-built staticlib (e.g. a Rust `staticlib` in workspace tests).
+<a href=#410 id=410 data-nosnippet>410</a>///
+<a href=#411 id=411 data-nosnippet>411</a>/// Generates a minimal `cdylib` crate that links `static_files` and `system_libs`,
+<a href=#412 id=412 data-nosnippet>412</a>/// references every symbol in `symbols` so the linker retains them, and writes a
+<a href=#413 id=413 data-nosnippet>413</a>/// Windows `.def` export table when targeting Windows.
+<a href=#414 id=414 data-nosnippet>414</a>///
+<a href=#415 id=415 data-nosnippet>415</a>/// # Arguments
+<a href=#416 id=416 data-nosnippet>416</a>/// * `static_files` - Local static archive paths to link into the temporary `cdylib`.
+<a href=#417 id=417 data-nosnippet>417</a>/// * `system_libs` - System library names to link alongside the archives.
+<a href=#418 id=418 data-nosnippet>418</a>/// * `symbols` - C symbol names that must be retained and exported from the `cdylib`.
+<a href=#419 id=419 data-nosnippet>419</a>///
+<a href=#420 id=420 data-nosnippet>420</a>/// # Returns
+<a href=#421 id=421 data-nosnippet>421</a>/// The loaded [`libloading::Library`] paired with the [`tempfile::TempDir`] backing it.
+<a href=#422 id=422 data-nosnippet>422</a>///
+<a href=#423 id=423 data-nosnippet>423</a>/// # Errors
+<a href=#424 id=424 data-nosnippet>424</a>/// Returns an error if generating, compiling, or dynamically loading the shim fails.
+<a href=#425 id=425 data-nosnippet>425</a></span><span class="kw">fn </span>compile_c_static_for_jit_cargo(
+<a href=#426 id=426 data-nosnippet>426</a>    static_files: <span class="kw-2">&amp;</span>[PathBuf],
+<a href=#427 id=427 data-nosnippet>427</a>    system_libs: <span class="kw-2">&amp;</span>[String],
+<a href=#428 id=428 data-nosnippet>428</a>    symbols: <span class="kw-2">&amp;</span>[String],
+<a href=#429 id=429 data-nosnippet>429</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(libloading::Library, tempfile::TempDir), String&gt; {
+<a href=#430 id=430 data-nosnippet>430</a>    <span class="kw">let </span>temp = tempfile::tempdir().map_err(err)<span class="question-mark">?</span>;
+<a href=#431 id=431 data-nosnippet>431</a>    <span class="kw">let </span>dir = temp.path();
+<a href=#432 id=432 data-nosnippet>432</a>    <span class="kw">let </span><span class="kw-2">mut </span>build = String::from(<span class="string">"const _: &amp;str = env!(\"BF_GENERATED_ROOT\");\nfn main() {\n"</span>);
+<a href=#433 id=433 data-nosnippet>433</a>    <span class="macro">writeln!</span>(
+<a href=#434 id=434 data-nosnippet>434</a>        build,
+<a href=#435 id=435 data-nosnippet>435</a>        <span class="string">"println!(\"cargo:rustc-link-search=native={{}}\", env!(\"CARGO_MANIFEST_DIR\"));"
+<a href=#436 id=436 data-nosnippet>436</a>    </span>)
+<a href=#437 id=437 data-nosnippet>437</a>    .unwrap();
+<a href=#438 id=438 data-nosnippet>438</a>    <span class="kw">for </span>(i, p) <span class="kw">in </span>static_files.iter().enumerate() {
+<a href=#439 id=439 data-nosnippet>439</a>        <span class="kw">let </span>local = <span class="macro">format!</span>(<span class="string">"bf_cjit_{i}"</span>);
+<a href=#440 id=440 data-nosnippet>440</a>        <span class="kw">let </span>file = <span class="kw">if </span><span class="macro">cfg!</span>(windows) {
+<a href=#441 id=441 data-nosnippet>441</a>            <span class="macro">format!</span>(<span class="string">"{local}.lib"</span>)
+<a href=#442 id=442 data-nosnippet>442</a>        } <span class="kw">else </span>{
+<a href=#443 id=443 data-nosnippet>443</a>            <span class="macro">format!</span>(<span class="string">"lib{local}.a"</span>)
+<a href=#444 id=444 data-nosnippet>444</a>        };
+<a href=#445 id=445 data-nosnippet>445</a>        fs::copy(p, dir.join(<span class="kw-2">&amp;</span>file)).map_err(err)<span class="question-mark">?</span>;
+<a href=#446 id=446 data-nosnippet>446</a>        <span class="macro">writeln!</span>(build, <span class="string">"println!(\"cargo:rustc-link-lib=static={local}\");"</span>).unwrap();
+<a href=#447 id=447 data-nosnippet>447</a>    }
+<a href=#448 id=448 data-nosnippet>448</a>    <span class="kw">for </span>s <span class="kw">in </span>system_libs {
+<a href=#449 id=449 data-nosnippet>449</a>        <span class="macro">writeln!</span>(build, <span class="string">"println!(\"cargo:rustc-link-lib={s}\");"</span>).unwrap();
+<a href=#450 id=450 data-nosnippet>450</a>    }
+<a href=#451 id=451 data-nosnippet>451</a>    build.push(<span class="string">'}'</span>);
+<a href=#452 id=452 data-nosnippet>452</a>    fs::write(dir.join(<span class="string">"build.rs"</span>), build).map_err(err)<span class="question-mark">?</span>;
+<a href=#453 id=453 data-nosnippet>453</a>
+<a href=#454 id=454 data-nosnippet>454</a>    <span class="kw">let </span><span class="kw-2">mut </span>lib_rs = String::from(<span class="string">"const _: &amp;str = env!(\"BF_GENERATED_ROOT\");\n"</span>);
+<a href=#455 id=455 data-nosnippet>455</a>    <span class="macro">writeln!</span>(lib_rs, <span class="string">"unsafe extern \"C\" {{"</span>).unwrap();
+<a href=#456 id=456 data-nosnippet>456</a>    <span class="kw">for </span>sym <span class="kw">in </span>symbols {
+<a href=#457 id=457 data-nosnippet>457</a>        <span class="macro">writeln!</span>(lib_rs, <span class="string">"    fn {sym}();"</span>).unwrap();
+<a href=#458 id=458 data-nosnippet>458</a>    }
+<a href=#459 id=459 data-nosnippet>459</a>    <span class="macro">writeln!</span>(lib_rs, <span class="string">"}}"</span>).unwrap();
+<a href=#460 id=460 data-nosnippet>460</a>    <span class="comment">// Reference every requested symbol inside an exported function so the linker
+<a href=#461 id=461 data-nosnippet>461</a>    // pulls the corresponding archive members into the final shared library.
+<a href=#462 id=462 data-nosnippet>462</a>    </span><span class="macro">writeln!</span>(
+<a href=#463 id=463 data-nosnippet>463</a>        lib_rs,
+<a href=#464 id=464 data-nosnippet>464</a>        <span class="string">"#[unsafe(no_mangle)] pub extern \"C\" fn __bf_cjit_keep() -&gt; usize {{ let mut x = 0usize;"
+<a href=#465 id=465 data-nosnippet>465</a>    </span>)
+<a href=#466 id=466 data-nosnippet>466</a>    .unwrap();
+<a href=#467 id=467 data-nosnippet>467</a>    <span class="kw">for </span>sym <span class="kw">in </span>symbols {
+<a href=#468 id=468 data-nosnippet>468</a>        <span class="macro">writeln!</span>(lib_rs, <span class="string">"    x ^= ({sym} as *const ()) as usize;"</span>).unwrap();
+<a href=#469 id=469 data-nosnippet>469</a>    }
+<a href=#470 id=470 data-nosnippet>470</a>    <span class="macro">writeln!</span>(lib_rs, <span class="string">"    x\n}}"</span>).unwrap();
+<a href=#471 id=471 data-nosnippet>471</a>    <span class="kw">if </span><span class="macro">cfg!</span>(windows) {
+<a href=#472 id=472 data-nosnippet>472</a>        <span class="kw">let </span><span class="kw-2">mut </span>def = String::from(<span class="string">"EXPORTS\n"</span>);
+<a href=#473 id=473 data-nosnippet>473</a>        <span class="kw">for </span>sym <span class="kw">in </span>symbols {
+<a href=#474 id=474 data-nosnippet>474</a>            <span class="macro">writeln!</span>(def, <span class="string">"  {sym}"</span>).unwrap();
+<a href=#475 id=475 data-nosnippet>475</a>        }
+<a href=#476 id=476 data-nosnippet>476</a>        fs::write(dir.join(<span class="string">"exports.def"</span>), def).map_err(err)<span class="question-mark">?</span>;
+<a href=#477 id=477 data-nosnippet>477</a>        <span class="comment">// Re-append DEF flag to build.rs for MSVC/GNU export table.
+<a href=#478 id=478 data-nosnippet>478</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>b = fs::read_to_string(dir.join(<span class="string">"build.rs"</span>)).map_err(err)<span class="question-mark">?</span>;
+<a href=#479 id=479 data-nosnippet>479</a>        b.pop(); <span class="comment">// remove trailing '}'
+<a href=#480 id=480 data-nosnippet>480</a>        </span><span class="macro">writeln!</span>(
+<a href=#481 id=481 data-nosnippet>481</a>            b,
+<a href=#482 id=482 data-nosnippet>482</a>            <span class="string">"println!(\"cargo:rustc-cdylib-link-arg=/DEF:{{}}/exports.def\", env!(\"CARGO_MANIFEST_DIR\"));"
+<a href=#483 id=483 data-nosnippet>483</a>        </span>)
+<a href=#484 id=484 data-nosnippet>484</a>        .unwrap();
+<a href=#485 id=485 data-nosnippet>485</a>        b.push(<span class="string">'}'</span>);
+<a href=#486 id=486 data-nosnippet>486</a>        fs::write(dir.join(<span class="string">"build.rs"</span>), b).map_err(err)<span class="question-mark">?</span>;
+<a href=#487 id=487 data-nosnippet>487</a>    }
+<a href=#488 id=488 data-nosnippet>488</a>    fs::write(dir.join(<span class="string">"lib.rs"</span>), lib_rs).map_err(err)<span class="question-mark">?</span>;
+<a href=#489 id=489 data-nosnippet>489</a>
+<a href=#490 id=490 data-nosnippet>490</a>    <span class="kw">let </span>manifest = <span class="string">"[package]\nname='bf_cjit'\nversion='0.0.0'\nedition='2024'\n[workspace]\n[lib]\nname='bf_cjit'\npath='lib.rs'\ncrate-type=['cdylib']\n[profile.dev]\ndebug=0\n"</span>;
+<a href=#491 id=491 data-nosnippet>491</a>    fs::write(dir.join(<span class="string">"Cargo.toml"</span>), manifest).map_err(err)<span class="question-mark">?</span>;
+<a href=#492 id=492 data-nosnippet>492</a>    <span class="kw">let </span>out_name = <span class="macro">format!</span>(
+<a href=#493 id=493 data-nosnippet>493</a>        <span class="string">"{}bf_cjit{}"</span>,
+<a href=#494 id=494 data-nosnippet>494</a>        std::env::consts::DLL_PREFIX,
+<a href=#495 id=495 data-nosnippet>495</a>        std::env::consts::DLL_SUFFIX
+<a href=#496 id=496 data-nosnippet>496</a>    );
+<a href=#497 id=497 data-nosnippet>497</a>    <span class="kw">let </span>dylib = native::cargo(dir, <span class="bool-val">false</span>, <span class="kw-2">&amp;</span>out_name, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
+<a href=#498 id=498 data-nosnippet>498</a>    <span class="kw">let </span>lib = <span class="kw">unsafe </span>{ libloading::Library::new(<span class="kw-2">&amp;</span>dylib).map_err(err)<span class="question-mark">? </span>};
+<a href=#499 id=499 data-nosnippet>499</a>    <span class="prelude-val">Ok</span>((lib, temp))
+<a href=#500 id=500 data-nosnippet>500</a>}
+<a href=#501 id=501 data-nosnippet>501</a>
+<a href=#502 id=502 data-nosnippet>502</a><span class="doccomment">/// Attempts to open a system shared library using platform naming conventions
+<a href=#503 id=503 data-nosnippet>503</a>/// (verbatim name, `&lt;name&gt;.dll` on Windows, `lib&lt;name&gt;.dylib` on macOS, or
+<a href=#504 id=504 data-nosnippet>504</a>/// `lib&lt;name&gt;.so` / `lib&lt;name&gt;.so.6` elsewhere). Returns `None` if no candidate loads.
+<a href=#505 id=505 data-nosnippet>505</a></span><span class="kw">fn </span>try_open_system_lib(name: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;libloading::Library&gt; {
+<a href=#506 id=506 data-nosnippet>506</a>    <span class="kw">let </span><span class="kw-2">mut </span>candidates = <span class="macro">vec!</span>[name.to_owned()];
+<a href=#507 id=507 data-nosnippet>507</a>    <span class="kw">if </span><span class="macro">cfg!</span>(windows) {
+<a href=#508 id=508 data-nosnippet>508</a>        <span class="kw">if </span>!name.ends_with(<span class="string">".dll"</span>) {
+<a href=#509 id=509 data-nosnippet>509</a>            candidates.push(<span class="macro">format!</span>(<span class="string">"{name}.dll"</span>));
+<a href=#510 id=510 data-nosnippet>510</a>        }
+<a href=#511 id=511 data-nosnippet>511</a>    } <span class="kw">else if </span><span class="macro">cfg!</span>(target_os = <span class="string">"macos"</span>) {
+<a href=#512 id=512 data-nosnippet>512</a>        <span class="kw">if </span>!name.ends_with(<span class="string">".dylib"</span>) {
+<a href=#513 id=513 data-nosnippet>513</a>            candidates.push(<span class="macro">format!</span>(<span class="string">"lib{name}.dylib"</span>));
+<a href=#514 id=514 data-nosnippet>514</a>        }
+<a href=#515 id=515 data-nosnippet>515</a>    } <span class="kw">else if </span>!name.contains(<span class="string">".so"</span>) {
+<a href=#516 id=516 data-nosnippet>516</a>        candidates.push(<span class="macro">format!</span>(<span class="string">"lib{name}.so"</span>));
+<a href=#517 id=517 data-nosnippet>517</a>        candidates.push(<span class="macro">format!</span>(<span class="string">"lib{name}.so.6"</span>));
+<a href=#518 id=518 data-nosnippet>518</a>    }
+<a href=#519 id=519 data-nosnippet>519</a>    <span class="kw">for </span>cand <span class="kw">in </span>candidates {
+<a href=#520 id=520 data-nosnippet>520</a>        <span class="kw">if let </span><span class="prelude-val">Ok</span>(lib) = <span class="kw">unsafe </span>{ libloading::Library::new(<span class="kw-2">&amp;</span>cand) } {
+<a href=#521 id=521 data-nosnippet>521</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(lib);
+<a href=#522 id=522 data-nosnippet>522</a>        }
+<a href=#523 id=523 data-nosnippet>523</a>    }
+<a href=#524 id=524 data-nosnippet>524</a>    <span class="prelude-val">None
+<a href=#525 id=525 data-nosnippet>525</a></span>}
+<a href=#526 id=526 data-nosnippet>526</a>
+<a href=#527 id=527 data-nosnippet>527</a><span class="doccomment">/// Resolves all foreign imports in `ir`, loads their backing libraries, and
+<a href=#528 id=528 data-nosnippet>528</a>/// compiles the module for JIT execution.
+<a href=#529 id=529 data-nosnippet>529</a>///
+<a href=#530 id=530 data-nosnippet>530</a>/// Resolution proceeds in two stages:
+<a href=#531 id=531 data-nosnippet>531</a>/// 1. Each package with `extern "rust"` imports is compiled into a `cdylib` shim,
+<a href=#532 id=532 data-nosnippet>532</a>///    initialized with [`bf_rt::FFI_API`], and registered under `__bf_import_{idx}`.
+<a href=#533 id=533 data-nosnippet>533</a>/// 2. `extern "C"` imports are resolved from local dynamic libraries and system
+<a href=#534 id=534 data-nosnippet>534</a>///    libraries first. Any symbols still unresolved are linked from local static
+<a href=#535 id=535 data-nosnippet>535</a>///    archives via [`native::link_c_jit_dylib`] (Cargo-free), falling back to
+<a href=#536 id=536 data-nosnippet>536</a>///    [`compile_c_static_for_jit_cargo`] only if standalone linking fails.
+<a href=#537 id=537 data-nosnippet>537</a>///
+<a href=#538 id=538 data-nosnippet>538</a>/// All loaded libraries and temporary directories are retained inside the returned
+<a href=#539 id=539 data-nosnippet>539</a>/// [`bf_codegen::CompiledJit`]'s lifetime guard.
+<a href=#540 id=540 data-nosnippet>540</a>///
+<a href=#541 id=541 data-nosnippet>541</a>/// # Arguments
+<a href=#542 id=542 data-nosnippet>542</a>/// * `path` - Entry source path used to locate staged `bindings/` manifests.
+<a href=#543 id=543 data-nosnippet>543</a>/// * `ir` - Concrete IR module to JIT-compile.
+<a href=#544 id=544 data-nosnippet>544</a>/// * `assembly` - Whether to retain disassembled native listings for `--emit`.
+<a href=#545 id=545 data-nosnippet>545</a>///
+<a href=#546 id=546 data-nosnippet>546</a>/// # Errors
+<a href=#547 id=547 data-nosnippet>547</a>/// Returns an error if compiling/loading a Rust bridge shim fails, resolving C
+<a href=#548 id=548 data-nosnippet>548</a>/// libraries or linking static archives fails, a required symbol is missing, or
+<a href=#549 id=549 data-nosnippet>549</a>/// Cranelift JIT compilation fails.
+<a href=#550 id=550 data-nosnippet>550</a></span><span class="kw">pub fn </span>jit(path: <span class="kw-2">&amp;</span>Path, ir: <span class="kw-2">&amp;</span>IrModule, assembly: bool) -&gt; <span class="prelude-ty">Result</span>&lt;bf_codegen::CompiledJit, String&gt; {
+<a href=#551 id=551 data-nosnippet>551</a>    <span class="kw">let </span><span class="kw-2">mut </span>rust_libs: Vec&lt;(libloading::Library, Product)&gt; = Vec::new();
+<a href=#552 id=552 data-nosnippet>552</a>    <span class="kw">let </span><span class="kw-2">mut </span>c_libs_guard: Vec&lt;(libloading::Library, <span class="prelude-ty">Option</span>&lt;tempfile::TempDir&gt;)&gt; = Vec::new();
+<a href=#553 id=553 data-nosnippet>553</a>    <span class="kw">let </span><span class="kw-2">mut </span>symbols: Vec&lt;(String, <span class="kw-2">*const </span>u8)&gt; = Vec::new();
+<a href=#554 id=554 data-nosnippet>554</a>
+<a href=#555 id=555 data-nosnippet>555</a>    <span class="comment">// 1. Load `extern "rust"` bridge shims (if any).
+<a href=#556 id=556 data-nosnippet>556</a>    </span><span class="kw">for </span>(dir, indices) <span class="kw">in </span>groups_filtered(path, ir, <span class="bool-val">true</span>) {
+<a href=#557 id=557 data-nosnippet>557</a>        <span class="kw">let </span>product = compile(<span class="kw-2">&amp;</span>dir, ir, <span class="kw-2">&amp;</span>indices, <span class="bool-val">false</span>, <span class="bool-val">false</span>)<span class="question-mark">?</span>;
+<a href=#558 id=558 data-nosnippet>558</a>        <span class="kw">unsafe </span>{
+<a href=#559 id=559 data-nosnippet>559</a>            <span class="kw">let </span>lib = libloading::Library::new(<span class="kw-2">&amp;</span>product.path).map_err(err)<span class="question-mark">?</span>;
+<a href=#560 id=560 data-nosnippet>560</a>            <span class="kw">let </span>init = lib
+<a href=#561 id=561 data-nosnippet>561</a>                .get::&lt;<span class="kw">unsafe extern </span><span class="string">"C" </span><span class="kw">fn</span>(<span class="kw-2">*const </span>bf_rt::ffi_api::BfRtVtable)&gt;(
+<a href=#562 id=562 data-nosnippet>562</a>                    product.init.as_bytes(),
+<a href=#563 id=563 data-nosnippet>563</a>                )
+<a href=#564 id=564 data-nosnippet>564</a>                .map_err(err)<span class="question-mark">?</span>;
+<a href=#565 id=565 data-nosnippet>565</a>            init(<span class="kw-2">&amp;</span>bf_rt::FFI_API);
+<a href=#566 id=566 data-nosnippet>566</a>            <span class="kw">for </span>idx <span class="kw">in </span>indices {
+<a href=#567 id=567 data-nosnippet>567</a>                <span class="kw">let </span>name = <span class="macro">format!</span>(<span class="string">"__bf_import_{idx}"</span>);
+<a href=#568 id=568 data-nosnippet>568</a>                <span class="kw">let </span>sym = lib.get::&lt;<span class="kw-2">*const </span>u8&gt;(name.as_bytes()).map_err(err)<span class="question-mark">?</span>;
+<a href=#569 id=569 data-nosnippet>569</a>                symbols.push((name, <span class="kw-2">*</span>sym));
+<a href=#570 id=570 data-nosnippet>570</a>            }
+<a href=#571 id=571 data-nosnippet>571</a>            rust_libs.push((lib, product));
+<a href=#572 id=572 data-nosnippet>572</a>        }
+<a href=#573 id=573 data-nosnippet>573</a>    }
+<a href=#574 id=574 data-nosnippet>574</a>
+<a href=#575 id=575 data-nosnippet>575</a>    <span class="comment">// 2. Load `extern "C"` symbols directly (dynamic libs first, then static archives Cargo-free).
+<a href=#576 id=576 data-nosnippet>576</a>    </span><span class="kw">let </span>c_groups = groups_filtered(path, ir, <span class="bool-val">false</span>);
+<a href=#577 id=577 data-nosnippet>577</a>    <span class="kw">if </span>!c_groups.is_empty() {
+<a href=#578 id=578 data-nosnippet>578</a>        <span class="kw">let </span><span class="kw-2">mut </span>needed: BTreeSet&lt;String&gt; = BTreeSet::new();
+<a href=#579 id=579 data-nosnippet>579</a>        <span class="kw">for </span>indices <span class="kw">in </span>c_groups.values() {
+<a href=#580 id=580 data-nosnippet>580</a>            <span class="kw">for </span><span class="kw-2">&amp;</span>idx <span class="kw">in </span>indices {
+<a href=#581 id=581 data-nosnippet>581</a>                needed.insert(ir.functions[idx].foreign.as_ref().unwrap().symbol.clone());
+<a href=#582 id=582 data-nosnippet>582</a>            }
+<a href=#583 id=583 data-nosnippet>583</a>        }
+<a href=#584 id=584 data-nosnippet>584</a>
+<a href=#585 id=585 data-nosnippet>585</a>        <span class="kw">let </span>(local_files, system_libs) = resolve_c_libs(path, ir)<span class="question-mark">?</span>;
+<a href=#586 id=586 data-nosnippet>586</a>        <span class="kw">let </span>(dynamic_files, static_files): (Vec&lt;PathBuf&gt;, Vec&lt;PathBuf&gt;) =
+<a href=#587 id=587 data-nosnippet>587</a>            local_files.into_iter().partition(|p| is_dynamic_lib(p));
+<a href=#588 id=588 data-nosnippet>588</a>
+<a href=#589 id=589 data-nosnippet>589</a>        <span class="kw">let </span><span class="kw-2">mut </span>loaded_dyn = Vec::new();
+<a href=#590 id=590 data-nosnippet>590</a>        <span class="kw">for </span>f <span class="kw">in </span><span class="kw-2">&amp;</span>dynamic_files {
+<a href=#591 id=591 data-nosnippet>591</a>            loaded_dyn.push(<span class="kw">unsafe </span>{ libloading::Library::new(f).map_err(err)<span class="question-mark">? </span>});
+<a href=#592 id=592 data-nosnippet>592</a>        }
+<a href=#593 id=593 data-nosnippet>593</a>        <span class="kw">for </span>s <span class="kw">in </span><span class="kw-2">&amp;</span>system_libs {
+<a href=#594 id=594 data-nosnippet>594</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(lib) = try_open_system_lib(s) {
+<a href=#595 id=595 data-nosnippet>595</a>                loaded_dyn.push(lib);
+<a href=#596 id=596 data-nosnippet>596</a>            }
+<a href=#597 id=597 data-nosnippet>597</a>        }
+<a href=#598 id=598 data-nosnippet>598</a>
+<a href=#599 id=599 data-nosnippet>599</a>        <span class="kw">let </span><span class="kw-2">mut </span>resolved = BTreeSet::new();
+<a href=#600 id=600 data-nosnippet>600</a>        <span class="kw">for </span>lib <span class="kw">in </span>loaded_dyn {
+<a href=#601 id=601 data-nosnippet>601</a>            <span class="kw">let </span><span class="kw-2">mut </span>used = <span class="bool-val">false</span>;
+<a href=#602 id=602 data-nosnippet>602</a>            <span class="kw">for </span>sym <span class="kw">in </span><span class="kw-2">&amp;</span>needed {
+<a href=#603 id=603 data-nosnippet>603</a>                <span class="kw">if </span>resolved.contains(sym) {
+<a href=#604 id=604 data-nosnippet>604</a>                    <span class="kw">continue</span>;
+<a href=#605 id=605 data-nosnippet>605</a>                }
+<a href=#606 id=606 data-nosnippet>606</a>                <span class="kw">if let </span><span class="prelude-val">Ok</span>(ptr) = <span class="kw">unsafe </span>{ lib.get::&lt;<span class="kw-2">*const </span>u8&gt;(sym.as_bytes()) } {
+<a href=#607 id=607 data-nosnippet>607</a>                    symbols.push((sym.clone(), <span class="kw-2">*</span>ptr));
+<a href=#608 id=608 data-nosnippet>608</a>                    resolved.insert(sym.clone());
+<a href=#609 id=609 data-nosnippet>609</a>                    used = <span class="bool-val">true</span>;
+<a href=#610 id=610 data-nosnippet>610</a>                }
+<a href=#611 id=611 data-nosnippet>611</a>            }
+<a href=#612 id=612 data-nosnippet>612</a>            <span class="comment">// Only keep handles alive for libraries that actually supplied a symbol.
+<a href=#613 id=613 data-nosnippet>613</a>            </span><span class="kw">if </span>used {
+<a href=#614 id=614 data-nosnippet>614</a>                c_libs_guard.push((lib, <span class="prelude-val">None</span>));
+<a href=#615 id=615 data-nosnippet>615</a>            }
+<a href=#616 id=616 data-nosnippet>616</a>        }
+<a href=#617 id=617 data-nosnippet>617</a>
+<a href=#618 id=618 data-nosnippet>618</a>        <span class="kw">let </span>unresolved: Vec&lt;String&gt; = needed.difference(<span class="kw-2">&amp;</span>resolved).cloned().collect();
+<a href=#619 id=619 data-nosnippet>619</a>        <span class="kw">if </span>!unresolved.is_empty() &amp;&amp; !static_files.is_empty() {
+<a href=#620 id=620 data-nosnippet>620</a>            <span class="comment">// Try Cargo-free linking via bundled linker first; fall back to Cargo only in dev builds.
+<a href=#621 id=621 data-nosnippet>621</a>            // Preserve the standalone error if both strategies fail for clearer diagnostics.
+<a href=#622 id=622 data-nosnippet>622</a>            </span><span class="kw">let </span>linked = native::link_c_jit_dylib(<span class="kw-2">&amp;</span>static_files, <span class="kw-2">&amp;</span>system_libs, <span class="kw-2">&amp;</span>unresolved)
+<a href=#623 id=623 data-nosnippet>623</a>                .or_else(|standalone_err| {
+<a href=#624 id=624 data-nosnippet>624</a>                    compile_c_static_for_jit_cargo(<span class="kw-2">&amp;</span>static_files, <span class="kw-2">&amp;</span>system_libs, <span class="kw-2">&amp;</span>unresolved)
+<a href=#625 id=625 data-nosnippet>625</a>                        .map_err(|<span class="kw">_</span>| standalone_err)
+<a href=#626 id=626 data-nosnippet>626</a>                })<span class="question-mark">?</span>;
+<a href=#627 id=627 data-nosnippet>627</a>            <span class="kw">let </span>(lib, temp) = linked;
+<a href=#628 id=628 data-nosnippet>628</a>            <span class="kw">for </span>sym <span class="kw">in </span><span class="kw-2">&amp;</span>unresolved {
+<a href=#629 id=629 data-nosnippet>629</a>                <span class="kw">let </span>ptr = <span class="kw">unsafe </span>{
+<a href=#630 id=630 data-nosnippet>630</a>                    lib.get::&lt;<span class="kw-2">*const </span>u8&gt;(sym.as_bytes())
+<a href=#631 id=631 data-nosnippet>631</a>                        .map_err(|e| <span class="macro">format!</span>(<span class="string">"missing C symbol `{sym}`: {e}"</span>))<span class="question-mark">?
+<a href=#632 id=632 data-nosnippet>632</a>                </span>};
+<a href=#633 id=633 data-nosnippet>633</a>                symbols.push((sym.clone(), <span class="kw-2">*</span>ptr));
+<a href=#634 id=634 data-nosnippet>634</a>                resolved.insert(sym.clone());
+<a href=#635 id=635 data-nosnippet>635</a>            }
+<a href=#636 id=636 data-nosnippet>636</a>            c_libs_guard.push((lib, <span class="prelude-val">Some</span>(temp)));
+<a href=#637 id=637 data-nosnippet>637</a>        }
+<a href=#638 id=638 data-nosnippet>638</a>    }
+<a href=#639 id=639 data-nosnippet>639</a>
+<a href=#640 id=640 data-nosnippet>640</a>    <span class="kw">let </span>guard: Box&lt;<span class="kw">dyn </span>Send + Sync&gt; = Box::new((rust_libs, c_libs_guard));
+<a href=#641 id=641 data-nosnippet>641</a>    <span class="kw">unsafe </span>{ bf_codegen::compile_with_assembly(ir, <span class="kw-2">&amp;</span>symbols, guard, assembly) }
+<a href=#642 id=642 data-nosnippet>642</a>}
+<a href=#643 id=643 data-nosnippet>643</a>
+<a href=#644 id=644 data-nosnippet>644</a><span class="doccomment">/// Generates the Rust FFI adapter source and `build.rs` link directives for an
+<a href=#645 id=645 data-nosnippet>645</a>/// ahead-of-time native build via Cargo.
+<a href=#646 id=646 data-nosnippet>646</a>///
+<a href=#647 id=647 data-nosnippet>647</a>/// When `ir` contains `extern "rust"` imports, compiles each package's bridge
+<a href=#648 id=648 data-nosnippet>648</a>/// shim as a staticlib copied into `out`, emits `#[unsafe(no_mangle)]` Rust export
+<a href=#649 id=649 data-nosnippet>649</a>/// adapters (checking for duplicate or reserved `bf_rt_*` / `__bf_*` names), and
+<a href=#650 id=650 data-nosnippet>650</a>/// generates `init_bridges()` to initialize every shim's runtime vtable. When no
+<a href=#651 id=651 data-nosnippet>651</a>/// Rust imports are present, plain C libraries are copied into `out` and linked
+<a href=#652 id=652 data-nosnippet>652</a>/// directly without building any Rust shim crate.
+<a href=#653 id=653 data-nosnippet>653</a>///
+<a href=#654 id=654 data-nosnippet>654</a>/// # Arguments
+<a href=#655 id=655 data-nosnippet>655</a>/// * `path` - Entry source path used to locate staged `bindings/` manifests.
+<a href=#656 id=656 data-nosnippet>656</a>/// * `ir` - Concrete IR module whose foreign imports and exports are wired up.
+<a href=#657 id=657 data-nosnippet>657</a>/// * `out` - Staging directory for the generated Cargo crate where static archives
+<a href=#658 id=658 data-nosnippet>658</a>///   are copied.
+<a href=#659 id=659 data-nosnippet>659</a>/// * `release` - Compiles Rust bridge staticlibs in `--release` mode when `true`.
+<a href=#660 id=660 data-nosnippet>660</a>///
+<a href=#661 id=661 data-nosnippet>661</a>/// # Returns
+<a href=#662 id=662 data-nosnippet>662</a>/// A tuple `(rust_source, build_rs_links)` containing the Rust source fragment
+<a href=#663 id=663 data-nosnippet>663</a>/// (including `init_bridges()`) and `cargo:rustc-link-*` print statements.
+<a href=#664 id=664 data-nosnippet>664</a>///
+<a href=#665 id=665 data-nosnippet>665</a>/// # Errors
+<a href=#666 id=666 data-nosnippet>666</a>/// Returns an error if an exported symbol is duplicated or uses a reserved prefix,
+<a href=#667 id=667 data-nosnippet>667</a>/// if compiling a bridge staticlib fails, or if resolving/copying C libraries fails.
+<a href=#668 id=668 data-nosnippet>668</a></span><span class="kw">pub fn </span>native_source(
+<a href=#669 id=669 data-nosnippet>669</a>    path: <span class="kw-2">&amp;</span>Path,
+<a href=#670 id=670 data-nosnippet>670</a>    ir: <span class="kw-2">&amp;</span>IrModule,
+<a href=#671 id=671 data-nosnippet>671</a>    out: <span class="kw-2">&amp;</span>Path,
+<a href=#672 id=672 data-nosnippet>672</a>    release: bool,
+<a href=#673 id=673 data-nosnippet>673</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(String, String), String&gt; {
+<a href=#674 id=674 data-nosnippet>674</a>    <span class="kw">let </span>has_rust = has_rust_imports(ir);
+<a href=#675 id=675 data-nosnippet>675</a>    <span class="kw">let </span><span class="kw-2">mut </span>emitter = Emitter::new(ir);
+<a href=#676 id=676 data-nosnippet>676</a>    emitter.code = <span class="macro">format!</span>(<span class="string">"use bf_rt::ffi_api::*;\n{}"</span>, abi::PRELUDE);
+<a href=#677 id=677 data-nosnippet>677</a>
+<a href=#678 id=678 data-nosnippet>678</a>    <span class="comment">// Exports only need Rust shims when `extern "rust"` bridges also exist in the module;
+<a href=#679 id=679 data-nosnippet>679</a>    // otherwise `bf-codegen::foreign` already exported native C ABI symbols in `program.o`.
+<a href=#680 id=680 data-nosnippet>680</a>    </span><span class="kw">if </span>has_rust {
+<a href=#681 id=681 data-nosnippet>681</a>        <span class="kw">let </span><span class="kw-2">mut </span>names = BTreeSet::new();
+<a href=#682 id=682 data-nosnippet>682</a>        <span class="kw">for </span>(i, f) <span class="kw">in </span>ir.functions.iter().enumerate() {
+<a href=#683 id=683 data-nosnippet>683</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(ext) = <span class="kw-2">&amp;</span>f.foreign
+<a href=#684 id=684 data-nosnippet>684</a>                &amp;&amp; ext.export
+<a href=#685 id=685 data-nosnippet>685</a>            {
+<a href=#686 id=686 data-nosnippet>686</a>                <span class="kw">if </span>!names.insert(<span class="kw-2">&amp;</span>ext.symbol)
+<a href=#687 id=687 data-nosnippet>687</a>                    || ext.symbol.starts_with(<span class="string">"bf_rt_"</span>)
+<a href=#688 id=688 data-nosnippet>688</a>                    || ext.symbol.starts_with(<span class="string">"__bf_"</span>)
+<a href=#689 id=689 data-nosnippet>689</a>                {
+<a href=#690 id=690 data-nosnippet>690</a>                    <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">format!</span>(<span class="string">"duplicate or reserved export {}"</span>, ext.symbol));
+<a href=#691 id=691 data-nosnippet>691</a>                }
+<a href=#692 id=692 data-nosnippet>692</a>                emitter.export(i);
+<a href=#693 id=693 data-nosnippet>693</a>            }
+<a href=#694 id=694 data-nosnippet>694</a>        }
+<a href=#695 id=695 data-nosnippet>695</a>    }
+<a href=#696 id=696 data-nosnippet>696</a>
+<a href=#697 id=697 data-nosnippet>697</a>    <span class="kw">let </span><span class="kw-2">mut </span>init = String::from(<span class="string">"fn init_bridges(){let _=API.set(bf_rt::FFI_API);"</span>);
+<a href=#698 id=698 data-nosnippet>698</a>    <span class="kw">let </span><span class="kw-2">mut </span>link = String::new();
+<a href=#699 id=699 data-nosnippet>699</a>    <span class="kw">for </span>(dir, indices) <span class="kw">in </span>groups_filtered(path, ir, <span class="bool-val">true</span>) {
+<a href=#700 id=700 data-nosnippet>700</a>        <span class="kw">let </span>product = compile(<span class="kw-2">&amp;</span>dir, ir, <span class="kw-2">&amp;</span>indices, <span class="bool-val">true</span>, release)<span class="question-mark">?</span>;
+<a href=#701 id=701 data-nosnippet>701</a>        <span class="kw">let </span>name = <span class="kw-2">&amp;</span>product.init;
+<a href=#702 id=702 data-nosnippet>702</a>        <span class="kw">let </span>file = <span class="kw">if </span><span class="macro">cfg!</span>(windows) {
+<a href=#703 id=703 data-nosnippet>703</a>            <span class="macro">format!</span>(<span class="string">"{name}.lib"</span>)
+<a href=#704 id=704 data-nosnippet>704</a>        } <span class="kw">else </span>{
+<a href=#705 id=705 data-nosnippet>705</a>            <span class="macro">format!</span>(<span class="string">"lib{name}.a"</span>)
+<a href=#706 id=706 data-nosnippet>706</a>        };
+<a href=#707 id=707 data-nosnippet>707</a>        fs::copy(<span class="kw-2">&amp;</span>product.path, out.join(<span class="kw-2">&amp;</span>file)).map_err(err)<span class="question-mark">?</span>;
+<a href=#708 id=708 data-nosnippet>708</a>        <span class="macro">writeln!</span>(link,<span class="string">"println!(\"cargo:rustc-link-search=native={{}}\",env!(\"CARGO_MANIFEST_DIR\"));println!(\"cargo:rustc-link-lib=static={name}\");"</span>).unwrap();
+<a href=#709 id=709 data-nosnippet>709</a>        <span class="kw">for </span>lib <span class="kw">in </span>product.system_libs {
+<a href=#710 id=710 data-nosnippet>710</a>            <span class="macro">writeln!</span>(link, <span class="string">"println!(\"cargo:rustc-link-lib={lib}\");"</span>).unwrap();
+<a href=#711 id=711 data-nosnippet>711</a>        }
+<a href=#712 id=712 data-nosnippet>712</a>        <span class="macro">writeln!</span>(init,<span class="string">"unsafe extern \"C\" {{fn {name}(v:*const BfRtVtable);}} unsafe{{{name}(&amp;bf_rt::FFI_API);}}"</span>).unwrap();
+<a href=#713 id=713 data-nosnippet>713</a>    }
+<a href=#714 id=714 data-nosnippet>714</a>
+<a href=#715 id=715 data-nosnippet>715</a>    <span class="comment">// Link plain C libraries directly into the final binary without compiling a Rust shim.
+<a href=#716 id=716 data-nosnippet>716</a>    </span><span class="kw">if </span>!has_rust {
+<a href=#717 id=717 data-nosnippet>717</a>        <span class="kw">let </span>(local_c, sys_c) = resolve_c_libs(path, ir)<span class="question-mark">?</span>;
+<a href=#718 id=718 data-nosnippet>718</a>        <span class="kw">for </span>(i, p) <span class="kw">in </span>local_c.iter().enumerate() {
+<a href=#719 id=719 data-nosnippet>719</a>            <span class="comment">// Prefix copied archives uniquely so identically named libs from different
+<a href=#720 id=720 data-nosnippet>720</a>            // packages do not overwrite one another in `out`.
+<a href=#721 id=721 data-nosnippet>721</a>            </span><span class="kw">let </span>local = <span class="macro">format!</span>(<span class="string">"bf_c_direct_{i}"</span>);
+<a href=#722 id=722 data-nosnippet>722</a>            <span class="kw">let </span>file = <span class="kw">if </span><span class="macro">cfg!</span>(windows) {
+<a href=#723 id=723 data-nosnippet>723</a>                <span class="macro">format!</span>(<span class="string">"{local}.lib"</span>)
+<a href=#724 id=724 data-nosnippet>724</a>            } <span class="kw">else </span>{
+<a href=#725 id=725 data-nosnippet>725</a>                <span class="macro">format!</span>(<span class="string">"lib{local}.a"</span>)
+<a href=#726 id=726 data-nosnippet>726</a>            };
+<a href=#727 id=727 data-nosnippet>727</a>            fs::copy(p, out.join(<span class="kw-2">&amp;</span>file)).map_err(err)<span class="question-mark">?</span>;
+<a href=#728 id=728 data-nosnippet>728</a>            <span class="macro">writeln!</span>(
+<a href=#729 id=729 data-nosnippet>729</a>                link,
+<a href=#730 id=730 data-nosnippet>730</a>                <span class="string">"println!(\"cargo:rustc-link-search=native={{}}\",env!(\"CARGO_MANIFEST_DIR\"));println!(\"cargo:rustc-link-lib=static={local}\");"
+<a href=#731 id=731 data-nosnippet>731</a>            </span>)
+<a href=#732 id=732 data-nosnippet>732</a>            .unwrap();
+<a href=#733 id=733 data-nosnippet>733</a>        }
+<a href=#734 id=734 data-nosnippet>734</a>        <span class="kw">for </span>s <span class="kw">in </span>sys_c {
+<a href=#735 id=735 data-nosnippet>735</a>            <span class="macro">writeln!</span>(link, <span class="string">"println!(\"cargo:rustc-link-lib={s}\");"</span>).unwrap();
+<a href=#736 id=736 data-nosnippet>736</a>        }
+<a href=#737 id=737 data-nosnippet>737</a>    }
+<a href=#738 id=738 data-nosnippet>738</a>
+<a href=#739 id=739 data-nosnippet>739</a>    init.push(<span class="string">'}'</span>);
+<a href=#740 id=740 data-nosnippet>740</a>    emitter.code += <span class="kw-2">&amp;</span>init;
+<a href=#741 id=741 data-nosnippet>741</a>    <span class="prelude-val">Ok</span>((emitter.code, link))
+<a href=#742 id=742 data-nosnippet>742</a>}
+</code></pre></div></section></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

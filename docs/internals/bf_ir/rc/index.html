@@ -1,0 +1,128 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Stage 4 Pass 2: Exact Perceus Reference Counting (`dup`/`drop`) Insertion (`LANGUAGE.md §8.3`)."><title>bf_ir::rc - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_ir" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module rc</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_ir/index.html">bf_ir</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module rc</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#role-in-the-pipeline" title="Role in the Pipeline">Role in the Pipeline</a></li><li><a href="#algorithm" title="Algorithm">Algorithm</a></li></ul><h3><a href="#functions">Module Items</a></h3><ul class="block"><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>ir</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_ir</a></div><h1>Module <span>rc</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_ir/rc.rs.html#1-582">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Stage 4 Pass 2: Exact Perceus Reference Counting (<code>dup</code>/<code>drop</code>) Insertion (<code>LANGUAGE.md §8.3</code>).</p>
+<p>Runs after borrow inference (<code>borrow::infer_borrows</code>) has finalized every function’s
+<a href="../ir/enum.ParamMode.html" title="enum bf_ir::ir::ParamMode"><code>ParamMode</code></a> annotations and before FBIP reuse pairing (<code>fbip::optimize_fbip</code>) turns eligible
+<code>drop</code>/allocation sequences into linear reuse tokens.</p>
+<h2 id="role-in-the-pipeline"><a class="doc-anchor" href="#role-in-the-pipeline">§</a>Role in the Pipeline</h2>
+<p>Lowering (<code>lower</code>) emits pure SSA IR with no explicit RC management (<code>PerceusPass::PreRc</code>).
+This pass transforms the module to <code>PerceusPass::PostRc</code> by inserting balanced strong
+(<a href="../ir/enum.IrInst.html#variant.Dup" title="variant bf_ir::ir::IrInst::Dup"><code>IrInst::Dup</code></a>/<a href="../ir/enum.IrInst.html#variant.Drop" title="variant bf_ir::ir::IrInst::Drop"><code>IrInst::Drop</code></a>) and weak (<a href="../ir/enum.IrInst.html#variant.WeakDup" title="variant bf_ir::ir::IrInst::WeakDup"><code>IrInst::WeakDup</code></a>/<a href="../ir/enum.IrInst.html#variant.WeakDrop" title="variant bf_ir::ir::IrInst::WeakDrop"><code>IrInst::WeakDrop</code></a>)
+reference-counting operations as well as <a href="../ir/enum.IrInst.html#variant.MarkShared" title="variant bf_ir::ir::IrInst::MarkShared"><code>IrInst::MarkShared</code></a> barriers before cross-thread
+ownership transfers. Downstream verification (<code>verify</code>) enforces exact RC balance across all
+control-flow paths.</p>
+<h2 id="algorithm"><a class="doc-anchor" href="#algorithm">§</a>Algorithm</h2>
+<ol>
+<li><strong>Scalar fast path</strong>: Skip functions containing zero RC-managed values, preserving
+zero-overhead scalar CFGs.</li>
+<li><strong>Edge splitting</strong> (<a href="fn.split_br_if_edges.html" title="fn bf_ir::rc::split_br_if_edges"><code>split_br_if_edges</code></a>): Split any <code>BrIf</code> outgoing edge targeting a
+multi-predecessor block or carrying RC edge arguments so every <code>BrIf</code> successor has a
+unique predecessor and empty RC edge arguments.</li>
+<li><strong>Backward liveness</strong>: Run iterative backward dataflow analysis over RC-managed SSA values
+to compute exact <code>live_in</code> and <code>live_out</code> sets per basic block.</li>
+<li><strong>Forward RC insertion</strong>: Walk each block sequentially, emitting:
+<ul>
+<li>branch-entry <code>drop</code>s for owned values live out of a unique predecessor but dead on entry;</li>
+<li><code>drop</code>s for unused owned block (and entry function) parameters;</li>
+<li>pre-instruction <code>dup</code>s for <code>Owned</code> uses that remain live or borrow a <code>Borrowed</code> parameter;</li>
+<li><a href="../ir/enum.IrInst.html#variant.MarkShared" title="variant bf_ir::ir::IrInst::MarkShared"><code>IrInst::MarkShared</code></a> before transferring concurrent operations;</li>
+<li>post-instruction <code>drop</code>s for owned operands not consumed and now dead, plus dead defs;</li>
+<li>terminator <code>dup</code>/<code>drop</code>s for <code>Jump</code> edge arguments and <code>Return</code> values (including <code>mut_outs</code>).</li>
+</ul>
+</li>
+<li><strong>Weak RC lowering</strong>: Rewrite <code>Dup</code>/<code>Drop</code> on <code>Weak(_)</code> and <code>Nullable(Weak(_))</code> values to
+<a href="../ir/enum.IrInst.html#variant.WeakDup" title="variant bf_ir::ir::IrInst::WeakDup"><code>IrInst::WeakDup</code></a>/<a href="../ir/enum.IrInst.html#variant.WeakDrop" title="variant bf_ir::ir::IrInst::WeakDrop"><code>IrInst::WeakDrop</code></a>.</li>
+</ol>
+</div></details><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.collect_value_types.html" title="fn bf_ir::rc::collect_value_types">collect_<wbr>value_<wbr>types</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Builds a map from every SSA <a href="../ir/struct.ValueId.html" title="struct bf_ir::ir::ValueId"><code>ValueId</code></a> defined in <code>f</code> (block parameters and instruction
+definitions) to its concrete <a href="../ir/enum.IrType.html" title="enum bf_ir::ir::IrType"><code>IrType</code></a>.</dd><dt><a class="fn" href="fn.fn_has_any_rc_value.html" title="fn bf_ir::rc::fn_has_any_rc_value">fn_<wbr>has_<wbr>any_<wbr>rc_<wbr>value</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns <code>true</code> if <code>f</code> declares, returns, or defines any RC-managed SSA value.</dd><dt><a class="fn" href="fn.insert_rc.html" title="fn bf_ir::rc::insert_rc">insert_<wbr>rc</a></dt><dd>Inserts exact Perceus reference-counting operations into every function in <code>module</code>.</dd><dt><a class="fn" href="fn.insert_rc_in_function.html" title="fn bf_ir::rc::insert_rc_in_function">insert_<wbr>rc_<wbr>in_<wbr>function</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Runs the complete Perceus RC-insertion pipeline on a single function.</dd><dt><a class="fn" href="fn.operand_uses_with_callee_modes.html" title="fn bf_ir::rc::operand_uses_with_callee_modes">operand_<wbr>uses_<wbr>with_<wbr>callee_<wbr>modes</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns <code>(value, mode)</code> operand uses for <code>inst</code> using pre-snapshotted callee parameter modes.</dd><dt><a class="fn" href="fn.split_br_if_edges.html" title="fn bf_ir::rc::split_br_if_edges">split_<wbr>br_<wbr>if_<wbr>edges</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Splits any <code>br_if</code> outgoing edge targeting a block with &gt;1 incoming edges or carrying RC edge args.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

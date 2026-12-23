@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["generate","manifest_for","restore"]};

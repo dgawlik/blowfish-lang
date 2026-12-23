@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["OverloadResolution"],"fn":["const_subsumes","instantiate_nominal_record_fields","match_const_dim","match_ty","receiver_matches_param","receiver_signatures_collide","record_fields_match","record_subsumes","resolve_overload","strictly_more_specific","subst_simple_ty","subsumes","types_compatible"]};

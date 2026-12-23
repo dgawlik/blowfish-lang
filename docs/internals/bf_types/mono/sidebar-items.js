@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_MONO_DEPTH","MAX_TYPE_DEPTH","MAX_TYPE_NODES"],"enum":["MonoRecordRow"],"fn":["remap_fn_ids_in_block","remap_fn_ids_in_expr","remap_fn_ids_in_stmt","within_type_budget"],"mod":["reflect"],"struct":["MonoFnKey","MonoSubst","Monomorphizer","PendingMono"]};

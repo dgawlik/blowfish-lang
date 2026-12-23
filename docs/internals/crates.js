@@ -1,0 +1,2 @@
+window.ALL_CRATES = ["bf","bf_analyzer","bf_bundle","bf_codegen","bf_diagnostics","bf_hir","bf_ir","bf_rt","bf_standalone","bf_staticlib","bf_stdlib","bf_syntax","bf_types"];
+//{"start":21,"fragment_lengths":[4,14,12,13,17,9,8,8,16,15,12,12,11]}

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["meta_ty","reflection_arity"],"struct":["Descriptor"]};

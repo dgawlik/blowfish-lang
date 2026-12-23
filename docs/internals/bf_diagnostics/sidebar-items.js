@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Severity"],"struct":["Diagnostic","DiagnosticBag","LineCol","SourceDb","SourceFile","SourceId","Span","Spanned"]};

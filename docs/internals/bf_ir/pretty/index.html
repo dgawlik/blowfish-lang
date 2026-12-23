@@ -1,0 +1,115 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Canonical Perceus SSA IR pretty-printer (`bf dump perceus`)."><title>bf_ir::pretty - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_ir" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module pretty</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_ir/index.html">bf_ir</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module pretty</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#output-structure" title="Output Structure">Output Structure</a></li><li><a href="#design-notes" title="Design Notes">Design Notes</a></li></ul><h3><a href="#functions">Module Items</a></h3><ul class="block"><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>ir</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_ir</a></div><h1>Module <span>pretty</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_ir/pretty.rs.html#1-874">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Canonical Perceus SSA IR pretty-printer (<code>bf dump perceus</code>).</p>
+<p>Renders Stage 4 <a href="../ir/struct.IrModule.html" title="struct bf_ir::ir::IrModule"><code>IrModule</code></a> and <a href="../ir/struct.IrFunction.html" title="struct bf_ir::ir::IrFunction"><code>IrFunction</code></a> values into a stable, human-readable text
+representation suitable for compiler dumps, snapshot tests, and debugging across every
+<a href="../ir/enum.PerceusPass.html" title="enum bf_ir::ir::PerceusPass"><code>crate::ir::PerceusPass</code></a> (<code>pre-rc</code>, <code>post-borrow</code>, <code>post-rc</code>, and <code>post-fbip</code>).</p>
+<h2 id="output-structure"><a class="doc-anchor" href="#output-structure">§</a>Output Structure</h2>
+<p>A formatted module consists of:</p>
+<ol>
+<li>An optional nominal type header table (<code>type nom#&lt;id&gt; (&lt;name&gt;) [size=..., align=..., boxed|unboxed]</code>)
+when formatting an unfiltered module.</li>
+<li>Function definitions with optional <code>effect&lt;...&gt;</code> prefixes, explicit Perceus ownership modes
+(<code>owned</code>/<code>borrowed</code>) and <code>mut</code> markers on parameters, and tuple return signatures when
+in-out <code>mut</code> parameters are threaded back through <code>mut_outs</code>.</li>
+<li>SSA basic blocks carrying typed block parameters (<code>bbN(%v: T, ...):</code>), flat instructions,
+and an explicit control-flow terminator (<code>jump</code>, <code>br_if</code>, <code>return</code>, or <code>unreachable</code>).</li>
+</ol>
+<h2 id="design-notes"><a class="doc-anchor" href="#design-notes">§</a>Design Notes</h2>
+<p>Formatting writes directly into an owned <code>String</code> via <code>std::fmt::Write</code> (which is infallible
+for <code>String</code>, so individual <code>write!</code> results are intentionally discarded). All functions are
+pure and tolerate missing entries in <code>string_table</code>/<code>bytes_table</code> so partially constructed or
+synthetic IR can still be dumped during debugging.</p>
+</div></details><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.fmt_val_list.html" title="fn bf_ir::pretty::fmt_val_list">fmt_<wbr>val_<wbr>list</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Appends a comma-separated sequence of <a href="../ir/struct.ValueId.html" title="struct bf_ir::ir::ValueId"><code>ValueId</code></a> operands without surrounding delimiters.</dd><dt><a class="fn" href="fn.format_function.html" title="fn bf_ir::pretty::format_function">format_<wbr>function</a></dt><dd>Appends the canonical Perceus SSA representation of <code>f</code> to <code>out</code>.</dd><dt><a class="fn" href="fn.format_function_to_string.html" title="fn bf_ir::pretty::format_function_to_string">format_<wbr>function_<wbr>to_<wbr>string</a></dt><dd>Formats a single <a href="../ir/struct.IrFunction.html" title="struct bf_ir::ir::IrFunction"><code>IrFunction</code></a> into a newly allocated canonical Perceus SSA string.</dd><dt><a class="fn" href="fn.format_inst.html" title="fn bf_ir::pretty::format_inst">format_<wbr>inst</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Appends the single-line canonical text form of one <a href="../ir/enum.IrInst.html" title="enum bf_ir::ir::IrInst"><code>IrInst</code></a> (without indentation or newline).</dd><dt><a class="fn" href="fn.format_module.html" title="fn bf_ir::pretty::format_module">format_<wbr>module</a></dt><dd>Formats an entire <a href="../ir/struct.IrModule.html" title="struct bf_ir::ir::IrModule"><code>IrModule</code></a> into canonical Perceus SSA text.</dd><dt><a class="fn" href="fn.format_term.html" title="fn bf_ir::pretty::format_term">format_<wbr>term</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Appends the single-line canonical text form of a basic block <a href="../ir/enum.IrTerminator.html" title="enum bf_ir::ir::IrTerminator"><code>IrTerminator</code></a>
+(without indentation or trailing newline).</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

@@ -1,0 +1,128 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Recursive-descent + flat 7-level Pratt parser for Blowfish Stage 1."><title>bf_syntax::parser - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_syntax" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module parser</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_syntax/index.html">bf_<wbr>syntax</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module parser</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#enforced-syntax-invariants-languagemd-2224" title="Enforced Syntax Invariants (`LANGUAGE.md §2.2–§2.4`)">Enforced Syntax Invariants (<code>LANGUAGE.md §2.2–§2.4</code>)</a></li><li><a href="#disambiguation--recovery" title="Disambiguation &#38; Recovery">Disambiguation &amp; Recovery</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>syntax</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_syntax</a></div><h1>Module <span>parser</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_syntax/parser.rs.html#1-3432">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Recursive-descent + flat 7-level Pratt parser for Blowfish Stage 1.</p>
+<p>This module consumes the filtered token stream produced by <code>crate::lexer</code>
+and constructs an untyped <a href="../ast/struct.Program.html" title="struct bf_syntax::ast::Program"><code>Program</code></a> AST for downstream compiler stages
+(<code>bf-types</code>, <code>bf-stdlib</code>, <code>bf-bundle</code>, <code>bf-analyzer</code>, and <code>bf-cli</code>). It is
+invoked through <a href="fn.parse.html" title="fn bf_syntax::parser::parse"><code>parse</code></a> (or via <code>crate::parse_source</code>).</p>
+<h2 id="enforced-syntax-invariants-languagemd-2224"><a class="doc-anchor" href="#enforced-syntax-invariants-languagemd-2224">§</a>Enforced Syntax Invariants (<code>LANGUAGE.md §2.2–§2.4</code>)</h2>
+<ul>
+<li><strong>Statement termination</strong>: Newlines before <code>(</code> and <code>[</code> outside grouping
+delimiters terminate statements rather than continuing postfix chains.</li>
+<li><strong>Flat 7-level expression precedence</strong>:
+<ol>
+<li>Prefix unary (<code>-</code>, <code>not</code>) and postfix (<code>.</code>, <code>?.</code>, calls, indexing, <code>?</code>)</li>
+<li>Multiplicative (<code>*</code>, <code>/</code>, <code>%</code>, left-associative)</li>
+<li>Additive (<code>+</code>, <code>-</code>, left-associative)</li>
+<li>Comparisons (<code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, strictly non-associative,
+emitting <code>E_NON_ASSOC_CMP</code> on chains like <code>a &lt; b &lt; c</code>)</li>
+<li>Logical (<code>and</code>, <code>or</code>, left-associative; unparenthesized mixing emits
+<code>E_MIXED_LOGIC_OP</code>)</li>
+<li>Null-coalescing (<code>??</code>, right-associative)</li>
+<li>Ranges (<code>..</code>, <code>..=</code>, non-associative, emitting <code>E_NON_ASSOC_RANGE</code>)</li>
+</ol>
+</li>
+<li><strong>Statement-only assignment</strong>: <code>x = 1</code> is only valid as a statement and
+never as an expression.</li>
+</ul>
+<h2 id="disambiguation--recovery"><a class="doc-anchor" href="#disambiguation--recovery">§</a>Disambiguation &amp; Recovery</h2>
+<p>Contextual lookahead helpers resolve ambiguities without reserving extra
+keywords or requiring turbofish syntax (generic calls <code>f[T](x)</code>, generic
+type refs <code>T[U].f</code>, nominal record literals <code>T[U] { ... }</code>, anonymous
+records vs. blocks, <code>const</code> vs. type generic arguments, and <code>if</code>/<code>while</code>/
+<code>for</code>/<code>match</code> headers where a bare <code>{</code> starts the body block). Errors are
+accumulated in [<code>DiagnosticBag</code>], and synchronization at item
+(<a href="struct.Parser.html#method.recover_item" title="method bf_syntax::parser::Parser::recover_item"><code>Parser::recover_item</code></a>) and statement (<a href="struct.Parser.html#method.recover_stmt" title="method bf_syntax::parser::Parser::recover_stmt"><code>Parser::recover_stmt</code></a>)
+boundaries lets parsing continue to return a best-effort <a href="../ast/struct.Program.html" title="struct bf_syntax::ast::Program"><code>Program</code></a>.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.Parser.html" title="struct bf_syntax::parser::Parser">Parser</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Stateful recursive-descent parser walking a buffered token stream.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.expr_ends_with_block.html" title="fn bf_syntax::parser::expr_ends_with_block">expr_<wbr>ends_<wbr>with_<wbr>block</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns <code>true</code> if <code>expr</code> is syntactically terminated by a closing <code>}</code> block.</dd><dt><a class="fn" href="fn.expr_to_place.html" title="fn bf_syntax::parser::expr_to_place">expr_<wbr>to_<wbr>place</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Converts a parsed LHS expression into an assignable <a href="../ast/struct.Place.html" title="struct bf_syntax::ast::Place"><code>Place</code></a>, or returns <code>None</code> if invalid.</dd><dt><a class="fn" href="fn.parse.html" title="fn bf_syntax::parser::parse">parse</a></dt><dd>Parses a lexed and line-continuation-filtered token stream into a <a href="../ast/struct.Program.html" title="struct bf_syntax::ast::Program"><code>Program</code></a>.</dd><dt><a class="fn" href="fn.stmt_ends_with_block.html" title="fn bf_syntax::parser::stmt_ends_with_block">stmt_<wbr>ends_<wbr>with_<wbr>block</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns <code>true</code> if <code>stmt</code> ends with a closing <code>}</code> block and therefore needs no trailing separator.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

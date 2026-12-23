@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["fmt_val_list","format_function","format_function_to_string","format_inst","format_module","format_term"]};

@@ -1,0 +1,109 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source file database, byte-offset spans, and structured compiler diagnostics."><title>bf_diagnostics - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../" data-static-root-path="../static.files/" data-current-crate="bf_diagnostics" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../static.files/storage-41dd4d93.js"></script><script defer src="../crates.js"></script><script defer src="../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod crate"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Crate bf_diagnostics</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../bf_diagnostics/index.html">bf_<wbr>diagnostics</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><ul class="block"><li><a id="all-types" href="all.html">All Items</a></li></ul><section id="rustdoc-toc"><h3><a href="#structs">Crate Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li></ul></section><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1>Crate <span>bf_<wbr>diagnostics</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/bf_diagnostics/lib.rs.html#1-426">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Source file database, byte-offset spans, and structured compiler diagnostics.</p>
+<p>This crate forms the foundational reporting layer shared across the compiler
+pipeline (<code>bf-syntax</code>, <code>bf-hir</code>, <code>bf-types</code>, <code>bf-stdlib</code>, <code>bf-bundle</code>,
+<code>bf-analyzer</code>, and <code>bf-cli</code>). It groups three core abstractions:</p>
+<ul>
+<li><strong>Source storage &amp; coordinates</strong>: <a href="struct.SourceId.html" title="struct bf_diagnostics::SourceId"><code>SourceId</code></a>, <a href="struct.SourceFile.html" title="struct bf_diagnostics::SourceFile"><code>SourceFile</code></a>, <a href="struct.SourceDb.html" title="struct bf_diagnostics::SourceDb"><code>SourceDb</code></a>,
+and <a href="struct.LineCol.html" title="struct bf_diagnostics::LineCol"><code>LineCol</code></a> manage UTF-8 validated source text and map byte offsets to
+1-based line/column positions.</li>
+<li><strong>Location tracking</strong>: <a href="struct.Span.html" title="struct bf_diagnostics::Span"><code>Span</code></a> and <a href="struct.Spanned.html" title="struct bf_diagnostics::Spanned"><code>Spanned</code></a> attach half-open byte ranges
+to tokens, AST nodes, and IR elements.</li>
+<li><strong>Diagnostics</strong>: <a href="enum.Severity.html" title="enum bf_diagnostics::Severity"><code>Severity</code></a>, <a href="struct.Diagnostic.html" title="struct bf_diagnostics::Diagnostic"><code>Diagnostic</code></a>, and <a href="struct.DiagnosticBag.html" title="struct bf_diagnostics::DiagnosticBag"><code>DiagnosticBag</code></a> collect
+and render structured compiler errors and warnings with stable codes.</li>
+</ul>
+<p>All core data types derive <code>serde::Serialize</code> so spans and diagnostics can be
+emitted directly in machine-readable output formats.</p>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.Diagnostic.html" title="struct bf_diagnostics::Diagnostic">Diagnostic</a></dt><dd>Structured compiler diagnostic with a stable error or warning code.</dd><dt><a class="struct" href="struct.DiagnosticBag.html" title="struct bf_diagnostics::DiagnosticBag">Diagnostic<wbr>Bag</a></dt><dd>Ordered accumulator for compiler errors and warnings emitted across pipeline stages.</dd><dt><a class="struct" href="struct.LineCol.html" title="struct bf_diagnostics::LineCol">LineCol</a></dt><dd>Human-facing 1-based line and column coordinate within a source file.</dd><dt><a class="struct" href="struct.SourceDb.html" title="struct bf_diagnostics::SourceDb">Source<wbr>Db</a></dt><dd>Central append-only store of all source files loaded during compilation.</dd><dt><a class="struct" href="struct.SourceFile.html" title="struct bf_diagnostics::SourceFile">Source<wbr>File</a></dt><dd>A single UTF-8 validated source file with precomputed line-start byte offsets.</dd><dt><a class="struct" href="struct.SourceId.html" title="struct bf_diagnostics::SourceId">Source<wbr>Id</a></dt><dd>Compact, dense identifier for a source file stored in a <a href="struct.SourceDb.html" title="struct bf_diagnostics::SourceDb"><code>SourceDb</code></a>.</dd><dt><a class="struct" href="struct.Span.html" title="struct bf_diagnostics::Span">Span</a></dt><dd>Half-open UTF-8 byte span <code>[start, end)</code> within a single source file.</dd><dt><a class="struct" href="struct.Spanned.html" title="struct bf_diagnostics::Spanned">Spanned</a></dt><dd>Associates a value (such as a token, AST node, or type) with its source <a href="struct.Span.html" title="struct bf_diagnostics::Span"><code>Span</code></a>.</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.Severity.html" title="enum bf_diagnostics::Severity">Severity</a></dt><dd>Classification of a <a href="struct.Diagnostic.html" title="struct bf_diagnostics::Diagnostic"><code>Diagnostic</code></a>’s impact on compilation.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

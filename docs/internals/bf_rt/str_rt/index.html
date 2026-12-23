@@ -1,0 +1,135 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Perceus RC `Str` runtime (`LANGUAGE.md §2.1, §3.1, §8.2`)."><title>bf_rt::str_rt - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_rt" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module str_rt</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_rt/index.html">bf_rt</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module str_rt</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#memory-layout--rc-encoding" title="Memory Layout &#38; RC Encoding">Memory Layout &amp; RC Encoding</a></li><li><a href="#byte-vs-scalar-indexing" title="Byte vs. Scalar Indexing">Byte vs. Scalar Indexing</a></li><li><a href="#key-sections" title="Key Sections">Key Sections</a></li></ul><h3><a href="#constants">Module Items</a></h3><ul class="block"><li><a href="#constants" title="Constants">Constants</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>rt</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_rt</a></div><h1>Module <span>str_rt</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_rt/str_rt.rs.html#1-615">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Perceus RC <code>Str</code> runtime (<code>LANGUAGE.md §2.1, §3.1, §8.2</code>).</p>
+<p>This module implements Blowfish’s immutable, UTF-8-validated <code>Str</code> representation and
+the C-ABI entry points emitted by <code>bf-codegen::rt_abi</code>. Strings share the same
+<a href="../mem/struct.BfBufHeader.html" title="struct bf_rt::mem::BfBufHeader"><code>BfBufHeader</code></a> backing layout as <code>Bytes</code> (<code>crates/bf-rt/src/bytes_rt.rs</code>), allowing
+zero-copy header/RC helpers to operate across both types.</p>
+<h2 id="memory-layout--rc-encoding"><a class="doc-anchor" href="#memory-layout--rc-encoding">§</a>Memory Layout &amp; RC Encoding</h2><div class="example-wrap"><pre class="language-text"><code>[ header: i64 | cap: usize | len: usize | utf8_bytes: u8[cap] ]</code></pre></div>
+<ul>
+<li><code>header == 0</code>: immortal <code>.rodata</code> literal or <a href="../mem/fn.empty_buf_ptr.html" title="fn bf_rt::mem::empty_buf_ptr"><code>empty_buf_ptr</code></a> sentinel (zero heap
+allocation; <code>dup</code>/<code>drop</code> are no-ops).</li>
+<li><code>header &gt; 0</code>: thread-local inline non-atomic RC allocated via <code>mimalloc</code>
+(<code>header == 1</code> is uniquely owned).</li>
+<li><code>header &lt; 0</code>: shared-immutable atomic RC (even values) or tagged pointer to a
+weak-reference sidecar table (odd values); see <a href="../weak/index.html" title="mod bf_rt::weak"><code>crate::weak</code></a>.</li>
+</ul>
+<h2 id="byte-vs-scalar-indexing"><a class="doc-anchor" href="#byte-vs-scalar-indexing">§</a>Byte vs. Scalar Indexing</h2>
+<p>The buffer header (<code>cap</code>, <code>len</code>) and <a href="fn.bf_rt_str_len.html" title="fn bf_rt::str_rt::bf_rt_str_len"><code>bf_rt_str_len</code></a> always measure <strong>UTF-8 bytes</strong>.
+Language-level <code>Str</code> operations (counting, indexing, slicing) operate on <strong>Unicode
+scalar values</strong> (<code>char</code>) without altering the underlying FFI layout.</p>
+<h2 id="key-sections"><a class="doc-anchor" href="#key-sections">§</a>Key Sections</h2>
+<ul>
+<li><strong>Pointer &amp; Rust interop</strong>: <a href="fn.str_data_ptr.html" title="fn bf_rt::str_rt::str_data_ptr"><code>str_data_ptr</code></a>, <a href="fn.str_data_ptr_mut.html" title="fn bf_rt::str_rt::str_data_ptr_mut"><code>str_data_ptr_mut</code></a>, <a href="fn.str_as_rust.html" title="fn bf_rt::str_rt::str_as_rust"><code>str_as_rust</code></a>.</li>
+<li><strong>Allocation &amp; RC lifecycle</strong>: <a href="fn.bf_alloc_str.html" title="fn bf_rt::str_rt::bf_alloc_str"><code>bf_alloc_str</code></a>, <a href="fn.alloc_str_from_rust.html" title="fn bf_rt::str_rt::alloc_str_from_rust"><code>alloc_str_from_rust</code></a>,
+<a href="fn.bf_rt_str_dup.html" title="fn bf_rt::str_rt::bf_rt_str_dup"><code>bf_rt_str_dup</code></a>, <a href="fn.bf_rt_str_drop.html" title="fn bf_rt::str_rt::bf_rt_str_drop"><code>bf_rt_str_drop</code></a>.</li>
+<li><strong>Inspection, casing &amp; iteration</strong>: <a href="fn.bf_rt_str_len.html" title="fn bf_rt::str_rt::bf_rt_str_len"><code>bf_rt_str_len</code></a>, <a href="fn.bf_rt_str_char_count.html" title="fn bf_rt::str_rt::bf_rt_str_char_count"><code>bf_rt_str_char_count</code></a>,
+<a href="fn.bf_rt_str_is_char_boundary.html" title="fn bf_rt::str_rt::bf_rt_str_is_char_boundary"><code>bf_rt_str_is_char_boundary</code></a>, <a href="fn.bf_rt_char_is_whitespace.html" title="fn bf_rt::str_rt::bf_rt_char_is_whitespace"><code>bf_rt_char_is_whitespace</code></a>, <a href="fn.bf_rt_str_case.html" title="fn bf_rt::str_rt::bf_rt_str_case"><code>bf_rt_str_case</code></a>,
+<a href="fn.bf_rt_str_get.html" title="fn bf_rt::str_rt::bf_rt_str_get"><code>bf_rt_str_get</code></a>, <a href="fn.bf_rt_str_index.html" title="fn bf_rt::str_rt::bf_rt_str_index"><code>bf_rt_str_index</code></a>, <a href="fn.bf_rt_str_decode.html" title="fn bf_rt::str_rt::bf_rt_str_decode"><code>bf_rt_str_decode</code></a>, <a href="fn.bf_rt_char_utf8_len.html" title="fn bf_rt::str_rt::bf_rt_char_utf8_len"><code>bf_rt_char_utf8_len</code></a>.</li>
+<li><strong>Slicing, concatenation, comparison &amp; hashing</strong>: <a href="fn.bf_rt_str_slice.html" title="fn bf_rt::str_rt::bf_rt_str_slice"><code>bf_rt_str_slice</code></a>,
+<a href="fn.bf_rt_str_concat.html" title="fn bf_rt::str_rt::bf_rt_str_concat"><code>bf_rt_str_concat</code></a>, <a href="fn.bf_rt_str_eq.html" title="fn bf_rt::str_rt::bf_rt_str_eq"><code>bf_rt_str_eq</code></a>, <a href="fn.bf_rt_str_cmp.html" title="fn bf_rt::str_rt::bf_rt_str_cmp"><code>bf_rt_str_cmp</code></a>, <a href="fn.bf_rt_str_hash.html" title="fn bf_rt::str_rt::bf_rt_str_hash"><code>bf_rt_str_hash</code></a>.</li>
+<li><strong>Validation, parsing &amp; I/O</strong>: <a href="fn.bf_rt_str_from_utf8.html" title="fn bf_rt::str_rt::bf_rt_str_from_utf8"><code>bf_rt_str_from_utf8</code></a>, <a href="fn.bf_rt_int_parse.html" title="fn bf_rt::str_rt::bf_rt_int_parse"><code>bf_rt_int_parse</code></a>,
+<a href="fn.bf_rt_float_parse.html" title="fn bf_rt::str_rt::bf_rt_float_parse"><code>bf_rt_float_parse</code></a>, <a href="fn.bf_rt_print_bf_str.html" title="fn bf_rt::str_rt::bf_rt_print_bf_str"><code>bf_rt_print_bf_str</code></a>, <a href="fn.bf_rt_panic_bf_str.html" title="fn bf_rt::str_rt::bf_rt_panic_bf_str"><code>bf_rt_panic_bf_str</code></a>.</li>
+<li><strong>Universal <code>to_str</code> formatters</strong>: <code>bf_rt_*_to_str</code> routines for primitives, <code>char</code>,
+unit, and <code>null</code>.</li>
+</ul>
+</div></details><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.BUF_HDR_SIZE.html" title="constant bf_rt::str_rt::BUF_HDR_SIZE">BUF_<wbr>HDR_<wbr>SIZE</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Byte offset from the start of a <a href="../mem/struct.BfBufHeader.html" title="struct bf_rt::mem::BfBufHeader"><code>BfBufHeader</code></a> to its inline payload bytes (<code>24</code> bytes).</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.alloc_str_from_rust.html" title="fn bf_rt::str_rt::alloc_str_from_rust">alloc_<wbr>str_<wbr>from_<wbr>rust</a></dt><dd>Allocates an owned Blowfish <code>Str</code> copying the UTF-8 contents of a Rust <code>&amp;str</code>.</dd><dt><a class="fn" href="fn.bf_alloc_str.html" title="fn bf_rt::str_rt::bf_alloc_str">bf_<wbr>alloc_<wbr>str</a><sup title="unsafe function">⚠</sup></dt><dd>Allocates a fresh <code>header = 1</code> Perceus <code>Str</code> copying <code>len</code> bytes from <code>ptr</code>
+(<code>RUNTIME.md §7.2</code>).</dd><dt><a class="fn" href="fn.bf_rt_bool_to_str.html" title="fn bf_rt::str_rt::bf_rt_bool_to_str">bf_<wbr>rt_<wbr>bool_<wbr>to_<wbr>str</a></dt><dd>Formats a boolean byte (<code>0</code> -&gt; <code>"false"</code>, non-zero -&gt; <code>"true"</code>) as an owned <code>Str</code>.</dd><dt><a class="fn" href="fn.bf_rt_char_is_whitespace.html" title="fn bf_rt::str_rt::bf_rt_char_is_whitespace">bf_<wbr>rt_<wbr>char_<wbr>is_<wbr>whitespace</a></dt><dd>Returns <code>1</code> if <code>value</code> is a valid Unicode scalar value with the <code>White_Space</code>
+property, or <code>0</code> otherwise (including out-of-range or surrogate code points).</dd><dt><a class="fn" href="fn.bf_rt_char_to_str.html" title="fn bf_rt::str_rt::bf_rt_char_to_str">bf_<wbr>rt_<wbr>char_<wbr>to_<wbr>str</a></dt><dd>Formats a Unicode scalar value as a single-character owned UTF-8 <code>Str</code>.</dd><dt><a class="fn" href="fn.bf_rt_char_utf8_len.html" title="fn bf_rt::str_rt::bf_rt_char_utf8_len">bf_<wbr>rt_<wbr>char_<wbr>utf8_<wbr>len</a></dt><dd>Returns the UTF-8 encoded byte length (<code>1..=4</code>) of Unicode scalar value <code>value</code>.</dd><dt><a class="fn" href="fn.bf_rt_f32_to_str.html" title="fn bf_rt::str_rt::bf_rt_f32_to_str">bf_<wbr>rt_<wbr>f32_<wbr>to_<wbr>str</a></dt><dd>Formats a 32-bit IEEE-754 float as an owned <code>Str</code> using Rust’s shortest round-trip
+decimal formatting.</dd><dt><a class="fn" href="fn.bf_rt_f64_to_str.html" title="fn bf_rt::str_rt::bf_rt_f64_to_str">bf_<wbr>rt_<wbr>f64_<wbr>to_<wbr>str</a></dt><dd>Formats a 64-bit IEEE-754 float as an owned <code>Str</code> using Rust’s shortest round-trip
+decimal formatting.</dd><dt><a class="fn" href="fn.bf_rt_float_parse.html" title="fn bf_rt::str_rt::bf_rt_float_parse">bf_<wbr>rt_<wbr>float_<wbr>parse</a><sup title="unsafe function">⚠</sup></dt><dd>Parses a finite IEEE-754 binary64 from <code>s</code> with a single rounding step, including
+subnormals.</dd><dt><a class="fn" href="fn.bf_rt_i64_to_str.html" title="fn bf_rt::str_rt::bf_rt_i64_to_str">bf_<wbr>rt_<wbr>i64_<wbr>to_<wbr>str</a></dt><dd>Formats a signed 64-bit integer as an owned base-10 <code>Str</code>.</dd><dt><a class="fn" href="fn.bf_rt_i128_to_str.html" title="fn bf_rt::str_rt::bf_rt_i128_to_str">bf_<wbr>rt_<wbr>i128_<wbr>to_<wbr>str</a></dt><dd>Formats a signed 128-bit integer (passed as <code>(lo, hi)</code> <code>u64</code> words for C-ABI
+portability) as an owned base-10 <code>Str</code>.</dd><dt><a class="fn" href="fn.bf_rt_int_parse.html" title="fn bf_rt::str_rt::bf_rt_int_parse">bf_<wbr>rt_<wbr>int_<wbr>parse</a><sup title="unsafe function">⚠</sup></dt><dd>Parses an <code>Int</code> (<code>i64</code>) from a <code>Str</code> (<code>Int.parse(raw) -&gt; [#Ok(Int) | #InvalidInt(Str)]</code>).</dd><dt><a class="fn" href="fn.bf_rt_null_to_str.html" title="fn bf_rt::str_rt::bf_rt_null_to_str">bf_<wbr>rt_<wbr>null_<wbr>to_<wbr>str</a></dt><dd>Returns an owned <code>Str</code> containing <code>"null"</code>, the canonical representation of null.</dd><dt><a class="fn" href="fn.bf_rt_panic_bf_str.html" title="fn bf_rt::str_rt::bf_rt_panic_bf_str">bf_<wbr>rt_<wbr>panic_<wbr>bf_<wbr>str</a><sup title="unsafe function">⚠</sup></dt><dd>Fail-fast process-wide panic taking a Blowfish <code>Str</code> message.</dd><dt><a class="fn" href="fn.bf_rt_print_bf_str.html" title="fn bf_rt::str_rt::bf_rt_print_bf_str">bf_<wbr>rt_<wbr>print_<wbr>bf_<wbr>str</a><sup title="unsafe function">⚠</sup></dt><dd>Prints a Blowfish <code>Str</code> followed by a newline and flushes the stream.</dd><dt><a class="fn" href="fn.bf_rt_str_case.html" title="fn bf_rt::str_rt::bf_rt_str_case">bf_<wbr>rt_<wbr>str_<wbr>case</a><sup title="unsafe function">⚠</sup></dt><dd>Converts the entire string <code>s</code> to Unicode uppercase (<code>upper != 0</code>) or lowercase
+(<code>upper == 0</code>), returning a newly owned <code>Str</code>.</dd><dt><a class="fn" href="fn.bf_rt_str_char_count.html" title="fn bf_rt::str_rt::bf_rt_str_char_count">bf_<wbr>rt_<wbr>str_<wbr>char_<wbr>count</a><sup title="unsafe function">⚠</sup></dt><dd>Returns the number of Unicode scalar values (<code>char</code>s) in <code>s</code>.</dd><dt><a class="fn" href="fn.bf_rt_str_cmp.html" title="fn bf_rt::str_rt::bf_rt_str_cmp">bf_<wbr>rt_<wbr>str_<wbr>cmp</a><sup title="unsafe function">⚠</sup></dt><dd>Lexicographical UTF-8 comparison (<code>-1</code> if <code>a &lt; b</code>, <code>0</code> if <code>a == b</code>, <code>1</code> if <code>a &gt; b</code>).</dd><dt><a class="fn" href="fn.bf_rt_str_concat.html" title="fn bf_rt::str_rt::bf_rt_str_concat">bf_<wbr>rt_<wbr>str_<wbr>concat</a><sup title="unsafe function">⚠</sup></dt><dd>Concatenates two borrowed <code>Str</code> values into an owned <code>Str</code>.</dd><dt><a class="fn" href="fn.bf_rt_str_decode.html" title="fn bf_rt::str_rt::bf_rt_str_decode">bf_<wbr>rt_<wbr>str_<wbr>decode</a><sup title="unsafe function">⚠</sup></dt><dd>Decodes the single Unicode scalar value starting at byte offset <code>offset</code>.</dd><dt><a class="fn" href="fn.bf_rt_str_drop.html" title="fn bf_rt::str_rt::bf_rt_str_drop">bf_<wbr>rt_<wbr>str_<wbr>drop</a><sup title="unsafe function">⚠</sup></dt><dd>Drops one strong reference to a <code>Str</code> (or <code>Bytes</code> backing buffer).</dd><dt><a class="fn" href="fn.bf_rt_str_dup.html" title="fn bf_rt::str_rt::bf_rt_str_dup">bf_<wbr>rt_<wbr>str_<wbr>dup</a><sup title="unsafe function">⚠</sup></dt><dd>Retains one strong reference to a <code>Str</code> (or <code>Bytes</code> backing buffer).</dd><dt><a class="fn" href="fn.bf_rt_str_eq.html" title="fn bf_rt::str_rt::bf_rt_str_eq">bf_<wbr>rt_<wbr>str_<wbr>eq</a><sup title="unsafe function">⚠</sup></dt><dd>Compares two <code>Str</code> values for equality (<code>1</code> if equal, <code>0</code> otherwise).</dd><dt><a class="fn" href="fn.bf_rt_str_from_utf8.html" title="fn bf_rt::str_rt::bf_rt_str_from_utf8">bf_<wbr>rt_<wbr>str_<wbr>from_<wbr>utf8</a><sup title="unsafe function">⚠</sup></dt><dd>Validates a <code>Bytes</code> slice as UTF-8 (<code>Str.from_utf8(b) -&gt; [#Ok(Str) | #InvalidUtf8(usize)]</code>).</dd><dt><a class="fn" href="fn.bf_rt_str_get.html" title="fn bf_rt::str_rt::bf_rt_str_get">bf_<wbr>rt_<wbr>str_<wbr>get</a><sup title="unsafe function">⚠</sup></dt><dd>Returns the Unicode scalar value at scalar index <code>index</code>, or <code>u32::MAX</code> if out of bounds.</dd><dt><a class="fn" href="fn.bf_rt_str_hash.html" title="fn bf_rt::str_rt::bf_rt_str_hash">bf_<wbr>rt_<wbr>str_<wbr>hash</a><sup title="unsafe function">⚠</sup></dt><dd>Hashes the UTF-8 bytes of <code>s</code> with the process-wide SipHash-1-3 key.</dd><dt><a class="fn" href="fn.bf_rt_str_index.html" title="fn bf_rt::str_rt::bf_rt_str_index">bf_<wbr>rt_<wbr>str_<wbr>index</a><sup title="unsafe function">⚠</sup></dt><dd>Returns the Unicode scalar value at scalar index <code>index</code>, panicking if out of bounds.</dd><dt><a class="fn" href="fn.bf_rt_str_is_char_boundary.html" title="fn bf_rt::str_rt::bf_rt_str_is_char_boundary">bf_<wbr>rt_<wbr>str_<wbr>is_<wbr>char_<wbr>boundary</a><sup title="unsafe function">⚠</sup></dt><dd>Checks whether byte offset <code>i</code> lies on a UTF-8 scalar boundary in <code>s</code>.</dd><dt><a class="fn" href="fn.bf_rt_str_len.html" title="fn bf_rt::str_rt::bf_rt_str_len">bf_<wbr>rt_<wbr>str_<wbr>len</a><sup title="unsafe function">⚠</sup></dt><dd>Returns the byte length of <code>s</code>, or <code>0</code> if <code>s</code> is null.</dd><dt><a class="fn" href="fn.bf_rt_str_slice.html" title="fn bf_rt::str_rt::bf_rt_str_slice">bf_<wbr>rt_<wbr>str_<wbr>slice</a><sup title="unsafe function">⚠</sup></dt><dd>Extracts a substring by Unicode scalar indices in a single forward scan.</dd><dt><a class="fn" href="fn.bf_rt_u64_to_str.html" title="fn bf_rt::str_rt::bf_rt_u64_to_str">bf_<wbr>rt_<wbr>u64_<wbr>to_<wbr>str</a></dt><dd>Formats an unsigned 64-bit integer as an owned base-10 <code>Str</code>.</dd><dt><a class="fn" href="fn.bf_rt_u128_to_str.html" title="fn bf_rt::str_rt::bf_rt_u128_to_str">bf_<wbr>rt_<wbr>u128_<wbr>to_<wbr>str</a></dt><dd>Formats an unsigned 128-bit integer (passed as <code>(lo, hi)</code> <code>u64</code> words for C-ABI
+portability) as an owned base-10 <code>Str</code>.</dd><dt><a class="fn" href="fn.bf_rt_unit_to_str.html" title="fn bf_rt::str_rt::bf_rt_unit_to_str">bf_<wbr>rt_<wbr>unit_<wbr>to_<wbr>str</a></dt><dd>Returns an owned <code>Str</code> containing <code>"()"</code>, the canonical representation of unit.</dd><dt><a class="fn" href="fn.str_as_rust.html" title="fn bf_rt::str_rt::str_as_rust">str_<wbr>as_<wbr>rust</a><sup title="unsafe function">⚠</sup></dt><dd>Returns the UTF-8 <code>&amp;str</code> view of a live <code>Str</code> pointer.</dd><dt><a class="fn" href="fn.str_data_ptr.html" title="fn bf_rt::str_rt::str_data_ptr">str_<wbr>data_<wbr>ptr</a><sup title="unsafe function">⚠</sup></dt><dd>Returns a read-only pointer to the inline payload bytes immediately following <code>s</code>.</dd><dt><a class="fn" href="fn.str_data_ptr_mut.html" title="fn bf_rt::str_rt::str_data_ptr_mut">str_<wbr>data_<wbr>ptr_<wbr>mut</a><sup title="unsafe function">⚠</sup></dt><dd>Returns a mutable pointer to the inline payload bytes immediately following <code>s</code>.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

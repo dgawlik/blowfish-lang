@@ -1,0 +1,116 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Static capability and effect auditing for Blowfish source bundles."><title>bf_bundle::audit - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_bundle" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module audit</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_bundle/index.html">bf_<wbr>bundle</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module audit</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#pipeline" title="Pipeline">Pipeline</a></li></ul><h3><a href="#functions">Module Items</a></h3><ul class="block"><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>bundle</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_bundle</a></div><h1>Module <span>audit</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_bundle/audit.rs.html#1-752">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Static capability and effect auditing for Blowfish source bundles.</p>
+<p>Audits the raw source token stream before reachability pruning so dead-code
+elimination cannot hide side effects. String contents, comments, and
+documentation are never interpreted as program instructions.</p>
+<h2 id="pipeline"><a class="doc-anchor" href="#pipeline">§</a>Pipeline</h2>
+<ul>
+<li><a href="fn.scan.html" title="fn bf_bundle::audit::scan"><code>scan</code></a> inspects a single <a href="../struct.Package.html" title="struct bf_bundle::Package"><code>Package</code></a>’s <code>.bf</code> files and manifest FFI
+metadata to produce its direct capability/effect record and enforce
+entry-point rules (<code>main</code> in <code>app</code> vs. <code>lib</code> packages).</li>
+<li><a href="fn.report.html" title="fn bf_bundle::audit::report"><code>report</code></a> caches each package’s direct <a href="fn.scan.html" title="fn bf_bundle::audit::scan"><code>scan</code></a> result via
+<a href="../cache/struct.Key.html" title="struct bf_bundle::cache::Key"><code>cache::Key</code></a> and recomputes the transitive effect closure across the
+resolved dependency graph, emitting a version-1 JSON report.</li>
+<li><a href="fn.diff.html" title="fn bf_bundle::audit::diff"><code>diff</code></a> compares a baseline version-1 report against a newly generated
+report for CI/CLI policy checks (<code>bf audit --check</code>).</li>
+</ul>
+<p>When a file parses cleanly and contains member accesses, <a href="fn.scan.html" title="fn bf_bundle::audit::scan"><code>scan</code></a> consults
+[<code>bf_types::audit_receivers</code>] to distinguish OS/concurrency handle methods
+from user-defined methods sharing the same name (such as <code>read</code>, <code>close</code>,
+or <code>recv</code>).</p>
+</div></details><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.add.html" title="fn bf_bundle::audit::add">add</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Inserts <code>v</code> into the JSON array at <code>obj[key]</code> if it is not already present.</dd><dt><a class="fn" href="fn.classify.html" title="fn bf_bundle::audit::classify">classify</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Maps a <code>(std_module, item_name)</code> pair to its audit classification.</dd><dt><a class="fn" href="fn.diff.html" title="fn bf_bundle::audit::diff">diff</a></dt><dd>Computes the capability and dependency diff between two version-1 audit
+reports.</dd><dt><a class="fn" href="fn.http_endpoint.html" title="fn bf_bundle::audit::http_endpoint">http_<wbr>endpoint</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Extracts a normalized <code>host:port</code> endpoint from an HTTP or HTTPS URL.</dd><dt><a class="fn" href="fn.report.html" title="fn bf_bundle::audit::report">report</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Generates a version-1 transitive audit report for a resolved package graph.</dd><dt><a class="fn" href="fn.scan.html" title="fn bf_bundle::audit::scan">scan</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Scans a single package’s <code>.bf</code> source files and FFI manifest metadata to
+compute its direct capability and effect summary.</dd><dt><a class="fn" href="fn.sort.html" title="fn bf_bundle::audit::sort">sort</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Recursively canonicalizes JSON arrays by sorting elements on their
+serialized JSON strings.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>

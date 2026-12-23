@@ -1,0 +1,119 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="HIR -&#62; Stage 4 Perceus SSA Block-Parameter IR lowering (`pre-rc`)."><title>bf_ir::lower - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="bf_ir" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"><style id="bf-internals-chrome">
+/* Keep the bar hidden until moved inside #main-content so body.rustdoc flex row is untouched. */
+body > .bf-internals-bar {
+  display: none;
+}
+.bf-internals-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 0 0 18px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.28));
+  background: var(--sidebar-background-color, rgba(127, 127, 127, 0.08));
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.bf-internals-bar a {
+  color: var(--link-color, #0b7a75);
+  text-decoration: none;
+  font-weight: 500;
+}
+.bf-internals-bar a:hover {
+  text-decoration: underline;
+}
+.bf-internals-bar .bf-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main-color, inherit);
+  font-weight: 700;
+  margin-right: auto;
+}
+.bf-internals-bar .bf-brand:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+.bf-internals-bar .bf-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--headings-border-bottom-color, rgba(127, 127, 127, 0.35));
+  opacity: 0.85;
+}
+.bf-internals-bar .bf-sep {
+  opacity: 0.4;
+  user-select: none;
+}
+</style>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  if (!meta) return;
+  var root = meta.getAttribute('data-root-path') || './';
+  var icon = document.querySelector('link[rel="icon"]');
+  if (icon) icon.href = root + 'fish.svg';
+})();
+</script>
+
+</head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module lower</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf_ir/index.html">bf_ir</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module lower</a></h2><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#guarantees" title="Guarantees">Guarantees</a></li><li><a href="#key-entry-points" title="Key Entry Points">Key Entry Points</a></li></ul><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#enums" title="Enums">Enums</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2 class="in-crate"><a href="../index.html">In crate bf_<wbr>ir</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf_ir</a></div><h1>Module <span>lower</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf_ir/lower.rs.html#1-5869">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>HIR -&gt; Stage 4 Perceus SSA Block-Parameter IR lowering (<code>pre-rc</code>).</p>
+<p>This module translates monomorphized Stage 3 Typed HIR ([<code>HirProgram</code>]) into the
+initial Stage 4 Perceus SSA IR (<a href="../ir/struct.IrModule.html" title="struct bf_ir::ir::IrModule"><code>IrModule</code></a>) prior to borrow inference (<code>borrow</code>),
+reference-count insertion (<code>rc</code>), and FBIP reuse optimization (<code>fbip</code>).</p>
+<h2 id="guarantees"><a class="doc-anchor" href="#guarantees">§</a>Guarantees</h2>
+<ul>
+<li>Strictly left-to-right operand and argument evaluation order (<code>LANGUAGE.md §2.2</code>).</li>
+<li>Short-circuiting <code>and</code> / <code>or</code>, optional chaining (<code>?.</code>), and null-coalescing (<code>??</code>)
+via explicit CFG <code>br_if</code> branches.</li>
+<li>Pure SSA construction for <code>mut</code> bindings using explicit typed block parameters at
+<code>if</code>/<code>match</code> merges, <code>or</code>-pattern joins, and loop headers (zero PHI nodes).</li>
+<li>Multi-value Cranelift returns for in-out <code>mut</code> function parameters (<code>LANGUAGE.md §3.6 &amp; §8.4</code>).</li>
+<li>Overflow-safe inclusive <code>for i in a..=b</code> loops and CoW snapshot <code>for x in vec/bytes</code> loops.</li>
+<li>FBIP-friendly field ordering for record updates and direct nominal ADT construction/matching.</li>
+<li>Safe place splitting/restoring for mutable calls into nested record, tuple, and <code>Vec</code> slots.</li>
+</ul>
+<h2 id="key-entry-points"><a class="doc-anchor" href="#key-entry-points">§</a>Key Entry Points</h2>
+<ul>
+<li><a href="fn.lower_program_pre_rc.html" title="fn bf_ir::lower::lower_program_pre_rc"><code>lower_program_pre_rc</code></a>: Lowers an entire [<code>HirProgram</code>] into an <a href="../ir/struct.IrModule.html" title="struct bf_ir::ir::IrModule"><code>IrModule</code></a>.</li>
+<li><a href="fn.lower_type_def.html" title="fn bf_ir::lower::lower_type_def"><code>lower_type_def</code></a> and <a href="fn.lower_type.html" title="fn bf_ir::lower::lower_type"><code>lower_type</code></a>: Translate HIR type definitions and types into IR equivalents.</li>
+<li><a href="struct.LowerOptions.html" title="struct bf_ir::lower::LowerOptions"><code>LowerOptions</code></a>: Controls lowering flags such as checked vs. wrapping integer overflow.</li>
+</ul>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.FnBuilder.html" title="struct bf_ir::lower::FnBuilder">FnBuilder</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Stateful builder lowering a single [<code>HirFunction</code>] into Perceus SSA basic blocks.</dd><dt><a class="struct" href="struct.LoopTarget.html" title="struct bf_ir::lower::LoopTarget">Loop<wbr>Target</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Active loop lowering context pushed onto <a href="struct.FnBuilder.html#structfield.loops" title="field bf_ir::lower::FnBuilder::loops"><code>FnBuilder::loops</code></a> for <code>break</code>/<code>continue</code>.</dd><dt><a class="struct" href="struct.LowerOptions.html" title="struct bf_ir::lower::LowerOptions">Lower<wbr>Options</a></dt><dd>Options controlling IR lowering (e.g., checked vs. wrapping integer arithmetic).</dd></dl><h2 id="enums" class="section-header">Enums<a href="#enums" class="anchor">§</a></h2><dl class="item-table"><dt><a class="enum" href="enum.Parent.html" title="enum bf_ir::lower::Parent">Parent</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Saved container frame produced by <a href="struct.FnBuilder.html#method.split_place" title="method bf_ir::lower::FnBuilder::split_place"><code>FnBuilder::split_place</code></a> for rebuilding a mutated place.</dd><dt><a class="enum" href="enum.Projection.html" title="enum bf_ir::lower::Projection">Projection</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>A single access step along a lowered mutable place path.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.collect_assigned_in_block.html" title="fn bf_ir::lower::collect_assigned_in_block">collect_<wbr>assigned_<wbr>in_<wbr>block</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Recursively records all [<code>LocalId</code>]s mutated within <code>block</code> (via assignment, field/index
+mutation, <code>mut</code> method/call arguments, or nested expressions).</dd><dt><a class="fn" href="fn.collect_assigned_in_expr.html" title="fn bf_ir::lower::collect_assigned_in_expr">collect_<wbr>assigned_<wbr>in_<wbr>expr</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Recursively records all [<code>LocalId</code>]s mutated within <code>expr</code> into <code>out</code>.</dd><dt><a class="fn" href="fn.collect_pattern_bindings.html" title="fn bf_ir::lower::collect_pattern_bindings">collect_<wbr>pattern_<wbr>bindings</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Collects every distinct <code>(LocalId, IrType)</code> bound by <code>pat</code> in traversal order.</dd><dt><a class="fn" href="fn.diff_mutated_locals.html" title="fn bf_ir::lower::diff_mutated_locals">diff_<wbr>mutated_<wbr>locals</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Returns the sorted list of locals present in <code>before</code> whose SSA <a href="../ir/struct.ValueId.html" title="struct bf_ir::ir::ValueId"><code>ValueId</code></a> changed in
+either <code>env_a</code> or <code>env_b</code>.</dd><dt><a class="fn" href="fn.lower_function.html" title="fn bf_ir::lower::lower_function">lower_<wbr>function</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Lowers a single [<code>HirFunction</code>] (user function or test thunk) into a <code>pre-rc</code> <a href="../ir/struct.IrFunction.html" title="struct bf_ir::ir::IrFunction"><code>IrFunction</code></a>.</dd><dt><a class="fn" href="fn.lower_program_pre_rc.html" title="fn bf_ir::lower::lower_program_pre_rc">lower_<wbr>program_<wbr>pre_<wbr>rc</a></dt><dd>Lowers a concrete, monomorphized Typed HIR program into Stage 4 <code>pre-rc</code> Perceus SSA IR.</dd><dt><a class="fn" href="fn.lower_type.html" title="fn bf_ir::lower::lower_type">lower_<wbr>type</a></dt><dd>Converts a concrete Stage 3 [<code>HirType</code>] into its Stage 4 <a href="../ir/enum.IrType.html" title="enum bf_ir::ir::IrType"><code>IrType</code></a> representation.</dd><dt><a class="fn" href="fn.lower_type_def.html" title="fn bf_ir::lower::lower_type_def">lower_<wbr>type_<wbr>def</a></dt><dd>Translates a nominal [<code>HirTypeDef</code>] and its precomputed layout metadata into an <a href="../ir/struct.IrTypeDef.html" title="struct bf_ir::ir::IrTypeDef"><code>IrTypeDef</code></a>.</dd><dt><a class="fn" href="fn.prune_and_renumber_blocks.html" title="fn bf_ir::lower::prune_and_renumber_blocks">prune_<wbr>and_<wbr>renumber_<wbr>blocks</a><span title="Restricted Visibility">&nbsp;🔒</span> </dt><dd>Removes basic blocks unreachable from entry block <code>0</code> and densely renumbers the surviving
+blocks and all terminator jump targets to match their indices in the returned vector.</dd></dl></section></div></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
+  <a class="bf-brand" data-bf-href="index.html" href="index.html">
+    <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
+    <span>Blowfish Internals</span>
+    <span class="bf-pill">v0.4.0</span>
+  </a>
+  <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a data-bf-href="../index.html" href="../index.html">Language Manual</a>
+  <span class="bf-sep" aria-hidden="true">/</span>
+  <a href="https://github.com/dgawlik/blowfish-lang" target="_blank" rel="noopener">GitHub</a>
+</nav>
+<script>
+(function () {
+  var meta = document.querySelector('meta[name="rustdoc-vars"]');
+  var root = (meta && meta.getAttribute('data-root-path')) || './';
+  var bar = document.currentScript && document.currentScript.previousElementSibling;
+  if (!bar) return;
+  bar.querySelectorAll('[data-bf-href]').forEach(function (el) {
+    el.setAttribute('href', root + el.getAttribute('data-bf-href'));
+  });
+  bar.querySelectorAll('[data-bf-src]').forEach(function (el) {
+    el.setAttribute('src', root + el.getAttribute('data-bf-src'));
+  });
+  var target = document.getElementById('main-content') || document.querySelector('main');
+  if (target) {
+    target.insertBefore(bar, target.firstChild);
+  }
+})();
+</script>
+
+</body></html>
