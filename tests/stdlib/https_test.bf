@@ -50,7 +50,7 @@ effect fn test_https_rejects_untrusted_server() {
 effect fn test_https_handshake_timeout() {
     let listener = net.bind("127.0.0.1:0")?
     let addr = listener.local_addr()?
-    if let #Timeout = http.request_timeout("GET", "https://{addr}/", http.headers(), Bytes.new(), 50) {
+    if let #Timeout = http.request_timeout("GET", "https://{addr}/", http.headers(), b"", 50) {
         listener.close()?
         #Ok(())
     } else { testing.fail("expected TLS handshake timeout") }
@@ -58,9 +58,9 @@ effect fn test_https_handshake_timeout() {
 
 effect fn test_https_requires_explicit_trust() -> [#Ok(()) | #Fail(Str) | #IoError(Str) | #Closed] {
     let url = "https://127.0.0.1:1/"
-    if let #HttpError(_) = http.request_with_ca("GET", url, http.headers(), Bytes.new(), Bytes.new()) {
+    if let #HttpError(_) = http.request_with_ca("GET", url, http.headers(), b"", b"") {
     } else { return testing.fail("accepted empty CA bundle") }
-    if let #HttpError(_) = http.request_with_ca("GET", "http://127.0.0.1:1/", http.headers(), Bytes.new(), b"ca") {
+    if let #HttpError(_) = http.request_with_ca("GET", "http://127.0.0.1:1/", http.headers(), b"", b"ca") {
     } else { return testing.fail("accepted plaintext with custom CA") }
     let listener = net.bind("127.0.0.1:0")?
     if let #IoError(_) = http.accept_tls(listener, b"invalid", b"invalid") {

@@ -641,10 +641,18 @@ impl TypeChecker<'_> {
         let Some(bounds) = self.interfaces.bounds.get(&idx).cloned() else {
             return;
         };
-        let subst: HashMap<_, _> = inst.type_vars.iter().cloned().collect();
+        let mut subst: HashMap<u32, Ty> = HashMap::new();
+        for (v, ty) in &inst.type_vars {
+            subst.insert(*v, ty.clone());
+            if let Ty::Var(root) = self.subst.resolve(&Ty::Var(*v)) {
+                subst.insert(root, ty.clone());
+            }
+        }
         let empty = HashMap::new();
         for (t, k, args) in bounds {
-            let Ty::Var(v) = t else { continue };
+            let Ty::Var(v) = self.subst.resolve(&t) else {
+                continue;
+            };
             let Some(recv) = subst.get(&v).map(|t| self.subst.resolve(t)) else {
                 continue;
             };
@@ -682,8 +690,7 @@ impl TypeChecker<'_> {
                     })
                 } else if key == "Index" {
                     match &recv {
-                        Ty::Vec(t) | Ty::Array(t, _) | Ty::Map(_, t) => Some(*t.clone()),
-                        Ty::Concrete(HirType::Bytes) => Some(Ty::int(IntKind::U8)),
+                        Ty::DynArray(t) | Ty::Array(t, _) => Some(*t.clone()),
                         _ => None,
                     }
                 } else {
@@ -998,17 +1005,19 @@ impl TypeChecker<'_> {
         }
         let Some(t) = tuple.first() else { return false };
         match key {
-            "Eq" | "Hashable" => !self.contains_fn_type(t) && self.find_foreign_opaque(t).is_none(),
+            "Eq" | "Hashable" => {
+                !self.contains_fn_type(t)
+                    && self.find_foreign_opaque_for_iface(t, Some(key)).is_none()
+            }
             "Display" => true,
             "Ord" => matches!(
                 t,
                 Ty::Concrete(HirType::Char | HirType::Str | HirType::Int(_) | HirType::Float(_))
             ),
             "Index" | "IndexMut" => match t {
-                Ty::Vec(_) | Ty::Array(..) | Ty::Concrete(HirType::Bytes) => {
+                Ty::DynArray(_) | Ty::Array(..) => {
                     tuple.get(1) == Some(&Ty::int(IntKind::Usize))
                 }
-                Ty::Map(k, _) => tuple.get(1) == Some(k.as_ref()),
                 _ => false,
             },
             _ => false,
@@ -1044,7 +1053,7 @@ impl TypeChecker<'_> {
 
     /// Returns `true` if `pattern` subsumes `actual` under a single consistent
     /// type/const substitution.
-    fn includes(&self, pattern: &[Ty], actual: &[Ty]) -> bool {
+    pub(super) fn includes(&self, pattern: &[Ty], actual: &[Ty]) -> bool {
         self.bindings(pattern, actual).is_some()
     }
 

@@ -72,7 +72,7 @@ impl TypeChecker<'_> {
     ///   nullable `RawPtr`, non-empty fixed-size arrays of C-compatible elements, and
     ///   non-empty, non-recursive `repr(C)` records whose fields are all required and
     ///   C-compatible.
-    /// - **Rust ABI (`rust == true`)**: additionally accepts `Str`, `Bytes`, `Char`,
+    /// - **Rust ABI (`rust == true`)**: additionally accepts `Str`, `Array[u8]`, `Char`,
     ///   `Unit`, nullable Rust-ABI types, and closed two-arm `#Ok(T)` / `#Err(E)`
     ///   variants (representing `Result<T, E>`).
     ///
@@ -90,7 +90,10 @@ impl TypeChecker<'_> {
             Ty::Concrete(
                 HirType::Int(_) | HirType::Float(_) | HirType::Bool | HirType::RawPtr(_),
             ) => true,
-            Ty::Concrete(HirType::Str | HirType::Bytes | HirType::Char | HirType::Unit) => rust,
+            Ty::Concrete(HirType::Str | HirType::Char | HirType::Unit) => rust,
+            Ty::DynArray(inner) => {
+                rust && matches!(self.subst.resolve(inner), Ty::Concrete(HirType::Int(IntKind::U8)))
+            }
             Ty::Nullable(v) => {
                 if rust {
                     self.abi_type(v, true, seen)

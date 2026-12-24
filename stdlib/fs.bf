@@ -15,13 +15,13 @@ pub effect fn read_text(path: Str) -> [#Ok(Str) | #IoError(Str) | #NotFound] {
     std::__os::fs_read_text(path)
 }
 
-/// Read the entire file into a byte buffer.
-pub effect fn read(path: Str) -> [#Ok(Bytes) | #IoError(Str) | #NotFound] {
+/// Read the entire file into a byte array.
+pub effect fn read(path: Str) -> [#Ok(Array[u8]) | #IoError(Str) | #NotFound] {
     std::__os::fs_read_bytes(path)
 }
 
-/// Read the entire file into a byte buffer.
-pub effect fn read_bytes(path: Str) -> [#Ok(Bytes) | #IoError(Str) | #NotFound] {
+/// Read the entire file into a byte array.
+pub effect fn read_bytes(path: Str) -> [#Ok(Array[u8]) | #IoError(Str) | #NotFound] {
     read(path)
 }
 
@@ -31,12 +31,12 @@ pub effect fn write_text(path: Str, text: Str) -> [#Ok(()) | #IoError(Str)] {
 }
 
 /// Write bytes to a file, creating or truncating it.
-pub effect fn write(path: Str, bytes: Bytes) -> [#Ok(()) | #IoError(Str)] {
+pub effect fn write(path: Str, bytes: Array[u8]) -> [#Ok(()) | #IoError(Str)] {
     std::__os::fs_write_bytes(path, bytes)
 }
 
 /// Write bytes to a file, creating or truncating it.
-pub effect fn write_bytes(path: Str, bytes: Bytes) -> [#Ok(()) | #IoError(Str)] {
+pub effect fn write_bytes(path: Str, bytes: Array[u8]) -> [#Ok(()) | #IoError(Str)] {
     write(path, bytes)
 }
 
@@ -66,12 +66,12 @@ pub effect fn remove(path: Str) -> [#Ok(()) | #IoError(Str) | #NotFound] {
 }
 
 /// List directory entries by name.
-pub effect fn list(path: Str) -> [#Ok(Vec[Str]) | #IoError(Str) | #NotFound] {
+pub effect fn list(path: Str) -> [#Ok(Array[Str]) | #IoError(Str) | #NotFound] {
     std::__os::fs_list(path)
 }
 
 /// List directory entries by name.
-pub effect fn read_dir(path: Str) -> [#Ok(Vec[Str]) | #IoError(Str) | #NotFound] {
+pub effect fn read_dir(path: Str) -> [#Ok(Array[Str]) | #IoError(Str) | #NotFound] {
     list(path)
 }
 

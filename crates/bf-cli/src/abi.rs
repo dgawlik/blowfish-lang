@@ -47,10 +47,17 @@ impl<'a> Emitter<'a> {
     /// # Arguments
     /// * `ir` - The concrete IR module whose types and foreign signatures will be adapted.
     pub fn new(ir: &'a IrModule) -> Self {
+        // Strip module-level `//!` doc comments from `API` because generated bridge crates
+        // prepend module declarations before `emitter.code` (where inner doc comments fail E0753).
+        let api_body: String = API
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//!"))
+            .collect::<Vec<_>>()
+            .join("\n");
         Self {
             ir,
             records: BTreeSet::new(),
-            code: format!("{API}\n{PRELUDE}\n"),
+            code: format!("{api_body}\n{PRELUDE}\n"),
         }
     }
 
@@ -138,7 +145,9 @@ impl<'a> Emitter<'a> {
         let base = self.payload(t, p);
         match t {
             T::Str => format!("text({p})"),
-            T::Bytes => format!("bytes({p})"),
+            T::DynArray(inner) if matches!(**inner, T::Int(bf_hir::IntKind::U8)) => {
+                format!("bytes({p})")
+            }
             T::Char => format!("char::from_u32(read({p})).unwrap()"),
             T::Bool if rust => format!("read::<u8>({p})!=0"),
             T::Bool => format!("u8::from(read::<u8>({p})!=0)"),
@@ -223,7 +232,9 @@ impl<'a> Emitter<'a> {
             T::Bool if rust => format!("put({p},u8::from({v}));"),
             T::Bool => format!("put({p},u8::from(({v})!=0));"),
             T::Str => format!("write_text({p},&({v}));"),
-            T::Bytes => format!("write_bytes({p},&({v}));"),
+            T::DynArray(inner) if matches!(**inner, T::Int(bf_hir::IntKind::U8)) => {
+                format!("write_bytes({p},&({v}));")
+            }
             T::Nullable(inner) if rust => {
                 // Destination slots are zero-initialized beforehand, so `None` requires no write.
                 let (tag, off) = if inner.uses_null_niche() {
@@ -385,9 +396,13 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let value = self.decode(&p.ty, &slot, rust);
+            let is_rust_slice = |t: &T| {
+                matches!(t, T::Str)
+                    || matches!(t, T::DynArray(inner) if matches!(**inner, T::Int(bf_hir::IntKind::U8)))
+            };
             if p.is_mut {
                 // Mutable Rust string/bytes parameters need owned buffers rather than borrowed slot slices.
-                let own = if rust && matches!(p.ty, T::Bytes | T::Str) {
+                let own = if rust && is_rust_slice(&p.ty) {
                     ".to_owned()"
                 } else {
                     ""
@@ -401,9 +416,9 @@ impl<'a> Emitter<'a> {
                     rust,
                 );
                 update += 1;
-            } else if by_ref && !(rust && matches!(p.ty, T::Bytes | T::Str)) {
+            } else if by_ref && !(rust && is_rust_slice(&p.ty)) {
                 args.push(format!("&({value})"))
-            } else if rust && matches!(p.ty, T::Bytes | T::Str) {
+            } else if rust && is_rust_slice(&p.ty) {
                 // `.into()` accommodates Rust functions taking either `&str`/`&[u8]` or owned `String`/`Vec<u8>`.
                 args.push(format!("({value}).into()"))
             } else {

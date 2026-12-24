@@ -9,7 +9,7 @@ fn show_field[F](name: Str, index: usize, value: F) -> Str {
 
 fn summarize[T](value: T) -> Str {
     let parts = meta.map_fields[Str](value, show_field)
-    "{meta.kind[T]()}({meta.arity[T]()}): " + str.join(parts, ", ")
+    "{meta.kind[T]()}({meta.arity[T]()}): " + str.join(Vec.from(parts), ", ")
 }
 
 effect fn main() {

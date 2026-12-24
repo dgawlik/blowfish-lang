@@ -6,7 +6,7 @@ use std::testing
 alias Person = { name: Str, age: Int, nick: Str?, active: Bool }
 alias Team = { members: Vec[Person], score: f64, leader: Person? }
 
-fn names[T]() -> Vec[Str] { meta.field_names[T]() }
+fn names[T]() -> Array[Str] { meta.field_names[T]() }
 
 fn test_structural_json_round_trip() {
     let v: Person = {name: "Tom", age: 12, nick: null, active: true}
@@ -18,7 +18,7 @@ fn test_structural_json_round_trip() {
     let s = json.encode(v)
     testing.assert_eq(s, "\{\"active\":true,\"age\":12,\"name\":\"Tom\",\"nick\":null}")?
     testing.assert_eq(json.from_json[Person](json.to_json(v))?, v)?
-    testing.assert_eq(json.decode_bytes[Person](Bytes.from(json.encode_pretty(v, 2)))?, v)?
+    testing.assert_eq(json.decode_bytes[Person](json.encode_pretty(v, 2).as_bytes())?, v)?
     let w = json.decode[Person](s)?
     testing.assert_eq(w, v)?
     // Unordered input, extra keys, and an omitted nullable field.
@@ -140,7 +140,7 @@ fn test_json_custom_opaque() {
 alias Event = [#Idle | #Text(Str) | #Pair(Int, Str)]
 type Shape = [#Point(Int, Int) | #Blank]
 type Key = Int
-type Packet = { data: Bytes, key: Key, event: Event }
+type Packet = { data: Array[u8], key: Key, event: Event }
 
 fn test_json_tags() {
     let event: Event = #Pair(9, "xyz")
@@ -153,7 +153,8 @@ fn test_json_tags() {
     rejects[Event]("\{\"Bad\":null}", "unknown variant tag")?
     rejects[Event]("\{\"Idle\":false}", "expected null")?
     rejects[Event]("\{}", "expected a single variant tag")?
-    rejects[Bytes]("[256]", "[0]: number out of range")?
+    rejects[Array[u8]]("[256]", "[0]: number out of range")?
+    rejects[Buffer]("[256]", "[0]: number out of range")?
     let shape = Shape(#Point(2, 4))
     testing.assert_eq(json.decode[Shape](json.encode(shape))?, shape)?
     #Ok(())

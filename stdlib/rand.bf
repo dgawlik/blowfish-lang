@@ -6,12 +6,12 @@ pub effect fn u64() -> u64 {
 }
 
 /// Generate `count` random bytes from the OS entropy source.
-pub effect fn fill(count: usize) -> [#Ok(Bytes) | #IoError(Str)] {
+pub effect fn fill(count: usize) -> [#Ok(Array[u8]) | #IoError(Str)] {
     std::__os::rand_fill(count)
 }
 
 /// Generate `count` random bytes from the OS entropy source.
-pub effect fn bytes(count: usize) -> [#Ok(Bytes) | #IoError(Str)] {
+pub effect fn bytes(count: usize) -> [#Ok(Array[u8]) | #IoError(Str)] {
     fill(count)
 }
 

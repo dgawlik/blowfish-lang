@@ -254,11 +254,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         let mut main_fn = None;
         for idx in 0..fn_count {
             let sig = &mono.tc.fn_sigs[idx];
-            // Private visitors are reachable through typed calls and
-            // reflection. Do not emit all visitors for a parser-only import.
+            // Stdlib module functions (and private reflection visitors) are specialized
+            // lazily on demand so unused helpers never bloat HIR/IR/codegen.
             let lazy = sig.module_id != root_mod
-                && !sig.is_pub
-                && mono.tc.reflection_modules.contains(&sig.module_id);
+                && (mono.tc.module_names[sig.module_id.0 as usize].starts_with("std::")
+                    || (!sig.is_pub && mono.tc.reflection_modules.contains(&sig.module_id)));
             if !lazy && !sig.is_polymorphic && !sig.is_closure {
                 let is_root_main =
                     sig.module_id == root_mod && sig.assoc_type.is_none() && sig.name == "main";
@@ -373,13 +373,13 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         let mut hir_thunks = Vec::with_capacity(raw_thunks.len());
         for (idx, (tbody, tspan)) in raw_thunks.into_iter().enumerate() {
             let prev_adapters = mono.adapter_out_ids.len();
+            let first_new_fn = hir_fns.len();
             let mut hbody = mono.specialize_block(&tbody, None, &empty_subst, 0);
             while let Some(task) = mono.worklist.pop() {
                 let mut f = mono.specialize_function(&task);
                 let new_id = FnId(hir_fns.len() as u32);
                 old_to_new.insert(task.fn_id, new_id);
                 f.id = new_id;
-                remap_fn_ids_in_block(&mut f.body, &old_to_new);
                 hir_fns.push(f);
             }
             for &aid in &mono.adapter_out_ids[prev_adapters..] {
@@ -387,9 +387,13 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     let new_id = FnId(hir_fns.len() as u32);
                     old_to_new.insert(aid, new_id);
                     f.id = new_id;
-                    remap_fn_ids_in_block(&mut f.body, &old_to_new);
                     hir_fns.push(f);
                 }
+            }
+            // Remap all newly materialized functions ONLY after every transitive callee has
+            // received its final compacted `FnId` in `old_to_new`.
+            for f in &mut hir_fns[first_new_fn..] {
+                remap_fn_ids_in_block(&mut f.body, &old_to_new);
             }
             remap_fn_ids_in_block(&mut hbody, &old_to_new);
             let ret_ty = hbody.ty.clone();
@@ -418,11 +422,11 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             if !mf.params.is_empty()
                 && !(mf.params.len() == 1
                     && !mf.params[0].is_mut
-                    && mf.params[0].ty == HirType::Vec(Box::new(HirType::Str)))
+                    && mf.params[0].ty == HirType::DynArray(Box::new(HirType::Str)))
             {
                 mono.tc.diags.error(
                     "E_INVALID_MAIN_SIG",
-                    "`main` accepts no parameters or a single `args: Vec[Str]`",
+                    "`main` accepts no parameters or a single `args: Array[Str]`",
                     mf.span,
                 );
             }
@@ -884,15 +888,68 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 tail: None,
             },
             HirType::Nullable(t) => Ty::Nullable(rec(t)),
-            HirType::Vec(t) => Ty::Vec(rec(t)),
+            HirType::DynArray(t) => Ty::DynArray(rec(t)),
             HirType::Handle(k, a, b) => Ty::Handle(*k, rec(a), rec(b)),
             HirType::Weak(t) => Ty::Weak(rec(t)),
             HirType::RawVal(t) => Ty::RawVal(rec(t)),
-            HirType::Map(k, v) => Ty::Map(rec(k), rec(v)),
             HirType::Array(t, n) => Ty::Array(rec(t), ConstDim::Concrete(*n)),
             HirType::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.from_hir(t)).collect()),
             _ => Ty::Concrete(h.clone()),
         }
+    }
+
+    /// Attempts to dispatch a unary built-in interface (`Display::to_str`, `Hashable::hash`)
+    /// to an explicit user/stdlib `impl`, returning `Err(arg)` to fall back to runtime `TypeOps`.
+    fn try_call_unary_interface(
+        &mut self,
+        interface: &str,
+        method: &str,
+        arg: HirExpr,
+        ret_ty: HirType,
+        subst: &MonoSubst,
+        depth: usize,
+        span: Span,
+    ) -> Result<HirExpr, HirExpr> {
+        let tuple = [self.from_hir(&arg.ty)];
+        let selected = self.tc.select_impl(interface, &tuple, span).and_then(|id| {
+            self.tc
+                .interfaces
+                .methods
+                .iter()
+                .find(|(_, m)| m.head == id && m.name == method)
+                .map(|(&idx, _)| idx)
+        });
+        let Some(idx) = selected else {
+            return Err(arg);
+        };
+        if idx == self.active_idx {
+            return Err(arg);
+        }
+        let (ps, ret, inst) = self.tc.instantiate_fn_scheme(idx, &[], span);
+        if let Some((_, p)) = ps.first() {
+            let t = self.from_hir(&arg.ty);
+            let _ = self.tc.unify_types(&t, p, span);
+        }
+        let out = self.from_hir(&ret_ty);
+        let _ = self.tc.unify_types(&ret, &out, span);
+        let sub = inst
+            .as_ref()
+            .map(|i| self.build_callee_subst(i, subst, span))
+            .unwrap_or_default();
+        let callee = self.enqueue_specialization(idx, sub, depth + 1);
+        self.edges.push((self.active, callee));
+        Ok(HirExpr {
+            kind: HirExprKind::Call {
+                callee,
+                callee_name: method.to_string(),
+                args: vec![HirCallArg {
+                    expr: arg,
+                    mut_local: None,
+                }],
+            },
+            ty: ret_ty,
+            span,
+        })
     }
 
     /// Lowers a single queued [`PendingMono`] function task into a concrete [`HirFunction`].
@@ -1250,11 +1307,9 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             }
             Ty::IntLit(_) => HirType::Int(IntKind::I64),
             Ty::FloatLit(_) => HirType::Float(FloatKind::F64),
-            Ty::Vec(inner) => HirType::Vec(Box::new(self.finalize_ty(&inner, subst, span))),
-            Ty::Map(k, v) => HirType::Map(
-                Box::new(self.finalize_ty(&k, subst, span)),
-                Box::new(self.finalize_ty(&v, subst, span)),
-            ),
+            Ty::DynArray(inner) => {
+                HirType::DynArray(Box::new(self.finalize_ty(&inner, subst, span)))
+            }
             Ty::Handle(k, a, b) => HirType::Handle(
                 k,
                 Box::new(self.finalize_ty(&a, subst, span)),
@@ -1267,10 +1322,8 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                     target,
                     HirType::Handle(HandleKind::Thread, ..)
                         | HirType::Str
-                        | HirType::Bytes
                         | HirType::RawVal(_)
-                        | HirType::Vec(_)
-                        | HirType::Map(_, _)
+                        | HirType::DynArray(_)
                         | HirType::Dyn(_)
                 ) {
                     self.tc.diags.error(
@@ -1752,9 +1805,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                             let c_idx = self.finalize_ty(index_expected, subst, index.span);
                             let h_idx = self.specialize_expr(index, Some(&c_idx), subst, depth);
                             let elem_ty = match &cur_ty {
-                                HirType::Array(e, _) | HirType::Vec(e) => (**e).clone(),
-                                HirType::Bytes => HirType::Int(IntKind::U8),
-                                HirType::Map(_, v) => (**v).clone(),
+                                HirType::Array(e, _) | HirType::DynArray(e) => (**e).clone(),
                                 _ => HirType::Unit,
                             };
                             hpath.push(HirFieldStep::Index {
@@ -1934,7 +1985,7 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             },
             TypedExprKind::BytesLit(b) => HirExpr {
                 kind: HirExprKind::BytesLit(b.clone()),
-                ty: HirType::Bytes,
+                ty: HirType::DynArray(Box::new(HirType::Int(IntKind::U8))),
                 span,
             },
             TypedExprKind::NullLit => {
@@ -2522,18 +2573,40 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
             }
             TypedExprKind::ToStr(inner) => {
                 let hi = self.specialize_expr(inner, None, subst, depth);
-                HirExpr {
-                    kind: HirExprKind::ToStr(Box::new(hi)),
-                    ty: HirType::Str,
+                match self.try_call_unary_interface(
+                    "Display",
+                    "to_str",
+                    hi,
+                    HirType::Str,
+                    subst,
+                    depth,
                     span,
+                ) {
+                    Ok(call) => call,
+                    Err(hi) => HirExpr {
+                        kind: HirExprKind::ToStr(Box::new(hi)),
+                        ty: HirType::Str,
+                        span,
+                    },
                 }
             }
             TypedExprKind::Hash(inner) => {
                 let hi = self.specialize_expr(inner, None, subst, depth);
-                HirExpr {
-                    kind: HirExprKind::Hash(Box::new(hi)),
-                    ty: HirType::Int(IntKind::U64),
+                match self.try_call_unary_interface(
+                    "Hashable",
+                    "hash",
+                    hi,
+                    HirType::Int(IntKind::U64),
+                    subst,
+                    depth,
                     span,
+                ) {
+                    Ok(call) => call,
+                    Err(hi) => HirExpr {
+                        kind: HirExprKind::Hash(Box::new(hi)),
+                        ty: HirType::Int(IntKind::U64),
+                        span,
+                    },
                 }
             }
             TypedExprKind::Index {
@@ -2711,14 +2784,38 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                 let cj = self.finalize_ty(operand_ty, subst, span);
                 let ha = self.specialize_expr(actual, Some(&cj), subst, depth);
                 let he = self.specialize_expr(exp_val, Some(&cj), subst, depth);
-                HirExpr {
-                    kind: HirExprKind::TestingAssertEq {
-                        actual: Box::new(ha),
-                        expected: Box::new(he),
-                        negate: *negate,
-                    },
-                    ty: own_ty.clone(),
-                    span,
+                if self.has_custom_eq(&cj, span) {
+                    let eq = self.emit_eq(ha, he, &cj, depth, span);
+                    let cond = if *negate {
+                        HirExpr {
+                            kind: HirExprKind::Unary {
+                                op: HirUnaryOp::Not,
+                                expr: Box::new(eq),
+                            },
+                            ty: HirType::Bool,
+                            span,
+                        }
+                    } else {
+                        eq
+                    };
+                    HirExpr {
+                        kind: HirExprKind::TestingAssert {
+                            cond: Box::new(cond),
+                            msg: None,
+                        },
+                        ty: own_ty.clone(),
+                        span,
+                    }
+                } else {
+                    HirExpr {
+                        kind: HirExprKind::TestingAssertEq {
+                            actual: Box::new(ha),
+                            expected: Box::new(he),
+                            negate: *negate,
+                        },
+                        ty: own_ty.clone(),
+                        span,
+                    }
                 }
             }
             TypedExprKind::TestingFail { msg } => {
@@ -2791,6 +2888,22 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         },
                         ty: HirType::Str,
                         span,
+                    }
+                } else if matches!(op, HirBinaryOp::Eq | HirBinaryOp::Ne)
+                    && self.has_custom_eq(&op_ty, span)
+                {
+                    let eq = self.emit_eq(hl, hr, &op_ty, depth, span);
+                    if *op == HirBinaryOp::Ne {
+                        HirExpr {
+                            kind: HirExprKind::Unary {
+                                op: HirUnaryOp::Not,
+                                expr: Box::new(eq),
+                            },
+                            ty: HirType::Bool,
+                            span,
+                        }
+                    } else {
+                        eq
                     }
                 } else {
                     if matches!(
@@ -2970,13 +3083,17 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         };
                     }
                     if interface == "Eq" && hargs.len() == 2 {
-                        let lhs = Box::new(hargs.remove(0).expr);
-                        let rhs = Box::new(hargs.remove(0).expr);
+                        let lhs = hargs.remove(0).expr;
+                        let rhs = hargs.remove(0).expr;
+                        let op_ty = lhs.ty.clone();
+                        if self.has_custom_eq(&op_ty, span) {
+                            return self.emit_eq(lhs, rhs, &op_ty, depth, span);
+                        }
                         return HirExpr {
                             kind: HirExprKind::Binary {
                                 op: HirBinaryOp::Eq,
-                                lhs,
-                                rhs,
+                                lhs: Box::new(lhs),
+                                rhs: Box::new(rhs),
                             },
                             ty: own_ty,
                             span,
@@ -3103,6 +3220,24 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
                         _ => None,
                     };
                     hargs.push(self.specialize_expr(a, exp.as_ref(), subst, depth));
+                }
+                if matches!(intrinsic, Intrinsic::IoPrintln | Intrinsic::IoEprintln)
+                    && hargs.len() == 1
+                {
+                    let arg = hargs.pop().unwrap();
+                    let formatted = match self.try_call_unary_interface(
+                        "Display",
+                        "to_str",
+                        arg,
+                        HirType::Str,
+                        subst,
+                        depth,
+                        span,
+                    ) {
+                        Ok(call) => call,
+                        Err(orig) => orig,
+                    };
+                    hargs.push(formatted);
                 }
                 HirExpr {
                     kind: HirExprKind::CallIntrinsic {
@@ -3310,8 +3445,843 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         }
     }
 
+    /// Returns `true` if `ty` (or any nested field/element inside it) is a nominal type with
+    /// an explicit `impl Eq` that must be dispatched instead of raw structural field comparison.
+    fn has_custom_eq(&mut self, ty: &HirType, span: Span) -> bool {
+        let mut seen = HashSet::new();
+        self.has_custom_eq_rec(ty, &mut seen, span)
+    }
+
+    fn has_custom_eq_rec(
+        &mut self,
+        ty: &HirType,
+        seen: &mut HashSet<HirNominalId>,
+        span: Span,
+    ) -> bool {
+        match ty {
+            HirType::Nominal(nref) => {
+                let stage2 = self.from_hir(ty);
+                if self.tc.select_impl("Eq", &[stage2], span).is_some() {
+                    return true;
+                }
+                if !seen.insert(nref.id) {
+                    return false;
+                }
+                let kind = self.type_defs[nref.id.0 as usize].kind.clone();
+                match kind {
+                    HirTypeDefKind::Record { fields } => fields
+                        .iter()
+                        .any(|f| self.has_custom_eq_rec(&f.ty, seen, span)),
+                    HirTypeDefKind::Newtype { inner } => {
+                        self.has_custom_eq_rec(&inner, seen, span)
+                    }
+                    HirTypeDefKind::Adt { arms } => arms
+                        .values()
+                        .flat_map(|ps| ps.iter())
+                        .any(|p| self.has_custom_eq_rec(p, seen, span)),
+                }
+            }
+            HirType::Record(fields) => fields
+                .iter()
+                .any(|(_, fty)| self.has_custom_eq_rec(fty, seen, span)),
+            HirType::Tuple(elems) => elems
+                .iter()
+                .any(|e| self.has_custom_eq_rec(e, seen, span)),
+            HirType::Nullable(inner)
+            | HirType::Array(inner, _)
+            | HirType::DynArray(inner) => self.has_custom_eq_rec(inner, seen, span),
+            HirType::Variant(arms) => arms
+                .values()
+                .flat_map(|ps| ps.iter())
+                .any(|p| self.has_custom_eq_rec(p, seen, span)),
+            _ => false,
+        }
+    }
+
+    /// Lowers equality (`lhs == rhs`) for `ty`, dispatching `Eq::eq` on any nominal component
+    /// that implements `Eq` (such as `Vec`, `Map`, or `Buffer`) while using raw `HirBinaryOp::Eq`
+    /// on subtrees with no custom `Eq` implementation.
+    fn emit_eq(
+        &mut self,
+        lhs: HirExpr,
+        rhs: HirExpr,
+        ty: &HirType,
+        depth: usize,
+        span: Span,
+    ) -> HirExpr {
+        if !self.has_custom_eq(ty, span) {
+            return HirExpr {
+                kind: HirExprKind::Binary {
+                    op: HirBinaryOp::Eq,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                ty: HirType::Bool,
+                span,
+            };
+        }
+        match ty {
+            HirType::Nominal(nref) => {
+                let stage2 = self.from_hir(ty);
+                if let Some(head) = self.tc.select_impl("Eq", &[stage2], span)
+                    && let Some((&idx, _)) = self
+                        .tc
+                        .interfaces
+                        .methods
+                        .iter()
+                        .find(|(_, m)| m.head == head && m.name == "eq")
+                {
+                    let (ps, ret, inst) = self.tc.instantiate_fn_scheme(idx, &[], span);
+                    if ps.len() == 2 {
+                        let t = self.from_hir(ty);
+                        let _ = self.tc.unify_types(&t, &ps[0].1, span);
+                        let _ = self.tc.unify_types(&t, &ps[1].1, span);
+                        let _ = self.tc.unify_types(&ret, &Ty::bool(), span);
+                    }
+                    let sub = inst
+                        .as_ref()
+                        .map(|i| self.build_callee_subst(i, &MonoSubst::default(), span))
+                        .unwrap_or_default();
+                    let callee = self.enqueue_specialization(idx, sub, depth + 1);
+                    self.edges.push((self.active, callee));
+                    return HirExpr {
+                        kind: HirExprKind::Call {
+                            callee,
+                            callee_name: "eq".to_string(),
+                            args: vec![
+                                HirCallArg {
+                                    expr: lhs,
+                                    mut_local: None,
+                                },
+                                HirCallArg {
+                                    expr: rhs,
+                                    mut_local: None,
+                                },
+                            ],
+                        },
+                        ty: HirType::Bool,
+                        span,
+                    };
+                }
+                let kind = self.type_defs[nref.id.0 as usize].kind.clone();
+                match kind {
+                    HirTypeDefKind::Record { fields } => {
+                        let pairs: Vec<(String, HirType)> =
+                            fields.into_iter().map(|f| (f.name, f.ty)).collect();
+                        self.emit_record_eq(lhs, rhs, ty, &pairs, depth, span)
+                    }
+                    HirTypeDefKind::Newtype { inner } => {
+                        let ul = HirExpr {
+                            kind: HirExprKind::UnwrapNominal(Box::new(lhs)),
+                            ty: inner.clone(),
+                            span,
+                        };
+                        let ur = HirExpr {
+                            kind: HirExprKind::UnwrapNominal(Box::new(rhs)),
+                            ty: inner.clone(),
+                            span,
+                        };
+                        self.emit_eq(ul, ur, &inner, depth, span)
+                    }
+                    HirTypeDefKind::Adt { arms } => {
+                        let vty = HirType::Variant(arms.clone());
+                        let ul = HirExpr {
+                            kind: HirExprKind::UnwrapNominal(Box::new(lhs)),
+                            ty: vty.clone(),
+                            span,
+                        };
+                        let ur = HirExpr {
+                            kind: HirExprKind::UnwrapNominal(Box::new(rhs)),
+                            ty: vty.clone(),
+                            span,
+                        };
+                        self.emit_variant_eq(ul, ur, &vty, &arms, depth, span)
+                    }
+                }
+            }
+            HirType::Record(fields) => {
+                let pairs: Vec<(String, HirType)> = fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                self.emit_record_eq(lhs, rhs, ty, &pairs, depth, span)
+            }
+            HirType::Tuple(elems) => {
+                let l_id = self.alloc_synth_local();
+                let r_id = self.alloc_synth_local();
+                let l_name = format!("__eq_l_{}", l_id.0);
+                let r_name = format!("__eq_r_{}", r_id.0);
+                let stmts = vec![
+                    HirStmt::Let {
+                        id: l_id,
+                        name: l_name.clone(),
+                        is_mut: false,
+                        ty: ty.clone(),
+                        value: lhs,
+                        span,
+                    },
+                    HirStmt::Let {
+                        id: r_id,
+                        name: r_name.clone(),
+                        is_mut: false,
+                        ty: ty.clone(),
+                        value: rhs,
+                        span,
+                    },
+                ];
+                let mut acc = HirExpr {
+                    kind: HirExprKind::BoolLit(true),
+                    ty: HirType::Bool,
+                    span,
+                };
+                for (i, ety) in elems.iter().enumerate() {
+                    let lf = HirExpr {
+                        kind: HirExprKind::TupleIndex {
+                            receiver: Box::new(HirExpr {
+                                kind: HirExprKind::Local(l_id, l_name.clone()),
+                                ty: ty.clone(),
+                                span,
+                            }),
+                            index: i,
+                        },
+                        ty: ety.clone(),
+                        span,
+                    };
+                    let rf = HirExpr {
+                        kind: HirExprKind::TupleIndex {
+                            receiver: Box::new(HirExpr {
+                                kind: HirExprKind::Local(r_id, r_name.clone()),
+                                ty: ty.clone(),
+                                span,
+                            }),
+                            index: i,
+                        },
+                        ty: ety.clone(),
+                        span,
+                    };
+                    let cmp = self.emit_eq(lf, rf, ety, depth, span);
+                    acc = if i == 0 {
+                        cmp
+                    } else {
+                        HirExpr {
+                            kind: HirExprKind::Binary {
+                                op: HirBinaryOp::And,
+                                lhs: Box::new(acc),
+                                rhs: Box::new(cmp),
+                            },
+                            ty: HirType::Bool,
+                            span,
+                        }
+                    };
+                }
+                HirExpr {
+                    kind: HirExprKind::Block(HirBlock {
+                        stmts,
+                        tail: Some(Box::new(acc)),
+                        ty: HirType::Bool,
+                        span,
+                    }),
+                    ty: HirType::Bool,
+                    span,
+                }
+            }
+            HirType::Nullable(inner) => {
+                let l_id = self.alloc_synth_local();
+                let r_id = self.alloc_synth_local();
+                let l_name = format!("__eq_l_{}", l_id.0);
+                let r_name = format!("__eq_r_{}", r_id.0);
+                let l_var = HirExpr {
+                    kind: HirExprKind::Local(l_id, l_name.clone()),
+                    ty: ty.clone(),
+                    span,
+                };
+                let r_var = HirExpr {
+                    kind: HirExprKind::Local(r_id, r_name.clone()),
+                    ty: ty.clone(),
+                    span,
+                };
+                let l_is_null = HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: HirBinaryOp::Eq,
+                        lhs: Box::new(l_var.clone()),
+                        rhs: Box::new(HirExpr {
+                            kind: HirExprKind::NullLit,
+                            ty: ty.clone(),
+                            span,
+                        }),
+                    },
+                    ty: HirType::Bool,
+                    span,
+                };
+                let r_is_null = HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: HirBinaryOp::Eq,
+                        lhs: Box::new(r_var.clone()),
+                        rhs: Box::new(HirExpr {
+                            kind: HirExprKind::NullLit,
+                            ty: ty.clone(),
+                            span,
+                        }),
+                    },
+                    ty: HirType::Bool,
+                    span,
+                };
+                let both_present = self.emit_eq(
+                    HirExpr {
+                        kind: HirExprKind::UnwrapNullable(Box::new(l_var)),
+                        ty: (**inner).clone(),
+                        span,
+                    },
+                    HirExpr {
+                        kind: HirExprKind::UnwrapNullable(Box::new(r_var)),
+                        ty: (**inner).clone(),
+                        span,
+                    },
+                    inner,
+                    depth,
+                    span,
+                );
+                let tail = HirExpr {
+                    kind: HirExprKind::If {
+                        cond: Box::new(l_is_null),
+                        then_block: HirBlock {
+                            stmts: Vec::new(),
+                            tail: Some(Box::new(r_is_null.clone())),
+                            ty: HirType::Bool,
+                            span,
+                        },
+                        else_branch: Some(Box::new(HirExpr {
+                            kind: HirExprKind::If {
+                                cond: Box::new(r_is_null),
+                                then_block: HirBlock {
+                                    stmts: Vec::new(),
+                                    tail: Some(Box::new(HirExpr {
+                                        kind: HirExprKind::BoolLit(false),
+                                        ty: HirType::Bool,
+                                        span,
+                                    })),
+                                    ty: HirType::Bool,
+                                    span,
+                                },
+                                else_branch: Some(Box::new(both_present)),
+                            },
+                            ty: HirType::Bool,
+                            span,
+                        })),
+                    },
+                    ty: HirType::Bool,
+                    span,
+                };
+                HirExpr {
+                    kind: HirExprKind::Block(HirBlock {
+                        stmts: vec![
+                            HirStmt::Let {
+                                id: l_id,
+                                name: l_name,
+                                is_mut: false,
+                                ty: ty.clone(),
+                                value: lhs,
+                                span,
+                            },
+                            HirStmt::Let {
+                                id: r_id,
+                                name: r_name,
+                                is_mut: false,
+                                ty: ty.clone(),
+                                value: rhs,
+                                span,
+                            },
+                        ],
+                        tail: Some(Box::new(tail)),
+                        ty: HirType::Bool,
+                        span,
+                    }),
+                    ty: HirType::Bool,
+                    span,
+                }
+            }
+            HirType::Array(elem, _) | HirType::DynArray(elem) => {
+                let l_id = self.alloc_synth_local();
+                let r_id = self.alloc_synth_local();
+                let n_id = self.alloc_synth_local();
+                let i_id = self.alloc_synth_local();
+                let eq_id = self.alloc_synth_local();
+                let l_name = format!("__eq_l_{}", l_id.0);
+                let r_name = format!("__eq_r_{}", r_id.0);
+                let n_name = format!("__eq_n_{}", n_id.0);
+                let i_name = format!("__eq_i_{}", i_id.0);
+                let eq_name = format!("__eq_ok_{}", eq_id.0);
+                let usize_ty = HirType::Int(IntKind::Usize);
+                let len_of = |id: LocalId, name: &str| match ty {
+                    HirType::Array(_, n) => HirExpr {
+                        kind: HirExprKind::IntLit(*n as i128),
+                        ty: usize_ty.clone(),
+                        span,
+                    },
+                    HirType::DynArray(_) => HirExpr {
+                        kind: HirExprKind::MethodCall {
+                            receiver: Box::new(HirExpr {
+                                kind: HirExprKind::Local(id, name.to_string()),
+                                ty: ty.clone(),
+                                span,
+                            }),
+                            op: ReadMethodOp::DynArrayLen,
+                            args: Vec::new(),
+                        },
+                        ty: usize_ty.clone(),
+                        span,
+                    },
+                    _ => unreachable!(),
+                };
+                let l_len = len_of(l_id, &l_name);
+                let r_len = len_of(r_id, &r_name);
+                let elem_eq = self.emit_eq(
+                    HirExpr {
+                        kind: HirExprKind::Index {
+                            receiver: Box::new(HirExpr {
+                                kind: HirExprKind::Local(l_id, l_name.clone()),
+                                ty: ty.clone(),
+                                span,
+                            }),
+                            index: Box::new(HirExpr {
+                                kind: HirExprKind::Local(i_id, i_name.clone()),
+                                ty: usize_ty.clone(),
+                                span,
+                            }),
+                        },
+                        ty: (**elem).clone(),
+                        span,
+                    },
+                    HirExpr {
+                        kind: HirExprKind::Index {
+                            receiver: Box::new(HirExpr {
+                                kind: HirExprKind::Local(r_id, r_name.clone()),
+                                ty: ty.clone(),
+                                span,
+                            }),
+                            index: Box::new(HirExpr {
+                                kind: HirExprKind::Local(i_id, i_name.clone()),
+                                ty: usize_ty.clone(),
+                                span,
+                            }),
+                        },
+                        ty: (**elem).clone(),
+                        span,
+                    },
+                    elem,
+                    depth,
+                    span,
+                );
+                let loop_cond = HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: HirBinaryOp::And,
+                        lhs: Box::new(HirExpr {
+                            kind: HirExprKind::Local(eq_id, eq_name.clone()),
+                            ty: HirType::Bool,
+                            span,
+                        }),
+                        rhs: Box::new(HirExpr {
+                            kind: HirExprKind::Binary {
+                                op: HirBinaryOp::Lt,
+                                lhs: Box::new(HirExpr {
+                                    kind: HirExprKind::Local(i_id, i_name.clone()),
+                                    ty: usize_ty.clone(),
+                                    span,
+                                }),
+                                rhs: Box::new(HirExpr {
+                                    kind: HirExprKind::Local(n_id, n_name.clone()),
+                                    ty: usize_ty.clone(),
+                                    span,
+                                }),
+                            },
+                            ty: HirType::Bool,
+                            span,
+                        }),
+                    },
+                    ty: HirType::Bool,
+                    span,
+                };
+                let loop_body = HirBlock {
+                    stmts: vec![
+                        HirStmt::Assign {
+                            id: eq_id,
+                            name: eq_name.clone(),
+                            value: elem_eq,
+                            span,
+                        },
+                        HirStmt::Assign {
+                            id: i_id,
+                            name: i_name.clone(),
+                            value: HirExpr {
+                                kind: HirExprKind::Binary {
+                                    op: HirBinaryOp::Add,
+                                    lhs: Box::new(HirExpr {
+                                        kind: HirExprKind::Local(i_id, i_name.clone()),
+                                        ty: usize_ty.clone(),
+                                        span,
+                                    }),
+                                    rhs: Box::new(HirExpr {
+                                        kind: HirExprKind::IntLit(1),
+                                        ty: usize_ty.clone(),
+                                        span,
+                                    }),
+                                },
+                                ty: usize_ty.clone(),
+                                span,
+                            },
+                            span,
+                        },
+                    ],
+                    tail: None,
+                    ty: HirType::Unit,
+                    span,
+                };
+                HirExpr {
+                    kind: HirExprKind::Block(HirBlock {
+                        stmts: vec![
+                            HirStmt::Let {
+                                id: l_id,
+                                name: l_name,
+                                is_mut: false,
+                                ty: ty.clone(),
+                                value: lhs,
+                                span,
+                            },
+                            HirStmt::Let {
+                                id: r_id,
+                                name: r_name,
+                                is_mut: false,
+                                ty: ty.clone(),
+                                value: rhs,
+                                span,
+                            },
+                            HirStmt::Let {
+                                id: n_id,
+                                name: n_name.clone(),
+                                is_mut: false,
+                                ty: usize_ty.clone(),
+                                value: l_len,
+                                span,
+                            },
+                            HirStmt::Let {
+                                id: eq_id,
+                                name: eq_name.clone(),
+                                is_mut: true,
+                                ty: HirType::Bool,
+                                value: HirExpr {
+                                    kind: HirExprKind::Binary {
+                                        op: HirBinaryOp::Eq,
+                                        lhs: Box::new(HirExpr {
+                                            kind: HirExprKind::Local(n_id, n_name),
+                                            ty: usize_ty.clone(),
+                                            span,
+                                        }),
+                                        rhs: Box::new(r_len),
+                                    },
+                                    ty: HirType::Bool,
+                                    span,
+                                },
+                                span,
+                            },
+                            HirStmt::Let {
+                                id: i_id,
+                                name: i_name,
+                                is_mut: true,
+                                ty: usize_ty,
+                                value: HirExpr {
+                                    kind: HirExprKind::IntLit(0),
+                                    ty: HirType::Int(IntKind::Usize),
+                                    span,
+                                },
+                                span,
+                            },
+                            HirStmt::While {
+                                cond: loop_cond,
+                                body: loop_body,
+                                span,
+                            },
+                        ],
+                        tail: Some(Box::new(HirExpr {
+                            kind: HirExprKind::Local(eq_id, eq_name),
+                            ty: HirType::Bool,
+                            span,
+                        })),
+                        ty: HirType::Bool,
+                        span,
+                    }),
+                    ty: HirType::Bool,
+                    span,
+                }
+            }
+            HirType::Variant(arms) => self.emit_variant_eq(lhs, rhs, ty, arms, depth, span),
+            _ => HirExpr {
+                kind: HirExprKind::Binary {
+                    op: HirBinaryOp::Eq,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                ty: HirType::Bool,
+                span,
+            },
+        }
+    }
+
+    fn emit_record_eq(
+        &mut self,
+        lhs: HirExpr,
+        rhs: HirExpr,
+        ty: &HirType,
+        fields: &[(String, HirType)],
+        depth: usize,
+        span: Span,
+    ) -> HirExpr {
+        let l_id = self.alloc_synth_local();
+        let r_id = self.alloc_synth_local();
+        let l_name = format!("__eq_l_{}", l_id.0);
+        let r_name = format!("__eq_r_{}", r_id.0);
+        let stmts = vec![
+            HirStmt::Let {
+                id: l_id,
+                name: l_name.clone(),
+                is_mut: false,
+                ty: ty.clone(),
+                value: lhs,
+                span,
+            },
+            HirStmt::Let {
+                id: r_id,
+                name: r_name.clone(),
+                is_mut: false,
+                ty: ty.clone(),
+                value: rhs,
+                span,
+            },
+        ];
+        let mut acc = HirExpr {
+            kind: HirExprKind::BoolLit(true),
+            ty: HirType::Bool,
+            span,
+        };
+        for (i, (fname, fty)) in fields.iter().enumerate() {
+            let lf = HirExpr {
+                kind: HirExprKind::FieldAccess {
+                    receiver: Box::new(HirExpr {
+                        kind: HirExprKind::Local(l_id, l_name.clone()),
+                        ty: ty.clone(),
+                        span,
+                    }),
+                    field: fname.clone(),
+                    field_index: i,
+                },
+                ty: fty.clone(),
+                span,
+            };
+            let rf = HirExpr {
+                kind: HirExprKind::FieldAccess {
+                    receiver: Box::new(HirExpr {
+                        kind: HirExprKind::Local(r_id, r_name.clone()),
+                        ty: ty.clone(),
+                        span,
+                    }),
+                    field: fname.clone(),
+                    field_index: i,
+                },
+                ty: fty.clone(),
+                span,
+            };
+            let cmp = self.emit_eq(lf, rf, fty, depth, span);
+            acc = if i == 0 {
+                cmp
+            } else {
+                HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: HirBinaryOp::And,
+                        lhs: Box::new(acc),
+                        rhs: Box::new(cmp),
+                    },
+                    ty: HirType::Bool,
+                    span,
+                }
+            };
+        }
+        HirExpr {
+            kind: HirExprKind::Block(HirBlock {
+                stmts,
+                tail: Some(Box::new(acc)),
+                ty: HirType::Bool,
+                span,
+            }),
+            ty: HirType::Bool,
+            span,
+        }
+    }
+
+    fn emit_variant_eq(
+        &mut self,
+        lhs: HirExpr,
+        rhs: HirExpr,
+        vty: &HirType,
+        arms: &BTreeMap<String, Vec<HirType>>,
+        depth: usize,
+        span: Span,
+    ) -> HirExpr {
+        let r_id = self.alloc_synth_local();
+        let r_name = format!("__eq_r_{}", r_id.0);
+        let mut outer_arms = Vec::with_capacity(arms.len());
+        for (tag, payload_tys) in arms {
+            let mut l_bindings = Vec::with_capacity(payload_tys.len());
+            let mut l_pats = Vec::with_capacity(payload_tys.len());
+            let mut r_bindings = Vec::with_capacity(payload_tys.len());
+            let mut r_pats = Vec::with_capacity(payload_tys.len());
+            for pty in payload_tys {
+                let lid = self.alloc_synth_local();
+                let lname = format!("__eq_lp_{}", lid.0);
+                l_bindings.push((lid, lname.clone(), pty.clone()));
+                l_pats.push(HirPattern {
+                    kind: HirPatternKind::Binding {
+                        id: lid,
+                        name: lname,
+                        is_mut: false,
+                        narrow_to: None,
+                    },
+                    ty: pty.clone(),
+                    span,
+                });
+                let rid = self.alloc_synth_local();
+                let rname = format!("__eq_rp_{}", rid.0);
+                r_bindings.push((rid, rname.clone(), pty.clone()));
+                r_pats.push(HirPattern {
+                    kind: HirPatternKind::Binding {
+                        id: rid,
+                        name: rname,
+                        is_mut: false,
+                        narrow_to: None,
+                    },
+                    ty: pty.clone(),
+                    span,
+                });
+            }
+            let mut body_eq = HirExpr {
+                kind: HirExprKind::BoolLit(true),
+                ty: HirType::Bool,
+                span,
+            };
+            for (i, ((lid, lname, pty), (rid, rname, _))) in
+                l_bindings.into_iter().zip(r_bindings).enumerate()
+            {
+                let cmp = self.emit_eq(
+                    HirExpr {
+                        kind: HirExprKind::Local(lid, lname),
+                        ty: pty.clone(),
+                        span,
+                    },
+                    HirExpr {
+                        kind: HirExprKind::Local(rid, rname),
+                        ty: pty.clone(),
+                        span,
+                    },
+                    &pty,
+                    depth,
+                    span,
+                );
+                body_eq = if i == 0 {
+                    cmp
+                } else {
+                    HirExpr {
+                        kind: HirExprKind::Binary {
+                            op: HirBinaryOp::And,
+                            lhs: Box::new(body_eq),
+                            rhs: Box::new(cmp),
+                        },
+                        ty: HirType::Bool,
+                        span,
+                    }
+                };
+            }
+            let inner_match = HirExpr {
+                kind: HirExprKind::Match {
+                    scrutinee: Box::new(HirExpr {
+                        kind: HirExprKind::Local(r_id, r_name.clone()),
+                        ty: vty.clone(),
+                        span,
+                    }),
+                    arms: vec![
+                        HirMatchArm {
+                            pattern: HirPattern {
+                                kind: HirPatternKind::Tag {
+                                    tag: tag.clone(),
+                                    args: r_pats,
+                                },
+                                ty: vty.clone(),
+                                span,
+                            },
+                            guard: None,
+                            body: body_eq,
+                        },
+                        HirMatchArm {
+                            pattern: HirPattern {
+                                kind: HirPatternKind::Wildcard,
+                                ty: vty.clone(),
+                                span,
+                            },
+                            guard: None,
+                            body: HirExpr {
+                                kind: HirExprKind::BoolLit(false),
+                                ty: HirType::Bool,
+                                span,
+                            },
+                        },
+                    ],
+                },
+                ty: HirType::Bool,
+                span,
+            };
+            outer_arms.push(HirMatchArm {
+                pattern: HirPattern {
+                    kind: HirPatternKind::Tag {
+                        tag: tag.clone(),
+                        args: l_pats,
+                    },
+                    ty: vty.clone(),
+                    span,
+                },
+                guard: None,
+                body: inner_match,
+            });
+        }
+        HirExpr {
+            kind: HirExprKind::Block(HirBlock {
+                stmts: vec![HirStmt::Let {
+                    id: r_id,
+                    name: r_name,
+                    is_mut: false,
+                    ty: vty.clone(),
+                    value: rhs,
+                    span,
+                }],
+                tail: Some(Box::new(HirExpr {
+                    kind: HirExprKind::Match {
+                        scrutinee: Box::new(lhs),
+                        arms: outer_arms,
+                    },
+                    ty: HirType::Bool,
+                    span,
+                })),
+                ty: HirType::Bool,
+                span,
+            }),
+            ty: HirType::Bool,
+            span,
+        }
+    }
+
     /// Translates a call site's [`CallInst`] scheme-variable mappings into a concrete
     /// [`MonoSubst`] for the callee by resolving each binding under `caller_subst`.
+    ///
+    /// Scheme variable keys are canonicalized through `self.tc.subst` so that pre-generalized
+    /// functions (such as interface `impl` methods checked in the same SCC as a caller) still
+    /// match if their body unified the original scheme variable with a fresh variable that
+    /// became the union-find root.
     fn build_callee_subst(
         &mut self,
         inst: &CallInst,
@@ -3321,19 +4291,33 @@ impl<'a, 'b> Monomorphizer<'a, 'b> {
         let mut out = MonoSubst::default();
         for (scheme_var, inst_ty) in &inst.type_vars {
             let concrete = self.finalize_ty(inst_ty, caller_subst, span);
-            out.type_vars.insert(*scheme_var, concrete);
+            let key = match self.tc.subst.resolve(&Ty::Var(*scheme_var)) {
+                Ty::Var(root) => root,
+                _ => *scheme_var,
+            };
+            out.type_vars.insert(key, concrete);
         }
         for (scheme_cvar, inst_dim) in &inst.const_vars {
             let concrete = self.eval_const_dim(inst_dim, caller_subst, span);
-            out.const_vars.insert(*scheme_cvar, concrete);
+            let key = match self
+                .tc
+                .subst
+                .resolve_const_dim_lossy(&ConstDim::Var(*scheme_cvar))
+            {
+                ConstDim::Var(root) => root,
+                _ => *scheme_cvar,
+            };
+            out.const_vars.insert(key, concrete);
         }
         for (scheme_rr, inst_rr) in &inst.record_rows {
             let concrete = self.resolve_mono_record_row(*inst_rr, caller_subst, span);
-            out.record_rows.insert(*scheme_rr, concrete);
+            let key = self.tc.subst.find_record_row(*scheme_rr);
+            out.record_rows.insert(key, concrete);
         }
         for (scheme_vr, inst_vr) in &inst.variant_rows {
             let concrete = self.resolve_mono_variant_row(*inst_vr, caller_subst, span);
-            out.variant_rows.insert(*scheme_vr, concrete);
+            let key = self.tc.subst.find_variant_row(*scheme_vr);
+            out.variant_rows.insert(key, concrete);
         }
         out
     }
@@ -3633,12 +4617,12 @@ fn within_type_budget(ty: &HirType, depth: usize, remaining: &mut usize) -> bool
     match ty {
         HirType::Tuple(items) => items.iter().all(visit),
         HirType::Array(e, _)
-        | HirType::Vec(e)
+        | HirType::DynArray(e)
         | HirType::Weak(e)
         | HirType::RawVal(e)
         | HirType::Nullable(e)
         | HirType::CheckedOverflow(e) => visit(e),
-        HirType::Handle(_, k, v) | HirType::Map(k, v) => visit(k) && visit(v),
+        HirType::Handle(_, k, v) => visit(k) && visit(v),
         HirType::Record(fields) => fields.values().all(visit),
         HirType::Variant(arms) => arms.values().flatten().all(visit),
         HirType::Fn { params, ret } => params.iter().all(&mut visit) && visit(ret),

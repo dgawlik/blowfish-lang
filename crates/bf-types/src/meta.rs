@@ -352,7 +352,7 @@ impl TypeChecker<'_> {
                                 | "record"
                                 | "variant"
                                 | "newtype"
-                                | "vec"
+                                | "dyn_array"
                                 | "array"
                                 | "empty_array"
                                 | "nullable"
@@ -360,7 +360,6 @@ impl TypeChecker<'_> {
                                 | "bool"
                                 | "char"
                                 | "str"
-                                | "bytes"
                                 | "unit"
                                 | "f32"
                                 | "f64"
@@ -376,7 +375,6 @@ impl TypeChecker<'_> {
                                 | "u64"
                                 | "u128"
                                 | "usize"
-                                | "map"
                                 | "weak"
                                 | "opaque"
                                 | "other"
@@ -455,10 +453,10 @@ impl TypeChecker<'_> {
             let ty = match &operation {
                 R::Dispatch(_) if explicit_result => self.resolve_type_arg_as_type(&targs[1]),
                 R::Dispatch(_) => self.cur_ret_ty.clone(),
-                R::Map { .. } => Ty::Vec(Box::new(target.clone())),
+                R::Map { .. } => Ty::DynArray(Box::new(target.clone())),
                 R::Kind => Ty::str(),
                 R::Arity | R::FieldCount => Ty::int(IntKind::Usize),
-                R::FieldNames | R::TagNames => Ty::Vec(Box::new(Ty::str())),
+                R::FieldNames | R::TagNames => Ty::DynArray(Box::new(Ty::str())),
                 _ => target.clone(),
             };
             return TypedExpr {

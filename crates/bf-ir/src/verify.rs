@@ -320,9 +320,7 @@ pub fn verify_function_at_pass(
                     let allowed = matches!(
                         target,
                         IrType::Str
-                            | IrType::Bytes
-                            | IrType::Vec(_)
-                            | IrType::Map(_, _)
+                            | IrType::DynArray(_)
                             | IrType::RawVal(_)
                             | IrType::Handle(bf_hir::HandleKind::Thread, ..)
                             | IrType::Dyn(_)
@@ -428,7 +426,8 @@ pub fn verify_function_at_pass(
                     }
                 }
                 IrInst::AllocReuseRecord { token, ty, .. }
-                | IrInst::AllocReuseVariant { token, ty, .. } => {
+                | IrInst::AllocReuseVariant { token, ty, .. }
+                | IrInst::AllocReuseArray { token, ty, .. } => {
                     if let Some((_, _, tty)) = defs.get(token) {
                         let expected = IrType::ReuseToken(Box::new(ty.clone()));
                         if *tty != expected {
@@ -944,6 +943,22 @@ fn verify_rc_and_tokens(
                                 bb.id
                             ));
                         }
+                    }
+                    *owned.entry(*dst).or_insert(0) += 1;
+                }
+                IrInst::AllocReuseArray {
+                    dst, token, val, ..
+                } => {
+                    if !live_tokens.remove(token) {
+                        err(format!(
+                            "FBIP token error in {}: alloc_reuse_array consumes invalid or already-used token {token}",
+                            bb.id
+                        ));
+                    }
+                    if is_rc(*val)
+                        && let Err(e) = dec_owned(&mut owned, *val)
+                    {
+                        err(format!("RC error in {} (alloc_reuse_array val): {e}", bb.id));
                     }
                     *owned.entry(*dst).or_insert(0) += 1;
                 }

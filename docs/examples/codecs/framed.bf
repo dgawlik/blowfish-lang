@@ -6,63 +6,63 @@ use std::meta
 pub alias Result[T] = [#Ok(T) | #FrameError(Str)]
 
 pub interface ToWire {
-    fn pack(self) -> Bytes
+    fn pack(self) -> Array[u8]
 }
 
 pub interface FromWire {
-    fn unpack(raw: Bytes) -> [#Ok(Self) | #FrameError(Str)]
+    fn unpack(raw: Array[u8]) -> [#Ok(Self) | #FrameError(Str)]
 }
 
-pub fn to_value[T](value: T) -> Result[Bytes] {
+pub fn to_value[T](value: T) -> Result[Array[u8]] {
     meta.dispatch[T](value, {
         lift: ToWire, u64: encode_u64, str: encode_str, record: encode_record
     })
 }
 
-pub fn from_value[T](value: Bytes) -> Result[T] {
+pub fn from_value[T](value: Array[u8]) -> Result[T] {
     meta.dispatch[T](value, {
         via: FromWire, u64: decode_u64, str: decode_str, record: decode_record
     })
 }
 
-fn encode_u64(value: u64) -> Result[Bytes] {
-    let mut out = Bytes.with_capacity(8)
+fn encode_u64(value: u64) -> Result[Array[u8]] {
+    let mut out = Buffer.with_capacity(8)
     out.write_u64_le(value)
-    #Ok(out)
+    #Ok(out.to_array())
 }
 
-fn decode_u64(value: Bytes) -> Result[u64] {
+fn decode_u64(value: Array[u8]) -> Result[u64] {
     if value.len() != 8 { return #FrameError("expected eight bytes") }
-    match value.read_u64_le(0) {
+    match Buffer.from(value).read_u64_le(0) {
         #Ok(n) => #Ok(n)
         #OutOfBounds => #FrameError("invalid u64")
     }
 }
 
-fn encode_str(value: Str) -> Result[Bytes] { #Ok(Bytes.from(value)) }
+fn encode_str(value: Str) -> Result[Array[u8]] { #Ok(value.as_bytes()) }
 
-fn decode_str(value: Bytes) -> Result[Str] {
+fn decode_str(value: Array[u8]) -> Result[Str] {
     match Str.from_utf8(value) {
         #Ok(text) => #Ok(text)
         #InvalidUtf8(_) => #FrameError("invalid text")
     }
 }
 
-fn field_bytes[T](name: Str, index: usize, value: T) -> Result[Bytes] {
+fn field_bytes[T](name: Str, index: usize, value: T) -> Result[Array[u8]] {
     let _ = name
     let _ = index
     to_value(value)
 }
 
-fn decode_record[T](value: Bytes) -> Result[T] {
+fn decode_record[T](value: Array[u8]) -> Result[T] {
     check_record(value, meta.arity[T]())?
     #Ok(meta.try_build_fields[T](value, decode_field))
 }
 
-fn encode_record[T](value: T) -> Result[Bytes] {
-    let fields = meta.try_map_fields[Bytes](value, field_bytes)
+fn encode_record[T](value: T) -> Result[Array[u8]] {
+    let fields = meta.try_map_fields[Array[u8]](value, field_bytes)
     let mut end = (fields.len() + 1) * 4
-    let mut out = Bytes.with_capacity(end)
+    let mut out = Buffer.with_capacity(end)
     match end.try_to_u32() {
         #Ok(n) => out.write_u32_le(n)
         #Overflow => { return #FrameError("header too large") }
@@ -74,12 +74,12 @@ fn encode_record[T](value: T) -> Result[Bytes] {
             #Overflow => { return #FrameError("record too large") }
         }
     }
-    for data in fields { out.append(data) }
-    #Ok(out)
+    for data in fields { out.extend_from_array(data) }
+    #Ok(out.to_array())
 }
 
-fn offset(value: Bytes, index: usize) -> Result[usize] {
-    match value.read_u32_le(index * 4) {
+fn offset(value: Array[u8], index: usize) -> Result[usize] {
+    match Buffer.from(value).read_u32_le(index * 4) {
         #Ok(n) => {
             let end: usize = n
             #Ok(end)
@@ -89,7 +89,7 @@ fn offset(value: Bytes, index: usize) -> Result[usize] {
 }
 
 // Check the whole offset table before exposing any views of this record.
-fn check_record(value: Bytes, count: usize) -> Result[()] {
+fn check_record(value: Array[u8], count: usize) -> Result[()] {
     let mut start = (count + 1) * 4
     if offset(value, 0)? != start { return #FrameError("wrong schema") }
     for i in 0..count {
@@ -101,12 +101,12 @@ fn check_record(value: Bytes, count: usize) -> Result[()] {
     #Ok(())
 }
 
-fn decode_field[T](value: Bytes, name: Str, index: usize, optional: Bool) -> Result[T] {
+fn decode_field[T](value: Array[u8], name: Str, index: usize, optional: Bool) -> Result[T] {
     let _ = optional
     let start = offset(value, index)?
     let end = offset(value, index + 1)?
-    match value.slice(start..end) {
-        #Ok(data) => from_value[T](data)
-        #OutOfBounds => #FrameError("invalid field {name}")
+    if start > end or end > value.len() {
+        return #FrameError("invalid field {name}")
     }
+    from_value[T](value.slice(start..end))
 }

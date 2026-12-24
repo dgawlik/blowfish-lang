@@ -18,16 +18,16 @@ fn test_self_weak_edge() {
 }
 
 fn test_dead_byte_views() {
-    let mut buffer = Bytes.from("ab" + "cdef")
-    let view = Weak.new(buffer.slice(1..4)?)
-    let short = Weak.new(buffer.slice(1..3)?)
+    let mut buffer = ("ab" + "cdef").as_bytes()
+    let view = Weak.new(buffer.slice(1..4))
+    let short = Weak.new(buffer.slice(1..3))
     let saved = hash(view)
-    buffer.push(65)
+    buffer[0] = 65
     testing.assert(view.upgrade() == null)?
     testing.assert(not short.is_alive())?
     testing.assert(view != short)?
     testing.assert_eq(hash(view), saved)?
-    testing.assert_eq(buffer.len(), 7)?
+    testing.assert_eq(buffer.len(), 6)?
     #Ok(())
 }
 

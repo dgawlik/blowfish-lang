@@ -338,7 +338,7 @@ effect fn main() {
     );
     assert_eq!(
         normalize_newlines(&String::from_utf8(ok_out.stdout).unwrap()),
-        "[1, 2]\nb\"AB\\x00\"\nnull\n"
+        "[1, 2]\n[65, 66, 0]\nnull\n"
     );
 
     // 2. `main` returning `#Boom("kaboom")` exits with code 1 and prints formatted error to stderr

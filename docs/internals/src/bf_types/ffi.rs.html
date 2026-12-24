@@ -134,7 +134,7 @@ body > .bf-internals-bar {
 <a href=#72 id=72 data-nosnippet>72</a>    ///   nullable `RawPtr`, non-empty fixed-size arrays of C-compatible elements, and
 <a href=#73 id=73 data-nosnippet>73</a>    ///   non-empty, non-recursive `repr(C)` records whose fields are all required and
 <a href=#74 id=74 data-nosnippet>74</a>    ///   C-compatible.
-<a href=#75 id=75 data-nosnippet>75</a>    /// - **Rust ABI (`rust == true`)**: additionally accepts `Str`, `Bytes`, `Char`,
+<a href=#75 id=75 data-nosnippet>75</a>    /// - **Rust ABI (`rust == true`)**: additionally accepts `Str`, `Array[u8]`, `Char`,
 <a href=#76 id=76 data-nosnippet>76</a>    ///   `Unit`, nullable Rust-ABI types, and closed two-arm `#Ok(T)` / `#Err(E)`
 <a href=#77 id=77 data-nosnippet>77</a>    ///   variants (representing `Result&lt;T, E&gt;`).
 <a href=#78 id=78 data-nosnippet>78</a>    ///
@@ -152,135 +152,138 @@ body > .bf-internals-bar {
 <a href=#90 id=90 data-nosnippet>90</a>            Ty::Concrete(
 <a href=#91 id=91 data-nosnippet>91</a>                HirType::Int(<span class="kw">_</span>) | HirType::Float(<span class="kw">_</span>) | HirType::Bool | HirType::RawPtr(<span class="kw">_</span>),
 <a href=#92 id=92 data-nosnippet>92</a>            ) =&gt; <span class="bool-val">true</span>,
-<a href=#93 id=93 data-nosnippet>93</a>            Ty::Concrete(HirType::Str | HirType::Bytes | HirType::Char | HirType::Unit) =&gt; rust,
-<a href=#94 id=94 data-nosnippet>94</a>            Ty::Nullable(v) =&gt; {
-<a href=#95 id=95 data-nosnippet>95</a>                <span class="kw">if </span>rust {
-<a href=#96 id=96 data-nosnippet>96</a>                    <span class="self">self</span>.abi_type(v, <span class="bool-val">true</span>, seen)
-<a href=#97 id=97 data-nosnippet>97</a>                } <span class="kw">else </span>{
-<a href=#98 id=98 data-nosnippet>98</a>                    <span class="comment">// C ABI only models nullability for raw pointers (nullable pointer niche).
-<a href=#99 id=99 data-nosnippet>99</a>                    </span><span class="macro">matches!</span>(v.as_ref(), Ty::Concrete(HirType::RawPtr(<span class="kw">_</span>)))
-<a href=#100 id=100 data-nosnippet>100</a>                }
-<a href=#101 id=101 data-nosnippet>101</a>            }
-<a href=#102 id=102 data-nosnippet>102</a>            <span class="comment">// Fixed-size arrays always lay out elements contiguously under C ABI rules.
-<a href=#103 id=103 data-nosnippet>103</a>            </span>Ty::Array(v, ConstDim::Concrete(n)) =&gt; <span class="kw-2">*</span>n &gt; <span class="number">0 </span>&amp;&amp; <span class="self">self</span>.abi_type(v, <span class="bool-val">false</span>, seen),
-<a href=#104 id=104 data-nosnippet>104</a>            Ty::Nominal { def_id, .. } <span class="kw">if </span><span class="self">self</span>.repr_c(<span class="kw-2">*</span>def_id) &amp;&amp; seen.insert(<span class="kw-2">*</span>def_id) =&gt; {
-<a href=#105 id=105 data-nosnippet>105</a>                <span class="comment">// Only non-empty, non-optional records qualify as `repr(C)`; ADTs and newtypes are rejected.
-<a href=#106 id=106 data-nosnippet>106</a>                </span><span class="kw">let </span>ok = <span class="kw">match </span><span class="kw-2">&amp;</span><span class="self">self</span>.nominal_defs[def_id.<span class="number">0 </span><span class="kw">as </span>usize].body {
-<a href=#107 id=107 data-nosnippet>107</a>                    NominalBodyKind::Record(fields) =&gt; {
-<a href=#108 id=108 data-nosnippet>108</a>                        !fields.is_empty()
-<a href=#109 id=109 data-nosnippet>109</a>                            &amp;&amp; fields
-<a href=#110 id=110 data-nosnippet>110</a>                                .iter()
-<a href=#111 id=111 data-nosnippet>111</a>                                .all(|(<span class="kw">_</span>, f)| !f.optional &amp;&amp; <span class="self">self</span>.abi_type(<span class="kw-2">&amp;</span>f.ty, <span class="bool-val">false</span>, seen))
-<a href=#112 id=112 data-nosnippet>112</a>                    }
-<a href=#113 id=113 data-nosnippet>113</a>                    <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
-<a href=#114 id=114 data-nosnippet>114</a>                };
-<a href=#115 id=115 data-nosnippet>115</a>                <span class="comment">// Remove on unwind so shared (diamond) non-cyclic `repr(C)` fields remain valid
-<a href=#116 id=116 data-nosnippet>116</a>                // while true recursive cycles are rejected by `seen.insert`.
-<a href=#117 id=117 data-nosnippet>117</a>                </span>seen.remove(def_id);
-<a href=#118 id=118 data-nosnippet>118</a>                ok
-<a href=#119 id=119 data-nosnippet>119</a>            }
-<a href=#120 id=120 data-nosnippet>120</a>            Ty::Variant {
-<a href=#121 id=121 data-nosnippet>121</a>                arms,
-<a href=#122 id=122 data-nosnippet>122</a>                open_var: <span class="prelude-val">None</span>,
-<a href=#123 id=123 data-nosnippet>123</a>            } <span class="kw">if </span>rust =&gt; {
-<a href=#124 id=124 data-nosnippet>124</a>                <span class="comment">// Closed `#Ok(T) | #Err(E)` maps directly onto Rust's `Result&lt;T, E&gt;`.
-<a href=#125 id=125 data-nosnippet>125</a>                </span>arms.len() == <span class="number">2
-<a href=#126 id=126 data-nosnippet>126</a>                    </span>&amp;&amp; [<span class="string">"Ok"</span>, <span class="string">"Err"</span>].iter().all(|k| {
-<a href=#127 id=127 data-nosnippet>127</a>                        arms.get(<span class="kw-2">*</span>k)
-<a href=#128 id=128 data-nosnippet>128</a>                            .is_some_and(|p| p.len() == <span class="number">1 </span>&amp;&amp; <span class="self">self</span>.abi_type(<span class="kw-2">&amp;</span>p[<span class="number">0</span>], <span class="bool-val">true</span>, seen))
-<a href=#129 id=129 data-nosnippet>129</a>                    })
-<a href=#130 id=130 data-nosnippet>130</a>            }
-<a href=#131 id=131 data-nosnippet>131</a>            <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
-<a href=#132 id=132 data-nosnippet>132</a>        }
-<a href=#133 id=133 data-nosnippet>133</a>    }
-<a href=#134 id=134 data-nosnippet>134</a>    <span class="doccomment">/// Validates that a `repr(C)` nominal type declaration has a concrete, non-recursive
-<a href=#135 id=135 data-nosnippet>135</a>    /// C-compatible record layout.
-<a href=#136 id=136 data-nosnippet>136</a>    ///
-<a href=#137 id=137 data-nosnippet>137</a>    /// Called after nominal bodies are resolved and before monomorphization. Non-`repr(C)`
-<a href=#138 id=138 data-nosnippet>138</a>    /// declarations are ignored.
+<a href=#93 id=93 data-nosnippet>93</a>            Ty::Concrete(HirType::Str | HirType::Char | HirType::Unit) =&gt; rust,
+<a href=#94 id=94 data-nosnippet>94</a>            Ty::DynArray(inner) =&gt; {
+<a href=#95 id=95 data-nosnippet>95</a>                rust &amp;&amp; <span class="macro">matches!</span>(<span class="self">self</span>.subst.resolve(inner), Ty::Concrete(HirType::Int(IntKind::U8)))
+<a href=#96 id=96 data-nosnippet>96</a>            }
+<a href=#97 id=97 data-nosnippet>97</a>            Ty::Nullable(v) =&gt; {
+<a href=#98 id=98 data-nosnippet>98</a>                <span class="kw">if </span>rust {
+<a href=#99 id=99 data-nosnippet>99</a>                    <span class="self">self</span>.abi_type(v, <span class="bool-val">true</span>, seen)
+<a href=#100 id=100 data-nosnippet>100</a>                } <span class="kw">else </span>{
+<a href=#101 id=101 data-nosnippet>101</a>                    <span class="comment">// C ABI only models nullability for raw pointers (nullable pointer niche).
+<a href=#102 id=102 data-nosnippet>102</a>                    </span><span class="macro">matches!</span>(v.as_ref(), Ty::Concrete(HirType::RawPtr(<span class="kw">_</span>)))
+<a href=#103 id=103 data-nosnippet>103</a>                }
+<a href=#104 id=104 data-nosnippet>104</a>            }
+<a href=#105 id=105 data-nosnippet>105</a>            <span class="comment">// Fixed-size arrays always lay out elements contiguously under C ABI rules.
+<a href=#106 id=106 data-nosnippet>106</a>            </span>Ty::Array(v, ConstDim::Concrete(n)) =&gt; <span class="kw-2">*</span>n &gt; <span class="number">0 </span>&amp;&amp; <span class="self">self</span>.abi_type(v, <span class="bool-val">false</span>, seen),
+<a href=#107 id=107 data-nosnippet>107</a>            Ty::Nominal { def_id, .. } <span class="kw">if </span><span class="self">self</span>.repr_c(<span class="kw-2">*</span>def_id) &amp;&amp; seen.insert(<span class="kw-2">*</span>def_id) =&gt; {
+<a href=#108 id=108 data-nosnippet>108</a>                <span class="comment">// Only non-empty, non-optional records qualify as `repr(C)`; ADTs and newtypes are rejected.
+<a href=#109 id=109 data-nosnippet>109</a>                </span><span class="kw">let </span>ok = <span class="kw">match </span><span class="kw-2">&amp;</span><span class="self">self</span>.nominal_defs[def_id.<span class="number">0 </span><span class="kw">as </span>usize].body {
+<a href=#110 id=110 data-nosnippet>110</a>                    NominalBodyKind::Record(fields) =&gt; {
+<a href=#111 id=111 data-nosnippet>111</a>                        !fields.is_empty()
+<a href=#112 id=112 data-nosnippet>112</a>                            &amp;&amp; fields
+<a href=#113 id=113 data-nosnippet>113</a>                                .iter()
+<a href=#114 id=114 data-nosnippet>114</a>                                .all(|(<span class="kw">_</span>, f)| !f.optional &amp;&amp; <span class="self">self</span>.abi_type(<span class="kw-2">&amp;</span>f.ty, <span class="bool-val">false</span>, seen))
+<a href=#115 id=115 data-nosnippet>115</a>                    }
+<a href=#116 id=116 data-nosnippet>116</a>                    <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
+<a href=#117 id=117 data-nosnippet>117</a>                };
+<a href=#118 id=118 data-nosnippet>118</a>                <span class="comment">// Remove on unwind so shared (diamond) non-cyclic `repr(C)` fields remain valid
+<a href=#119 id=119 data-nosnippet>119</a>                // while true recursive cycles are rejected by `seen.insert`.
+<a href=#120 id=120 data-nosnippet>120</a>                </span>seen.remove(def_id);
+<a href=#121 id=121 data-nosnippet>121</a>                ok
+<a href=#122 id=122 data-nosnippet>122</a>            }
+<a href=#123 id=123 data-nosnippet>123</a>            Ty::Variant {
+<a href=#124 id=124 data-nosnippet>124</a>                arms,
+<a href=#125 id=125 data-nosnippet>125</a>                open_var: <span class="prelude-val">None</span>,
+<a href=#126 id=126 data-nosnippet>126</a>            } <span class="kw">if </span>rust =&gt; {
+<a href=#127 id=127 data-nosnippet>127</a>                <span class="comment">// Closed `#Ok(T) | #Err(E)` maps directly onto Rust's `Result&lt;T, E&gt;`.
+<a href=#128 id=128 data-nosnippet>128</a>                </span>arms.len() == <span class="number">2
+<a href=#129 id=129 data-nosnippet>129</a>                    </span>&amp;&amp; [<span class="string">"Ok"</span>, <span class="string">"Err"</span>].iter().all(|k| {
+<a href=#130 id=130 data-nosnippet>130</a>                        arms.get(<span class="kw-2">*</span>k)
+<a href=#131 id=131 data-nosnippet>131</a>                            .is_some_and(|p| p.len() == <span class="number">1 </span>&amp;&amp; <span class="self">self</span>.abi_type(<span class="kw-2">&amp;</span>p[<span class="number">0</span>], <span class="bool-val">true</span>, seen))
+<a href=#132 id=132 data-nosnippet>132</a>                    })
+<a href=#133 id=133 data-nosnippet>133</a>            }
+<a href=#134 id=134 data-nosnippet>134</a>            <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
+<a href=#135 id=135 data-nosnippet>135</a>        }
+<a href=#136 id=136 data-nosnippet>136</a>    }
+<a href=#137 id=137 data-nosnippet>137</a>    <span class="doccomment">/// Validates that a `repr(C)` nominal type declaration has a concrete, non-recursive
+<a href=#138 id=138 data-nosnippet>138</a>    /// C-compatible record layout.
 <a href=#139 id=139 data-nosnippet>139</a>    ///
-<a href=#140 id=140 data-nosnippet>140</a>    /// # Arguments
-<a href=#141 id=141 data-nosnippet>141</a>    /// - `td`: AST declaration for the nominal type.
-<a href=#142 id=142 data-nosnippet>142</a>    /// - `id`: Resolved [`NominalDefId`] corresponding to `td`.
-<a href=#143 id=143 data-nosnippet>143</a>    ///
-<a href=#144 id=144 data-nosnippet>144</a>    /// # Diagnostics
-<a href=#145 id=145 data-nosnippet>145</a>    /// Emits `E_REPR_C` if `td.repr_c` is set and the declaration either has generic
-<a href=#146 id=146 data-nosnippet>146</a>    /// type/const parameters or fails [`Self::abi_type`] under the C ABI.
-<a href=#147 id=147 data-nosnippet>147</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>validate_repr(<span class="kw-2">&amp;mut </span><span class="self">self</span>, td: <span class="kw-2">&amp;</span>ast::TypeDecl, id: NominalDefId) {
-<a href=#148 id=148 data-nosnippet>148</a>        <span class="comment">// Generic `repr(C)` declarations are rejected up front, so empty type/const args
-<a href=#149 id=149 data-nosnippet>149</a>        // accurately represent the validated nominal instance.
-<a href=#150 id=150 data-nosnippet>150</a>        </span><span class="kw">if </span>td.repr_c
-<a href=#151 id=151 data-nosnippet>151</a>            &amp;&amp; (!td.type_params.is_empty()
-<a href=#152 id=152 data-nosnippet>152</a>                || !<span class="self">self</span>.abi_type(
-<a href=#153 id=153 data-nosnippet>153</a>                    <span class="kw-2">&amp;</span>Ty::Nominal {
-<a href=#154 id=154 data-nosnippet>154</a>                        def_id: id,
-<a href=#155 id=155 data-nosnippet>155</a>                        args: <span class="macro">vec!</span>[],
-<a href=#156 id=156 data-nosnippet>156</a>                        const_args: <span class="macro">vec!</span>[],
-<a href=#157 id=157 data-nosnippet>157</a>                    },
-<a href=#158 id=158 data-nosnippet>158</a>                    <span class="bool-val">false</span>,
-<a href=#159 id=159 data-nosnippet>159</a>                    <span class="kw-2">&amp;mut </span>HashSet::new(),
-<a href=#160 id=160 data-nosnippet>160</a>                ))
-<a href=#161 id=161 data-nosnippet>161</a>        {
-<a href=#162 id=162 data-nosnippet>162</a>            <span class="self">self</span>.diags.error(
-<a href=#163 id=163 data-nosnippet>163</a>                <span class="string">"E_REPR_C"</span>,
-<a href=#164 id=164 data-nosnippet>164</a>                <span class="string">"repr(C) requires a concrete, non-recursive record of C-compatible fields"</span>,
-<a href=#165 id=165 data-nosnippet>165</a>                td.span,
-<a href=#166 id=166 data-nosnippet>166</a>            )
-<a href=#167 id=167 data-nosnippet>167</a>        }
-<a href=#168 id=168 data-nosnippet>168</a>    }
-<a href=#169 id=169 data-nosnippet>169</a>    <span class="doccomment">/// Validates an `extern` function declaration's signature constraints and ABI types,
-<a href=#170 id=170 data-nosnippet>170</a>    /// and rejects `ref` parameter modifiers on non-`extern` functions.
-<a href=#171 id=171 data-nosnippet>171</a>    ///
-<a href=#172 id=172 data-nosnippet>172</a>    /// Called after resolving parameter and return types for function signature `idx`.
-<a href=#173 id=173 data-nosnippet>173</a>    /// Non-foreign functions exit early after verifying `f.refs` is empty.
+<a href=#140 id=140 data-nosnippet>140</a>    /// Called after nominal bodies are resolved and before monomorphization. Non-`repr(C)`
+<a href=#141 id=141 data-nosnippet>141</a>    /// declarations are ignored.
+<a href=#142 id=142 data-nosnippet>142</a>    ///
+<a href=#143 id=143 data-nosnippet>143</a>    /// # Arguments
+<a href=#144 id=144 data-nosnippet>144</a>    /// - `td`: AST declaration for the nominal type.
+<a href=#145 id=145 data-nosnippet>145</a>    /// - `id`: Resolved [`NominalDefId`] corresponding to `td`.
+<a href=#146 id=146 data-nosnippet>146</a>    ///
+<a href=#147 id=147 data-nosnippet>147</a>    /// # Diagnostics
+<a href=#148 id=148 data-nosnippet>148</a>    /// Emits `E_REPR_C` if `td.repr_c` is set and the declaration either has generic
+<a href=#149 id=149 data-nosnippet>149</a>    /// type/const parameters or fails [`Self::abi_type`] under the C ABI.
+<a href=#150 id=150 data-nosnippet>150</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>validate_repr(<span class="kw-2">&amp;mut </span><span class="self">self</span>, td: <span class="kw-2">&amp;</span>ast::TypeDecl, id: NominalDefId) {
+<a href=#151 id=151 data-nosnippet>151</a>        <span class="comment">// Generic `repr(C)` declarations are rejected up front, so empty type/const args
+<a href=#152 id=152 data-nosnippet>152</a>        // accurately represent the validated nominal instance.
+<a href=#153 id=153 data-nosnippet>153</a>        </span><span class="kw">if </span>td.repr_c
+<a href=#154 id=154 data-nosnippet>154</a>            &amp;&amp; (!td.type_params.is_empty()
+<a href=#155 id=155 data-nosnippet>155</a>                || !<span class="self">self</span>.abi_type(
+<a href=#156 id=156 data-nosnippet>156</a>                    <span class="kw-2">&amp;</span>Ty::Nominal {
+<a href=#157 id=157 data-nosnippet>157</a>                        def_id: id,
+<a href=#158 id=158 data-nosnippet>158</a>                        args: <span class="macro">vec!</span>[],
+<a href=#159 id=159 data-nosnippet>159</a>                        const_args: <span class="macro">vec!</span>[],
+<a href=#160 id=160 data-nosnippet>160</a>                    },
+<a href=#161 id=161 data-nosnippet>161</a>                    <span class="bool-val">false</span>,
+<a href=#162 id=162 data-nosnippet>162</a>                    <span class="kw-2">&amp;mut </span>HashSet::new(),
+<a href=#163 id=163 data-nosnippet>163</a>                ))
+<a href=#164 id=164 data-nosnippet>164</a>        {
+<a href=#165 id=165 data-nosnippet>165</a>            <span class="self">self</span>.diags.error(
+<a href=#166 id=166 data-nosnippet>166</a>                <span class="string">"E_REPR_C"</span>,
+<a href=#167 id=167 data-nosnippet>167</a>                <span class="string">"repr(C) requires a concrete, non-recursive record of C-compatible fields"</span>,
+<a href=#168 id=168 data-nosnippet>168</a>                td.span,
+<a href=#169 id=169 data-nosnippet>169</a>            )
+<a href=#170 id=170 data-nosnippet>170</a>        }
+<a href=#171 id=171 data-nosnippet>171</a>    }
+<a href=#172 id=172 data-nosnippet>172</a>    <span class="doccomment">/// Validates an `extern` function declaration's signature constraints and ABI types,
+<a href=#173 id=173 data-nosnippet>173</a>    /// and rejects `ref` parameter modifiers on non-`extern` functions.
 <a href=#174 id=174 data-nosnippet>174</a>    ///
-<a href=#175 id=175 data-nosnippet>175</a>    /// # Arguments
-<a href=#176 id=176 data-nosnippet>176</a>    /// - `f`: AST function declaration being validated.
-<a href=#177 id=177 data-nosnippet>177</a>    /// - `idx`: Index of the corresponding resolved signature in `self.fn_sigs`.
-<a href=#178 id=178 data-nosnippet>178</a>    ///
-<a href=#179 id=179 data-nosnippet>179</a>    /// # Diagnostics
-<a href=#180 id=180 data-nosnippet>180</a>    /// - `E_FFI_REF`: A non-`extern` function uses `ref` parameters.
-<a href=#181 id=181 data-nosnippet>181</a>    /// - `E_FFI_SIGNATURE`: An `extern` function is generic, is an associated function,
-<a href=#182 id=182 data-nosnippet>182</a>    ///   has untyped parameters, combines `ref` and `mut` on the same parameter, or
-<a href=#183 id=183 data-nosnippet>183</a>    ///   specifies an invalid `source` name (empty or containing characters outside ASCII
-<a href=#184 id=184 data-nosnippet>184</a>    ///   alphanumerics, `-`, and `_`).
-<a href=#185 id=185 data-nosnippet>185</a>    /// - `E_FFI_TYPE`: Any parameter type is incompatible with the selected ABI
-<a href=#186 id=186 data-nosnippet>186</a>    ///   (`"rust"` vs. C), or the return type is neither ABI-compatible nor `Unit`
-<a href=#187 id=187 data-nosnippet>187</a>    ///   (permitted in the C ABI to represent `void`).
-<a href=#188 id=188 data-nosnippet>188</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>validate_foreign(<span class="kw-2">&amp;mut </span><span class="self">self</span>, f: <span class="kw-2">&amp;</span>ast::FnDecl, idx: usize) {
-<a href=#189 id=189 data-nosnippet>189</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(ext) = <span class="kw-2">&amp;</span>f.foreign <span class="kw">else </span>{
-<a href=#190 id=190 data-nosnippet>190</a>            <span class="kw">if </span>!f.refs.is_empty() {
-<a href=#191 id=191 data-nosnippet>191</a>                <span class="self">self</span>.diags
-<a href=#192 id=192 data-nosnippet>192</a>                    .error(<span class="string">"E_FFI_REF"</span>, <span class="string">"ref parameters require extern"</span>, f.span)
-<a href=#193 id=193 data-nosnippet>193</a>            }
-<a href=#194 id=194 data-nosnippet>194</a>            <span class="kw">return</span>;
-<a href=#195 id=195 data-nosnippet>195</a>        };
-<a href=#196 id=196 data-nosnippet>196</a>        <span class="kw">let </span>sig = <span class="kw-2">&amp;</span><span class="self">self</span>.fn_sigs[idx];
-<a href=#197 id=197 data-nosnippet>197</a>        <span class="kw">let </span>rust = ext.abi == <span class="string">"rust"</span>;
-<a href=#198 id=198 data-nosnippet>198</a>
-<a href=#199 id=199 data-nosnippet>199</a>        <span class="comment">// Both signature-level and type-level checks run so callers receive all FFI errors in one pass.
-<a href=#200 id=200 data-nosnippet>200</a>        </span><span class="kw">if </span>!f.type_params.is_empty()
-<a href=#201 id=201 data-nosnippet>201</a>            || f.assoc_type.is_some()
-<a href=#202 id=202 data-nosnippet>202</a>            || f.params.iter().any(|p| p.ty.is_none())
-<a href=#203 id=203 data-nosnippet>203</a>            || f.refs.iter().any(|<span class="kw-2">&amp;</span>i| f.params[i].is_mut)
-<a href=#204 id=204 data-nosnippet>204</a>            || ext.source.as_ref().is_some_and(|s| {
-<a href=#205 id=205 data-nosnippet>205</a>                s.is_empty()
-<a href=#206 id=206 data-nosnippet>206</a>                    || !s
-<a href=#207 id=207 data-nosnippet>207</a>                        .bytes()
-<a href=#208 id=208 data-nosnippet>208</a>                        .all(|c| c.is_ascii_alphanumeric() || <span class="macro">matches!</span>(c, <span class="string">b'-' </span>| <span class="string">b'_'</span>))
-<a href=#209 id=209 data-nosnippet>209</a>            })
-<a href=#210 id=210 data-nosnippet>210</a>        {
-<a href=#211 id=211 data-nosnippet>211</a>            <span class="self">self</span>.diags.error(<span class="string">"E_FFI_SIGNATURE"</span>,<span class="string">"foreign functions require concrete typed parameters, a valid source and disjoint ref/mut modes"</span>,f.span)
-<a href=#212 id=212 data-nosnippet>212</a>        }
-<a href=#213 id=213 data-nosnippet>213</a>        <span class="kw">let </span>valid = |t: <span class="kw-2">&amp;</span>Ty| <span class="self">self</span>.abi_type(t, rust, <span class="kw-2">&amp;mut </span>HashSet::new());
-<a href=#214 id=214 data-nosnippet>214</a>        <span class="comment">// `Ty::unit()` is permitted specifically in return position to model C `void`.
-<a href=#215 id=215 data-nosnippet>215</a>        </span><span class="kw">if </span>sig.params.iter().any(|(<span class="kw">_</span>, <span class="kw">_</span>, <span class="kw">_</span>, t)| !valid(t))
-<a href=#216 id=216 data-nosnippet>216</a>            || !(valid(<span class="kw-2">&amp;</span>sig.ret_ty) || sig.ret_ty == Ty::unit())
-<a href=#217 id=217 data-nosnippet>217</a>        {
-<a href=#218 id=218 data-nosnippet>218</a>            <span class="self">self</span>.diags.error(<span class="string">"E_FFI_TYPE"</span>,<span class="string">"unsupported foreign signature. C accepts scalars, RawPtr and repr(C) records. Use extern rust for buffers and Result"</span>,f.span)
-<a href=#219 id=219 data-nosnippet>219</a>        }
-<a href=#220 id=220 data-nosnippet>220</a>    }
-<a href=#221 id=221 data-nosnippet>221</a>}
+<a href=#175 id=175 data-nosnippet>175</a>    /// Called after resolving parameter and return types for function signature `idx`.
+<a href=#176 id=176 data-nosnippet>176</a>    /// Non-foreign functions exit early after verifying `f.refs` is empty.
+<a href=#177 id=177 data-nosnippet>177</a>    ///
+<a href=#178 id=178 data-nosnippet>178</a>    /// # Arguments
+<a href=#179 id=179 data-nosnippet>179</a>    /// - `f`: AST function declaration being validated.
+<a href=#180 id=180 data-nosnippet>180</a>    /// - `idx`: Index of the corresponding resolved signature in `self.fn_sigs`.
+<a href=#181 id=181 data-nosnippet>181</a>    ///
+<a href=#182 id=182 data-nosnippet>182</a>    /// # Diagnostics
+<a href=#183 id=183 data-nosnippet>183</a>    /// - `E_FFI_REF`: A non-`extern` function uses `ref` parameters.
+<a href=#184 id=184 data-nosnippet>184</a>    /// - `E_FFI_SIGNATURE`: An `extern` function is generic, is an associated function,
+<a href=#185 id=185 data-nosnippet>185</a>    ///   has untyped parameters, combines `ref` and `mut` on the same parameter, or
+<a href=#186 id=186 data-nosnippet>186</a>    ///   specifies an invalid `source` name (empty or containing characters outside ASCII
+<a href=#187 id=187 data-nosnippet>187</a>    ///   alphanumerics, `-`, and `_`).
+<a href=#188 id=188 data-nosnippet>188</a>    /// - `E_FFI_TYPE`: Any parameter type is incompatible with the selected ABI
+<a href=#189 id=189 data-nosnippet>189</a>    ///   (`"rust"` vs. C), or the return type is neither ABI-compatible nor `Unit`
+<a href=#190 id=190 data-nosnippet>190</a>    ///   (permitted in the C ABI to represent `void`).
+<a href=#191 id=191 data-nosnippet>191</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>validate_foreign(<span class="kw-2">&amp;mut </span><span class="self">self</span>, f: <span class="kw-2">&amp;</span>ast::FnDecl, idx: usize) {
+<a href=#192 id=192 data-nosnippet>192</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(ext) = <span class="kw-2">&amp;</span>f.foreign <span class="kw">else </span>{
+<a href=#193 id=193 data-nosnippet>193</a>            <span class="kw">if </span>!f.refs.is_empty() {
+<a href=#194 id=194 data-nosnippet>194</a>                <span class="self">self</span>.diags
+<a href=#195 id=195 data-nosnippet>195</a>                    .error(<span class="string">"E_FFI_REF"</span>, <span class="string">"ref parameters require extern"</span>, f.span)
+<a href=#196 id=196 data-nosnippet>196</a>            }
+<a href=#197 id=197 data-nosnippet>197</a>            <span class="kw">return</span>;
+<a href=#198 id=198 data-nosnippet>198</a>        };
+<a href=#199 id=199 data-nosnippet>199</a>        <span class="kw">let </span>sig = <span class="kw-2">&amp;</span><span class="self">self</span>.fn_sigs[idx];
+<a href=#200 id=200 data-nosnippet>200</a>        <span class="kw">let </span>rust = ext.abi == <span class="string">"rust"</span>;
+<a href=#201 id=201 data-nosnippet>201</a>
+<a href=#202 id=202 data-nosnippet>202</a>        <span class="comment">// Both signature-level and type-level checks run so callers receive all FFI errors in one pass.
+<a href=#203 id=203 data-nosnippet>203</a>        </span><span class="kw">if </span>!f.type_params.is_empty()
+<a href=#204 id=204 data-nosnippet>204</a>            || f.assoc_type.is_some()
+<a href=#205 id=205 data-nosnippet>205</a>            || f.params.iter().any(|p| p.ty.is_none())
+<a href=#206 id=206 data-nosnippet>206</a>            || f.refs.iter().any(|<span class="kw-2">&amp;</span>i| f.params[i].is_mut)
+<a href=#207 id=207 data-nosnippet>207</a>            || ext.source.as_ref().is_some_and(|s| {
+<a href=#208 id=208 data-nosnippet>208</a>                s.is_empty()
+<a href=#209 id=209 data-nosnippet>209</a>                    || !s
+<a href=#210 id=210 data-nosnippet>210</a>                        .bytes()
+<a href=#211 id=211 data-nosnippet>211</a>                        .all(|c| c.is_ascii_alphanumeric() || <span class="macro">matches!</span>(c, <span class="string">b'-' </span>| <span class="string">b'_'</span>))
+<a href=#212 id=212 data-nosnippet>212</a>            })
+<a href=#213 id=213 data-nosnippet>213</a>        {
+<a href=#214 id=214 data-nosnippet>214</a>            <span class="self">self</span>.diags.error(<span class="string">"E_FFI_SIGNATURE"</span>,<span class="string">"foreign functions require concrete typed parameters, a valid source and disjoint ref/mut modes"</span>,f.span)
+<a href=#215 id=215 data-nosnippet>215</a>        }
+<a href=#216 id=216 data-nosnippet>216</a>        <span class="kw">let </span>valid = |t: <span class="kw-2">&amp;</span>Ty| <span class="self">self</span>.abi_type(t, rust, <span class="kw-2">&amp;mut </span>HashSet::new());
+<a href=#217 id=217 data-nosnippet>217</a>        <span class="comment">// `Ty::unit()` is permitted specifically in return position to model C `void`.
+<a href=#218 id=218 data-nosnippet>218</a>        </span><span class="kw">if </span>sig.params.iter().any(|(<span class="kw">_</span>, <span class="kw">_</span>, <span class="kw">_</span>, t)| !valid(t))
+<a href=#219 id=219 data-nosnippet>219</a>            || !(valid(<span class="kw-2">&amp;</span>sig.ret_ty) || sig.ret_ty == Ty::unit())
+<a href=#220 id=220 data-nosnippet>220</a>        {
+<a href=#221 id=221 data-nosnippet>221</a>            <span class="self">self</span>.diags.error(<span class="string">"E_FFI_TYPE"</span>,<span class="string">"unsupported foreign signature. C accepts scalars, RawPtr and repr(C) records. Use extern rust for buffers and Result"</span>,f.span)
+<a href=#222 id=222 data-nosnippet>222</a>        }
+<a href=#223 id=223 data-nosnippet>223</a>    }
+<a href=#224 id=224 data-nosnippet>224</a>}
 </code></pre></div></section></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
   <a class="bf-brand" data-bf-href="index.html" href="index.html">
     <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">

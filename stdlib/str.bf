@@ -2,21 +2,21 @@
 
 // Internal slices always start and end at proven UTF-8 boundaries. An
 // invalid range is a programming error, not an empty string.
-fn view(data: Bytes, start: usize, end: usize) -> Bytes {
-    match data.slice(start..end) {
-        #Ok(v) => v
-        #OutOfBounds => panic("invalid string range")
+fn view(data: Array[u8], start: usize, end: usize) -> Array[u8] {
+    if start > end or end > data.len() {
+        panic("invalid string range")
     }
+    data.slice(start..end)
 }
 
-fn decode(data: Bytes) -> Str {
+fn decode(data: Array[u8]) -> Str {
     match Str.from_utf8(data) {
         #Ok(text) => text
         #InvalidUtf8(_) => panic("invalid string boundary")
     }
 }
 
-fn slice_utf8(data: Bytes, start: usize, end: usize) -> Str {
+fn slice_utf8(data: Array[u8], start: usize, end: usize) -> Str {
     data.view(start, end).decode()
 }
 
@@ -25,12 +25,12 @@ pub fn repeat(text: Str, n: usize) -> Str {
     if n == 0 or text.is_empty() {
         return ""
     }
-    let src = Bytes.from(text)
-    let mut out = Bytes.with_capacity(src.len() * n)
+    let src = text.as_bytes()
+    let mut out = Buffer.with_capacity(src.len() * n)
     for _ in 0..n {
-        out.append(src)
+        out.extend_from_array(src)
     }
-    out.decode()
+    out.to_array().decode()
 }
 
 /// Join a vector of strings with `sep` placed between adjacent elements.
@@ -39,21 +39,21 @@ pub fn join(parts: Vec[Str], sep: Str) -> Str {
     if count == 0 {
         return ""
     }
-    let sep_bytes = Bytes.from(sep)
-    let mut out = Bytes.new()
+    let sep_bytes = sep.as_bytes()
+    let mut out = Buffer.new()
     for i in 0..count {
         if i > 0 {
-            out.append(sep_bytes)
+            out.extend_from_array(sep_bytes)
         }
-        out.append(Bytes.from(parts[i]))
+        out.extend_from_array(parts[i].as_bytes())
     }
-    out.decode()
+    out.to_array().decode()
 }
 
 /// Return `true` when `text` starts with `prefix`.
 pub fn starts_with(text: Str, prefix: Str) -> Bool {
-    let tb = Bytes.from(text)
-    let pb = Bytes.from(prefix)
+    let tb = text.as_bytes()
+    let pb = prefix.as_bytes()
     let plen = pb.len()
     if plen > tb.len() {
         return false
@@ -68,8 +68,8 @@ pub fn starts_with(text: Str, prefix: Str) -> Bool {
 
 /// Return `true` when `text` ends with `suffix`.
 pub fn ends_with(text: Str, suffix: Str) -> Bool {
-    let tb = Bytes.from(text)
-    let sb = Bytes.from(suffix)
+    let tb = text.as_bytes()
+    let sb = suffix.as_bytes()
     let slen = sb.len()
     let tlen = tb.len()
     if slen > tlen {
@@ -101,16 +101,16 @@ impl Pattern for Char {
 // A complete UTF-8 pattern can only match at character boundaries. Work
 // directly on the shared buffers, translating positions only for find/rfind.
 // The cursor counts bytes consumed from the chosen end of the string.
-type Search = { text: Str, data: Bytes, needle: Bytes, back: Bool, prefix: Vec[usize], cursor: usize }
+type Search = { text: Str, data: Array[u8], needle: Array[u8], back: Bool, prefix: Vec[usize], cursor: usize }
 
-fn scan_byte(data: Bytes, i: usize, back: Bool) -> u8 {
+fn scan_byte(data: Array[u8], i: usize, back: Bool) -> u8 {
     if back { data[data.len() - 1 - i] } else { data[i] }
 }
 
 // KMP prefix lengths let us resume after a partial match without rescanning
 // the input. Reverse both scans for rightmost, non-overlapping matches.
 fn search(text: Str, pattern: Str, back: Bool) -> Search {
-    let needle = Bytes.from(pattern)
+    let needle = pattern.as_bytes()
     let mut prefix = Vec.new[usize]()
     if needle.len() > 1 and needle.len() <= text.byte_len() {
         prefix.push(0)
@@ -124,7 +124,7 @@ fn search(text: Str, pattern: Str, back: Bool) -> Search {
             prefix.push(matched)
         }
     }
-    Search { text: text, data: Bytes.from(text), needle: needle, back: back, prefix: prefix, cursor: 0 }
+    Search { text: text, data: text.as_bytes(), needle: needle, back: back, prefix: prefix, cursor: 0 }
 }
 
 fn next_match(mut scan: Search) -> usize? {
@@ -246,21 +246,21 @@ pub fn replacen[P: Pattern](text: Str, pattern: P, replacement: Str, limit: usiz
     if limit == 0 { return text }
     let needle = pattern.pattern_text()
     let mut scan = text.search(needle, false)
-    let insert = Bytes.from(replacement)
-    let mut out = Bytes.new()
+    let insert = replacement.as_bytes()
+    let mut out = Buffer.new()
     let mut start: usize = 0
     let mut count: usize = 0
     while count < limit {
         let at = scan.next_match()
         if at == null { break }
-        out.append(scan.data.view(start, at))
-        out.append(insert)
+        out.extend_from_array(scan.data.view(start, at))
+        out.extend_from_array(insert)
         start = at + needle.byte_len()
         count = count + 1
     }
     if count == 0 { return text }
-    out.append(scan.data.view(start, text.byte_len()))
-    out.decode()
+    out.extend_from_array(scan.data.view(start, text.byte_len()))
+    out.to_array().decode()
 }
 
 /// Replace all non-overlapping matches. An empty pattern inserts at every boundary.
@@ -272,14 +272,14 @@ pub fn replace[P: Pattern](text: Str, pattern: P, replacement: Str) -> Str {
 pub fn strip_prefix[P: Pattern](text: Str, pattern: P) -> Str? {
     let prefix = pattern.pattern_text()
     if not text.starts_with(prefix) { return null }
-    Bytes.from(text).slice_utf8(prefix.byte_len(), text.byte_len())
+    text.as_bytes().slice_utf8(prefix.byte_len(), text.byte_len())
 }
 
 /// Remove one matching suffix. A missing suffix returns null.
 pub fn strip_suffix[P: Pattern](text: Str, pattern: P) -> Str? {
     let suffix = pattern.pattern_text()
     if not text.ends_with(suffix) { return null }
-    Bytes.from(text).slice_utf8(0, text.byte_len() - suffix.byte_len())
+    text.as_bytes().slice_utf8(0, text.byte_len() - suffix.byte_len())
 }
 
 /// Select characters from start (inclusive) to end (exclusive).
@@ -289,7 +289,7 @@ pub fn substring(text: Str, start: usize, end: usize) -> [#Ok(Str) | #OutOfBound
 
 /// Split on runs of Unicode whitespace, skipping empty fields.
 pub fn split_whitespace(text: Str) -> Vec[Str] {
-    let data = Bytes.from(text)
+    let data = text.as_bytes()
     let mut parts = Vec.new[Str]()
     let mut start: usize? = null
     for (i, c) in text.char_indices() {
@@ -309,7 +309,7 @@ pub fn trim_start(text: Str) -> Str {
     for (i, c) in text.char_indices() {
         if not c.is_whitespace() {
             if i == 0 { return text }
-            return Bytes.from(text).slice_utf8(i, text.byte_len())
+            return text.as_bytes().slice_utf8(i, text.byte_len())
         }
     }
     ""
@@ -323,7 +323,7 @@ pub fn trim_end(text: Str) -> Str {
         else if trailing == null { trailing = i }
     }
     if trailing == null { return text }
-    Bytes.from(text).slice_utf8(0, trailing)
+    text.as_bytes().slice_utf8(0, trailing)
 }
 
 /// Remove leading and trailing Unicode whitespace.
@@ -340,7 +340,7 @@ pub fn is_blank(text: Str) -> Bool {
 /// Split `text` into lines (splitting on `'\n'` and stripping a trailing `'\r'`).
 pub fn lines(text: Str) -> Vec[Str] {
     let mut out = Vec.new[Str]()
-    let b = Bytes.from(text)
+    let b = text.as_bytes()
     let n = b.len()
     if n == 0 {
         return out

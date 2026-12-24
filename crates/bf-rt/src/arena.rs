@@ -24,12 +24,11 @@ use bf_hir::layout::{HEAP_HEADER_BYTES, align_up};
 use bf_hir::{FloatKind, IntKind, RangeKind};
 use bf_ir::{IrType, IrTypeDef, IrTypeDefKind};
 use bf_rt::{
-    ArrayOpsDesc, ClosureEnvOpsDesc, NewtypeOpsDesc, OPS_BOOL, OPS_BYTES, OPS_CHAR, OPS_F32,
-    OPS_F64, OPS_I8, OPS_I16, OPS_I32, OPS_I64, OPS_I128, OPS_RC_STATS, OPS_STR, OPS_U8, OPS_U16,
-    OPS_U32, OPS_U64, OPS_U128, OPS_UNIT, RecordFieldOps, RecordOpsDesc, TypeOps, VariantArmOps,
-    VariantOpsDesc, VariantPayloadOps, make_array_ops, make_closure_env_ops, make_fn_ops,
-    make_map_ops, make_newtype_ops, make_nullable_ops, make_rawval_ops, make_record_ops,
-    make_variant_ops, make_vec_ops,
+    ArrayOpsDesc, ClosureEnvOpsDesc, NewtypeOpsDesc, OPS_BOOL, OPS_CHAR, OPS_F32, OPS_F64, OPS_I8,
+    OPS_I16, OPS_I32, OPS_I64, OPS_I128, OPS_RC_STATS, OPS_STR, OPS_U8, OPS_U16, OPS_U32, OPS_U64,
+    OPS_U128, OPS_UNIT, RecordFieldOps, RecordOpsDesc, TypeOps, VariantArmOps, VariantOpsDesc,
+    VariantPayloadOps, make_array_ops, make_closure_env_ops, make_dyn_array_ops, make_fn_ops,
+    make_newtype_ops, make_nullable_ops, make_rawval_ops, make_record_ops, make_variant_ops,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ptr;
@@ -386,21 +385,15 @@ impl TypeOpsArena {
                 bf_hir::HandleKind::Reply => bf_rt::Trace::Reply,
                 _ => bf_rt::Trace::Exclusive,
             })),
-            IrType::Bytes => &OPS_BYTES as *const TypeOps,
             IrType::Dyn(_) => self.alloc_ops(bf_rt::make_dyn_ops()),
             IrType::Fn { .. } => self.alloc_ops(make_fn_ops()),
             IrType::RcStats => &OPS_RC_STATS as *const TypeOps,
             IrType::Unit | IrType::Never | IrType::Range(RangeKind::Full, _) => {
                 &OPS_UNIT as *const TypeOps
             }
-            IrType::Vec(elem) => {
+            IrType::DynArray(elem) => {
                 let inner = self.get_or_build(elem, type_defs);
-                self.alloc_ops(make_vec_ops(inner))
-            }
-            IrType::Map(k, v) => {
-                let k_ops = self.get_or_build(k, type_defs);
-                let v_ops = self.get_or_build(v, type_defs);
-                self.alloc_ops(make_map_ops(k_ops, v_ops))
+                self.alloc_ops(make_dyn_array_ops(inner))
             }
             IrType::RawVal(elem) => {
                 let inner = self.get_or_build(elem, type_defs);

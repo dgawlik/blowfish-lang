@@ -10,7 +10,7 @@
 //!   tagged sidecar pointer to a [`crate::weak::SideTableEntry`] (odd values).
 //!
 //! It also exposes:
-//! - [`BfBufHeader`] and the immortal [`EMPTY_BUF_SENTINEL`] shared by `Str`, `Bytes`, and `Vec[T]`.
+//! - [`BfBufHeader`] and the immortal [`EMPTY_BUF_SENTINEL`] shared by `Str` and `Array[T]`.
 //! - Allocation primitives ([`bf_alloc`], [`try_alloc`], [`bf_free`]) backed by `mimalloc`.
 //! - Process-wide monotonic telemetry counters (`STAT_*`) and snapshot/diff helpers
 //!   ([`RcRawSnapshot`], [`RcStats`]) for `testing.rc_stats` and `testing.assert_no_leaks`.
@@ -29,15 +29,14 @@ pub struct BfHeader {
     pub header: i64,
 }
 
-/// Flexible buffer header shared by `Str`, `Bytes` backing buffers, and `Vec[T]`
-/// (`LANGUAGE.md §8.2`).
+/// Flexible buffer header shared by `Str` and `Array[T]` (`LANGUAGE.md §8.2`).
 ///
 /// Occupies exactly 24 bytes immediately preceding the inline element data:
 /// `[ header: i64 | cap: usize | init_len: usize | data... ]`.
 ///
 /// # Invariants
 /// - `header` obeys the same biased RC encoding as [`BfHeader`].
-/// - `len <= cap`, where both fields are measured in bytes (`Str`/`Bytes`) or elements (`Vec[T]`).
+/// - `len <= cap`, where both fields are measured in bytes (`Str`) or elements (`Array[T]`).
 #[repr(C)]
 pub struct BfBufHeader {
     /// Signed biased reference count or tagged sidecar pointer (`0` for [`EMPTY_BUF_SENTINEL`]).
@@ -51,7 +50,7 @@ pub struct BfBufHeader {
 /// 16-byte-aligned wrapper for the static immortal empty buffer sentinel.
 ///
 /// Alignment to 16 bytes guarantees a predictable, non-null address suitable for shared
-/// read-only buffer references across `Str`, `Bytes`, and `Vec[T]`.
+/// read-only buffer references across `Str` and `Array[T]`.
 #[repr(C, align(16))]
 pub struct ImmortalEmptyBuf {
     /// Zero-initialized header marking the buffer as immortal (`header = 0`) and empty.
@@ -61,7 +60,7 @@ pub struct ImmortalEmptyBuf {
 /// Static immortal empty buffer sentinel (`header = 0`, `cap = 0`, `len = 0`).
 ///
 /// Using a valid non-null address keeps the nullable `T?` `0x0` niche distinct from empty
-/// `Str`, `Bytes`, and `Vec` values while avoiding heap allocations for empty buffers.
+/// `Str` and `Array[T]` values while avoiding heap allocations for empty buffers.
 pub static EMPTY_BUF_SENTINEL: ImmortalEmptyBuf = ImmortalEmptyBuf {
     hdr: BfBufHeader {
         header: 0,
@@ -70,7 +69,7 @@ pub static EMPTY_BUF_SENTINEL: ImmortalEmptyBuf = ImmortalEmptyBuf {
     },
 };
 
-/// Returns a pointer to [`EMPTY_BUF_SENTINEL`]'s header for empty `Str`, `Bytes`, and `Vec` values.
+/// Returns a pointer to [`EMPTY_BUF_SENTINEL`]'s header for empty `Str` and `Array[T]` values.
 ///
 /// The returned pointer is typed as `*mut BfBufHeader` to match the uniform buffer ABI, but it
 /// points to immutable static memory (`header == 0`); callers must never write through it or free it.

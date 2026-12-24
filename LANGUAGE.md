@@ -30,13 +30,13 @@ Core pillars:
   - Integers support decimal (`42`, `1_000_000`), hexadecimal (`0xFF_00`), octal (`0o755`), and binary (`0b1010_0101`), defaulting to `Int` (`i64`) when unconstrained.
   - Floats support fractional (`3.14`) and scientific (`1.5e-3`, `1E6`) notation with optional `_` separators, defaulting to `Float` (`f64`).
   - **No type suffixes:** Numeric literals do not take suffixes such as `0u8` or `1.0f32`; annotate the binding or let context infer the width.
-- **Character, String & Bytes Literals:**
+- **Character, String & Byte-Array Literals:**
   - **`'...'` (`Char`):** Single Unicode scalar value (e.g., `'a'`, `'ą'`, `'\n'`, `'\u{2764}'`).
   - **`"..."` (`Str`):** UTF-8 string literals supporting **multiline content directly** (source CRLF `\r\n` line endings are normalized to `\n`) and **inline string interpolation (`{expr}`)**—any expression can be interpolated because every type is printable (Section 3.1). Escape a literal `{` with `\{`; bare `}` is a literal character outside interpolation. The lexer operates with an explicit **mode stack** inside interpolation, so nested `{ ... }` expressions may freely contain record literals and nested `"..."` literals. `Str.len()` counts **Unicode scalar values**; use `Str.byte_len()` for the O(1) UTF-8 byte length.
-  - **`b"..."` (`Bytes`):** Raw ASCII/byte buffer literal (no interpolation).
+  - **`b"..."` (`Array[u8]`):** Raw ASCII/byte array literal (no interpolation), stored as an immortal `.rodata` `Array[u8]` buffer (`header == 0`).
   - **Escape sequences:**
     - Standard escapes: `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\{`, `\0`
-    - Hex escape: `\xHH` (`0x00`–`0x7F` in `Str`/`Char`; `0x00`–`0xFF` in `Bytes`)
+    - Hex escape: `\xHH` (`0x00`–`0x7F` in `Str`/`Char`; `0x00`–`0xFF` in `b"..."`)
     - **Unicode scalar escape:** `\u{H...}` (1 to 6 hex digits; must be a valid Unicode scalar value `U+0000..=U+D7FF` or `U+E000..=U+10FFFF`—surrogates are a compile-time error).
 - **Comments & Doc Comments:**
   - Regular comments: line comments `// ...` (including `//// ...`) and nestable block comments `/* ... */` (discarded by lexer; a multiline block comment contributes one newline).
@@ -57,7 +57,7 @@ Level: {level}"
 
 let heart: Char = '\u{2764}'           // '❤'
 let brace: Str = "literal \{brace}"    // "literal {brace}"
-let raw: Bytes = b"\xDE\xAD\xBE\xEF"
+let raw: Array[u8] = b"\xDE\xAD\xBE\xEF"
 let mask: u32 = 0xFF_00
 ```
 
@@ -109,7 +109,7 @@ To eliminate precedence traps for humans and LLMs, Blowfish keeps a **flat 7-lev
 ### 2.4 Bindings, Shadowing, Functions, and Control Flow
 - **Shadowing & Pattern Mutability (`let`):** Local `let` bindings may shadow earlier bindings in the same or inner blocks, including changing type or mutability. Destructuring patterns support per-binding mutability (`let (mut count, total) = pair`; `let mut x = ...` is shorthand for a single mutable binding). Because shadowed bindings become unreachable immediately, Perceus RC drops (or FBIP-reuses) the previous value right away.
   - **Guardrails:** The compiler warns if an inner block shadows an outer `mut` variable that remains live afterward. Top-level `type`, `alias`, and `interface` items and duplicate bindings within a single pattern (`{ a, a }`) cannot shadow each other. Top-level `fn` items may overload on distinct receiver (first-parameter) nominal/row signatures (Section 3.6); duplicate identical receiver signatures are a compile-time error. `return`, `break`, and `continue` are diverging expressions of type `Never`. `fn` declarations are module-level (use closures `fn(...) { ... }` for local helpers).
-- **Iteration (`for` loops):** `for pat in expr { ... }` lowers directly to zero-overhead counter/cursor loops for bounded integer ranges (`a..b`, `a..=b`, `Range[T]`, `RangeInclusive[T]`), fixed arrays `[T; N]`, `Vec[T]`, `Bytes`, `Str` (yielding `Char`), and built-in iterators (`VecIter`, `ArrayIter`, `BytesIter`, `StrIter`, `CharIndices`). User-defined types participate in `for` loops (and gain `.map`/`.filter`/`.fold`) through a **structural UFCS iterator protocol**—no special interface is required:
+- **Iteration (`for` loops):** `for pat in expr { ... }` lowers directly to zero-overhead counter/cursor loops for bounded integer ranges (`a..b`, `a..=b`, `Range[T]`, `RangeInclusive[T]`), fixed arrays `[T; N]`, runtime-sized arrays `Array[T]`, `Str` (yielding `Char`), and built-in iterators (`ArrayIter`, `DynArrayIter`, `StrIter`, `CharIndices`). Standard library collections (`Vec[T]`, `Map[K, V]`, `Buffer`) and user-defined types participate in `for` loops (and gain `.map`/`.filter`/`.fold`) through a **structural UFCS iterator protocol**—no special interface is required:
   - Provide `fn iter(self) -> IterState` and/or `fn next(mut self) -> [#Next(T) | #Done]`.
   - Because `T?` flattens (`T?? == T?`), `next` returns `[#Next(T) | #Done]` so iterating containers of nullable values (e.g. `Vec[Int?]`) never confuses a `null` element with end-of-iteration.
 
@@ -149,10 +149,10 @@ Blowfish keeps its primitive set minimal, orthogonal, and 1:1 compatible with Ru
 | **Unsigned Integers** | `u8`, `u16`, `u32`, `u64`, `u128`, `usize` | Full Rust unsigned integer set |
 | **Floating Point** | `f32`, `f64` | IEEE-754 single and double precision |
 | **Core Scalars** | `Bool`, `Char`, `Unit` (`()`), `Null` (`null`), `Never` | `Char` is a 4-byte Unicode scalar value; `Null` forms `T?`; `Never` is the bottom diverging type |
-| **Strings & Bytes** | `Str`, `Bytes` | Immutable UTF-8 string (`Str`, scalar-indexed, Perceus RC) and zero-copy sliceable, CoW-mutable byte buffer (`Bytes`, 24-byte view over a Perceus byte buffer; `Bytes.new()` uses an immortal zero-alloc sentinel `header == 0`, `Bytes.with_capacity(n)` allocates `header == 1`) |
-| **Fixed-Size Arrays** | `[T; N]` | Compile-time const-generic length `N` (`const N: usize`) and repeat literal `[val; N]`. Inline when `<= 32` bytes; Perceus heap-allocated when `> 32` bytes (`[ header: i64 \| data: T[N] ]`) with O(1) passing, CoW mutation, and `.map`/`.filter`/`.fold` |
+| **Strings** | `Str` | Immutable UTF-8 string (`Str`, scalar-indexed, Perceus RC, `.as_bytes() -> Array[u8]`) |
+| **Built-in Arrays** | `[T; N]`, `Array[T]` | The sole built-in collection primitives. Fixed-size `[T; N]` (`const N: usize`, repeat `[val; N]`, inline `<= 32`B / Perceus-boxed `> 32`B) and runtime-sized fixed-length Perceus-RC heap `Array[T]` (`Array.empty`, `Array.new`, `Array.from`, `b"..." -> Array[u8]`). Element assignment `a[i] = v` lowers to explicit linear FBIP reuse tokens (`drop_reuse` → `alloc_reuse_array`) |
 | **Tuples & Ranges** | `(A, B, ...)`, `Range[T]`, `RangeInclusive[T]`, `RangeFrom[T]`, `RangeTo[T]`, `RangeToInclusive[T]`, `RangeFull` | Positional product tuples supporting `.0`, `.1`, `?.0`, and `t.0 = v`; first-class ranges for `for` loops, `.slice(...)`, and bounded `.map`/`.filter`/`.fold` |
-| **Collections, Box & Weak** | `Vec[T]`, `Map[K, V]`, `RawVal[T]`, `Weak[T]` | Perceus CoW collections (`std::collections`), explicit single-value Perceus heap box and Swift-style sidecar weak references (`std::mem`) |
+| **Stdlib Collections, Box & Weak** | `Vec[T]`, `Map[K, V]`, `Buffer`, `RawVal[T]`, `Weak[T]` | Pure-Blowfish resizable collections auto-imported in the prelude (`std::vec`, `std::map`, `std::buffer` built on `Array[T]`), plus explicit Perceus heap box and Swift-style sidecar weak references (`std::mem`) |
 | **Handles & FFI** | `File`, `TcpStream`, `TcpListener`, `UdpSocket`, `ChildProcess`, `Thread[Msg, Ret]`, `Inbox[Msg]`, `Reply[R]`, `RawPtr[T]` | Perceus-refcounted OS/concurrency handles and non-RC opaque C pointers (`std::ffi::RawPtr`) |
 
 #### Numeric Conversions (Automatic Widening & Explicit Downcasting)
@@ -174,19 +174,23 @@ Blowfish provides compiler-intrinsic structural operations on every non-opaque t
 2. **Structural `==` / `!=` (`Eq`) & Ordering (`Ord`):** Structural equality works out of the box on all non-opaque, non-function types; overridable via `impl Eq`. `<`, `<=`, `>`, `>=` work on numerics, `Char`, `Str`, and types implementing `Ord`.
 3. **`to_str(value) -> Str` (`Display`):** Every value of every type is printable via `to_str(x)`, `x.to_str()`, `io.println(x)`, and `"{x}"` interpolation. Overridable via `impl Display`; foreign `opaque type`s without `Display` format as `"<module::TypeName>"`.
 
-#### CoW Collections, `Bytes`, `RawVal[T]` & `Weak[T]` Semantics
-- **`Vec[T]` & `Map[K, V]` (`std::collections`):** Runtime-backed Perceus CoW containers (`mimalloc`, 1.5× geometric growth). Mutating when `header == 1` updates in-place; mutating when aliased (`header > 1`) or cross-thread shared (`header < 0`) CoW-clones transparently. `for x in v` holds a CoW snapshot so mutating `v` inside the loop never invalidates iteration. `Map[K, V]` uses a randomized per-process hash seed and has no `.iter()`; use `Vec[(K, V)]` or a companion key `Vec` for deterministic iteration.
-- **`Bytes`:** 24-byte unboxed view `{ buf, offset, len }` (`Bytes?` uses `buf == 0x0` niche). `slice(range)` is O(1) zero-copy; `compact()` copies only the visible range to release a large backing buffer. Mutation executes in-place iff `buf.header == 1` and the view covers the whole buffer (`offset == 0 && len == init_len`), and CoW-clones `[offset .. offset + len]` otherwise. Supports big- and little-endian readers/writers and `try_to_array[N]()`.
+#### Built-in `Array[T]`, Stdlib Collections (`Vec`, `Map`, `Buffer`), `RawVal[T]` & `Weak[T]` Semantics
+- **`Array[T]` (Built-in Runtime-Sized Array):** Fixed-length-at-creation Perceus-RC contiguous heap array (`[ header: i64 | cap: usize | len: usize | <pad> | data: T[len] ]`, sharing the immortal empty sentinel `header == 0` when empty and `0x0` null niche for `Array[T]?`). Element writes `a[i] = v` emit explicit linear FBIP reuse tokens (`drop_reuse` → `alloc_reuse_array`): in-place O(1) mutation when uniquely owned (`header == 1`), transparent CoW clone when aliased or cross-thread shared. `b"..."` byte literals evaluate to immortal `.rodata` `Array[u8]`.
+- **`Vec[T]`, `Map[K, V]` & `Buffer` (Pure-Blowfish Stdlib, Auto-Imported in Prelude):**
+  - `Vec[T]` (`std::vec`): Resizable vector backed by `Array[Slot[T]]` (`type Slot[T] = [#Empty | #Some(T)]`), providing full Rust-`Vec` parity (`push`, `pop`, `insert`, `remove`, `reserve`, `retain`, `dedup`, `sort`, `binary_search`, etc.) with O(1) FBIP in-place updates when uniquely owned and lossless support for `Vec[T?]`.
+  - `Map[K, V]` (`std::map`): Open-addressed hash map backed by `Array[Bucket[K, V]]` with cached `u64` hashes, tombstone reclamation, automatic 70% load-factor rehashing, and snapshot iteration (`keys`, `values`, `entries`, `iter`).
+  - `Buffer` (`std::buffer`): Growable byte buffer wrapping `Vec[u8]`, with slicing, searching, big-/little-endian integer readers and writers, and UTF-8 / `Array[u8]` conversion.
+  - Because `Vec`, `Map`, and `Buffer` are standard `opaque type` records over `Array[T]`, they inherit CoW value semantics, zero-copy cross-thread sharing, snapshot iteration, and `Index`/`IndexMut` automatically.
 - **`RawVal[T]` (`std::mem`):** Explicit single-value Perceus heap box (`0x0` null niche). `write` mutates in-place when thread-local strong-unique (`header == 1` or sidecar-attached with thread-local `strong_rc == +1`, so single-thread `Weak[RawVal[T]]` observers see updated values) and CoW-clones when aliased or shared across threads.
-- **`Weak[T]` (`std::mem`):** Non-owning weak reference backed by a lazily allocated 24-byte `SideTableEntry` (zero overhead on objects without weak refs). Valid non-null targets `T`: `RawVal[U]`, `Str`, `Bytes`, `Vec[U]`, `Map[K, V]`, `Thread[Msg, Ret]`, and `dyn Interface` (OS handles and `RawPtr` are excluded). Because Perceus drops an object right after its last strong use, keep the strong owner live across `upgrade()` if the upgrade must succeed; bind `let s = w.upgrade()` once rather than guarding with `is_alive()`.
+- **`Weak[T]` (`std::mem`):** Non-owning weak reference backed by a lazily allocated 24-byte `SideTableEntry` (zero overhead on objects without weak refs). Valid non-null targets `T`: `RawVal[U]`, `Str`, `Array[U]`, `Thread[Msg, Ret]`, and `dyn Interface` (unboxed structs such as `Vec`/`Map`/`Buffer`, OS handles, and `RawPtr` are excluded—wrap an unboxed value in `RawVal[T]` to observe it weakly). Because Perceus drops an object right after its last strong use, keep the strong owner live across `upgrade()` if the upgrade must succeed; bind `let s = w.upgrade()` once rather than guarding with `is_alive()`.
 
-See [STDLIB.md](./STDLIB.md) for the complete method reference of `Str`, `Char`, `Bytes`, `[T; N]`, `Vec`, `Map`, `RawVal`, and `Weak`.
+See [STDLIB.md](./STDLIB.md) for the complete method reference of `Str`, `Char`, `Array[T]`, `[T; N]`, `Vec`, `Map`, `Buffer`, `RawVal`, and `Weak`.
 
 ### 3.2 Nullability (`T?` & `null`) and Perceus RC
 - **Non-Null by Default:** Every type `T` is non-null.
 - **Flat Nullable Supertype `T?` (`T?? == T?`):** `T <: T?`, `Null <: T?`, and repeated `?` flattens (`(T?)? == T?`). Bare `null` infers an unconstrained `?T?`.
 - **Perceus RC Semantics:** Assigning `x = null` decrements `x`'s old reference count (freeing immediately if `rc == 0`) and stores the `0x0` null sentinel.
-- **Zero-Overhead Niche:** Heap-boxed types (`Str?`, `Bytes?`, `Vec[T]?`, `Map[K, V]?`, `RawVal[T]?`, `Weak[T]?`, `RawPtr[T]?`, `dyn Interface?`, `Fn?`, boxed records/arrays/tuples/variants) use the `0x0` null-pointer niche; stack-unboxed scalars/aggregates use `{ tag: u8, value: T }`.
+- **Zero-Overhead Niche:** Heap-boxed types (`Str?`, `Array[T]?`, `RawVal[T]?`, `Weak[T]?`, `RawPtr[T]?`, `dyn Interface?`, `Fn?`, boxed records/arrays/tuples/variants) use the `0x0` null-pointer niche; stack-unboxed scalars/aggregates (including `Vec[T]?`, `Map[K, V]?`, `Buffer?`) use `{ tag: u8, value: T }`.
 - **Flow-Sensitive Narrowing & Invalidation:** Narrow `T?` with `??`, `?.` (short-circuiting optional field/tuple-index/method chaining), `if x != null { ... }`, `if x == null { return ... }`, or `match`. Any subsequent write or `mut` call on a narrowed `mut` place immediately invalidates its smart-cast back to `T?`.
 
 ### 3.3 Nominal Types, Explicit Conversions & Row-Polymorphic Records/Variants
@@ -216,7 +220,7 @@ Conversions between distinct nominal types are explicit via the prelude `From[S]
   - Row-polymorphic impls (`impl[r] Interface for { ... }`) must live in the bundle defining `Interface` and never match `opaque type`s (even inside their own defining module).
   - Overlapping specialized impls cannot override associated types (`type Output`) to a different type than a more-general impl.
   - Interface short names must be unique across loaded modules and the prelude (`E_DUPLICATE_TYPE`).
-- **Indexing (`Index` & `IndexMut`):** `x[idx]` and `x[idx] = val` lower directly for `[T; N]` and `Bytes` and desugar via the **prelude** interfaces `Index[Idx]` and `IndexMut[Idx]` (always in scope; no import needed) for collections such as `Vec[T]`, `Map[K, V]`, and user types. `IndexMut::index_modify` moves the slot out in-place (`rc == 1`) so nested mutations like `grid[i].push(5)` avoid CoW clones.
+- **Indexing (`Index` & `IndexMut`):** `x[idx]` and `x[idx] = val` lower directly for `[T; N]` and `Array[T]` (emitting FBIP `drop_reuse` + `alloc_reuse_array` tokens on heap arrays) and desugar via the **prelude** interfaces `Index[Idx]` and `IndexMut[Idx]` (always in scope; no import needed) for collections such as `Vec[T]`, `Map[K, V]`, `Buffer`, and user types. `IndexMut::index_modify` moves the slot out in-place (`rc == 1`) so nested mutations like `grid[i][j].push(5)` or `update(mut grid[i], 5)` avoid CoW clones.
 - **Super-Interfaces, Default Methods & Effects:** Interfaces support super-interface bounds (`pub interface IndexMut[Idx]: Index[Idx]`) and default method bodies. Pure `fn` interface methods require strictly pure `impl`s; `effect fn` interface methods are effect-polymorphic per concrete `impl` under static dispatch.
 - **Opt-In Dynamic Dispatch (`dyn Interface` & Multi-Bound `dyn (A + B)`):**
   - Fat pointer `{ data_ptr, vtable_ptr }` (`data_ptr == 0x0` null niche).
@@ -229,7 +233,7 @@ Conversions between distinct nominal types are explicit via the prelude `From[S]
 
 ### 3.5 Pattern Matching (`match`) & Row Narrowing
 `match` is an exhaustive expression supporting:
-- **Literals & `null`:** integers (`-1`, `0`), floats, booleans, chars, strings, `null` (not `Bytes` literals)
+- **Literals & `null`:** integers (`-1`, `0`), floats, booleans, chars, strings, `null` (not `b"..."` byte-array literals)
 - **Bindings, Mutability & Wildcard:** `x`, `mut x`, `_`
 - **Constants:** module-qualified or in-scope `const` paths
 - **Sigil Variants:** `#Ok(v)`, `#InvalidInt(s)`, `#Empty`
@@ -268,27 +272,27 @@ Closures use `fn(x) { ... }` (pure) and `effect fn(x) { ... }` (effectful):
 2. **Compile-Time Structural Reflection (Monomorphized Codecs & Traversals):**
    - Expanded during Stage 3 monomorphization into ordinary typed HIR—zero runtime RTTI, full Perceus RC/effect/type safety, and unaffected by `--strip-docs`.
    - **Shape queries:** `meta.kind[T]()`, `meta.arity[T]()`, `meta.field_count[T]()`, `meta.field_names[T]()`, `meta.tag_names[T]()`, `meta.field[F](rec, "name")`.
-   - **Type-shape dispatch:** `meta.dispatch[T](input, { ... })` (or `meta.dispatch[T, R](...)` inside closures) dispatches statically by concrete shape (`record`, `variant`, `newtype`, `opaque`, `tuple`, `array`, `empty_array`, `vec`, `nullable`, `map`, `weak`, primitives, `other`, `otherwise`) with optional local single-method interface overrides via `via` (direct return) or `lift` (wrap in `#Ok`).
-   - **Typed traversals & builders:** `meta.map_fields`, `meta.fold_fields`, `meta.build_fields`, `meta.map_tuple`, `meta.build_tuple`, `meta.visit_variant`, `meta.build_variant`, `meta.visit_inner`, `meta.build_inner`, plus fallible `try_*` variants that propagate errors in closed `[#Ok(V) | #Err...]` functions. Visitors are pure local module functions named directly.
-   - `std::json` builds its typed `to_value` / `from_value` / `encode` / `decode` codecs directly on these primitives (honoring `ToJson` / `FromJson` overrides).
+   - **Type-shape dispatch:** `meta.dispatch[T](input, { ... })` (or `meta.dispatch[T, R](...)` inside closures) dispatches statically by concrete shape (`record`, `variant`, `newtype`, `opaque`, `tuple`, `array`, `empty_array`, `dyn_array`, `nullable`, `weak`, primitives, `other`, `otherwise`) with optional local single-method interface overrides via `via` (direct return) or `lift` (wrap in `#Ok`).
+   - **Typed traversals & builders:** `meta.map_fields`, `meta.fold_fields`, `meta.build_fields`, `meta.map_tuple`, `meta.build_tuple`, `meta.visit_variant`, `meta.build_variant`, `meta.visit_inner`, `meta.build_inner`, plus fallible `try_*` variants that propagate errors in closed `[#Ok(V) | #Err...]` functions (`field_names`, `tag_names`, `map_fields`, `map_tuple` return `Array`). Visitors are pure local module functions named directly.
+   - `std::json` builds its typed `to_value` / `from_value` / `encode` / `decode` codecs directly on these primitives (honoring `ToJson` / `FromJson` overrides, including built-in impls for `Vec[T]` and `Buffer`).
 
 ```blowfish
 use std::meta
 
 alias FlagResult[T] = [#Ok(T) | #FlagError(Str)]
 
-fn to_wire[T](v: T) -> FlagResult[Bytes] {
+fn to_wire[T](v: T) -> FlagResult[Array[u8]] {
     meta.dispatch[T](v, { bool: encode_bool, otherwise: unsupported })
 }
-fn encode_bool(b: Bool) -> FlagResult[Bytes] {
+fn encode_bool(b: Bool) -> FlagResult[Array[u8]] {
     if b { #Ok(b"Y") } else { #Ok(b"N") }
 }
-fn unsupported[T](_: T) -> FlagResult[Bytes] { #FlagError("unsupported type") }
+fn unsupported[T](_: T) -> FlagResult[Array[u8]] { #FlagError("unsupported type") }
 ```
 
 ### 3.9 Generics & Polymorphism
 Square-bracket `[...]` generic lists unify type parameters, interface bounds (`T: Hashable + Display`), row variables with optional lacks constraints (`r \ {host, port}`), and const generics (`const N: usize`):
-- **Checked Const Evaluation (`E_CONST_EVAL`):** Constant expressions in `[T; N + 1]` and top-level `const` declarations evaluate with checked arithmetic (overflow, underflow, and division by zero fail compilation). Top-level `const` items store scalars, `Str`/`Bytes`, and composite values in immortal `.rodata` (`header == 0`).
+- **Checked Const Evaluation (`E_CONST_EVAL`):** Constant expressions in `[T; N + 1]` and top-level `const` declarations evaluate with checked arithmetic (overflow, underflow, and division by zero fail compilation). Top-level `const` items store scalars, `Str`/`Array[u8]`, and composite values in immortal `.rodata` (`header == 0`).
 - **Monomorphization:** Generics, const lengths, row-polymorphic functions, and `meta.*` reflection are monomorphized per concrete call site. Polymorphic recursion with unbounded type growth is rejected (`E_POLY_RECURSION`). `extern "C"` functions must be concrete (non-generic).
 
 ---
@@ -345,7 +349,7 @@ Higher-order operations (`.map`, `.filter`, `.fold`, `Thread.ask`, user callback
 
 ### 5.4 Recoverable Errors (`?`) & `main` Entry Point
 - Postfix `?` operates strictly on `[#Ok(T) | ..r]` variants (never on `T?`, which uses `?.`/`??`): it unwraps `#Ok(val)` and forwards all other tags into the enclosing function's return row. Two `?` sites forwarding the same tag name must unify their payload types. `return`, `break`, `continue`, and `?` never jump across closure or `spawn` boundaries.
-- **Entry Point (`main`):** May be pure (`fn main`) or effectful (`effect fn main`), optionally taking `(args: Vec[Str])`, and returning `Unit`, `Never`, `i32`/`Int` (exit code `0..=99`; out-of-range traps with `InvalidExitCode`, exit `101`), or `[#Ok(()) | ..]` (unmatched error variant prints to `stderr` and exits `1`).
+- **Entry Point (`main`):** May be pure (`fn main`) or effectful (`effect fn main`), optionally taking `(args: Array[Str])`, and returning `Unit`, `Never`, `i32`/`Int` (exit code `0..=99`; out-of-range traps with `InvalidExitCode`, exit `101`), or `[#Ok(()) | ..]` (unmatched error variant prints to `stderr` and exits `1`).
 
 ---
 
@@ -359,8 +363,8 @@ Higher-order operations (`.map`, `.filter`, `.fold`, `Thread.ask`, user callback
 
 ### 6.2 Standard Library Overview
 See **[STDLIB.md](./STDLIB.md)** for the complete API specification:
-- **Compiler-intrinsic modules:** `std::io`, `std::collections` (`Vec`, `Map`), `std::mem` (`RawVal`, `Weak`), `std::ffi` (`RawPtr`), `std::meta`, `std::testing`, `std::proc`.
-- **Embedded Blowfish modules (`stdlib/*.bf` via `bf-stdlib`, overridable via `BF_STDLIB_DIR`):** `std::fs`, `std::net` (TCP/UDP/TLS), `std::http` (HTTP/1.1 + HTTPS client/server), `std::time`, `std::rand`, `std::math`, `std::ascii`, `std::str`, `std::path`, `std::iter`, `std::json` (RFC 8259 parser/serializer + typed structural codecs).
+- **Compiler-intrinsic modules:** `std::io`, `std::mem` (`RawVal`, `Weak`), `std::ffi` (`RawPtr`), `std::meta`, `std::testing`, `std::proc`.
+- **Embedded Blowfish modules (`stdlib/*.bf` via `bf-stdlib`, overridable via `BF_STDLIB_DIR`):** `std::vec` (`Vec`), `std::map` (`Map`), `std::buffer` (`Buffer`), `std::collections` (re-exporting `Vec`, `Map`, `Buffer` — all three also auto-imported in the prelude), `std::fs`, `std::net` (TCP/UDP/TLS), `std::http` (HTTP/1.1 + HTTPS client/server), `std::time`, `std::rand`, `std::math`, `std::ascii`, `std::str`, `std::path`, `std::iter`, `std::json` (RFC 8259 parser/serializer + typed structural codecs).
 - **Internal namespace:** `std::__os` is strictly private to `std::*` modules (`E_PRIVATE_ITEM` outside `std::*`).
 
 ### 6.3 Built-in Testing (`std::testing` & `bf test`)
@@ -402,7 +406,7 @@ Global flag (before `--`): `--strip-docs`. Version/help: `-V` / `--version`, `-h
 Blowfish lowers `extern "C"` imports and `pub extern "C" fn` exports **directly in Cranelift (`bf-codegen::foreign`)** to the host platform's native C ABI (`SystemV` x86_64, `WindowsFastcall`, `AAPCS64` / `AppleAarch64`) with **zero generated Rust/Cargo shims**:
 
 - **C-ABI Types:** All numeric scalars (`i8..i128`, `u8..u128`, `isize`, `usize`, `f32`, `f64`), `Bool` (`0`/`1`, normalizing non-zero C returns to `1`), `RawPtr[T]`, `RawPtr[T]?`, non-empty fixed arrays `[T; N]` (`N > 0`) of C-ABI types, and concrete `repr(C)` nominal records. `Unit` is allowed only as a return type (`void`). Raw `Char` is disallowed in `extern "C"` (pass/return `u32`). Returning `NULL` from C for a non-nullable `RawPtr[T]` traps immediately (exit `101`).
-- **`repr(C)` Rules:** Requires a **concrete (non-generic), non-empty, non-recursive nominal record with non-optional fields** whose field types are all C-ABI compatible (no Perceus-managed heap pointers such as `Str`, `Bytes`, `Vec`, `Map`, `RawVal`, `Weak`, closures, or `dyn`). Nested `[T; N]` fields inside a `repr(C)` record remain inline in the C struct payload even when `> 32` bytes, while an outer `> 32`-byte `repr(C)` record is Perceus-boxed as `[ header: i64 | payload ]`. Both `pub repr(C) type` and `repr(C) pub type` are accepted.
+- **`repr(C)` Rules:** Requires a **concrete (non-generic), non-empty, non-recursive nominal record with non-optional fields** whose field types are all C-ABI compatible (no Perceus-managed heap pointers such as `Str`, `Array[T]`, `Vec`, `Map`, `Buffer`, `RawVal`, `Weak`, closures, or `dyn`). Nested `[T; N]` fields inside a `repr(C)` record remain inline in the C struct payload even when `> 32` bytes, while an outer `> 32`-byte `repr(C)` record is Perceus-boxed as `[ header: i64 | payload ]`. Both `pub repr(C) type` and `repr(C) pub type` are accepted.
 - **Passing `repr(C)` Structs:**
   1. **By Value (`a: Point` → C `Point`):** Lowered directly by Cranelift according to platform ABI rules (register splitting, HFA, `StructArgument`, `StructReturn`), stripping the 8-byte Perceus header for boxed `> 32`-byte structs.
   2. **By Read-Only Pointer (`ref m: Matrix4` → C `const Matrix4*`):** Zero-copy call-scoped pointer directly to the struct payload (`ptr + 8` if boxed, or stack slot if unboxed).
@@ -434,16 +438,16 @@ pub extern "C" fn distance_squared(a: Point, b: Point) -> f64 {
 ```
 
 ### 7.2 Automated `extern "rust"` Bridge
-For interop with Rust crates and managed types (`Str`, `Bytes`, `Char`, `Unit`, `T?` ↔ `Option<T>`, `[#Ok(T) | #Err(E)]` ↔ `Result<T, E>`), Blowfish supports `extern "rust" from "<source>" { ... }` blocks (where `<source>` is `"bridge"` for `ffi.rust_bridge`, `"std"` / `"core"`, or a crate declared in `ffi.rust_crates`; ASCII `[A-Za-z0-9_-]`):
+For interop with Rust crates and managed types (`Str`, `Array[u8]`, `Char`, `Unit`, `T?` ↔ `Option<T>`, `[#Ok(T) | #Err(E)]` ↔ `Result<T, E>`), Blowfish supports `extern "rust" from "<source>" { ... }` blocks (where `<source>` is `"bridge"` for `ffi.rust_bridge`, `"std"` / `"core"`, or a crate declared in `ffi.rust_crates`; ASCII `[A-Za-z0-9_-]`):
 
 ```blowfish
 extern "rust" from "flate2" {
-    effect fn decompress(data: Bytes) -> [#Ok(Bytes) | #Err(Str)]
+    effect fn decompress(data: Array[u8]) -> [#Ok(Array[u8]) | #Err(Str)]
 }
 ```
 
 1. Generates a thin Cargo shim crate compiling `ffi.rust_bridge` into an isolated per-bundle module (`mod bf_bridge_<hash>`) and wrapping every foreign call in `std::panic::catch_unwind` (routing Rust panics into `bf_rt_panic`, exit `101`).
-2. Marshals buffers via Blowfish C-ABI descriptors (`BfStr`, `BfBytes`, `BfResult`) and allocates returned strings/bytes through `bf_alloc_str` / `bf_alloc_bytes` (with fresh `header == 1` Perceus headers; supplied via `BfRtVtable` in JIT `cdylib` mode).
+2. Marshals `Str` and `Array[u8]` via Blowfish C-ABI descriptors (`BfStr`, `BfBytes`, `BfResult`) and allocates returned strings/`Array[u8]` buffers through `bf_alloc_str` / `bf_alloc_bytes` (with fresh `header == 1` Perceus headers; supplied via `BfRtVtable` in JIT `cdylib` mode).
 3. Every call to an imported `extern "C"` or `extern "rust"` function carries the `ffi` effect (reported by `bf audit`).
 
 ---
@@ -484,9 +488,9 @@ Blowfish uses a **hybrid unboxed / Perceus-boxed representation** with a **32-by
 | Small flat records, tuples, non-recursive variants (`<= 32`B; variant payload aligned to `max_align.max(8)`) | Unboxed stack/register struct | No | `{ tag: u8, val: T }` |
 | Small fixed arrays `[T; N]` (`sizeof(T) * N <= 32`B) | Inline stack/register array | No | `{ tag: u8, val: T }` |
 | Large records, tuples, variants, `[T; N]` (`> 32`B), recursive ADTs/records | Perceus heap pointer (`mimalloc`, `[ header: i64 \| payload ]`) | Yes | **`0x0` null-pointer niche** |
-| `Str`, `Vec[T]`, `Map[K, V]`, `RawVal[T]`, OS/Thread handles | Perceus heap pointer (`mimalloc`) | Yes | **`0x0` null-pointer niche** |
-| `Bytes` | Unboxed 24-byte view `{ buf, offset, len }` | Yes (on `buf`) | **`buf == 0x0` niche** |
-| `Weak[T]` | 8B `side_ptr` (`Weak[Bytes]`: 24B; `Weak[dyn I]`: 16B) | Sidecar `SideTableEntry` (bit 0 = `1` for immortal `.rodata`) | **`side_ptr == 0x0` niche** |
+| `Str`, `Array[T]`, `RawVal[T]`, OS/Thread handles | Perceus heap pointer (`mimalloc`; `Str`/`Array[T]` share 24B `BfBufHeader` `[ header \| cap \| len ]`) | Yes | **`0x0` null-pointer niche** |
+| `Vec[T]`, `Map[K, V]`, `Buffer` (pure Blowfish) | Standard unboxed nominal records (`16`B / `32`B / `16`B) holding `Array[...]` | Via inner `Array` | `{ tag: u8, val: T }` |
+| `Weak[T]` | 8B `side_ptr` (`Weak[dyn I]`: 16B) | Sidecar `SideTableEntry` (bit 0 = `1` for immortal `.rodata`) | **`side_ptr == 0x0` niche** |
 | `RawPtr[T]` | Unboxed machine pointer | No | **`0x0` null-pointer niche** |
 | `dyn Interface` / `dyn (A + B)` | Fat pointer `{ data_ptr, vtable_ptr }` (vtable includes methods, `drop`, `mark_shared`, and `Meta` ptr) | Yes (on `data_ptr`) | **`data_ptr == 0x0` niche** |
 | Functions / closures (`HirType::Fn`) | 16-byte fat value `{ fn_ptr, env_ptr }` | Yes (on `env_ptr` when non-null) | **`fn_ptr == 0` niche** |
@@ -503,8 +507,9 @@ Before RC insertion, **borrow inference** marks read-only parameters `borrowed` 
 | `dup %x` | Biased strong RC increment (`header > 0` non-atomic `+1`; inline shared `< 0` `atomic_fetch_sub(2, Relaxed)`; sidecar `bf_rt_side_dup`; immortal `0` no-op) |
 | `drop %x, TypeId` | Biased strong RC decrement (frees on `0` via `drop_fields` + `mi_free`, or `bf_rt_side_drop` for sidecar; immortal `0` no-op) |
 | `is_unique %x -> %b` | `(%x != 0) && (%x->header == 1)` (`RawVal.write` also accepts sidecar with thread-local `strong_rc == +1`) |
-| `drop_reuse %x -> %tok` | If `header == 1`, drops child fields and returns `%x` as reuse token; else drops `%x` and returns `null` |
+| `drop_reuse %x -> %tok` | For records/variants: if `header == 1`, drops child fields and returns `%x` as reuse token, else drops `%x` and returns `null`. For `Array[T]` / boxed `[T; N]`: prepares a uniquely writable `header == 1` buffer (reusing `%x` in-place when `header == 1`, or CoW-cloning and dropping `%x` otherwise) |
 | `alloc_reuse %tok, Size -> %p` | Reuses `%tok` in-place (`header = 1`) or allocates via `mi_malloc` |
+| `alloc_reuse_array %tok, %idx, %val -> %arr` | Consumes a linear array reuse token `%tok`, bounds-checks `%idx < len`, drops the overwritten element, stores `%val` in-place, and returns the updated array |
 | `weak_new` / `weak_dup` / `weak_drop` / `weak_upgrade` | Separate sidecar weak RC ops (bit-0 immortal tag for `.rodata`; race-free CAS upgrade when shared) |
 | `mark_shared %x, TypeId` | Monomorphized cross-thread transfer: unique pure graphs stay thread-local; aliased graphs promote to atomic negative counts; sidecars/weaks flip both counts negative; paths containing OS handles (`File`, `TcpStream`, `TcpListener`, `UdpSocket`, `ChildProcess`) or `RawPtr` verify `internal_hits == rc` or trap with `AliasedHandleError` (exit `101`) |
 | `br_if`, `jump`, `switch_tag`, `call`, `call_indirect`, `return` | Cranelift-aligned SSA CFG control flow |
@@ -516,7 +521,7 @@ Every Stage 4 function passes the built-in **Perceus IR Verifier** (dominance, b
 - **Calling Conventions:** Internal functions use Cranelift `Fast` (native multi-value returns for in-out `mut` writeback); `extern "C"` uses the native platform C ABI directly.
 - **Overflow & Safety:**
   - Integer arithmetic is **checked by default** in `bf run` and debug `bf build`, and **wrapping by default** in `bf build --release` (explicitly toggleable via `--checked-overflow` / `--no-checked-overflow`).
-  - Array, `Vec`, `Bytes`, and `Str` indexing are bounds-checked at runtime.
+  - Array (`[T; N]`, `Array[T]`), `Vec`, `Buffer`, and `Str` indexing are bounds-checked at runtime.
   - Unrecoverable faults (`AliasedHandleError`, `AlreadyJoinedError`, `DeadlockError`, `InvalidExitCode`, null `RawPtr` from C, bounds/division traps, explicit `panic(msg)`) print a diagnostic and abort the process fail-fast with exit status `101` (no unwinding).
 
 ---
@@ -715,7 +720,11 @@ effect fn main() {
 ## Spec Revision History
 
 - [x] **Rounds 1–12:** Core syntax, flat operators, signature-marked inferred `effect fn`, HM + row polymorphism, nominal `type`/`opaque type`/`alias`, biased signed Perceus RC (`header: i64`), lazy sidecar `Weak[T]`, CoW bounded-mailbox OS-thread concurrency (`spawn`/`Thread`/`Inbox`/`Reply`), `Meta` `.rodata` descriptors, custom Perceus IR + Cranelift backend, and `bf audit` capability reporting.
-- [x] **Repository Sync (Current):**
+- [x] **Collections Refactor & Array FBIP:**
+  - Removed built-in `Vec`, `Bytes`, and `Map` from the compiler, IR, codegen, and runtime; made `[T; N]` and runtime-sized heap `Array[T]` the sole built-in collections with explicit linear FBIP reuse tokens (`drop_reuse` → `alloc_reuse_array`) on element assignment.
+  - Added pure-Blowfish `std::vec::Vec[T]`, `std::map::Map[K, V]`, and `std::buffer::Buffer` (on `Vec[u8]`), auto-imported in the prelude and re-exported by `std::collections`.
+  - Standardized `b"..."` literals, `Str.as_bytes()`, `Str.from_utf8`, `std::__os`, `std::meta`, `main(args: Array[Str])`, and `extern "rust"` byte boundaries on `Array[u8]` and `Array[Str]`.
+- [x] **Repository Sync (v0.4.0):**
   - Split the complete standard library reference into [STDLIB.md](./STDLIB.md) covering all prelude interfaces/primitives, intrinsic modules, and all 11 embedded Blowfish stdlib modules (`fs`, `net` with TLS, `http`, `time`, `rand`, `math`, `ascii`, `str` with `Pattern`, `path`, `iter`, `json`).
   - Documented compile-time structural reflection (`std::meta`: `kind`, `arity`, `field_count`, `field_names`, `tag_names`, `field`, `dispatch` with `via`/`lift`, `map_fields`/`fold_fields`/`build_fields`, `map_tuple`/`build_tuple`, `visit_variant`/`build_variant`, `visit_inner`/`build_inner` + `try_*`).
   - Updated FFI and linking to reflect **direct Cranelift native C ABI lowering** (`bf-codegen::foreign`) and **Cargo-free standalone builds**, keeping Cargo shim generation strictly for `extern "rust"`.

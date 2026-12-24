@@ -89,10 +89,10 @@
 <h2 id="practical-performance-habits">Practical Performance Habits</h2>
 <ol>
 <li><strong>Release builds &amp; overflow mode:</strong> Use <code>bf build --release</code> for Cranelift optimizations and wrapping integer arithmetic (add <code>--checked-overflow</code> if you want checked integer traps in release too).</li>
-<li><strong>Preallocate buffers and vectors:</strong> Use <code>Vec.with_capacity[T](n)</code> and <code>Bytes.with_capacity(n)</code> inside hot loops. Build large strings incrementally in a <code>Bytes</code> buffer and call <code>Str.from_utf8(out)</code> once rather than concatenating <code>s = s + part</code> in a loop.</li>
-<li><strong>Compact retained slices:</strong> <code>Bytes.slice(...)</code> is O(1) zero-copy, so call <code>.compact()</code> before inserting small slices into a long-lived <code>Map</code> or <code>Vec</code> so they do not pin a multi-megabyte parent buffer.</li>
-<li><strong>Drop snapshots before mutating:</strong> Finish reading aliases before modifying a <code>mut</code> collection or record so Perceus keeps <code>header == 1</code> and reuses memory in place (verify with <code>testing.rc_stats</code>).</li>
-<li><strong>Isolate worker state &amp; bound mailboxes:</strong> Give each <code>spawn(inbox, cap: N)</code> worker its own local accumulator and send coarse <code>Bytes</code> chunks over a bounded mailbox rather than tiny per-line messages.</li>
+<li><strong>Preallocate buffers and vectors:</strong> Use <code>Vec.with_capacity[T](n)</code> and <code>Buffer.with_capacity(n)</code> inside hot loops. Build large strings incrementally in a <code>Buffer</code> and call <code>out.to_str_utf8()</code> once rather than concatenating <code>s = s + part</code> in a loop.</li>
+<li><strong>Avoid pinning oversized buffers:</strong> <code>Array[u8].slice(range)</code> copies only the requested sub-range into a compact <code>Array[u8]</code>, so small extracted keys never keep multi-megabyte input blocks alive.</li>
+<li><strong>Drop snapshots before mutating:</strong> Finish reading aliases before modifying a <code>mut</code> array, collection, or record so Perceus keeps <code>header == 1</code> and reuses memory in place via FBIP tokens (verify with <code>testing.rc_stats</code> and <code>bf dump perceus</code>).</li>
+<li><strong>Isolate worker state &amp; bound mailboxes:</strong> Give each <code>spawn(inbox, cap: N)</code> worker its own local accumulator and send coarse <code>Array[u8]</code> chunks over a bounded mailbox rather than tiny per-line messages.</li>
 <li><strong>Keep exact hot math in integers:</strong> Accumulating scaled integers (such as tenths of a degree) avoids float parsing and rounding overhead on tight loops.</li>
 </ol>
 </article>

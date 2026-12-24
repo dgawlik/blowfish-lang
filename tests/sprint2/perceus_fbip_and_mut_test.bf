@@ -145,10 +145,7 @@ effect fn test_expect_exit_traps_and_custom_codes() {
         v[1] = 2
     })?
     testing.expect_exit(101, effect fn() {
-        let b = match b"abc".slice(1..2) {
-            #Ok(view) => view
-            _ => b""
-        }
+        let b = b"abc".slice(1..2)
         let _x = b[1]
     })?
 

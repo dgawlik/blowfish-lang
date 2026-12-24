@@ -32,7 +32,7 @@ effect fn main() {
         let reading: Reading = { degrees: 7, name: "Oslo" }
         let mut fields = http.headers()
         fields.push(("Content-Type", "application/json"))
-        let body = Bytes.from(json.try_encode(reading)?)
+        let body = (json.try_encode(reading)?).as_bytes()
         http.respond(peer, req, 200, fields, body)?
     } else {
         http.respond(peer, req, 404, http.headers(), b"Not found")?
@@ -53,7 +53,7 @@ Oslo: 7 degrees
 | Call | Purpose |
 | --- | --- |
 | `http.get(url)` / `head` / `options` / `delete` | Bodyless HTTP/HTTPS requests |
-| `http.post(url, content_type, body)` / `put` / `patch` | Requests carrying a `Bytes` body and `Content-Type` |
+| `http.post(url, content_type, body)` / `put` / `patch` | Requests carrying an `Array[u8]` body and `Content-Type` |
 | `http.request(method, url, fields, body)` | Custom method and ordered `Headers` (`Vec[(Str, Str)]`) |
 | `http.request_timeout(method, url, fields, body, ms)` | Explicit per-read timeout in milliseconds (default `5000` ms) |
 | `http.request_with_ca(method, url, fields, body, ca_pem)` | HTTPS with a private PEM trust bundle replacing bundled public roots |

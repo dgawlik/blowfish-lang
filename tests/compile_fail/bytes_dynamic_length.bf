@@ -1,4 +1,4 @@
 // @error E_CONST_EVAL
-fn bad(data: Bytes, count: usize) {
-    data.try_to_array[count]()
+fn bad(count: usize) -> [u8; count] {
+    [0; 1]
 }

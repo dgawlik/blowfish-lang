@@ -71,7 +71,7 @@ JIT execution, IR inspection, and isolated testing.</p>
 </ul>
 <h2 id="compilation-pipeline"><a class="doc-anchor" href="#compilation-pipeline">§</a>Compilation Pipeline</h2>
 <p>Subcommands that execute, dump, or test Blowfish code share
-<a href="fn.compile_file_at_pass.html" title="fn bf::compile_file_at_pass"><code>compile_file_at_pass</code></a>: read source bytes into a [<code>SourceDb</code>], lex and
+<a href="fn.compile_file_at_pass.html" title="fn bf::compile_file_at_pass"><code>compile_file_at_pass</code></a>: read source bytes into a <a href="../bf_diagnostics/struct.SourceDb.html" title="struct bf_diagnostics::SourceDb"><code>SourceDb</code></a>, lex and
 parse (optionally stripping doc tokens when <code>--strip-docs</code> is passed),
 recursively load local <code>use</code>-referenced modules and <code>bf_stdlib</code> modules,
 type-check into a [<code>HirProgram</code>], lower to Perceus [<code>IrModule</code>] at the

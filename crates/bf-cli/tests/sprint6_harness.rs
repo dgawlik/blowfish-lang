@@ -61,21 +61,21 @@ fn run(args: &[&str]) -> String {
 /// Verifies `IrType::Weak` layout, RC tracking, boxing, and null-niche properties.
 ///
 /// Confirms that a weak handle inherits the exact `(size, align)` of its target—8 bytes
-/// for single-word RC pointers (`Str`, `Vec`, `Map`, `RawVal`), 16 bytes for fat trait
-/// objects (`Dyn`), and 24 bytes for `Bytes` slices—and that wrapping it in
-/// `IrType::Nullable` adds zero overhead because `Weak[T]` uses the `0x0` null-pointer niche.
+/// for single-word RC pointers (`Str`, `Array[T]`, `RawVal`), and 16 bytes for fat trait
+/// objects (`Dyn`)—and that wrapping it in `IrType::Nullable` adds zero overhead because
+/// `Weak[T]` uses the `0x0` null-pointer niche.
 #[test]
 fn weak_layouts_and_null_niches() {
     for (target, bytes) in [
         (IrType::Str, 8),
-        (IrType::Vec(Box::new(IrType::Str)), 8),
+        (IrType::DynArray(Box::new(IrType::Str)), 8),
         (
-            IrType::Map(Box::new(IrType::Str), Box::new(IrType::Bytes)),
+            IrType::RawVal(Box::new(IrType::DynArray(Box::new(IrType::Int(
+                bf_hir::IntKind::U8,
+            ))))),
             8,
         ),
-        (IrType::RawVal(Box::new(IrType::Bytes)), 8),
         (IrType::Dyn("Named".into()), 16),
-        (IrType::Bytes, 24),
     ] {
         let w = IrType::Weak(Box::new(target));
         // Weak handles are unboxed RC values that reserve null as their `T?` niche.

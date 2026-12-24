@@ -47,12 +47,12 @@ Structural reflection expands during Stage 3 monomorphization into ordinary type
 
 | Primitive | Signature / Purpose |
 | --- | --- |
-| `meta.kind[T]()` | Returns `"record"`, `"variant"`, `"newtype"`, `"opaque"`, `"tuple"`, `"array"`, `"vec"`, `"map"`, `"weak"`, `"nullable"`, `"bytes"`, `"str"`, `"unit"`, `"bool"`, `"char"`, width name (`"i64"`, `"f64"`…), or `"other"` |
+| `meta.kind[T]()` | Returns `"record"`, `"variant"`, `"newtype"`, `"opaque"`, `"tuple"`, `"array"`, `"dyn_array"`, `"weak"`, `"nullable"`, `"str"`, `"unit"`, `"bool"`, `"char"`, width name (`"i64"`, `"f64"`…), or `"other"` |
 | `meta.arity[T]()` | Field count (record), element count (tuple / `[T; N]`), or tag count (variant) |
-| `meta.field_count[T]()` / `meta.field_names[T]()` | Field count and canonical field name list (`Vec[Str]`) of a transparent record |
-| `meta.tag_names[T]()` | Canonical tag names (without `#`) of a transparent variant (`Vec[Str]`) |
+| `meta.field_count[T]()` / `meta.field_names[T]()` | Field count and canonical field name array (`Array[Str]`) of a transparent record |
+| `meta.tag_names[T]()` | Canonical tag names (without `#`) of a transparent variant (`Array[Str]`) |
 | `meta.field[F](rec, "name")` | Statically reads literal field `"name"` of type `F` |
-| `meta.dispatch[T](input, { ... })` | Dispatches by concrete type shape (`record`, `variant`, `newtype`, `opaque`, `tuple`, `array`, `empty_array`, `vec`, `nullable`, primitives, `other`, `otherwise`) with optional local interface override `via` (direct return) or `lift` (wrap `#Ok`) |
+| `meta.dispatch[T](input, { ... })` | Dispatches by concrete type shape (`record`, `variant`, `newtype`, `opaque`, `tuple`, `array`, `empty_array`, `dyn_array`, `nullable`, primitives, `other`, `otherwise`) with optional local interface override `via` (direct return) or `lift` (wrap `#Ok`) |
 | `meta.map_fields` / `meta.fold_fields` / `meta.build_fields` | Traverse or construct record fields (`try_*` variants propagate `#Ok`/`#Err`) |
 | `meta.map_tuple` / `meta.build_tuple` | Traverse or construct tuples (and `[T; 0]`) (`try_*` variants available) |
 | `meta.visit_variant` / `meta.build_variant` | Dispatch or construct externally tagged variants (`try_build_variant` available) |
@@ -72,7 +72,7 @@ fn show_field[F](name: Str, index: usize, value: F) -> Str {
 
 fn summarize[T](value: T) -> Str {
     let parts = meta.map_fields[Str](value, show_field)
-    "{meta.kind[T]()}({meta.arity[T]()}): " + str.join(parts, ", ")
+    "{meta.kind[T]()}({meta.arity[T]()}): " + str.join(Vec.from(parts), ", ")
 }
 
 effect fn main() {

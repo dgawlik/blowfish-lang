@@ -12,8 +12,8 @@
 //!   RC/leak telemetry), [`weak`] (side-table weak references and thread-safe atomic RC
 //!   headers).
 //! - **Core Values & Hashing**: [`hash`] (per-process seeded SipHash-1-3), [`str_rt`]
-//!   (`Str`), [`bytes_rt`] (sliceable CoW `Bytes`), [`vec_rt`] (`Vec[T]`), [`map_rt`]
-//!   (`Map[K, V]`), and [`rawval_rt`] (`RawVal[T]` with FBIP reuse).
+//!   (`Str`), [`array_rt`] (runtime-sized CoW/FBIP `Array[T]`), and [`rawval_rt`]
+//!   (`RawVal[T]` with FBIP reuse).
 //! - **Type Metadata**: [`type_ops`] (generic C-ABI `TypeOps` vtables) and [`arena`]
 //!   (memoized descriptor construction and [`bf_rt_c_field`] marshaling).
 //! - **Concurrency & OS**: [`transfer`] (object-graph transfer verification),
@@ -39,17 +39,15 @@
 //!   [`bf_rt_int128_to_f32`], and [`bf_rt_try_int_to_int`]. Values of width 128 cross
 //!   the C ABI as `(lo, hi)` `u64` pairs with out-pointers for MSVC C-ABI compatibility.
 
-pub mod bytes_rt;
+pub mod array_rt;
 pub mod concurrency;
 pub mod hash;
-pub mod map_rt;
 pub mod mem;
 pub mod rawval_rt;
 pub mod str_rt;
 pub mod testing_rt;
 pub mod transfer;
 pub mod type_ops;
-pub mod vec_rt;
 pub mod weak;
 
 pub mod arena;
@@ -93,10 +91,9 @@ unsafe extern "C" fn ffi_bytes(p: *const u8, n: usize) -> *mut u8 {
     unsafe { bf_alloc_bytes(p, n).cast() }
 }
 
-pub use bytes_rt::*;
+pub use array_rt::*;
 pub use concurrency::*;
 pub use hash::*;
-pub use map_rt::*;
 pub use mem::*;
 pub use os::*;
 pub use rawval_rt::*;
@@ -104,7 +101,6 @@ pub use str_rt::*;
 pub use testing_rt::*;
 pub use transfer::*;
 pub use type_ops::*;
-pub use vec_rt::*;
 pub use weak::*;
 
 use std::io::{self, Write};
@@ -115,7 +111,7 @@ static INIT: Once = Once::new();
 
 /// Idempotent process startup runtime bootstrap (RUNTIME.md §7.1).
 ///
-/// Initializes the per-process random SipHash-1-3 key used by [`hash`], [`map_rt`], and
+/// Initializes the per-process random SipHash-1-3 key used by [`hash`] and
 /// `TypeOps` hashing callbacks. (`mimalloc` initializes itself lazily on first
 /// allocation.) Safe to call multiple times or concurrently from multiple threads.
 #[unsafe(no_mangle)]
@@ -711,138 +707,67 @@ mod tests {
         assert_ne!(bf_rt_hash_u64(1), bf_rt_hash_u64(2));
     }
 
-    /// Verifies zero-copy `Bytes` sub-slicing, CoW cloning on shared mutation, in-place
-    /// mutation once uniquely owned again, and zero leaked allocations.
+    /// Verifies `Array[Str]` FBIP in-place reuse when uniquely owned, CoW cloning when aliased,
+    /// sub-slicing, and balanced RC teardown with zero leaked allocations.
     #[test]
-    fn bytes_cow_subslice_and_in_place_truncate() {
-        let _guard = STATS_LOCK.lock().unwrap();
-        bf_rt_init();
-        let before = take_raw_snapshot();
-        unsafe {
-            let mut b = BfBytes {
-                buf: empty_buf_ptr(),
-                offset: 0,
-                len: 0,
-            };
-            bf_rt_bytes_with_capacity(16, &mut b);
-            bf_rt_bytes_write_u32_be(&mut b, 0xDEAD_BEEF);
-            bf_rt_bytes_push(&mut b, 0x42);
-            assert_eq!(b.len, 5);
-            let mut v = 0u32;
-            assert_eq!(bf_rt_bytes_read_u32_be(&b, 0, &mut v), 1);
-            assert_eq!(v, 0xDEAD_BEEF);
-
-            // Sub-slice shares backing buffer (zero copy).
-            let mut sub = BfBytes {
-                buf: empty_buf_ptr(),
-                offset: 0,
-                len: 0,
-            };
-            assert_eq!(bf_rt_bytes_slice(&b, 1, 1, 1, 4, 0, &mut sub), 1);
-            assert_eq!(sub.len, 3);
-            assert_eq!(sub.buf, b.buf);
-            assert_eq!((*b.buf).header, 2);
-
-            // Mutating `sub` CoW-clones without affecting `b`.
-            bf_rt_bytes_set(&mut sub, 0, 0x99);
-            assert_ne!(sub.buf, b.buf);
-            assert_eq!(bf_rt_bytes_index(&b, 1), 0xAD);
-            assert_eq!(bf_rt_bytes_index(&sub, 0), 0x99);
-
-            // `b` is now unique again (`header == 1`); truncate & push stay in-place!
-            assert_eq!((*b.buf).header, 1);
-            let orig_ptr = b.buf;
-            bf_rt_bytes_truncate(&mut b, 2);
-            bf_rt_bytes_push(&mut b, 0x77);
-            assert_eq!(b.buf, orig_ptr);
-            assert_eq!(b.len, 3);
-            assert_eq!(bf_rt_bytes_index(&b, 2), 0x77);
-
-            bf_rt_str_drop(b.buf);
-            bf_rt_str_drop(sub.buf);
-        }
-        let delta = diff_snapshots(before, take_raw_snapshot());
-        assert_eq!(delta.allocs, delta.frees);
-        assert_eq!(delta.live_bytes, 0);
-    }
-
-    /// Verifies `Vec[Str]` CoW duplication isolates mutations across aliases and frees
-    /// every nested string allocation with zero leaks.
-    #[test]
-    fn vec_cow_nested_strings_and_zero_leaks() {
+    fn array_fbip_cow_nested_strings_and_zero_leaks() {
         let _guard = STATS_LOCK.lock().unwrap();
         bf_rt_init();
         let before = take_raw_snapshot();
         unsafe {
             let ops = &OPS_STR as *const TypeOps;
-            let mut v = bf_rt_vec_with_capacity(4, ops);
-            for i in 0..10 {
-                let s = alloc_str_from_rust(&format!("item-{i}"));
-                v = bf_rt_vec_push(v, (&s as *const *mut BfBufHeader) as *const u8, ops);
-            }
-            assert_eq!(bf_rt_vec_len(v), 10);
+            let fill = alloc_str_from_rust("init");
+            let mut a = bf_rt_array_new(4, (&fill as *const *mut BfBufHeader) as *const u8, ops);
+            assert_eq!(bf_rt_array_len(a), 4);
 
-            // Alias `v` -> mutating `v2` triggers CoW clone while `v` stays intact.
-            bf_rt_rc_dup(v as *mut BfHeader);
-            let mut v2 = v;
-            let extra = alloc_str_from_rust("cow-item");
-            v2 = bf_rt_vec_push(v2, (&extra as *const *mut BfBufHeader) as *const u8, ops);
-            assert_eq!(bf_rt_vec_len(v), 10);
-            assert_eq!(bf_rt_vec_len(v2), 11);
+            // Unique owner: reuse_prepare + write_reuse updates in-place with 0 allocs and 1 reuse.
+            let mid = take_raw_snapshot();
+            let orig_ptr = a;
+            let s1 = alloc_str_from_rust("updated");
+            let tok = bf_rt_array_reuse_prepare(a, ops);
+            a = bf_rt_array_write_reuse(
+                tok,
+                1,
+                (&s1 as *const *mut BfBufHeader) as *const u8,
+                ops,
+            );
+            assert_eq!(a, orig_ptr);
+            let delta_reuse = diff_snapshots(mid, take_raw_snapshot());
+            assert_eq!(delta_reuse.fbip_reuses, 1);
 
-            bf_rt_vec_drop(v, ops);
-            bf_rt_vec_drop(v2, ops);
-        }
-        let delta = diff_snapshots(before, take_raw_snapshot());
-        assert_eq!(delta.allocs, delta.frees);
-        assert_eq!(delta.live_bytes, 0);
-    }
+            // Alias `a` -> updating `a2` CoW-clones while `a` stays intact.
+            bf_rt_rc_dup(a as *mut BfHeader);
+            let mut a2 = a;
+            let s2 = alloc_str_from_rust("cow");
+            let tok2 = bf_rt_array_reuse_prepare(a2, ops);
+            a2 = bf_rt_array_write_reuse(
+                tok2,
+                1,
+                (&s2 as *const *mut BfBufHeader) as *const u8,
+                ops,
+            );
+            assert_ne!(a2, a);
 
-    /// Verifies `Map[Str, i64]` insertion, aliased CoW removal, and balanced RC teardown
-    /// with zero leaked allocations.
-    #[test]
-    fn map_insert_remove_cow_and_zero_leaks() {
-        let _guard = STATS_LOCK.lock().unwrap();
-        bf_rt_init();
-        let before = take_raw_snapshot();
-        unsafe {
-            let k_ops = &OPS_STR as *const TypeOps;
-            let v_ops = OPS_I64 as *const TypeOps;
-            let mut m = bf_rt_map_new();
-            for i in 0..32i64 {
-                let k = alloc_str_from_rust(&format!("key_{i}"));
-                m = bf_rt_map_insert(
-                    m,
-                    (&k as *const *mut BfBufHeader) as *const u8,
-                    (&i as *const i64) as *const u8,
-                    k_ops,
-                    v_ops,
-                );
-            }
-            assert_eq!(bf_rt_map_len(m), 32);
+            let mut read_a: *mut BfBufHeader = std::ptr::null_mut();
+            let mut read_a2: *mut BfBufHeader = std::ptr::null_mut();
+            bf_rt_array_index(a, 1, (&mut read_a as *mut *mut BfBufHeader) as *mut u8, ops);
+            bf_rt_array_index(
+                a2,
+                1,
+                (&mut read_a2 as *mut *mut BfBufHeader) as *mut u8,
+                ops,
+            );
+            assert_eq!(str_as_rust(read_a), "updated");
+            assert_eq!(str_as_rust(read_a2), "cow");
+            bf_rt_str_drop(read_a);
+            bf_rt_str_drop(read_a2);
 
-            // Alias and remove half the keys on `m2`.
-            bf_rt_rc_dup(m as *mut BfHeader);
-            let mut m2 = m;
-            for i in 0..16i64 {
-                let k = alloc_str_from_rust(&format!("key_{i}"));
-                let mut out_v = 0i64;
-                let removed = bf_rt_map_remove(
-                    &mut m2,
-                    (&k as *const *mut BfBufHeader) as *const u8,
-                    (&mut out_v as *mut i64) as *mut u8,
-                    k_ops,
-                    v_ops,
-                );
-                assert_eq!(removed, 1);
-                assert_eq!(out_v, i);
-                bf_rt_str_drop(k);
-            }
-            assert_eq!(bf_rt_map_len(m), 32);
-            assert_eq!(bf_rt_map_len(m2), 16);
-
-            bf_rt_map_drop(m, k_ops, v_ops);
-            bf_rt_map_drop(m2, k_ops, v_ops);
+            // Slice sub-range `[1..3]` and verify contents.
+            let sub = bf_rt_array_slice(a, 1, 3, ops);
+            assert_eq!(bf_rt_array_len(sub), 2);
+            bf_rt_array_drop(sub, ops);
+            bf_rt_array_drop(a, ops);
+            bf_rt_array_drop(a2, ops);
         }
         let delta = diff_snapshots(before, take_raw_snapshot());
         assert_eq!(delta.allocs, delta.frees);

@@ -1,5 +1,4 @@
 use std::io
-use std::collections::{Map, Vec}
 
 effect fn main() {
     let mut counts = Map.new[Str, Int]()
@@ -10,7 +9,7 @@ effect fn main() {
             order.push(city)
         }
         let prev = counts.get(city) ?? 0
-        counts.insert(city, prev + 1)
+        let _ = counts.insert(city, prev + 1)
     }
 
     for city in order {

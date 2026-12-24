@@ -75,11 +75,11 @@ impl TypeChecker<'_> {
         use HandleKind::*;
         use OsOp::*;
         let s = Ty::str;
-        let b = Ty::bytes;
+        let b = || Ty::DynArray(Box::new(Ty::int(IntKind::U8)));
         let u = Ty::unit;
         let n = || Ty::int(IntKind::Usize);
         let ms = || Ty::int(IntKind::U64);
-        let strings = || Ty::Vec(Box::new(s()));
+        let strings = || Ty::DynArray(Box::new(s()));
         let kind = receiver.and_then(|r| match self.subst.resolve(&r.ty) {
             Ty::Handle(k, ..) => Some(k),
             _ => None,

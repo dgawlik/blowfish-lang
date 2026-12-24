@@ -304,9 +304,6 @@ pub enum HirType {
     Bool,
     Char,
     Str,
-    Bytes,
-    Vec(Box<HirType>),
-    Map(Box<HirType>, Box<HirType>),
     /// Non-owning weak reference to a heap-managed value (`Weak[T]`).
     Weak(Box<HirType>),
     /// OS or concurrency resource handle (`File`, `TcpStream`, `Thread[Msg, Ret]`, `Inbox[Msg]`, `Reply[Msg]`, etc.).
@@ -332,6 +329,8 @@ pub enum HirType {
     Tuple(Vec<HirType>),
     /// Fixed-size array `[T; N]`.
     Array(Box<HirType>, usize),
+    /// Runtime-sized, fixed-length Perceus-RC heap array `Array[T]`.
+    DynArray(Box<HirType>),
     /// Concrete monomorphized nominal `type` or `opaque type`.
     Nominal(HirNominalRef),
     /// First-class function / closure value (`{ fn_ptr, env_ptr }`, `fn_ptr == 0` null niche).
@@ -374,9 +373,7 @@ impl HirType {
         match self {
             HirType::RawPtr(_) => true,
             HirType::Str
-            | HirType::Bytes
-            | HirType::Vec(_)
-            | HirType::Map(_, _)
+            | HirType::DynArray(_)
             | HirType::Handle(..)
             | HirType::Weak(_)
             | HirType::RawVal(_)
@@ -420,9 +417,6 @@ impl fmt::Display for HirType {
             HirType::RawPtr(name) => write!(f, "RawPtr[{name}]"),
             HirType::Char => f.write_str("Char"),
             HirType::Str => f.write_str("Str"),
-            HirType::Bytes => f.write_str("Bytes"),
-            HirType::Vec(elem) => write!(f, "Vec[{elem}]"),
-            HirType::Map(k, v) => write!(f, "Map[{k}, {v}]"),
             HirType::Handle(HandleKind::Thread, msg, ret) => write!(f, "Thread[{msg}, {ret}]"),
             HirType::Handle(kind, ..) if kind.is_exclusive() => write!(f, "{kind:?}"),
             HirType::Handle(kind, msg, _) => write!(f, "{kind:?}[{msg}]"),
@@ -480,6 +474,7 @@ impl fmt::Display for HirType {
                 f.write_str(")")
             }
             HirType::Array(elem, len) => write!(f, "[{elem}; {len}]"),
+            HirType::DynArray(elem) => write!(f, "Array[{elem}]"),
             HirType::Nominal(n) => write!(f, "Nominal#{}", n.id.0),
             HirType::Dyn(name) => write!(f, "dyn {name}"),
             HirType::Fn { params, ret } => {
@@ -767,7 +762,7 @@ pub enum HirFieldStep {
         container_ty: HirType,
         elem_ty: HirType,
     },
-    /// Indexed collection step (`Vec`, `Bytes`, `Map`, or fixed array).
+    /// Indexed collection step (`Array[T]` or fixed array `[T; N]`).
     Index {
         index: Box<HirExpr>,
         container_ty: HirType,
@@ -869,7 +864,7 @@ pub enum HirStmt {
         value: HirExpr,
         span: Span,
     },
-    /// Indexed CoW mutation (`v[idx] = val`, `b[idx] = byte`, `m[key] = val`).
+    /// Indexed CoW mutation (`a[idx] = val` on `Array[T]` or `[T; N]`).
     IndexAssign {
         target_id: LocalId,
         target_name: String,
@@ -900,7 +895,7 @@ pub enum HirStmt {
         body: HirBlock,
         span: Span,
     },
-    /// CoW snapshot iteration over `Vec[T]` or `Bytes` (`LANGUAGE.md §3.1`).
+    /// CoW snapshot iteration over `Array[T]` or `[T; N]` (`LANGUAGE.md §3.1`).
     ForCollection {
         var_id: LocalId,
         var_name: String,
@@ -1012,31 +1007,27 @@ pub enum OsOp {
     TlsAccept,
 }
 
-/// Built-in associated constructors and runtime entry points (`Vec.new`, `Bytes.from`, `Str.from_utf8`, etc.).
+/// Built-in associated constructors and runtime entry points (`Array.new`, `Str.from_utf8`, `Weak.new`, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum CtorOp {
     Os(OsOp),
     Concurrent(ConcOp),
-    BytesNew,
-    BytesWithCapacity,
-    BytesFromStr,
-    BytesFromVecU8,
-    BytesFromArrayU8,
     StrFromUtf8,
     IntParse,
     FloatParse,
-    VecNew,
-    VecWithCapacity,
-    MapNew,
+    DynArrayEmpty,
+    DynArrayNew,
+    DynArrayFromFixed,
     WeakNew,
     RawValAlloc,
 }
 
-/// Read-only or consuming methods on built-in types (`Str`, `Char`, `Bytes`, `Vec`, `Map`, `Weak`, `RawVal`, arrays).
+/// Read-only or consuming methods on built-in types (`Str`, `Char`, `Array`, `[T; N]`, `Weak`, `RawVal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ReadMethodOp {
     StrLen,
     StrByteLen,
+    StrAsBytes,
     StrIsCharBoundary,
     StrLowercase,
     StrUppercase,
@@ -1048,32 +1039,6 @@ pub enum ReadMethodOp {
     StrDecode,
     CharUtf8Len,
     StrIsEmpty,
-    BytesLen,
-    BytesIsEmpty,
-    BytesGet,
-    BytesSlice,
-    BytesCompact,
-    BytesTryToArray,
-    BytesReadU16Be,
-    BytesReadU16Le,
-    BytesReadU32Be,
-    BytesReadU32Le,
-    BytesReadU64Be,
-    BytesReadU64Le,
-    BytesReadF32Be,
-    BytesReadF32Le,
-    BytesReadF64Be,
-    BytesReadF64Le,
-    VecLen,
-    VecCap,
-    VecIsEmpty,
-    VecGet,
-    VecTryGet,
-    MapLen,
-    MapIsEmpty,
-    MapContainsKey,
-    MapGet,
-    MapTryGet,
     WeakUpgrade,
     WeakIsAlive,
     RawValRead,
@@ -1082,33 +1047,20 @@ pub enum ReadMethodOp {
     ArrayIsEmpty,
     ArrayGet,
     ArrayTryGet,
+    DynArrayLen,
+    DynArrayIsEmpty,
+    DynArrayGet,
+    DynArrayTryGet,
+    DynArraySlice,
 }
 
-/// In-out `mut self` methods on built-in types (`Bytes`, `Vec`, `Map`, `RawVal`).
+/// In-out `mut self` methods on built-in types (`Array[T]` internal CoW slots and `RawVal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum MutMethodOp {
     /// Internal paired moves used by `bf-ir::lower` during nested CoW element mutation.
     /// No user expression executes with an open slot.
-    VecTake,
-    VecRestore,
-    BytesPush,
-    BytesAppend,
-    BytesClear,
-    BytesTruncate,
-    BytesWriteU16Be,
-    BytesWriteU16Le,
-    BytesWriteU32Be,
-    BytesWriteU32Le,
-    BytesWriteU64Be,
-    BytesWriteU64Le,
-    VecPush,
-    VecPop,
-    VecSwapRemove,
-    VecClear,
-    VecShrinkToFit,
-    MapInsert,
-    MapRemove,
-    MapClear,
+    DynArrayTake,
+    DynArrayRestore,
     RawValWrite,
 }
 
@@ -1228,17 +1180,17 @@ pub enum HirExprKind {
         callee: Box<HirExpr>,
         args: Vec<HirExpr>,
     },
-    /// Higher-order `.map(f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]`.
+    /// Higher-order `.map(f)` on `[T; N]`, `Array[T]`, or bounded `Range[T]`.
     CollectionMap {
         receiver: Box<HirExpr>,
         func: Box<HirExpr>,
     },
-    /// Higher-order `.filter(f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]` -> `Vec[T]`.
+    /// Higher-order `.filter(f)` on `[T; N]`, `Array[T]`, or bounded `Range[T]` -> `Array[T]`.
     CollectionFilter {
         receiver: Box<HirExpr>,
         func: Box<HirExpr>,
     },
-    /// Higher-order `.fold(init, f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]` -> `Acc`.
+    /// Higher-order `.fold(init, f)` on `[T; N]`, `Array[T]`, or bounded `Range[T]` -> `Acc`.
     CollectionFold {
         receiver: Box<HirExpr>,
         init: Box<HirExpr>,

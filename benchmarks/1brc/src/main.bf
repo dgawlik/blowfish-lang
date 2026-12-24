@@ -26,7 +26,7 @@ fn rank(b: u8) -> Int {
     if b == 238 or b == 239 { n + 16 } else { n }
 }
 
-fn before(a: Bytes, b: Bytes) -> Bool {
+fn before(a: Array[u8], b: Array[u8]) -> Bool {
     let mut i: usize = 0
     while i < a.len() and i < b.len() {
         if a[i] != b[i] { return rank(a[i]) < rank(b[i]) }
@@ -36,7 +36,7 @@ fn before(a: Bytes, b: Bytes) -> Bool {
 }
 
 // Sort station IDs only, after the last row. No sort work in the hot loop.
-fn order(names: Vec[Bytes]) -> Vec[usize] {
+fn order(names: Vec[Array[u8]]) -> Vec[usize] {
     let n = names.len()
     let mut ids = Vec.with_capacity[usize](n)
     for i in 0..n { ids.push(i) }
@@ -66,25 +66,25 @@ fn order(names: Vec[Bytes]) -> Vec[usize] {
     ids
 }
 
-fn render(names: Vec[Bytes], stats: Vec[Stats]) {
-    let mut output = Bytes.new()
+fn render(names: Vec[Array[u8]], stats: Vec[Stats]) {
+    let mut output = Buffer.new()
     output.push(123)
     for id in order(names) {
-        if output.len() > 1 { output.append(b", ") }
+        if output.len() > 1 { output.extend_from_array(b", ") }
         let s = stats[id]
         let avg = mean(s.total, s.count)
-        output.append(names[id])
-        output.append(Bytes.from("={decimal(s.low)}/{decimal(avg)}/{decimal(s.high)}"))
+        output.extend_from_array(names[id])
+        output.push_str("={decimal(s.low)}/{decimal(avg)}/{decimal(s.high)}")
     }
     output.push(125)
-    Str.from_utf8(output)
+    Str.from_utf8(output.to_array())
 }
 
 // A block contains complete lines. Report offsets relative to this block
 // so workers can parse independently of all preceding blocks.
 alias Count = [#Ok(Int) | #InvalidRow(Int)]
-fn consume(data: Bytes, mut ids: Map[Bytes, usize],
-           mut names: Vec[Bytes], mut stats: Vec[Stats]) -> Count {
+fn consume(data: Array[u8], mut ids: Map[Array[u8], usize],
+           mut names: Vec[Array[u8]], mut stats: Vec[Stats]) -> Count {
     let end = data.len()
     let mut rows: Int = 0
     let mut pos: usize = 0
@@ -95,10 +95,7 @@ fn consume(data: Bytes, mut ids: Map[Bytes, usize],
         if pos == start or pos - start > 100 or pos == end or data[pos] != 59 {
             return #InvalidRow(rows)
         }
-        let name = match data.slice(start..pos) {
-            #Ok(view) => view
-            _ => return #InvalidRow(rows)
-        }
+        let name = data.slice(start..pos)
         pos = pos + 1
         let negative = data[pos] == 45
         if negative { pos = pos + 1 }
@@ -122,8 +119,8 @@ fn consume(data: Bytes, mut ids: Map[Bytes, usize],
         if pos >= end or data[pos] != 10 { return #InvalidRow(rows) }
         pos = pos + 1
 
-        // Probe with a borrowed view. Copy a new key just once so names
-        // never keep entire input blocks alive. Stats fit inline (32 B).
+        // `name` is an independent compact slice so station names never keep
+        // entire input blocks alive. Stats fit inline (32 B).
         let id = ids.get(name)
         if id != null {
             let s = stats[id]
@@ -131,23 +128,21 @@ fn consume(data: Bytes, mut ids: Map[Bytes, usize],
             let high = if value > s.high { value } else { s.high }
             stats[id] = Stats { low: low, high: high, total: s.total + value, count: s.count + 1 }
         } else {
-            let mut key = Bytes.with_capacity(name.len())
-            key.append(name)
-            ids.insert(key, names.len())
-            names.push(key)
+            ids.insert(name, names.len())
+            names.push(name)
             stats.push(Stats { low: value, high: value, total: value, count: 1 })
         }
     }
     #Ok(rows)
 }
 
-type Partial = { names: Vec[Bytes], stats: Vec[Stats] }
-alias Job = [#Block(Bytes) | #Count(Reply[Count])]
+type Partial = { names: Vec[Array[u8]], stats: Vec[Stats] }
+alias Job = [#Block(Array[u8]) | #Count(Reply[Count])]
 alias Worker = Thread[Job, Partial]
 
 effect fn work(inbox: Inbox[Job]) -> Partial {
-    let mut ids = Map.new[Bytes, usize]()
-    let mut names = Vec.new[Bytes]()
+    let mut ids = Map.new[Array[u8], usize]()
+    let mut names = Vec.new[Array[u8]]()
     let mut stats = Vec.new[Stats]()
     let mut count: Count = #Ok(0)
     loop {
@@ -164,7 +159,7 @@ effect fn work(inbox: Inbox[Job]) -> Partial {
 
 // A station may occur on any worker. Combine integer sums and counts,
 // never averages, so scheduling cannot affect the last decimal place.
-fn merge(part: Partial, mut ids: Map[Bytes, usize], mut names: Vec[Bytes], mut stats: Vec[Stats]) {
+fn merge(part: Partial, mut ids: Map[Array[u8], usize], mut names: Vec[Array[u8]], mut stats: Vec[Stats]) {
     for i in 0..part.names.len() {
         let key = part.names[i]
         let b = part.stats[i]
@@ -190,9 +185,9 @@ fn advance(rows: Int, result: Count) -> Count {
 }
 
 effect fn feed(path: Str, block_size: usize, workers: Vec[Worker],
-               mut ids: Map[Bytes, usize], mut names: Vec[Bytes], mut stats: Vec[Stats]) {
+               mut ids: Map[Array[u8], usize], mut names: Vec[Array[u8]], mut stats: Vec[Stats]) {
     let file = fs.open(path)?
-    let mut tail = Bytes.new()
+    let mut tail = Buffer.new()
     let mut rows: Int = 0
     let mut sent: usize = 0
     let mut received: usize = 0
@@ -203,19 +198,19 @@ effect fn feed(path: Str, block_size: usize, workers: Vec[Worker],
         if eof and tail.len() == 0 { break }
         let data = if eof {
             tail.push(10)
-            tail
+            tail.to_array()
         } else if tail.len() == 0 { chunk } else {
-            tail.append(chunk)
-            tail
+            tail.extend_from_array(chunk)
+            tail.to_array()
         }
         let mut end = data.len()
         while end > 0 and data[end - 1] != 10 { end = end - 1 }
         // At most 100 name bytes, a separator, "-99.9" and a pending CR.
         oversized = data.len() - end > 107
-        tail = Bytes.new()
-        if end < data.len() and oversized == false { tail.append(data.slice(end..)?) }
+        tail = Buffer.new()
+        if end < data.len() and oversized == false { tail.extend_from_array(data.slice(end..)) }
         if end > 0 {
-            let block = data.slice(0..end)?
+            let block = data.slice(0..end)
             if workers.is_empty() {
                 let count = consume(block, mut ids, mut names, mut stats)
                 rows = advance(rows, count)?
@@ -265,8 +260,8 @@ effect fn run(path: Str, block_size: usize, threads: Int) {
             }
         }
     }
-    let mut ids = Map.new[Bytes, usize]()
-    let mut names = Vec.new[Bytes]()
+    let mut ids = Map.new[Array[u8], usize]()
+    let mut names = Vec.new[Array[u8]]()
     let mut stats = Vec.new[Stats]()
     let status = feed(path, block_size, workers, mut ids, mut names, mut stats)
     // Join even on read, parse or channel errors.
@@ -285,7 +280,7 @@ pub effect fn parallel(path: Str, block_size: usize, threads: Int) {
     run(path, block_size, threads)
 }
 
-effect fn main(args: Vec[Str]) -> Int {
+effect fn main(args: Array[Str]) -> Int {
     let path = args.get(0) ?? "measurements.txt"
     if args.len() > 2 {
         io.eprintln("Usage: one-brc [measurements.txt [workers]]")

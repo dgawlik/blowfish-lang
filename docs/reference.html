@@ -134,7 +134,7 @@
 <tr>
 <td><strong>Prelude</strong></td>
 <td>Pure</td>
-<td><code>Int</code>/<code>Float</code>/<code>i8..u128</code>/<code>f32</code>/<code>f64</code>/<code>Bool</code>/<code>Char</code>/<code>Str</code>/<code>Bytes</code>/<code>[T; N]</code>/<code>Range</code>, <code>From</code>/<code>Eq</code>/<code>Ord</code>/<code>Display</code>/<code>Hashable</code>/<code>Index</code>/<code>IndexMut</code>, <code>panic</code>, <code>to_str</code>, <code>hash</code>, <code>bit_*</code>/<code>shl</code>/<code>shr</code></td>
+<td><code>Int</code>/<code>Float</code>/<code>i8..u128</code>/<code>f32</code>/<code>f64</code>/<code>Bool</code>/<code>Char</code>/<code>Str</code>/<code>[T; N]</code>/<code>Array[T]</code>/<code>Range</code>, auto-imported <code>Vec</code>/<code>Map</code>/<code>Buffer</code>, <code>From</code>/<code>Eq</code>/<code>Ord</code>/<code>Display</code>/<code>Hashable</code>/<code>Index</code>/<code>IndexMut</code>, <code>panic</code>, <code>to_str</code>, <code>hash</code>, <code>bit_*</code>/<code>shl</code>/<code>shr</code></td>
 </tr>
 <tr>
 <td><code>std::io</code> <em>(pre-imported)</em></td>
@@ -142,9 +142,9 @@
 <td><code>println</code>, <code>eprintln</code>, <code>print</code>, <code>eprint</code>, <code>read_line</code>, <code>env_get</code>, <code>exit</code></td>
 </tr>
 <tr>
-<td><code>std::collections</code></td>
+<td><code>std::vec</code>, <code>std::map</code>, <code>std::buffer</code>, <code>std::collections</code></td>
 <td>Pure</td>
-<td><code>Vec[T]</code>, <code>Map[K, V]</code></td>
+<td>Pure-Blowfish <code>Vec[T]</code>, <code>Map[K, V]</code>, and <code>Buffer</code> built on <code>Array[T]</code> (auto-imported in prelude and re-exported from <code>std::collections</code>)</td>
 </tr>
 <tr>
 <td><code>std::mem</code></td>

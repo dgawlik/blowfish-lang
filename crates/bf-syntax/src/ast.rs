@@ -582,7 +582,7 @@ pub enum ExprKind {
     Ident(String),
     /// Module-qualified value path (`a::b::c`).
     Path(Vec<String>),
-    /// Type reference expression for associated functions (`Vec.new[Int]()`, `Bytes.from(s)`),
+    /// Type reference expression for associated functions (`Vec.new[Int]()`, `Array.from(a)`),
     /// nominal tuple/ADT constructors (`UserId(42)`, `Shape(#Circle(3.0))`), or `const` paths.
     TypeRef {
         path: Vec<String>,

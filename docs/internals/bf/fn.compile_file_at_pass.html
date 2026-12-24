@@ -64,7 +64,7 @@ body > .bf-internals-bar {
     path: &amp;<a class="struct" href="https://doc.rust-lang.org/1.100.1/std/path/struct.Path.html" title="struct std::path::Path">Path</a>,
     checked_overflow: <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.bool.html">bool</a>,
     pass: PerceusPass,
-) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;(SourceDb, DiagnosticBag, <a class="struct" href="struct.CompiledPipeline.html" title="struct bf::CompiledPipeline">CompiledPipeline</a>), <a class="struct" href="https://doc.rust-lang.org/1.100.1/alloc/string/struct.String.html" title="struct alloc::string::String">String</a>&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Runs the full front-end and Perceus IR pipeline for <code>path</code>, stopping at <code>pass</code>.</p>
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;(<a class="struct" href="../bf_diagnostics/struct.SourceDb.html" title="struct bf_diagnostics::SourceDb">SourceDb</a>, <a class="struct" href="../bf_diagnostics/struct.DiagnosticBag.html" title="struct bf_diagnostics::DiagnosticBag">DiagnosticBag</a>, <a class="struct" href="struct.CompiledPipeline.html" title="struct bf::CompiledPipeline">CompiledPipeline</a>), <a class="struct" href="https://doc.rust-lang.org/1.100.1/alloc/string/struct.String.html" title="struct alloc::string::String">String</a>&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Runs the full front-end and Perceus IR pipeline for <code>path</code>, stopping at <code>pass</code>.</p>
 <p>Reads <code>path</code>, parses it, recursively loads local and <code>std</code> module
 dependencies, type-checks into HIR, lowers to Perceus IR with the requested
 overflow-checking mode, and runs [<code>bf_ir::verify_module_at_pass</code>].</p>
@@ -75,7 +75,7 @@ overflow-checking mode, and runs [<code>bf_ir::verify_module_at_pass</code>].</p
 <li><code>pass</code> - Target [<code>PerceusPass</code>] at which lowering and verification stop.</li>
 </ul>
 <h2 id="returns"><a class="doc-anchor" href="#returns">§</a>Returns</h2>
-<p>The populated [<code>SourceDb</code>], collected [<code>DiagnosticBag</code>] (which may still
+<p>The populated <a href="../bf_diagnostics/struct.SourceDb.html" title="struct bf_diagnostics::SourceDb"><code>SourceDb</code></a>, collected <a href="../bf_diagnostics/struct.DiagnosticBag.html" title="struct bf_diagnostics::DiagnosticBag"><code>DiagnosticBag</code></a> (which may still
 contain warnings), and <a href="struct.CompiledPipeline.html" title="struct bf::CompiledPipeline"><code>CompiledPipeline</code></a> holding AST, HIR, and IR.</p>
 <h2 id="errors"><a class="doc-anchor" href="#errors">§</a>Errors</h2>
 <p>Returns an error string or rendered diagnostic report if reading, parsing,

@@ -15,7 +15,10 @@
 //!   downstream `ModuleInput` lists.
 
 use bf_diagnostics::{DiagnosticBag, SourceDb};
-use bf_syntax::ast::{Block, Expr, ExprKind, InterpPart, Item, Program, StmtKind};
+use bf_syntax::ast::{
+    Block, Expr, ExprKind, FnDecl, InterpPart, Item, Program, StmtKind, TypeArg, TypeExpr,
+    TypeExprKind, TypeParam,
+};
 use bf_syntax::parse_source;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -29,6 +32,10 @@ use std::path::PathBuf;
 /// `relative_file_name` is joined onto that directory to look for a local
 /// override; otherwise `embedded_source` (baked in at compile time) is used.
 const EMBEDDED_MODULES: &[(&str, &str, &str)] = &[
+    ("std::vec", "vec.bf", include_str!("../../../stdlib/vec.bf")),
+    ("std::map", "map.bf", include_str!("../../../stdlib/map.bf")),
+    ("std::buffer", "buffer.bf", include_str!("../../../stdlib/buffer.bf")),
+    ("std::collections", "collections.bf", include_str!("../../../stdlib/collections.bf")),
     ("std::ascii", "ascii.bf", include_str!("../../../stdlib/ascii.bf")),
     ("std::fs", "fs.bf", include_str!("../../../stdlib/fs.bf")),
     ("std::time", "time.bf", include_str!("../../../stdlib/time.bf")),
@@ -78,27 +85,140 @@ pub fn lookup(module_name: &str) -> Option<Cow<'static, str>> {
     Some(Cow::Borrowed(*embedded))
 }
 
+/// Maps prelude collection nominal names to their backing Blowfish stdlib modules.
+fn prelude_collection_module(name: &str) -> Option<&'static str> {
+    match name {
+        "Vec" => Some("std::vec"),
+        "Map" => Some("std::map"),
+        "Buffer" => Some("std::buffer"),
+        _ => None,
+    }
+}
+
+/// Scans a type expression for qualified `std::*` paths and prelude collection references
+/// (`Vec`, `Map`, `Buffer`).
+fn collect_std_from_type(ty: &TypeExpr, out: &mut Vec<String>) {
+    match &ty.kind {
+        TypeExprKind::Named { path, args } => {
+            if path.len() >= 2 && path[0] == "std" {
+                let cand = format!("std::{}", path[1]);
+                if lookup(&cand).is_some() {
+                    out.push(cand);
+                }
+            } else if path.len() == 1
+                && let Some(m) = prelude_collection_module(&path[0])
+            {
+                out.push(m.to_string());
+            }
+            for a in args {
+                if let TypeArg::Type(t) = a {
+                    collect_std_from_type(t, out);
+                }
+            }
+        }
+        TypeExprKind::Dyn(bounds) | TypeExprKind::Tuple(bounds) => {
+            for t in bounds {
+                collect_std_from_type(t, out);
+            }
+        }
+        TypeExprKind::Array { elem, .. } | TypeExprKind::Nullable(elem) => {
+            collect_std_from_type(elem, out);
+        }
+        TypeExprKind::Record { fields, .. } => {
+            for f in fields {
+                collect_std_from_type(&f.ty, out);
+            }
+        }
+        TypeExprKind::Variant { arms, .. } => {
+            for arm in arms {
+                for p in &arm.payload {
+                    collect_std_from_type(p, out);
+                }
+            }
+        }
+        TypeExprKind::Fn { params, ret, .. } => {
+            for p in params {
+                collect_std_from_type(p, out);
+            }
+            if let Some(r) = ret {
+                collect_std_from_type(r, out);
+            }
+        }
+        TypeExprKind::Unit => {}
+    }
+}
+
+/// Scans type-parameter bounds and annotations for stdlib/prelude references.
+fn collect_std_from_type_params(params: &[TypeParam], out: &mut Vec<String>) {
+    for tp in params {
+        match tp {
+            TypeParam::Type { bounds, .. } => {
+                for b in bounds {
+                    collect_std_from_type(b, out);
+                }
+            }
+            TypeParam::Const { ty, .. } => collect_std_from_type(ty, out),
+            TypeParam::Row { .. } => {}
+        }
+    }
+}
+
+/// Scans a function declaration's signature and body for stdlib/prelude references.
+fn collect_std_from_fn(f: &FnDecl, out: &mut Vec<String>) {
+    if let Some(assoc) = &f.assoc_type
+        && assoc.len() == 1
+        && let Some(m) = prelude_collection_module(&assoc[0].node)
+    {
+        out.push(m.to_string());
+    }
+    collect_std_from_type_params(&f.type_params, out);
+    for p in &f.params {
+        if let Some(ty) = &p.ty {
+            collect_std_from_type(ty, out);
+        }
+    }
+    if let Some(ret) = &f.ret_type {
+        collect_std_from_type(ret, out);
+    }
+    collect_std_from_block(&f.body, out);
+}
+
 /// Recursively traverses an expression AST node, appending any referenced
-/// embedded `std::<module>` names to `out`.
-///
-/// Only qualified path expressions (`ExprKind::Path`) and expression-position
-/// type references (`ExprKind::TypeRef`) whose leading segments are `std` and
-/// a known module name are recorded. Duplicates are intentionally preserved;
-/// callers deduplicate via a visited set during loading.
-///
-/// # Arguments
-/// - `expr`: Root expression node to inspect.
-/// - `out`: Accumulator receiving canonical module names (e.g. `"std::str"`).
+/// embedded `std::<module>` names (including prelude `Vec`/`Map`/`Buffer`) to `out`.
 fn collect_std_from_expr(expr: &Expr, out: &mut Vec<String>) {
     match &expr.kind {
-        ExprKind::Path(parts) | ExprKind::TypeRef { path: parts, .. }
-            if parts.len() >= 2 && parts[0] == "std" =>
-        {
-            // Filter through `lookup` so unknown `std::*` paths or compiler
-            // built-ins without a `.bf` backing file are ignored.
-            let cand = format!("std::{}", parts[1]);
-            if lookup(&cand).is_some() {
-                out.push(cand);
+        ExprKind::Path(parts) => {
+            if parts.len() >= 2 && parts[0] == "std" {
+                let cand = format!("std::{}", parts[1]);
+                if lookup(&cand).is_some() {
+                    out.push(cand);
+                }
+            } else if parts.len() == 1
+                && let Some(m) = prelude_collection_module(&parts[0])
+            {
+                out.push(m.to_string());
+            }
+        }
+        ExprKind::TypeRef { path, type_args } => {
+            if path.len() >= 2 && path[0] == "std" {
+                let cand = format!("std::{}", path[1]);
+                if lookup(&cand).is_some() {
+                    out.push(cand);
+                }
+            } else if path.len() == 1
+                && let Some(m) = prelude_collection_module(&path[0])
+            {
+                out.push(m.to_string());
+            }
+            for a in type_args {
+                if let TypeArg::Type(t) = a {
+                    collect_std_from_type(t, out);
+                }
+            }
+        }
+        ExprKind::Ident(name) => {
+            if let Some(m) = prelude_collection_module(name) {
+                out.push(m.to_string());
             }
         }
         ExprKind::Unary { expr: inner, .. }
@@ -108,15 +228,43 @@ fn collect_std_from_expr(expr: &Expr, out: &mut Vec<String>) {
             collect_std_from_expr(lhs, out);
             collect_std_from_expr(rhs, out);
         }
-        ExprKind::Call { callee, args, .. } => {
+        ExprKind::Call {
+            callee,
+            type_args,
+            args,
+        } => {
             collect_std_from_expr(callee, out);
+            for a in type_args {
+                if let TypeArg::Type(t) = a {
+                    collect_std_from_type(t, out);
+                }
+            }
             for a in args {
                 collect_std_from_expr(&a.expr, out);
             }
         }
-        ExprKind::MethodCall { receiver, args, .. }
-        | ExprKind::OptMethodCall { receiver, args, .. } => {
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            type_args,
+            args,
+        }
+        | ExprKind::OptMethodCall {
+            receiver,
+            method,
+            type_args,
+            args,
+        } => {
+            // Iterator/Range `.map`/`.filter` desugars onto `std::vec::Vec`.
+            if matches!(method.node.as_str(), "map" | "filter") {
+                out.push("std::vec".to_string());
+            }
             collect_std_from_expr(receiver, out);
+            for a in type_args {
+                if let TypeArg::Type(t) = a {
+                    collect_std_from_type(t, out);
+                }
+            }
             for a in args {
                 collect_std_from_expr(&a.expr, out);
             }
@@ -134,7 +282,35 @@ fn collect_std_from_expr(expr: &Expr, out: &mut Vec<String>) {
                 collect_std_from_expr(e, out);
             }
         }
-        ExprKind::RecordLit { base, fields } | ExprKind::NominalRecordLit { base, fields, .. } => {
+        ExprKind::RecordLit { base, fields } => {
+            if let Some(b) = base {
+                collect_std_from_expr(b, out);
+            }
+            for f in fields {
+                collect_std_from_expr(&f.value, out);
+            }
+        }
+        ExprKind::NominalRecordLit {
+            path,
+            type_args,
+            base,
+            fields,
+        } => {
+            if path.len() >= 2 && path[0] == "std" {
+                let cand = format!("std::{}", path[1]);
+                if lookup(&cand).is_some() {
+                    out.push(cand);
+                }
+            } else if path.len() == 1
+                && let Some(m) = prelude_collection_module(&path[0])
+            {
+                out.push(m.to_string());
+            }
+            for a in type_args {
+                if let TypeArg::Type(t) = a {
+                    collect_std_from_type(t, out);
+                }
+            }
             if let Some(b) = base {
                 collect_std_from_expr(b, out);
             }
@@ -157,8 +333,24 @@ fn collect_std_from_expr(expr: &Expr, out: &mut Vec<String>) {
                 }
             }
         }
-        ExprKind::Block(b) | ExprKind::Loop { body: b } | ExprKind::Closure { body: b, .. } => {
+        ExprKind::Block(b) | ExprKind::Loop { body: b } => {
             collect_std_from_block(b, out);
+        }
+        ExprKind::Closure {
+            params,
+            ret_type,
+            body,
+            ..
+        } => {
+            for p in params {
+                if let Some(ty) = &p.ty {
+                    collect_std_from_type(ty, out);
+                }
+            }
+            if let Some(ret) = ret_type {
+                collect_std_from_type(ret, out);
+            }
+            collect_std_from_block(body, out);
         }
         ExprKind::Spawn { capacity, body, .. } => {
             if let Some(c) = capacity {
@@ -203,24 +395,23 @@ fn collect_std_from_expr(expr: &Expr, out: &mut Vec<String>) {
                 collect_std_from_expr(e, out);
             }
         }
-        // Remaining variants are leaf expressions (e.g. literals, simple idents)
-        // that cannot contain nested expressions or qualified `std::*` paths.
         _ => {}
     }
 }
 
 /// Traverses every statement and optional tail expression in `block`,
 /// collecting referenced embedded `std::*` module names into `out`.
-///
-/// # Arguments
-/// - `block`: Block whose statements, nested loop bodies, and tail expression
-///   are scanned.
-/// - `out`: Accumulator receiving canonical module names.
 fn collect_std_from_block(block: &Block, out: &mut Vec<String>) {
     for stmt in &block.stmts {
         match &stmt.kind {
-            StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } => {
-                collect_std_from_expr(value, out)
+            StmtKind::Let { ty, value, .. } => {
+                if let Some(t) = ty {
+                    collect_std_from_type(t, out);
+                }
+                collect_std_from_expr(value, out);
+            }
+            StmtKind::Assign { value, .. } => {
+                collect_std_from_expr(value, out);
             }
             StmtKind::While { cond, body } => {
                 collect_std_from_expr(cond, out);
@@ -245,16 +436,7 @@ fn collect_std_from_block(block: &Block, out: &mut Vec<String>) {
 }
 
 /// Scans top-level items in `program` for direct references to embedded
-/// `std::*` modules and appends matching canonical names to `out`.
-///
-/// Inspects both direct imports (`use std::foo::...`) and grouped root imports
-/// (`use std::{foo, bar}`), as well as function bodies, `impl` and `interface`
-/// method bodies, and `const` initializer expressions. Type and alias
-/// declarations are not traversed.
-///
-/// # Arguments
-/// - `program`: Parsed module AST to inspect.
-/// - `out`: Accumulator receiving canonical module names.
+/// `std::*` modules and prelude collection types (`Vec`, `Map`, `Buffer`).
 fn collect_std_from_program(program: &Program, out: &mut Vec<String>) {
     for item in &program.items {
         match item {
@@ -265,7 +447,6 @@ fn collect_std_from_program(program: &Program, out: &mut Vec<String>) {
                         out.push(cand);
                     }
                 } else if u.path.len() == 1 && u.path[0].node == "std" {
-                    // Handle grouped imports at the root namespace, e.g. `use std::{math, str};`.
                     for member in &u.group {
                         let cand = format!("std::{}", member.name.node);
                         if lookup(&cand).is_some() {
@@ -274,19 +455,44 @@ fn collect_std_from_program(program: &Program, out: &mut Vec<String>) {
                     }
                 }
             }
-            Item::Fn(f) => collect_std_from_block(&f.body, out),
+            Item::Type(t) => {
+                collect_std_from_type_params(&t.type_params, out);
+                collect_std_from_type(&t.body, out);
+            }
+            Item::Alias(a) => {
+                collect_std_from_type_params(&a.type_params, out);
+                collect_std_from_type(&a.body, out);
+            }
+            Item::Fn(f) => collect_std_from_fn(f, out),
             Item::Impl(imp) => {
+                collect_std_from_type_params(&imp.type_params, out);
+                collect_std_from_type(&imp.interface, out);
+                collect_std_from_type(&imp.target, out);
+                for (_, ty) in &imp.associated {
+                    collect_std_from_type(ty, out);
+                }
                 for m in &imp.methods {
-                    collect_std_from_block(&m.body, out);
+                    collect_std_from_fn(m, out);
                 }
             }
             Item::Interface(iface) => {
+                collect_std_from_type_params(&iface.type_params, out);
+                for s in &iface.supers {
+                    collect_std_from_type(s, out);
+                }
+                for (_, bounds) in &iface.associated {
+                    for b in bounds {
+                        collect_std_from_type(b, out);
+                    }
+                }
                 for m in &iface.methods {
-                    collect_std_from_block(&m.body, out);
+                    collect_std_from_fn(m, out);
                 }
             }
-            Item::Const(c) => collect_std_from_expr(&c.value, out),
-            _ => {}
+            Item::Const(c) => {
+                collect_std_from_type(&c.ty, out);
+                collect_std_from_expr(&c.value, out);
+            }
         }
     }
 }

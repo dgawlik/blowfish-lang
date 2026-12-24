@@ -108,7 +108,7 @@ Temperature in tenths of a degree.
 <tbody>
 <tr>
 <td><code>meta.kind[T]()</code></td>
-<td>Returns <code>&quot;record&quot;</code>, <code>&quot;variant&quot;</code>, <code>&quot;newtype&quot;</code>, <code>&quot;opaque&quot;</code>, <code>&quot;tuple&quot;</code>, <code>&quot;array&quot;</code>, <code>&quot;vec&quot;</code>, <code>&quot;map&quot;</code>, <code>&quot;weak&quot;</code>, <code>&quot;nullable&quot;</code>, <code>&quot;bytes&quot;</code>, <code>&quot;str&quot;</code>, <code>&quot;unit&quot;</code>, <code>&quot;bool&quot;</code>, <code>&quot;char&quot;</code>, width name (<code>&quot;i64&quot;</code>, <code>&quot;f64&quot;</code>…), or <code>&quot;other&quot;</code></td>
+<td>Returns <code>&quot;record&quot;</code>, <code>&quot;variant&quot;</code>, <code>&quot;newtype&quot;</code>, <code>&quot;opaque&quot;</code>, <code>&quot;tuple&quot;</code>, <code>&quot;array&quot;</code>, <code>&quot;dyn_array&quot;</code>, <code>&quot;weak&quot;</code>, <code>&quot;nullable&quot;</code>, <code>&quot;str&quot;</code>, <code>&quot;unit&quot;</code>, <code>&quot;bool&quot;</code>, <code>&quot;char&quot;</code>, width name (<code>&quot;i64&quot;</code>, <code>&quot;f64&quot;</code>…), or <code>&quot;other&quot;</code></td>
 </tr>
 <tr>
 <td><code>meta.arity[T]()</code></td>
@@ -116,11 +116,11 @@ Temperature in tenths of a degree.
 </tr>
 <tr>
 <td><code>meta.field_count[T]()</code> / <code>meta.field_names[T]()</code></td>
-<td>Field count and canonical field name list (<code>Vec[Str]</code>) of a transparent record</td>
+<td>Field count and canonical field name array (<code>Array[Str]</code>) of a transparent record</td>
 </tr>
 <tr>
 <td><code>meta.tag_names[T]()</code></td>
-<td>Canonical tag names (without <code>#</code>) of a transparent variant (<code>Vec[Str]</code>)</td>
+<td>Canonical tag names (without <code>#</code>) of a transparent variant (<code>Array[Str]</code>)</td>
 </tr>
 <tr>
 <td><code>meta.field[F](rec, &quot;name&quot;)</code></td>
@@ -128,7 +128,7 @@ Temperature in tenths of a degree.
 </tr>
 <tr>
 <td><code>meta.dispatch[T](input, { ... })</code></td>
-<td>Dispatches by concrete type shape (<code>record</code>, <code>variant</code>, <code>newtype</code>, <code>opaque</code>, <code>tuple</code>, <code>array</code>, <code>empty_array</code>, <code>vec</code>, <code>nullable</code>, primitives, <code>other</code>, <code>otherwise</code>) with optional local interface override <code>via</code> (direct return) or <code>lift</code> (wrap <code>#Ok</code>)</td>
+<td>Dispatches by concrete type shape (<code>record</code>, <code>variant</code>, <code>newtype</code>, <code>opaque</code>, <code>tuple</code>, <code>array</code>, <code>empty_array</code>, <code>dyn_array</code>, <code>nullable</code>, primitives, <code>other</code>, <code>otherwise</code>) with optional local interface override <code>via</code> (direct return) or <code>lift</code> (wrap <code>#Ok</code>)</td>
 </tr>
 <tr>
 <td><code>meta.map_fields</code> / <code>meta.fold_fields</code> / <code>meta.build_fields</code></td>
@@ -160,7 +160,7 @@ Temperature in tenths of a degree.
 
 <span class="k">fn</span> <span class="n">summarize</span>[<span class="nc">T</span>](<span class="n">value</span>: <span class="nc">T</span>) <span class="o">-&gt;</span> <span class="nc">Str</span> {
     <span class="k">let</span> <span class="n">parts</span> <span class="o">=</span> <span class="n">meta</span>.<span class="n">map_fields</span>[<span class="nc">Str</span>](<span class="n">value</span>, <span class="n">show_field</span>)
-    <span class="s">&quot;</span><span class="si">{</span><span class="n">meta</span>.<span class="n">kind</span>[<span class="nc">T</span>]()<span class="si">}</span><span class="s">(</span><span class="si">{</span><span class="n">meta</span>.<span class="n">arity</span>[<span class="nc">T</span>]()<span class="si">}</span><span class="s">): &quot;</span> <span class="o">+</span> <span class="n">str</span>.<span class="nf">join</span>(<span class="n">parts</span>, <span class="s">&quot;, &quot;</span>)
+    <span class="s">&quot;</span><span class="si">{</span><span class="n">meta</span>.<span class="n">kind</span>[<span class="nc">T</span>]()<span class="si">}</span><span class="s">(</span><span class="si">{</span><span class="n">meta</span>.<span class="n">arity</span>[<span class="nc">T</span>]()<span class="si">}</span><span class="s">): &quot;</span> <span class="o">+</span> <span class="n">str</span>.<span class="nf">join</span>(<span class="nc">Vec</span>.<span class="nf">from</span>(<span class="n">parts</span>), <span class="s">&quot;, &quot;</span>)
 }
 
 <span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {

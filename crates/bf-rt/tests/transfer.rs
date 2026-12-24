@@ -80,7 +80,7 @@ fn file_cell() -> *mut FileCell {
 /// `AliasedHandleError` (exit code `101`).
 ///
 /// Covers two alias configurations via the `BF_TRANSFER_TRAP` environment variable:
-/// - `"root"`: an extra strong reference is held on the enclosing `Vec`.
+/// - `"root"`: an extra strong reference is held on the enclosing `Array`.
 /// - `"child"`: an extra strong reference is held directly on the [`FileCell`].
 #[test]
 fn external_handle_alias_is_fatal() {
@@ -90,13 +90,13 @@ fn external_handle_alias_is_fatal() {
         unsafe {
             let ops = file_ops();
             let cell = file_cell();
-            let items = bf_rt_vec_push(bf_rt_vec_new(), (&raw const cell).cast(), &ops);
+            let items = bf_rt_array_new(1, (&raw const cell).cast(), &ops);
             if case == "root" {
                 bf_rt_rc_dup(items.cast());
             } else {
                 bf_rt_rc_dup(cell.cast());
             }
-            bf_rt_mark_shared((&raw const items).cast(), &make_vec_ops(&ops));
+            bf_rt_mark_shared((&raw const items).cast(), &make_dyn_array_ops(&ops));
         }
         panic!("external alias was accepted");
     }
@@ -111,7 +111,7 @@ fn external_handle_alias_is_fatal() {
     }
 }
 
-/// Verifies that a [`FileCell`] aliased solely inside the transferred `Vec` crosses threads
+/// Verifies that a [`FileCell`] aliased solely inside the transferred `Array` crosses threads
 /// without promoting either header to negative shared atomic RC encoding.
 ///
 /// Because both strong references to `file` live inside `v` (`hits == count == 2`) and `v` itself
@@ -122,13 +122,10 @@ fn internal_aliases_transfer_without_sharing_the_file() {
     unsafe {
         let ops = file_ops();
         let file = file_cell();
-        let mut v = bf_rt_vec_new();
-        // Retain a second strong reference so the two pushes below share ownership inside `v`.
-        bf_rt_rc_dup(file.cast());
-        for _ in 0..2 {
-            v = bf_rt_vec_push(v, (&raw const file).cast(), &ops);
-        }
-        bf_rt_mark_shared((&raw const v).cast(), &make_vec_ops(&ops));
+        // `bf_rt_array_new(2, file, &ops)` duplicates `file` into the second slot so both
+        // strong references live inside `v` (`header == 2`).
+        let v = bf_rt_array_new(2, (&raw const file).cast(), &ops);
+        bf_rt_mark_shared((&raw const v).cast(), &make_dyn_array_ops(&ops));
         assert_eq!((*v).header, 1);
         assert_eq!((*file).header, 2);
         // Raw pointers are not `Send`; pass addresses as integers after `bf_rt_mark_shared`
@@ -137,7 +134,7 @@ fn internal_aliases_transfer_without_sharing_the_file() {
         let f = file as usize;
         std::thread::spawn(move || {
             assert!((*(f as *mut FileCell)).file.metadata().unwrap().len() > 0);
-            bf_rt_vec_drop(addr as *mut BfBufHeader, &file_ops());
+            bf_rt_array_drop(addr as *mut BfBufHeader, &file_ops());
         })
         .join()
         .unwrap();
@@ -148,19 +145,19 @@ fn internal_aliases_transfer_without_sharing_the_file() {
 /// that repeatedly broadcasting [`bf_rt_mark_shared`] over an already-shared graph is idempotent.
 ///
 /// Inline shared counts use negative even encoding (`-2 * count`), so a count of `2` becomes `-4`.
-/// The first transfer keeps the unique `Vec` at `header == 1` while promoting `s` to `-4`; after
+/// The first transfer keeps the unique `Array` at `header == 1` while promoting `s` to `-4`; after
 /// aliasing `v` (`count == 2`), 10,000 repeated calls must keep both headers stable at `-4`.
 #[test]
 fn unique_root_with_aliased_child_and_repeated_broadcast() {
     unsafe {
         let s = alloc_str_from_rust("child");
         bf_rt_str_dup(s);
-        let v = bf_rt_vec_push(bf_rt_vec_new(), (&raw const s).cast(), &OPS_STR);
-        let ops = make_vec_ops(&OPS_STR);
+        let v = bf_rt_array_new(1, (&raw const s).cast(), &OPS_STR);
+        let ops = make_dyn_array_ops(&OPS_STR);
         bf_rt_mark_shared((&raw const v).cast(), &ops);
         assert_eq!((*v).header, 1);
         assert_eq!((*s).header, -4);
-        // Alias the root vector so subsequent transfers promote `v` as well and then hit the
+        // Alias the root array so subsequent transfers promote `v` as well and then hit the
         // already-shared boundary check on every repeated broadcast.
         bf_rt_rc_dup(v.cast());
         for _ in 0..10000 {
@@ -168,8 +165,8 @@ fn unique_root_with_aliased_child_and_repeated_broadcast() {
         }
         assert_eq!((*v).header, -4);
         assert_eq!((*s).header, -4);
-        bf_rt_vec_drop(v, &OPS_STR);
-        bf_rt_vec_drop(v, &OPS_STR);
+        bf_rt_array_drop(v, &OPS_STR);
+        bf_rt_array_drop(v, &OPS_STR);
         bf_rt_str_drop(s);
     }
 }

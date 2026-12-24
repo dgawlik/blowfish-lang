@@ -86,920 +86,913 @@ body > .bf-internals-bar {
 <a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>bf_hir::{FloatKind, IntKind, RangeKind};
 <a href=#25 id=25 data-nosnippet>25</a><span class="kw">use </span>bf_ir::{IrType, IrTypeDef, IrTypeDefKind};
 <a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span>bf_rt::{
-<a href=#27 id=27 data-nosnippet>27</a>    ArrayOpsDesc, ClosureEnvOpsDesc, NewtypeOpsDesc, OPS_BOOL, OPS_BYTES, OPS_CHAR, OPS_F32,
-<a href=#28 id=28 data-nosnippet>28</a>    OPS_F64, OPS_I8, OPS_I16, OPS_I32, OPS_I64, OPS_I128, OPS_RC_STATS, OPS_STR, OPS_U8, OPS_U16,
-<a href=#29 id=29 data-nosnippet>29</a>    OPS_U32, OPS_U64, OPS_U128, OPS_UNIT, RecordFieldOps, RecordOpsDesc, TypeOps, VariantArmOps,
-<a href=#30 id=30 data-nosnippet>30</a>    VariantOpsDesc, VariantPayloadOps, make_array_ops, make_closure_env_ops, make_fn_ops,
-<a href=#31 id=31 data-nosnippet>31</a>    make_map_ops, make_newtype_ops, make_nullable_ops, make_rawval_ops, make_record_ops,
-<a href=#32 id=32 data-nosnippet>32</a>    make_variant_ops, make_vec_ops,
-<a href=#33 id=33 data-nosnippet>33</a>};
-<a href=#34 id=34 data-nosnippet>34</a><span class="kw">use </span>std::collections::{BTreeMap, HashMap};
-<a href=#35 id=35 data-nosnippet>35</a><span class="kw">use </span>std::ptr;
-<a href=#36 id=36 data-nosnippet>36</a>
-<a href=#37 id=37 data-nosnippet>37</a><span class="doccomment">/// Returns `(size, align)` in bytes for `ty` by delegating to [`IrType::mem_layout`].
-<a href=#38 id=38 data-nosnippet>38</a></span><span class="kw">pub fn </span>mem_layout(ty: <span class="kw-2">&amp;</span>IrType) -&gt; (usize, usize) {
-<a href=#39 id=39 data-nosnippet>39</a>    ty.mem_layout()
-<a href=#40 id=40 data-nosnippet>40</a>}
-<a href=#41 id=41 data-nosnippet>41</a>
-<a href=#42 id=42 data-nosnippet>42</a><span class="doccomment">/// Computes C-style aligned layout for an ordered sequence of record fields or variant payloads.
-<a href=#43 id=43 data-nosnippet>43</a>///
-<a href=#44 id=44 data-nosnippet>44</a>/// Each element is aligned to its own alignment (clamped to at least `1`), and the total size is
-<a href=#45 id=45 data-nosnippet>45</a>/// rounded up to the maximum alignment across all elements.
-<a href=#46 id=46 data-nosnippet>46</a>///
-<a href=#47 id=47 data-nosnippet>47</a>/// # Returns
-<a href=#48 id=48 data-nosnippet>48</a>///
-<a href=#49 id=49 data-nosnippet>49</a>/// `(offsets, total_size, max_align)` where `offsets[i]` is the byte offset of `fields[i]`.
-<a href=#50 id=50 data-nosnippet>50</a></span><span class="kw">pub fn </span>composite_field_offsets(fields: <span class="kw-2">&amp;</span>[IrType]) -&gt; (Vec&lt;usize&gt;, usize, usize) {
-<a href=#51 id=51 data-nosnippet>51</a>    <span class="kw">let </span><span class="kw-2">mut </span>offsets = Vec::with_capacity(fields.len());
-<a href=#52 id=52 data-nosnippet>52</a>    <span class="kw">let </span><span class="kw-2">mut </span>cur = <span class="number">0usize</span>;
-<a href=#53 id=53 data-nosnippet>53</a>    <span class="kw">let </span><span class="kw-2">mut </span>max_align = <span class="number">1usize</span>;
-<a href=#54 id=54 data-nosnippet>54</a>    <span class="kw">for </span>f <span class="kw">in </span>fields {
-<a href=#55 id=55 data-nosnippet>55</a>        <span class="kw">let </span>(sz, al) = mem_layout(f);
-<a href=#56 id=56 data-nosnippet>56</a>        <span class="kw">let </span>al = al.max(<span class="number">1</span>);
-<a href=#57 id=57 data-nosnippet>57</a>        cur = align_up(cur, al);
-<a href=#58 id=58 data-nosnippet>58</a>        offsets.push(cur);
-<a href=#59 id=59 data-nosnippet>59</a>        cur += sz;
-<a href=#60 id=60 data-nosnippet>60</a>        max_align = max_align.max(al);
-<a href=#61 id=61 data-nosnippet>61</a>    }
-<a href=#62 id=62 data-nosnippet>62</a>    (offsets, align_up(cur, max_align), max_align)
-<a href=#63 id=63 data-nosnippet>63</a>}
-<a href=#64 id=64 data-nosnippet>64</a>
-<a href=#65 id=65 data-nosnippet>65</a><span class="doccomment">/// Computes `(max_payload_size, max_payload_align)` across all arms of a `Variant` or `Adt`.
-<a href=#66 id=66 data-nosnippet>66</a>///
-<a href=#67 id=67 data-nosnippet>67</a>/// Arms with no payloads contribute size `0` and alignment `1`, so an empty or all-unit enum
-<a href=#68 id=68 data-nosnippet>68</a>/// yields `(0, 1)`.
-<a href=#69 id=69 data-nosnippet>69</a></span><span class="kw">pub fn </span>variant_payload_layout(arms: <span class="kw-2">&amp;</span>BTreeMap&lt;String, Vec&lt;IrType&gt;&gt;) -&gt; (usize, usize) {
-<a href=#70 id=70 data-nosnippet>70</a>    <span class="kw">let </span><span class="kw-2">mut </span>max_sz = <span class="number">0usize</span>;
-<a href=#71 id=71 data-nosnippet>71</a>    <span class="kw">let </span><span class="kw-2">mut </span>max_align = <span class="number">1usize</span>;
-<a href=#72 id=72 data-nosnippet>72</a>    <span class="kw">for </span>payloads <span class="kw">in </span>arms.values() {
-<a href=#73 id=73 data-nosnippet>73</a>        <span class="kw">let </span>(<span class="kw">_</span>, arm_sz, arm_al) = composite_field_offsets(payloads);
-<a href=#74 id=74 data-nosnippet>74</a>        max_sz = max_sz.max(arm_sz);
-<a href=#75 id=75 data-nosnippet>75</a>        max_align = max_align.max(arm_al);
-<a href=#76 id=76 data-nosnippet>76</a>    }
-<a href=#77 id=77 data-nosnippet>77</a>    (max_sz, max_align)
-<a href=#78 id=78 data-nosnippet>78</a>}
-<a href=#79 id=79 data-nosnippet>79</a>
-<a href=#80 id=80 data-nosnippet>80</a><span class="doccomment">/// Arena owning dynamically synthesized [`TypeOps`] descriptors for all composite and nominal
-<a href=#81 id=81 data-nosnippet>81</a>/// [`IrType`]s used during a JIT session or native process.
-<a href=#82 id=82 data-nosnippet>82</a>///
-<a href=#83 id=83 data-nosnippet>83</a>/// # Invariants
-<a href=#84 id=84 data-nosnippet>84</a>///
-<a href=#85 id=85 data-nosnippet>85</a>/// - Every returned `*const TypeOps` points either to a `'static` primitive singleton or to a
-<a href=#86 id=86 data-nosnippet>86</a>///   `Box`-allocated entry stored inside one of this arena's `owned_*` vectors, keeping all
-<a href=#87 id=87 data-nosnippet>87</a>///   addresses stable even as the vectors grow.
-<a href=#88 id=88 data-nosnippet>88</a>/// - Sub-descriptor tables (`*_descs`, `*_fields`, `*_arms`, `*_payloads`) and interned UTF-8
-<a href=#89 id=89 data-nosnippet>89</a>///   names (`owned_strings`) live as long as `self`, so pointers embedded inside `TypeOps`
-<a href=#90 id=90 data-nosnippet>90</a>///   remain valid until the arena is dropped.
-<a href=#91 id=91 data-nosnippet>91</a>/// - Cyclic recursive nominal types terminate by pre-allocating a stable `Box&lt;TypeOps&gt;` slot in
-<a href=#92 id=92 data-nosnippet>92</a>///   `cache` via [`Self::alloc_placeholder`] before recursing into fields or ADT arm payloads.
-<a href=#93 id=93 data-nosnippet>93</a>/// - After construction finishes and descriptors are published to generated code or worker
-<a href=#94 id=94 data-nosnippet>94</a>///   threads, descriptors are treated as immutable.
-<a href=#95 id=95 data-nosnippet>95</a></span><span class="attr">#[derive(Default)]
-<a href=#96 id=96 data-nosnippet>96</a>#[allow(clippy::vec_box)] </span><span class="comment">// Descriptor addresses must survive arena growth.
-<a href=#97 id=97 data-nosnippet>97</a></span><span class="kw">pub struct </span>TypeOpsArena {
-<a href=#98 id=98 data-nosnippet>98</a>    <span class="doccomment">/// Memoization table from lowered `IrType` to its canonical descriptor pointer.
-<a href=#99 id=99 data-nosnippet>99</a>    </span>cache: HashMap&lt;IrType, <span class="kw-2">*const </span>TypeOps&gt;,
-<a href=#100 id=100 data-nosnippet>100</a>    <span class="doccomment">/// Heap-boxed `TypeOps` nodes whose addresses remain pinned across vector reallocations.
-<a href=#101 id=101 data-nosnippet>101</a>    </span>owned_ops: Vec&lt;Box&lt;TypeOps&gt;&gt;,
-<a href=#102 id=102 data-nosnippet>102</a>    <span class="doccomment">/// Backing storage for `VariantOpsDesc` structs referenced by `TypeOps::extra`.
-<a href=#103 id=103 data-nosnippet>103</a>    </span>owned_variant_descs: Vec&lt;Box&lt;VariantOpsDesc&gt;&gt;,
-<a href=#104 id=104 data-nosnippet>104</a>    <span class="doccomment">/// Backing storage for per-variant arm metadata slices.
-<a href=#105 id=105 data-nosnippet>105</a>    </span>owned_variant_arms: Vec&lt;Box&lt;[VariantArmOps]&gt;&gt;,
-<a href=#106 id=106 data-nosnippet>106</a>    <span class="doccomment">/// Backing storage for per-arm payload field metadata slices.
-<a href=#107 id=107 data-nosnippet>107</a>    </span>owned_variant_payloads: Vec&lt;Box&lt;[VariantPayloadOps]&gt;&gt;,
-<a href=#108 id=108 data-nosnippet>108</a>    <span class="doccomment">/// Backing storage for `RecordOpsDesc` structs (records, tuples, and inline `repr_c` views).
-<a href=#109 id=109 data-nosnippet>109</a>    </span>owned_record_descs: Vec&lt;Box&lt;RecordOpsDesc&gt;&gt;,
-<a href=#110 id=110 data-nosnippet>110</a>    <span class="doccomment">/// Backing storage for record, tuple, and closure-environment field tables.
-<a href=#111 id=111 data-nosnippet>111</a>    </span>owned_record_fields: Vec&lt;Box&lt;[RecordFieldOps]&gt;&gt;,
-<a href=#112 id=112 data-nosnippet>112</a>    <span class="doccomment">/// Backing storage for fixed-size `ArrayOpsDesc` structs.
-<a href=#113 id=113 data-nosnippet>113</a>    </span>owned_array_descs: Vec&lt;Box&lt;ArrayOpsDesc&gt;&gt;,
-<a href=#114 id=114 data-nosnippet>114</a>    <span class="doccomment">/// Backing storage for nominal `NewtypeOpsDesc` structs.
-<a href=#115 id=115 data-nosnippet>115</a>    </span>owned_newtype_descs: Vec&lt;Box&lt;NewtypeOpsDesc&gt;&gt;,
-<a href=#116 id=116 data-nosnippet>116</a>    <span class="doccomment">/// Backing storage for `ClosureEnvOpsDesc` structs.
-<a href=#117 id=117 data-nosnippet>117</a>    </span>owned_closure_env_descs: Vec&lt;Box&lt;ClosureEnvOpsDesc&gt;&gt;,
-<a href=#118 id=118 data-nosnippet>118</a>    <span class="doccomment">/// Arena-owned UTF-8 byte slices backing type, field, and variant-arm names.
-<a href=#119 id=119 data-nosnippet>119</a>    </span>owned_strings: Vec&lt;Box&lt;[u8]&gt;&gt;,
-<a href=#120 id=120 data-nosnippet>120</a>}
-<a href=#121 id=121 data-nosnippet>121</a>
-<a href=#122 id=122 data-nosnippet>122</a><span class="comment">// SAFETY: Every raw pointer held by `TypeOpsArena` targets either a `'static` immutable runtime
-<a href=#123 id=123 data-nosnippet>123</a>// singleton or a heap allocation exclusively owned by this arena. Once constructed, descriptors
-<a href=#124 id=124 data-nosnippet>124</a>// are only read across threads (for example via `WorkerLease` / `NativeDescriptors`).
-<a href=#125 id=125 data-nosnippet>125</a></span><span class="kw">unsafe impl </span>Send <span class="kw">for </span>TypeOpsArena {}
-<a href=#126 id=126 data-nosnippet>126</a><span class="kw">unsafe impl </span>Sync <span class="kw">for </span>TypeOpsArena {}
-<a href=#127 id=127 data-nosnippet>127</a>
-<a href=#128 id=128 data-nosnippet>128</a><span class="kw">impl </span>TypeOpsArena {
-<a href=#129 id=129 data-nosnippet>129</a>    <span class="doccomment">/// Builds an unboxed inline descriptor for a field embedded inside a `repr_c` record.
-<a href=#130 id=130 data-nosnippet>130</a>    ///
-<a href=#131 id=131 data-nosnippet>131</a>    /// Inline descriptors reuse the ordinary record's field table while clearing boxing flags and
-<a href=#132 id=132 data-nosnippet>132</a>    /// header offsets so runtime traversal never dereferences or frees a nested heap box. Fixed
-<a href=#133 id=133 data-nosnippet>133</a>    /// arrays are rebuilt with the element's inline stride so indexing matches the flat C layout.
-<a href=#134 id=134 data-nosnippet>134</a>    </span><span class="kw">fn </span>inline_ops(<span class="kw-2">&amp;mut </span><span class="self">self</span>, t: <span class="kw-2">&amp;</span>IrType, defs: <span class="kw-2">&amp;</span>[IrTypeDef]) -&gt; <span class="kw-2">*const </span>TypeOps {
-<a href=#135 id=135 data-nosnippet>135</a>        <span class="kw">unsafe </span>{
-<a href=#136 id=136 data-nosnippet>136</a>            <span class="kw">if let </span>IrType::Array(v, len) = t {
-<a href=#137 id=137 data-nosnippet>137</a>                <span class="kw">let </span>elem_ops = <span class="self">self</span>.inline_ops(v, defs);
-<a href=#138 id=138 data-nosnippet>138</a>                <span class="kw">let </span>stride = (<span class="kw-2">*</span>elem_ops).size;
-<a href=#139 id=139 data-nosnippet>139</a>                <span class="kw">let </span>desc = Box::new(ArrayOpsDesc {
-<a href=#140 id=140 data-nosnippet>140</a>                    elem_ops,
-<a href=#141 id=141 data-nosnippet>141</a>                    len: <span class="kw-2">*</span>len,
-<a href=#142 id=142 data-nosnippet>142</a>                    stride,
-<a href=#143 id=143 data-nosnippet>143</a>                    is_boxed: <span class="bool-val">false</span>,
-<a href=#144 id=144 data-nosnippet>144</a>                    payload_offset: <span class="number">0</span>,
-<a href=#145 id=145 data-nosnippet>145</a>                    alloc_size: <span class="number">0</span>,
-<a href=#146 id=146 data-nosnippet>146</a>                });
-<a href=#147 id=147 data-nosnippet>147</a>                <span class="kw">let </span>p = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span><span class="kw">_</span>;
-<a href=#148 id=148 data-nosnippet>148</a>                <span class="self">self</span>.owned_array_descs.push(desc);
-<a href=#149 id=149 data-nosnippet>149</a>                <span class="kw">return </span><span class="self">self</span>.alloc_ops(make_array_ops(stride * len, (<span class="kw-2">*</span>elem_ops).align, <span class="bool-val">false</span>, p));
-<a href=#150 id=150 data-nosnippet>150</a>            }
-<a href=#151 id=151 data-nosnippet>151</a>            <span class="kw">let </span>base = <span class="self">self</span>.get_or_build(t, defs);
-<a href=#152 id=152 data-nosnippet>152</a>            <span class="kw">if </span><span class="macro">matches!</span>(t, IrType::Nominal(<span class="kw">_</span>)) &amp;&amp; t.is_boxed() {
-<a href=#153 id=153 data-nosnippet>153</a>                <span class="kw">let </span>d = <span class="kw-2">&amp;*</span>((<span class="kw-2">*</span>base).extra <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc);
-<a href=#154 id=154 data-nosnippet>154</a>                <span class="kw">let </span>fs = std::slice::from_raw_parts(d.fields_ptr, d.fields_len);
-<a href=#155 id=155 data-nosnippet>155</a>                <span class="kw">let </span>align = fs.iter().map(|f| (<span class="kw-2">*</span>f.ops).align).max().unwrap_or(<span class="number">1</span>);
-<a href=#156 id=156 data-nosnippet>156</a>                <span class="kw">let </span>size = align_up(
-<a href=#157 id=157 data-nosnippet>157</a>                    fs.iter()
-<a href=#158 id=158 data-nosnippet>158</a>                        .map(|f| f.offset + (<span class="kw-2">*</span>f.ops).size)
-<a href=#159 id=159 data-nosnippet>159</a>                        .max()
-<a href=#160 id=160 data-nosnippet>160</a>                        .unwrap_or(<span class="number">0</span>),
-<a href=#161 id=161 data-nosnippet>161</a>                    align,
-<a href=#162 id=162 data-nosnippet>162</a>                );
-<a href=#163 id=163 data-nosnippet>163</a>                <span class="kw">let </span>desc = Box::new(RecordOpsDesc {
-<a href=#164 id=164 data-nosnippet>164</a>                    is_boxed: <span class="bool-val">false</span>,
-<a href=#165 id=165 data-nosnippet>165</a>                    payload_offset: <span class="number">0</span>,
-<a href=#166 id=166 data-nosnippet>166</a>                    alloc_size: <span class="number">0</span>,
-<a href=#167 id=167 data-nosnippet>167</a>                    ..<span class="kw-2">*</span>d
-<a href=#168 id=168 data-nosnippet>168</a>                });
-<a href=#169 id=169 data-nosnippet>169</a>                <span class="kw">let </span>p = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span><span class="kw">_</span>;
-<a href=#170 id=170 data-nosnippet>170</a>                <span class="self">self</span>.owned_record_descs.push(desc);
-<a href=#171 id=171 data-nosnippet>171</a>                <span class="kw">return </span><span class="self">self</span>.alloc_ops(make_record_ops(size, align, <span class="bool-val">false</span>, p));
-<a href=#172 id=172 data-nosnippet>172</a>            }
-<a href=#173 id=173 data-nosnippet>173</a>            base
-<a href=#174 id=174 data-nosnippet>174</a>        }
-<a href=#175 id=175 data-nosnippet>175</a>    }
-<a href=#176 id=176 data-nosnippet>176</a>
-<a href=#177 id=177 data-nosnippet>177</a>    <span class="doccomment">/// Copies `s` into an arena-owned UTF-8 byte slice and returns its raw `(ptr, len)` pair.
-<a href=#178 id=178 data-nosnippet>178</a>    ///
-<a href=#179 id=179 data-nosnippet>179</a>    /// Empty strings return `(ptr::null(), 0)` without allocating.
-<a href=#180 id=180 data-nosnippet>180</a>    </span><span class="kw">fn </span>intern_bytes(<span class="kw-2">&amp;mut </span><span class="self">self</span>, s: <span class="kw-2">&amp;</span>str) -&gt; (<span class="kw-2">*const </span>u8, usize) {
-<a href=#181 id=181 data-nosnippet>181</a>        <span class="kw">if </span>s.is_empty() {
-<a href=#182 id=182 data-nosnippet>182</a>            <span class="kw">return </span>(ptr::null(), <span class="number">0</span>);
-<a href=#183 id=183 data-nosnippet>183</a>        }
-<a href=#184 id=184 data-nosnippet>184</a>        <span class="kw">let </span>bytes: Box&lt;[u8]&gt; = s.as_bytes().to_vec().into_boxed_slice();
-<a href=#185 id=185 data-nosnippet>185</a>        <span class="kw">let </span>p = bytes.as_ptr();
-<a href=#186 id=186 data-nosnippet>186</a>        <span class="kw">let </span>len = bytes.len();
-<a href=#187 id=187 data-nosnippet>187</a>        <span class="self">self</span>.owned_strings.push(bytes);
-<a href=#188 id=188 data-nosnippet>188</a>        (p, len)
-<a href=#189 id=189 data-nosnippet>189</a>    }
-<a href=#190 id=190 data-nosnippet>190</a>
-<a href=#191 id=191 data-nosnippet>191</a>    <span class="doccomment">/// Allocates and caches a placeholder `TypeOps` slot for a nominal type before recursing into
-<a href=#192 id=192 data-nosnippet>192</a>    /// its fields or variant arms.
-<a href=#193 id=193 data-nosnippet>193</a>    ///
-<a href=#194 id=194 data-nosnippet>194</a>    /// Populating exact `size`, `align`, and non-`None` placeholder `dup_fn`/`drop_fn` hooks when
-<a href=#195 id=195 data-nosnippet>195</a>    /// `def.has_rc` is true is required up front so wrapper builders like `make_nullable_ops`
-<a href=#196 id=196 data-nosnippet>196</a>    /// (for example `Node?` inside `type Node = { next: Node? }`) compute accurate sizes and
-<a href=#197 id=197 data-nosnippet>197</a>    /// preserve reference-counting hooks before the final descriptor overwrites the slot.
-<a href=#198 id=198 data-nosnippet>198</a>    </span><span class="kw">fn </span>alloc_placeholder(<span class="kw-2">&amp;mut </span><span class="self">self</span>, ty: <span class="kw-2">&amp;</span>IrType, def: <span class="kw-2">&amp;</span>IrTypeDef) -&gt; <span class="kw-2">*mut </span>TypeOps {
-<a href=#199 id=199 data-nosnippet>199</a>        <span class="kw">let </span><span class="kw-2">mut </span>boxed = Box::new(TypeOps {
-<a href=#200 id=200 data-nosnippet>200</a>            trace: bf_rt::Trace::Plain,
-<a href=#201 id=201 data-nosnippet>201</a>            size: def.size <span class="kw">as </span>usize,
-<a href=#202 id=202 data-nosnippet>202</a>            align: (def.align <span class="kw">as </span>usize).max(<span class="number">1</span>),
-<a href=#203 id=203 data-nosnippet>203</a>            dup_fn: <span class="kw">if </span>def.has_rc { OPS_STR.dup_fn } <span class="kw">else </span>{ <span class="prelude-val">None </span>},
-<a href=#204 id=204 data-nosnippet>204</a>            drop_fn: <span class="kw">if </span>def.has_rc { OPS_STR.drop_fn } <span class="kw">else </span>{ <span class="prelude-val">None </span>},
-<a href=#205 id=205 data-nosnippet>205</a>            eq_fn: OPS_UNIT.eq_fn,
-<a href=#206 id=206 data-nosnippet>206</a>            hash_fn: OPS_UNIT.hash_fn,
-<a href=#207 id=207 data-nosnippet>207</a>            to_str_fn: OPS_UNIT.to_str_fn,
-<a href=#208 id=208 data-nosnippet>208</a>            inner_a: ptr::null(),
-<a href=#209 id=209 data-nosnippet>209</a>            inner_b: ptr::null(),
-<a href=#210 id=210 data-nosnippet>210</a>            extra: <span class="number">0</span>,
-<a href=#211 id=211 data-nosnippet>211</a>        });
-<a href=#212 id=212 data-nosnippet>212</a>        <span class="kw">let </span>raw_ptr: <span class="kw-2">*mut </span>TypeOps = <span class="kw-2">&amp;mut *</span>boxed;
-<a href=#213 id=213 data-nosnippet>213</a>        <span class="self">self</span>.owned_ops.push(boxed);
-<a href=#214 id=214 data-nosnippet>214</a>        <span class="self">self</span>.cache.insert(ty.clone(), raw_ptr <span class="kw">as </span><span class="kw-2">*const </span>TypeOps);
-<a href=#215 id=215 data-nosnippet>215</a>        raw_ptr
-<a href=#216 id=216 data-nosnippet>216</a>    }
-<a href=#217 id=217 data-nosnippet>217</a>
-<a href=#218 id=218 data-nosnippet>218</a>    <span class="doccomment">/// Constructs the [`TypeOps`] value and arena-owned [`VariantOpsDesc`] tables for a
-<a href=#219 id=219 data-nosnippet>219</a>    /// structural variant or nominal ADT.
-<a href=#220 id=220 data-nosnippet>220</a>    ///
-<a href=#221 id=221 data-nosnippet>221</a>    /// Arm iteration order follows `BTreeMap` ordering so discriminants match the compiler's
-<a href=#222 id=222 data-nosnippet>222</a>    /// canonical tag assignment.
-<a href=#223 id=223 data-nosnippet>223</a>    </span><span class="attr">#[allow(clippy::too_many_arguments)]
-<a href=#224 id=224 data-nosnippet>224</a>    </span><span class="kw">fn </span>build_variant_ops_struct(
-<a href=#225 id=225 data-nosnippet>225</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>,
-<a href=#226 id=226 data-nosnippet>226</a>        arms: <span class="kw-2">&amp;</span>BTreeMap&lt;String, Vec&lt;IrType&gt;&gt;,
-<a href=#227 id=227 data-nosnippet>227</a>        size: usize,
-<a href=#228 id=228 data-nosnippet>228</a>        align: usize,
-<a href=#229 id=229 data-nosnippet>229</a>        has_rc: bool,
-<a href=#230 id=230 data-nosnippet>230</a>        is_boxed: bool,
-<a href=#231 id=231 data-nosnippet>231</a>        tag_offset: usize,
-<a href=#232 id=232 data-nosnippet>232</a>        payload_offset: usize,
-<a href=#233 id=233 data-nosnippet>233</a>        alloc_size: usize,
-<a href=#234 id=234 data-nosnippet>234</a>        type_name: <span class="kw-2">&amp;</span>str,
-<a href=#235 id=235 data-nosnippet>235</a>        is_opaque: bool,
-<a href=#236 id=236 data-nosnippet>236</a>        type_defs: <span class="kw-2">&amp;</span>[IrTypeDef],
-<a href=#237 id=237 data-nosnippet>237</a>    ) -&gt; TypeOps {
-<a href=#238 id=238 data-nosnippet>238</a>        <span class="kw">let </span><span class="kw-2">mut </span>arm_ops_vec = Vec::with_capacity(arms.len());
-<a href=#239 id=239 data-nosnippet>239</a>        <span class="kw">for </span>(name, payloads) <span class="kw">in </span>arms {
-<a href=#240 id=240 data-nosnippet>240</a>            <span class="kw">let </span>(name_ptr, name_len) = <span class="self">self</span>.intern_bytes(name);
-<a href=#241 id=241 data-nosnippet>241</a>            <span class="kw">let </span>(p_offsets, <span class="kw">_</span>, <span class="kw">_</span>) = composite_field_offsets(payloads);
-<a href=#242 id=242 data-nosnippet>242</a>            <span class="kw">let </span><span class="kw-2">mut </span>pf_vec = Vec::with_capacity(payloads.len());
-<a href=#243 id=243 data-nosnippet>243</a>            <span class="kw">for </span>(pty, poff) <span class="kw">in </span>payloads.iter().zip(p_offsets) {
-<a href=#244 id=244 data-nosnippet>244</a>                <span class="kw">let </span>pops = <span class="self">self</span>.get_or_build(pty, type_defs);
-<a href=#245 id=245 data-nosnippet>245</a>                pf_vec.push(VariantPayloadOps {
-<a href=#246 id=246 data-nosnippet>246</a>                    offset: poff,
-<a href=#247 id=247 data-nosnippet>247</a>                    ops: pops,
-<a href=#248 id=248 data-nosnippet>248</a>                });
-<a href=#249 id=249 data-nosnippet>249</a>            }
-<a href=#250 id=250 data-nosnippet>250</a>            <span class="kw">let </span>(payloads_ptr, payloads_len) = <span class="kw">if </span>pf_vec.is_empty() {
-<a href=#251 id=251 data-nosnippet>251</a>                (ptr::null(), <span class="number">0</span>)
-<a href=#252 id=252 data-nosnippet>252</a>            } <span class="kw">else </span>{
-<a href=#253 id=253 data-nosnippet>253</a>                <span class="kw">let </span>slice: Box&lt;[VariantPayloadOps]&gt; = pf_vec.into_boxed_slice();
-<a href=#254 id=254 data-nosnippet>254</a>                <span class="kw">let </span>p = slice.as_ptr();
-<a href=#255 id=255 data-nosnippet>255</a>                <span class="kw">let </span>l = slice.len();
-<a href=#256 id=256 data-nosnippet>256</a>                <span class="self">self</span>.owned_variant_payloads.push(slice);
-<a href=#257 id=257 data-nosnippet>257</a>                (p, l)
-<a href=#258 id=258 data-nosnippet>258</a>            };
-<a href=#259 id=259 data-nosnippet>259</a>            arm_ops_vec.push(VariantArmOps {
-<a href=#260 id=260 data-nosnippet>260</a>                name_ptr,
-<a href=#261 id=261 data-nosnippet>261</a>                name_len,
-<a href=#262 id=262 data-nosnippet>262</a>                payloads_ptr,
-<a href=#263 id=263 data-nosnippet>263</a>                payloads_len,
-<a href=#264 id=264 data-nosnippet>264</a>            });
-<a href=#265 id=265 data-nosnippet>265</a>        }
-<a href=#266 id=266 data-nosnippet>266</a>        <span class="kw">let </span>arms_slice: Box&lt;[VariantArmOps]&gt; = arm_ops_vec.into_boxed_slice();
-<a href=#267 id=267 data-nosnippet>267</a>        <span class="kw">let </span>arms_ptr = arms_slice.as_ptr();
-<a href=#268 id=268 data-nosnippet>268</a>        <span class="kw">let </span>arms_len = arms_slice.len();
-<a href=#269 id=269 data-nosnippet>269</a>        <span class="self">self</span>.owned_variant_arms.push(arms_slice);
-<a href=#270 id=270 data-nosnippet>270</a>        <span class="kw">let </span>(type_name_ptr, type_name_len) = <span class="self">self</span>.intern_bytes(type_name);
-<a href=#271 id=271 data-nosnippet>271</a>        <span class="kw">let </span>desc = Box::new(VariantOpsDesc {
-<a href=#272 id=272 data-nosnippet>272</a>            arms_ptr,
-<a href=#273 id=273 data-nosnippet>273</a>            arms_len,
-<a href=#274 id=274 data-nosnippet>274</a>            tag_offset,
-<a href=#275 id=275 data-nosnippet>275</a>            payload_offset,
-<a href=#276 id=276 data-nosnippet>276</a>            is_boxed,
-<a href=#277 id=277 data-nosnippet>277</a>            alloc_size,
-<a href=#278 id=278 data-nosnippet>278</a>            type_name_ptr,
-<a href=#279 id=279 data-nosnippet>279</a>            type_name_len,
-<a href=#280 id=280 data-nosnippet>280</a>            is_opaque,
-<a href=#281 id=281 data-nosnippet>281</a>        });
-<a href=#282 id=282 data-nosnippet>282</a>        <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>VariantOpsDesc;
-<a href=#283 id=283 data-nosnippet>283</a>        <span class="self">self</span>.owned_variant_descs.push(desc);
-<a href=#284 id=284 data-nosnippet>284</a>        make_variant_ops(size, align, has_rc, desc_ptr)
-<a href=#285 id=285 data-nosnippet>285</a>    }
-<a href=#286 id=286 data-nosnippet>286</a>
-<a href=#287 id=287 data-nosnippet>287</a>    <span class="doccomment">/// Builds a [`TypeOps`] descriptor whose `drop_elem` drops all captured fields of a closure
-<a href=#288 id=288 data-nosnippet>288</a>    /// environment box and frees the env allocation (`BfClosureEnvHeader` + captures).
-<a href=#289 id=289 data-nosnippet>289</a>    ///
-<a href=#290 id=290 data-nosnippet>290</a>    /// Unlike [`Self::get_or_build`], closure environment descriptors are not keyed in `cache`
-<a href=#291 id=291 data-nosnippet>291</a>    /// because callers deduplicate them by [`Recipe::Environment`].
-<a href=#292 id=292 data-nosnippet>292</a>    ///
-<a href=#293 id=293 data-nosnippet>293</a>    /// # Arguments
-<a href=#294 id=294 data-nosnippet>294</a>    ///
-<a href=#295 id=295 data-nosnippet>295</a>    /// * `captures` - Ordered types of values captured by the closure.
-<a href=#296 id=296 data-nosnippet>296</a>    /// * `type_defs` - Nominal type definitions referenced by any captured type.
-<a href=#297 id=297 data-nosnippet>297</a>    ///
-<a href=#298 id=298 data-nosnippet>298</a>    /// # Returns
-<a href=#299 id=299 data-nosnippet>299</a>    ///
-<a href=#300 id=300 data-nosnippet>300</a>    /// Arena-owned descriptor pointer valid for the lifetime of `self`.
-<a href=#301 id=301 data-nosnippet>301</a>    </span><span class="kw">pub fn </span>build_closure_env_ops(
-<a href=#302 id=302 data-nosnippet>302</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>,
-<a href=#303 id=303 data-nosnippet>303</a>        captures: <span class="kw-2">&amp;</span>[IrType],
-<a href=#304 id=304 data-nosnippet>304</a>        type_defs: <span class="kw-2">&amp;</span>[IrTypeDef],
-<a href=#305 id=305 data-nosnippet>305</a>    ) -&gt; <span class="kw-2">*const </span>TypeOps {
-<a href=#306 id=306 data-nosnippet>306</a>        <span class="kw">let </span>(offsets, <span class="kw">_</span>, alloc_size) = bf_ir::compute_closure_env_layout(captures);
-<a href=#307 id=307 data-nosnippet>307</a>        <span class="kw">let </span><span class="kw-2">mut </span>rf_vec = Vec::with_capacity(captures.len());
-<a href=#308 id=308 data-nosnippet>308</a>        <span class="kw">for </span>(cty, off) <span class="kw">in </span>captures.iter().zip(offsets) {
-<a href=#309 id=309 data-nosnippet>309</a>            <span class="kw">let </span>ops = <span class="self">self</span>.get_or_build(cty, type_defs);
-<a href=#310 id=310 data-nosnippet>310</a>            rf_vec.push(RecordFieldOps {
-<a href=#311 id=311 data-nosnippet>311</a>                name_ptr: ptr::null(),
-<a href=#312 id=312 data-nosnippet>312</a>                name_len: <span class="number">0</span>,
-<a href=#313 id=313 data-nosnippet>313</a>                offset: off,
-<a href=#314 id=314 data-nosnippet>314</a>                ops,
-<a href=#315 id=315 data-nosnippet>315</a>            });
-<a href=#316 id=316 data-nosnippet>316</a>        }
-<a href=#317 id=317 data-nosnippet>317</a>        <span class="kw">let </span>(fields_ptr, fields_len) = <span class="kw">if </span>rf_vec.is_empty() {
-<a href=#318 id=318 data-nosnippet>318</a>            (ptr::null(), <span class="number">0</span>)
-<a href=#319 id=319 data-nosnippet>319</a>        } <span class="kw">else </span>{
-<a href=#320 id=320 data-nosnippet>320</a>            <span class="kw">let </span>slice = rf_vec.into_boxed_slice();
-<a href=#321 id=321 data-nosnippet>321</a>            <span class="kw">let </span>p = slice.as_ptr();
-<a href=#322 id=322 data-nosnippet>322</a>            <span class="kw">let </span>l = slice.len();
-<a href=#323 id=323 data-nosnippet>323</a>            <span class="self">self</span>.owned_record_fields.push(slice);
-<a href=#324 id=324 data-nosnippet>324</a>            (p, l)
-<a href=#325 id=325 data-nosnippet>325</a>        };
-<a href=#326 id=326 data-nosnippet>326</a>        <span class="kw">let </span>desc = Box::new(ClosureEnvOpsDesc {
-<a href=#327 id=327 data-nosnippet>327</a>            alloc_size,
-<a href=#328 id=328 data-nosnippet>328</a>            fields_ptr,
-<a href=#329 id=329 data-nosnippet>329</a>            fields_len,
-<a href=#330 id=330 data-nosnippet>330</a>        });
-<a href=#331 id=331 data-nosnippet>331</a>        <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>ClosureEnvOpsDesc;
-<a href=#332 id=332 data-nosnippet>332</a>        <span class="self">self</span>.owned_closure_env_descs.push(desc);
-<a href=#333 id=333 data-nosnippet>333</a>        <span class="self">self</span>.alloc_ops(make_closure_env_ops(desc_ptr))
-<a href=#334 id=334 data-nosnippet>334</a>    }
-<a href=#335 id=335 data-nosnippet>335</a>
-<a href=#336 id=336 data-nosnippet>336</a>    <span class="doccomment">/// Returns the canonical, arena-owned [`TypeOps`] pointer for `ty`, building and caching it
-<a href=#337 id=337 data-nosnippet>337</a>    /// on first request.
-<a href=#338 id=338 data-nosnippet>338</a>    ///
-<a href=#339 id=339 data-nosnippet>339</a>    /// Primitives reuse `'static` runtime singletons; structural types are memoized by `ty`;
-<a href=#340 id=340 data-nosnippet>340</a>    /// `CheckedOverflow` lowers to a two-arm `Ok`/`Overflow` structural variant; and recursive
-<a href=#341 id=341 data-nosnippet>341</a>    /// `Nominal` types resolve cycles by overwriting a pre-cached placeholder slot in place.
-<a href=#342 id=342 data-nosnippet>342</a>    ///
-<a href=#343 id=343 data-nosnippet>343</a>    /// # Arguments
-<a href=#344 id=344 data-nosnippet>344</a>    ///
-<a href=#345 id=345 data-nosnippet>345</a>    /// * `ty` - Lowered IR type requiring a runtime descriptor.
-<a href=#346 id=346 data-nosnippet>346</a>    /// * `type_defs` - Program's nominal type definitions indexed by `IrNominalRef::id`.
-<a href=#347 id=347 data-nosnippet>347</a>    ///
-<a href=#348 id=348 data-nosnippet>348</a>    /// # Returns
-<a href=#349 id=349 data-nosnippet>349</a>    ///
-<a href=#350 id=350 data-nosnippet>350</a>    /// Stable pointer to a [`TypeOps`] descriptor valid for the lifetime of `self`.
-<a href=#351 id=351 data-nosnippet>351</a>    ///
-<a href=#352 id=352 data-nosnippet>352</a>    /// # Panics
-<a href=#353 id=353 data-nosnippet>353</a>    ///
-<a href=#354 id=354 data-nosnippet>354</a>    /// Panics if a `Nominal` type references an out-of-bounds index in `type_defs`.
-<a href=#355 id=355 data-nosnippet>355</a>    </span><span class="kw">pub fn </span>get_or_build(<span class="kw-2">&amp;mut </span><span class="self">self</span>, ty: <span class="kw-2">&amp;</span>IrType, type_defs: <span class="kw-2">&amp;</span>[IrTypeDef]) -&gt; <span class="kw-2">*const </span>TypeOps {
-<a href=#356 id=356 data-nosnippet>356</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>ptr) = <span class="self">self</span>.cache.get(ty) {
-<a href=#357 id=357 data-nosnippet>357</a>            <span class="kw">return </span>ptr;
-<a href=#358 id=358 data-nosnippet>358</a>        }
-<a href=#359 id=359 data-nosnippet>359</a>        <span class="kw">let </span>ptr: <span class="kw-2">*const </span>TypeOps = <span class="kw">match </span>ty {
-<a href=#360 id=360 data-nosnippet>360</a>            IrType::Int(IntKind::I8) =&gt; OPS_I8 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#361 id=361 data-nosnippet>361</a>            IrType::Int(IntKind::I16) =&gt; OPS_I16 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#362 id=362 data-nosnippet>362</a>            IrType::Int(IntKind::I32) =&gt; OPS_I32 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#363 id=363 data-nosnippet>363</a>            IrType::Int(IntKind::I64 | IntKind::Isize) =&gt; OPS_I64 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#364 id=364 data-nosnippet>364</a>            IrType::Int(IntKind::I128) =&gt; OPS_I128 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#365 id=365 data-nosnippet>365</a>            IrType::Int(IntKind::U8) =&gt; OPS_U8 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#366 id=366 data-nosnippet>366</a>            IrType::Int(IntKind::U16) =&gt; OPS_U16 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#367 id=367 data-nosnippet>367</a>            IrType::Int(IntKind::U32) =&gt; OPS_U32 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#368 id=368 data-nosnippet>368</a>            IrType::Int(IntKind::U64 | IntKind::Usize) | IrType::ClosureEnv =&gt; {
-<a href=#369 id=369 data-nosnippet>369</a>                OPS_U64 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps
-<a href=#370 id=370 data-nosnippet>370</a>            }
-<a href=#371 id=371 data-nosnippet>371</a>            IrType::Int(IntKind::U128) =&gt; OPS_U128 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#372 id=372 data-nosnippet>372</a>            IrType::Float(FloatKind::F32) =&gt; OPS_F32 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#373 id=373 data-nosnippet>373</a>            IrType::Float(FloatKind::F64) =&gt; OPS_F64 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#374 id=374 data-nosnippet>374</a>            IrType::Bool =&gt; OPS_BOOL <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#375 id=375 data-nosnippet>375</a>            IrType::RawPtr(<span class="kw">_</span>) =&gt; OPS_U64 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#376 id=376 data-nosnippet>376</a>            IrType::Char =&gt; OPS_CHAR <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#377 id=377 data-nosnippet>377</a>            IrType::Str =&gt; <span class="kw-2">&amp;</span>OPS_STR <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#378 id=378 data-nosnippet>378</a>            IrType::Weak(target) =&gt; {
-<a href=#379 id=379 data-nosnippet>379</a>                <span class="kw">let </span><span class="kw-2">mut </span>ops = bf_rt::make_weak_ops(target.mem_layout().<span class="number">0</span>);
-<a href=#380 id=380 data-nosnippet>380</a>                ops.inner_a = <span class="self">self</span>.get_or_build(target, type_defs);
-<a href=#381 id=381 data-nosnippet>381</a>                <span class="self">self</span>.alloc_ops(ops)
-<a href=#382 id=382 data-nosnippet>382</a>            }
-<a href=#383 id=383 data-nosnippet>383</a>            IrType::Handle(kind, ..) =&gt; <span class="self">self</span>.alloc_ops(bf_rt::handle_ops(<span class="kw">match </span>kind {
-<a href=#384 id=384 data-nosnippet>384</a>                bf_hir::HandleKind::Inbox =&gt; bf_rt::Trace::Inbox,
-<a href=#385 id=385 data-nosnippet>385</a>                bf_hir::HandleKind::Thread =&gt; bf_rt::Trace::Thread,
-<a href=#386 id=386 data-nosnippet>386</a>                bf_hir::HandleKind::Reply =&gt; bf_rt::Trace::Reply,
-<a href=#387 id=387 data-nosnippet>387</a>                <span class="kw">_ </span>=&gt; bf_rt::Trace::Exclusive,
-<a href=#388 id=388 data-nosnippet>388</a>            })),
-<a href=#389 id=389 data-nosnippet>389</a>            IrType::Bytes =&gt; <span class="kw-2">&amp;</span>OPS_BYTES <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#390 id=390 data-nosnippet>390</a>            IrType::Dyn(<span class="kw">_</span>) =&gt; <span class="self">self</span>.alloc_ops(bf_rt::make_dyn_ops()),
-<a href=#391 id=391 data-nosnippet>391</a>            IrType::Fn { .. } =&gt; <span class="self">self</span>.alloc_ops(make_fn_ops()),
-<a href=#392 id=392 data-nosnippet>392</a>            IrType::RcStats =&gt; <span class="kw-2">&amp;</span>OPS_RC_STATS <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
-<a href=#393 id=393 data-nosnippet>393</a>            IrType::Unit | IrType::Never | IrType::Range(RangeKind::Full, <span class="kw">_</span>) =&gt; {
-<a href=#394 id=394 data-nosnippet>394</a>                <span class="kw-2">&amp;</span>OPS_UNIT <span class="kw">as </span><span class="kw-2">*const </span>TypeOps
-<a href=#395 id=395 data-nosnippet>395</a>            }
-<a href=#396 id=396 data-nosnippet>396</a>            IrType::Vec(elem) =&gt; {
-<a href=#397 id=397 data-nosnippet>397</a>                <span class="kw">let </span>inner = <span class="self">self</span>.get_or_build(elem, type_defs);
-<a href=#398 id=398 data-nosnippet>398</a>                <span class="self">self</span>.alloc_ops(make_vec_ops(inner))
-<a href=#399 id=399 data-nosnippet>399</a>            }
-<a href=#400 id=400 data-nosnippet>400</a>            IrType::Map(k, v) =&gt; {
-<a href=#401 id=401 data-nosnippet>401</a>                <span class="kw">let </span>k_ops = <span class="self">self</span>.get_or_build(k, type_defs);
-<a href=#402 id=402 data-nosnippet>402</a>                <span class="kw">let </span>v_ops = <span class="self">self</span>.get_or_build(v, type_defs);
-<a href=#403 id=403 data-nosnippet>403</a>                <span class="self">self</span>.alloc_ops(make_map_ops(k_ops, v_ops))
-<a href=#404 id=404 data-nosnippet>404</a>            }
-<a href=#405 id=405 data-nosnippet>405</a>            IrType::RawVal(elem) =&gt; {
-<a href=#406 id=406 data-nosnippet>406</a>                <span class="kw">let </span>inner = <span class="self">self</span>.get_or_build(elem, type_defs);
-<a href=#407 id=407 data-nosnippet>407</a>                <span class="self">self</span>.alloc_ops(make_rawval_ops(inner))
+<a href=#27 id=27 data-nosnippet>27</a>    ArrayOpsDesc, ClosureEnvOpsDesc, NewtypeOpsDesc, OPS_BOOL, OPS_CHAR, OPS_F32, OPS_F64, OPS_I8,
+<a href=#28 id=28 data-nosnippet>28</a>    OPS_I16, OPS_I32, OPS_I64, OPS_I128, OPS_RC_STATS, OPS_STR, OPS_U8, OPS_U16, OPS_U32, OPS_U64,
+<a href=#29 id=29 data-nosnippet>29</a>    OPS_U128, OPS_UNIT, RecordFieldOps, RecordOpsDesc, TypeOps, VariantArmOps, VariantOpsDesc,
+<a href=#30 id=30 data-nosnippet>30</a>    VariantPayloadOps, make_array_ops, make_closure_env_ops, make_dyn_array_ops, make_fn_ops,
+<a href=#31 id=31 data-nosnippet>31</a>    make_newtype_ops, make_nullable_ops, make_rawval_ops, make_record_ops, make_variant_ops,
+<a href=#32 id=32 data-nosnippet>32</a>};
+<a href=#33 id=33 data-nosnippet>33</a><span class="kw">use </span>std::collections::{BTreeMap, HashMap};
+<a href=#34 id=34 data-nosnippet>34</a><span class="kw">use </span>std::ptr;
+<a href=#35 id=35 data-nosnippet>35</a>
+<a href=#36 id=36 data-nosnippet>36</a><span class="doccomment">/// Returns `(size, align)` in bytes for `ty` by delegating to [`IrType::mem_layout`].
+<a href=#37 id=37 data-nosnippet>37</a></span><span class="kw">pub fn </span>mem_layout(ty: <span class="kw-2">&amp;</span>IrType) -&gt; (usize, usize) {
+<a href=#38 id=38 data-nosnippet>38</a>    ty.mem_layout()
+<a href=#39 id=39 data-nosnippet>39</a>}
+<a href=#40 id=40 data-nosnippet>40</a>
+<a href=#41 id=41 data-nosnippet>41</a><span class="doccomment">/// Computes C-style aligned layout for an ordered sequence of record fields or variant payloads.
+<a href=#42 id=42 data-nosnippet>42</a>///
+<a href=#43 id=43 data-nosnippet>43</a>/// Each element is aligned to its own alignment (clamped to at least `1`), and the total size is
+<a href=#44 id=44 data-nosnippet>44</a>/// rounded up to the maximum alignment across all elements.
+<a href=#45 id=45 data-nosnippet>45</a>///
+<a href=#46 id=46 data-nosnippet>46</a>/// # Returns
+<a href=#47 id=47 data-nosnippet>47</a>///
+<a href=#48 id=48 data-nosnippet>48</a>/// `(offsets, total_size, max_align)` where `offsets[i]` is the byte offset of `fields[i]`.
+<a href=#49 id=49 data-nosnippet>49</a></span><span class="kw">pub fn </span>composite_field_offsets(fields: <span class="kw-2">&amp;</span>[IrType]) -&gt; (Vec&lt;usize&gt;, usize, usize) {
+<a href=#50 id=50 data-nosnippet>50</a>    <span class="kw">let </span><span class="kw-2">mut </span>offsets = Vec::with_capacity(fields.len());
+<a href=#51 id=51 data-nosnippet>51</a>    <span class="kw">let </span><span class="kw-2">mut </span>cur = <span class="number">0usize</span>;
+<a href=#52 id=52 data-nosnippet>52</a>    <span class="kw">let </span><span class="kw-2">mut </span>max_align = <span class="number">1usize</span>;
+<a href=#53 id=53 data-nosnippet>53</a>    <span class="kw">for </span>f <span class="kw">in </span>fields {
+<a href=#54 id=54 data-nosnippet>54</a>        <span class="kw">let </span>(sz, al) = mem_layout(f);
+<a href=#55 id=55 data-nosnippet>55</a>        <span class="kw">let </span>al = al.max(<span class="number">1</span>);
+<a href=#56 id=56 data-nosnippet>56</a>        cur = align_up(cur, al);
+<a href=#57 id=57 data-nosnippet>57</a>        offsets.push(cur);
+<a href=#58 id=58 data-nosnippet>58</a>        cur += sz;
+<a href=#59 id=59 data-nosnippet>59</a>        max_align = max_align.max(al);
+<a href=#60 id=60 data-nosnippet>60</a>    }
+<a href=#61 id=61 data-nosnippet>61</a>    (offsets, align_up(cur, max_align), max_align)
+<a href=#62 id=62 data-nosnippet>62</a>}
+<a href=#63 id=63 data-nosnippet>63</a>
+<a href=#64 id=64 data-nosnippet>64</a><span class="doccomment">/// Computes `(max_payload_size, max_payload_align)` across all arms of a `Variant` or `Adt`.
+<a href=#65 id=65 data-nosnippet>65</a>///
+<a href=#66 id=66 data-nosnippet>66</a>/// Arms with no payloads contribute size `0` and alignment `1`, so an empty or all-unit enum
+<a href=#67 id=67 data-nosnippet>67</a>/// yields `(0, 1)`.
+<a href=#68 id=68 data-nosnippet>68</a></span><span class="kw">pub fn </span>variant_payload_layout(arms: <span class="kw-2">&amp;</span>BTreeMap&lt;String, Vec&lt;IrType&gt;&gt;) -&gt; (usize, usize) {
+<a href=#69 id=69 data-nosnippet>69</a>    <span class="kw">let </span><span class="kw-2">mut </span>max_sz = <span class="number">0usize</span>;
+<a href=#70 id=70 data-nosnippet>70</a>    <span class="kw">let </span><span class="kw-2">mut </span>max_align = <span class="number">1usize</span>;
+<a href=#71 id=71 data-nosnippet>71</a>    <span class="kw">for </span>payloads <span class="kw">in </span>arms.values() {
+<a href=#72 id=72 data-nosnippet>72</a>        <span class="kw">let </span>(<span class="kw">_</span>, arm_sz, arm_al) = composite_field_offsets(payloads);
+<a href=#73 id=73 data-nosnippet>73</a>        max_sz = max_sz.max(arm_sz);
+<a href=#74 id=74 data-nosnippet>74</a>        max_align = max_align.max(arm_al);
+<a href=#75 id=75 data-nosnippet>75</a>    }
+<a href=#76 id=76 data-nosnippet>76</a>    (max_sz, max_align)
+<a href=#77 id=77 data-nosnippet>77</a>}
+<a href=#78 id=78 data-nosnippet>78</a>
+<a href=#79 id=79 data-nosnippet>79</a><span class="doccomment">/// Arena owning dynamically synthesized [`TypeOps`] descriptors for all composite and nominal
+<a href=#80 id=80 data-nosnippet>80</a>/// [`IrType`]s used during a JIT session or native process.
+<a href=#81 id=81 data-nosnippet>81</a>///
+<a href=#82 id=82 data-nosnippet>82</a>/// # Invariants
+<a href=#83 id=83 data-nosnippet>83</a>///
+<a href=#84 id=84 data-nosnippet>84</a>/// - Every returned `*const TypeOps` points either to a `'static` primitive singleton or to a
+<a href=#85 id=85 data-nosnippet>85</a>///   `Box`-allocated entry stored inside one of this arena's `owned_*` vectors, keeping all
+<a href=#86 id=86 data-nosnippet>86</a>///   addresses stable even as the vectors grow.
+<a href=#87 id=87 data-nosnippet>87</a>/// - Sub-descriptor tables (`*_descs`, `*_fields`, `*_arms`, `*_payloads`) and interned UTF-8
+<a href=#88 id=88 data-nosnippet>88</a>///   names (`owned_strings`) live as long as `self`, so pointers embedded inside `TypeOps`
+<a href=#89 id=89 data-nosnippet>89</a>///   remain valid until the arena is dropped.
+<a href=#90 id=90 data-nosnippet>90</a>/// - Cyclic recursive nominal types terminate by pre-allocating a stable `Box&lt;TypeOps&gt;` slot in
+<a href=#91 id=91 data-nosnippet>91</a>///   `cache` via [`Self::alloc_placeholder`] before recursing into fields or ADT arm payloads.
+<a href=#92 id=92 data-nosnippet>92</a>/// - After construction finishes and descriptors are published to generated code or worker
+<a href=#93 id=93 data-nosnippet>93</a>///   threads, descriptors are treated as immutable.
+<a href=#94 id=94 data-nosnippet>94</a></span><span class="attr">#[derive(Default)]
+<a href=#95 id=95 data-nosnippet>95</a>#[allow(clippy::vec_box)] </span><span class="comment">// Descriptor addresses must survive arena growth.
+<a href=#96 id=96 data-nosnippet>96</a></span><span class="kw">pub struct </span>TypeOpsArena {
+<a href=#97 id=97 data-nosnippet>97</a>    <span class="doccomment">/// Memoization table from lowered `IrType` to its canonical descriptor pointer.
+<a href=#98 id=98 data-nosnippet>98</a>    </span>cache: HashMap&lt;IrType, <span class="kw-2">*const </span>TypeOps&gt;,
+<a href=#99 id=99 data-nosnippet>99</a>    <span class="doccomment">/// Heap-boxed `TypeOps` nodes whose addresses remain pinned across vector reallocations.
+<a href=#100 id=100 data-nosnippet>100</a>    </span>owned_ops: Vec&lt;Box&lt;TypeOps&gt;&gt;,
+<a href=#101 id=101 data-nosnippet>101</a>    <span class="doccomment">/// Backing storage for `VariantOpsDesc` structs referenced by `TypeOps::extra`.
+<a href=#102 id=102 data-nosnippet>102</a>    </span>owned_variant_descs: Vec&lt;Box&lt;VariantOpsDesc&gt;&gt;,
+<a href=#103 id=103 data-nosnippet>103</a>    <span class="doccomment">/// Backing storage for per-variant arm metadata slices.
+<a href=#104 id=104 data-nosnippet>104</a>    </span>owned_variant_arms: Vec&lt;Box&lt;[VariantArmOps]&gt;&gt;,
+<a href=#105 id=105 data-nosnippet>105</a>    <span class="doccomment">/// Backing storage for per-arm payload field metadata slices.
+<a href=#106 id=106 data-nosnippet>106</a>    </span>owned_variant_payloads: Vec&lt;Box&lt;[VariantPayloadOps]&gt;&gt;,
+<a href=#107 id=107 data-nosnippet>107</a>    <span class="doccomment">/// Backing storage for `RecordOpsDesc` structs (records, tuples, and inline `repr_c` views).
+<a href=#108 id=108 data-nosnippet>108</a>    </span>owned_record_descs: Vec&lt;Box&lt;RecordOpsDesc&gt;&gt;,
+<a href=#109 id=109 data-nosnippet>109</a>    <span class="doccomment">/// Backing storage for record, tuple, and closure-environment field tables.
+<a href=#110 id=110 data-nosnippet>110</a>    </span>owned_record_fields: Vec&lt;Box&lt;[RecordFieldOps]&gt;&gt;,
+<a href=#111 id=111 data-nosnippet>111</a>    <span class="doccomment">/// Backing storage for fixed-size `ArrayOpsDesc` structs.
+<a href=#112 id=112 data-nosnippet>112</a>    </span>owned_array_descs: Vec&lt;Box&lt;ArrayOpsDesc&gt;&gt;,
+<a href=#113 id=113 data-nosnippet>113</a>    <span class="doccomment">/// Backing storage for nominal `NewtypeOpsDesc` structs.
+<a href=#114 id=114 data-nosnippet>114</a>    </span>owned_newtype_descs: Vec&lt;Box&lt;NewtypeOpsDesc&gt;&gt;,
+<a href=#115 id=115 data-nosnippet>115</a>    <span class="doccomment">/// Backing storage for `ClosureEnvOpsDesc` structs.
+<a href=#116 id=116 data-nosnippet>116</a>    </span>owned_closure_env_descs: Vec&lt;Box&lt;ClosureEnvOpsDesc&gt;&gt;,
+<a href=#117 id=117 data-nosnippet>117</a>    <span class="doccomment">/// Arena-owned UTF-8 byte slices backing type, field, and variant-arm names.
+<a href=#118 id=118 data-nosnippet>118</a>    </span>owned_strings: Vec&lt;Box&lt;[u8]&gt;&gt;,
+<a href=#119 id=119 data-nosnippet>119</a>}
+<a href=#120 id=120 data-nosnippet>120</a>
+<a href=#121 id=121 data-nosnippet>121</a><span class="comment">// SAFETY: Every raw pointer held by `TypeOpsArena` targets either a `'static` immutable runtime
+<a href=#122 id=122 data-nosnippet>122</a>// singleton or a heap allocation exclusively owned by this arena. Once constructed, descriptors
+<a href=#123 id=123 data-nosnippet>123</a>// are only read across threads (for example via `WorkerLease` / `NativeDescriptors`).
+<a href=#124 id=124 data-nosnippet>124</a></span><span class="kw">unsafe impl </span>Send <span class="kw">for </span>TypeOpsArena {}
+<a href=#125 id=125 data-nosnippet>125</a><span class="kw">unsafe impl </span>Sync <span class="kw">for </span>TypeOpsArena {}
+<a href=#126 id=126 data-nosnippet>126</a>
+<a href=#127 id=127 data-nosnippet>127</a><span class="kw">impl </span>TypeOpsArena {
+<a href=#128 id=128 data-nosnippet>128</a>    <span class="doccomment">/// Builds an unboxed inline descriptor for a field embedded inside a `repr_c` record.
+<a href=#129 id=129 data-nosnippet>129</a>    ///
+<a href=#130 id=130 data-nosnippet>130</a>    /// Inline descriptors reuse the ordinary record's field table while clearing boxing flags and
+<a href=#131 id=131 data-nosnippet>131</a>    /// header offsets so runtime traversal never dereferences or frees a nested heap box. Fixed
+<a href=#132 id=132 data-nosnippet>132</a>    /// arrays are rebuilt with the element's inline stride so indexing matches the flat C layout.
+<a href=#133 id=133 data-nosnippet>133</a>    </span><span class="kw">fn </span>inline_ops(<span class="kw-2">&amp;mut </span><span class="self">self</span>, t: <span class="kw-2">&amp;</span>IrType, defs: <span class="kw-2">&amp;</span>[IrTypeDef]) -&gt; <span class="kw-2">*const </span>TypeOps {
+<a href=#134 id=134 data-nosnippet>134</a>        <span class="kw">unsafe </span>{
+<a href=#135 id=135 data-nosnippet>135</a>            <span class="kw">if let </span>IrType::Array(v, len) = t {
+<a href=#136 id=136 data-nosnippet>136</a>                <span class="kw">let </span>elem_ops = <span class="self">self</span>.inline_ops(v, defs);
+<a href=#137 id=137 data-nosnippet>137</a>                <span class="kw">let </span>stride = (<span class="kw-2">*</span>elem_ops).size;
+<a href=#138 id=138 data-nosnippet>138</a>                <span class="kw">let </span>desc = Box::new(ArrayOpsDesc {
+<a href=#139 id=139 data-nosnippet>139</a>                    elem_ops,
+<a href=#140 id=140 data-nosnippet>140</a>                    len: <span class="kw-2">*</span>len,
+<a href=#141 id=141 data-nosnippet>141</a>                    stride,
+<a href=#142 id=142 data-nosnippet>142</a>                    is_boxed: <span class="bool-val">false</span>,
+<a href=#143 id=143 data-nosnippet>143</a>                    payload_offset: <span class="number">0</span>,
+<a href=#144 id=144 data-nosnippet>144</a>                    alloc_size: <span class="number">0</span>,
+<a href=#145 id=145 data-nosnippet>145</a>                });
+<a href=#146 id=146 data-nosnippet>146</a>                <span class="kw">let </span>p = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span><span class="kw">_</span>;
+<a href=#147 id=147 data-nosnippet>147</a>                <span class="self">self</span>.owned_array_descs.push(desc);
+<a href=#148 id=148 data-nosnippet>148</a>                <span class="kw">return </span><span class="self">self</span>.alloc_ops(make_array_ops(stride * len, (<span class="kw-2">*</span>elem_ops).align, <span class="bool-val">false</span>, p));
+<a href=#149 id=149 data-nosnippet>149</a>            }
+<a href=#150 id=150 data-nosnippet>150</a>            <span class="kw">let </span>base = <span class="self">self</span>.get_or_build(t, defs);
+<a href=#151 id=151 data-nosnippet>151</a>            <span class="kw">if </span><span class="macro">matches!</span>(t, IrType::Nominal(<span class="kw">_</span>)) &amp;&amp; t.is_boxed() {
+<a href=#152 id=152 data-nosnippet>152</a>                <span class="kw">let </span>d = <span class="kw-2">&amp;*</span>((<span class="kw-2">*</span>base).extra <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc);
+<a href=#153 id=153 data-nosnippet>153</a>                <span class="kw">let </span>fs = std::slice::from_raw_parts(d.fields_ptr, d.fields_len);
+<a href=#154 id=154 data-nosnippet>154</a>                <span class="kw">let </span>align = fs.iter().map(|f| (<span class="kw-2">*</span>f.ops).align).max().unwrap_or(<span class="number">1</span>);
+<a href=#155 id=155 data-nosnippet>155</a>                <span class="kw">let </span>size = align_up(
+<a href=#156 id=156 data-nosnippet>156</a>                    fs.iter()
+<a href=#157 id=157 data-nosnippet>157</a>                        .map(|f| f.offset + (<span class="kw-2">*</span>f.ops).size)
+<a href=#158 id=158 data-nosnippet>158</a>                        .max()
+<a href=#159 id=159 data-nosnippet>159</a>                        .unwrap_or(<span class="number">0</span>),
+<a href=#160 id=160 data-nosnippet>160</a>                    align,
+<a href=#161 id=161 data-nosnippet>161</a>                );
+<a href=#162 id=162 data-nosnippet>162</a>                <span class="kw">let </span>desc = Box::new(RecordOpsDesc {
+<a href=#163 id=163 data-nosnippet>163</a>                    is_boxed: <span class="bool-val">false</span>,
+<a href=#164 id=164 data-nosnippet>164</a>                    payload_offset: <span class="number">0</span>,
+<a href=#165 id=165 data-nosnippet>165</a>                    alloc_size: <span class="number">0</span>,
+<a href=#166 id=166 data-nosnippet>166</a>                    ..<span class="kw-2">*</span>d
+<a href=#167 id=167 data-nosnippet>167</a>                });
+<a href=#168 id=168 data-nosnippet>168</a>                <span class="kw">let </span>p = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span><span class="kw">_</span>;
+<a href=#169 id=169 data-nosnippet>169</a>                <span class="self">self</span>.owned_record_descs.push(desc);
+<a href=#170 id=170 data-nosnippet>170</a>                <span class="kw">return </span><span class="self">self</span>.alloc_ops(make_record_ops(size, align, <span class="bool-val">false</span>, p));
+<a href=#171 id=171 data-nosnippet>171</a>            }
+<a href=#172 id=172 data-nosnippet>172</a>            base
+<a href=#173 id=173 data-nosnippet>173</a>        }
+<a href=#174 id=174 data-nosnippet>174</a>    }
+<a href=#175 id=175 data-nosnippet>175</a>
+<a href=#176 id=176 data-nosnippet>176</a>    <span class="doccomment">/// Copies `s` into an arena-owned UTF-8 byte slice and returns its raw `(ptr, len)` pair.
+<a href=#177 id=177 data-nosnippet>177</a>    ///
+<a href=#178 id=178 data-nosnippet>178</a>    /// Empty strings return `(ptr::null(), 0)` without allocating.
+<a href=#179 id=179 data-nosnippet>179</a>    </span><span class="kw">fn </span>intern_bytes(<span class="kw-2">&amp;mut </span><span class="self">self</span>, s: <span class="kw-2">&amp;</span>str) -&gt; (<span class="kw-2">*const </span>u8, usize) {
+<a href=#180 id=180 data-nosnippet>180</a>        <span class="kw">if </span>s.is_empty() {
+<a href=#181 id=181 data-nosnippet>181</a>            <span class="kw">return </span>(ptr::null(), <span class="number">0</span>);
+<a href=#182 id=182 data-nosnippet>182</a>        }
+<a href=#183 id=183 data-nosnippet>183</a>        <span class="kw">let </span>bytes: Box&lt;[u8]&gt; = s.as_bytes().to_vec().into_boxed_slice();
+<a href=#184 id=184 data-nosnippet>184</a>        <span class="kw">let </span>p = bytes.as_ptr();
+<a href=#185 id=185 data-nosnippet>185</a>        <span class="kw">let </span>len = bytes.len();
+<a href=#186 id=186 data-nosnippet>186</a>        <span class="self">self</span>.owned_strings.push(bytes);
+<a href=#187 id=187 data-nosnippet>187</a>        (p, len)
+<a href=#188 id=188 data-nosnippet>188</a>    }
+<a href=#189 id=189 data-nosnippet>189</a>
+<a href=#190 id=190 data-nosnippet>190</a>    <span class="doccomment">/// Allocates and caches a placeholder `TypeOps` slot for a nominal type before recursing into
+<a href=#191 id=191 data-nosnippet>191</a>    /// its fields or variant arms.
+<a href=#192 id=192 data-nosnippet>192</a>    ///
+<a href=#193 id=193 data-nosnippet>193</a>    /// Populating exact `size`, `align`, and non-`None` placeholder `dup_fn`/`drop_fn` hooks when
+<a href=#194 id=194 data-nosnippet>194</a>    /// `def.has_rc` is true is required up front so wrapper builders like `make_nullable_ops`
+<a href=#195 id=195 data-nosnippet>195</a>    /// (for example `Node?` inside `type Node = { next: Node? }`) compute accurate sizes and
+<a href=#196 id=196 data-nosnippet>196</a>    /// preserve reference-counting hooks before the final descriptor overwrites the slot.
+<a href=#197 id=197 data-nosnippet>197</a>    </span><span class="kw">fn </span>alloc_placeholder(<span class="kw-2">&amp;mut </span><span class="self">self</span>, ty: <span class="kw-2">&amp;</span>IrType, def: <span class="kw-2">&amp;</span>IrTypeDef) -&gt; <span class="kw-2">*mut </span>TypeOps {
+<a href=#198 id=198 data-nosnippet>198</a>        <span class="kw">let </span><span class="kw-2">mut </span>boxed = Box::new(TypeOps {
+<a href=#199 id=199 data-nosnippet>199</a>            trace: bf_rt::Trace::Plain,
+<a href=#200 id=200 data-nosnippet>200</a>            size: def.size <span class="kw">as </span>usize,
+<a href=#201 id=201 data-nosnippet>201</a>            align: (def.align <span class="kw">as </span>usize).max(<span class="number">1</span>),
+<a href=#202 id=202 data-nosnippet>202</a>            dup_fn: <span class="kw">if </span>def.has_rc { OPS_STR.dup_fn } <span class="kw">else </span>{ <span class="prelude-val">None </span>},
+<a href=#203 id=203 data-nosnippet>203</a>            drop_fn: <span class="kw">if </span>def.has_rc { OPS_STR.drop_fn } <span class="kw">else </span>{ <span class="prelude-val">None </span>},
+<a href=#204 id=204 data-nosnippet>204</a>            eq_fn: OPS_UNIT.eq_fn,
+<a href=#205 id=205 data-nosnippet>205</a>            hash_fn: OPS_UNIT.hash_fn,
+<a href=#206 id=206 data-nosnippet>206</a>            to_str_fn: OPS_UNIT.to_str_fn,
+<a href=#207 id=207 data-nosnippet>207</a>            inner_a: ptr::null(),
+<a href=#208 id=208 data-nosnippet>208</a>            inner_b: ptr::null(),
+<a href=#209 id=209 data-nosnippet>209</a>            extra: <span class="number">0</span>,
+<a href=#210 id=210 data-nosnippet>210</a>        });
+<a href=#211 id=211 data-nosnippet>211</a>        <span class="kw">let </span>raw_ptr: <span class="kw-2">*mut </span>TypeOps = <span class="kw-2">&amp;mut *</span>boxed;
+<a href=#212 id=212 data-nosnippet>212</a>        <span class="self">self</span>.owned_ops.push(boxed);
+<a href=#213 id=213 data-nosnippet>213</a>        <span class="self">self</span>.cache.insert(ty.clone(), raw_ptr <span class="kw">as </span><span class="kw-2">*const </span>TypeOps);
+<a href=#214 id=214 data-nosnippet>214</a>        raw_ptr
+<a href=#215 id=215 data-nosnippet>215</a>    }
+<a href=#216 id=216 data-nosnippet>216</a>
+<a href=#217 id=217 data-nosnippet>217</a>    <span class="doccomment">/// Constructs the [`TypeOps`] value and arena-owned [`VariantOpsDesc`] tables for a
+<a href=#218 id=218 data-nosnippet>218</a>    /// structural variant or nominal ADT.
+<a href=#219 id=219 data-nosnippet>219</a>    ///
+<a href=#220 id=220 data-nosnippet>220</a>    /// Arm iteration order follows `BTreeMap` ordering so discriminants match the compiler's
+<a href=#221 id=221 data-nosnippet>221</a>    /// canonical tag assignment.
+<a href=#222 id=222 data-nosnippet>222</a>    </span><span class="attr">#[allow(clippy::too_many_arguments)]
+<a href=#223 id=223 data-nosnippet>223</a>    </span><span class="kw">fn </span>build_variant_ops_struct(
+<a href=#224 id=224 data-nosnippet>224</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>,
+<a href=#225 id=225 data-nosnippet>225</a>        arms: <span class="kw-2">&amp;</span>BTreeMap&lt;String, Vec&lt;IrType&gt;&gt;,
+<a href=#226 id=226 data-nosnippet>226</a>        size: usize,
+<a href=#227 id=227 data-nosnippet>227</a>        align: usize,
+<a href=#228 id=228 data-nosnippet>228</a>        has_rc: bool,
+<a href=#229 id=229 data-nosnippet>229</a>        is_boxed: bool,
+<a href=#230 id=230 data-nosnippet>230</a>        tag_offset: usize,
+<a href=#231 id=231 data-nosnippet>231</a>        payload_offset: usize,
+<a href=#232 id=232 data-nosnippet>232</a>        alloc_size: usize,
+<a href=#233 id=233 data-nosnippet>233</a>        type_name: <span class="kw-2">&amp;</span>str,
+<a href=#234 id=234 data-nosnippet>234</a>        is_opaque: bool,
+<a href=#235 id=235 data-nosnippet>235</a>        type_defs: <span class="kw-2">&amp;</span>[IrTypeDef],
+<a href=#236 id=236 data-nosnippet>236</a>    ) -&gt; TypeOps {
+<a href=#237 id=237 data-nosnippet>237</a>        <span class="kw">let </span><span class="kw-2">mut </span>arm_ops_vec = Vec::with_capacity(arms.len());
+<a href=#238 id=238 data-nosnippet>238</a>        <span class="kw">for </span>(name, payloads) <span class="kw">in </span>arms {
+<a href=#239 id=239 data-nosnippet>239</a>            <span class="kw">let </span>(name_ptr, name_len) = <span class="self">self</span>.intern_bytes(name);
+<a href=#240 id=240 data-nosnippet>240</a>            <span class="kw">let </span>(p_offsets, <span class="kw">_</span>, <span class="kw">_</span>) = composite_field_offsets(payloads);
+<a href=#241 id=241 data-nosnippet>241</a>            <span class="kw">let </span><span class="kw-2">mut </span>pf_vec = Vec::with_capacity(payloads.len());
+<a href=#242 id=242 data-nosnippet>242</a>            <span class="kw">for </span>(pty, poff) <span class="kw">in </span>payloads.iter().zip(p_offsets) {
+<a href=#243 id=243 data-nosnippet>243</a>                <span class="kw">let </span>pops = <span class="self">self</span>.get_or_build(pty, type_defs);
+<a href=#244 id=244 data-nosnippet>244</a>                pf_vec.push(VariantPayloadOps {
+<a href=#245 id=245 data-nosnippet>245</a>                    offset: poff,
+<a href=#246 id=246 data-nosnippet>246</a>                    ops: pops,
+<a href=#247 id=247 data-nosnippet>247</a>                });
+<a href=#248 id=248 data-nosnippet>248</a>            }
+<a href=#249 id=249 data-nosnippet>249</a>            <span class="kw">let </span>(payloads_ptr, payloads_len) = <span class="kw">if </span>pf_vec.is_empty() {
+<a href=#250 id=250 data-nosnippet>250</a>                (ptr::null(), <span class="number">0</span>)
+<a href=#251 id=251 data-nosnippet>251</a>            } <span class="kw">else </span>{
+<a href=#252 id=252 data-nosnippet>252</a>                <span class="kw">let </span>slice: Box&lt;[VariantPayloadOps]&gt; = pf_vec.into_boxed_slice();
+<a href=#253 id=253 data-nosnippet>253</a>                <span class="kw">let </span>p = slice.as_ptr();
+<a href=#254 id=254 data-nosnippet>254</a>                <span class="kw">let </span>l = slice.len();
+<a href=#255 id=255 data-nosnippet>255</a>                <span class="self">self</span>.owned_variant_payloads.push(slice);
+<a href=#256 id=256 data-nosnippet>256</a>                (p, l)
+<a href=#257 id=257 data-nosnippet>257</a>            };
+<a href=#258 id=258 data-nosnippet>258</a>            arm_ops_vec.push(VariantArmOps {
+<a href=#259 id=259 data-nosnippet>259</a>                name_ptr,
+<a href=#260 id=260 data-nosnippet>260</a>                name_len,
+<a href=#261 id=261 data-nosnippet>261</a>                payloads_ptr,
+<a href=#262 id=262 data-nosnippet>262</a>                payloads_len,
+<a href=#263 id=263 data-nosnippet>263</a>            });
+<a href=#264 id=264 data-nosnippet>264</a>        }
+<a href=#265 id=265 data-nosnippet>265</a>        <span class="kw">let </span>arms_slice: Box&lt;[VariantArmOps]&gt; = arm_ops_vec.into_boxed_slice();
+<a href=#266 id=266 data-nosnippet>266</a>        <span class="kw">let </span>arms_ptr = arms_slice.as_ptr();
+<a href=#267 id=267 data-nosnippet>267</a>        <span class="kw">let </span>arms_len = arms_slice.len();
+<a href=#268 id=268 data-nosnippet>268</a>        <span class="self">self</span>.owned_variant_arms.push(arms_slice);
+<a href=#269 id=269 data-nosnippet>269</a>        <span class="kw">let </span>(type_name_ptr, type_name_len) = <span class="self">self</span>.intern_bytes(type_name);
+<a href=#270 id=270 data-nosnippet>270</a>        <span class="kw">let </span>desc = Box::new(VariantOpsDesc {
+<a href=#271 id=271 data-nosnippet>271</a>            arms_ptr,
+<a href=#272 id=272 data-nosnippet>272</a>            arms_len,
+<a href=#273 id=273 data-nosnippet>273</a>            tag_offset,
+<a href=#274 id=274 data-nosnippet>274</a>            payload_offset,
+<a href=#275 id=275 data-nosnippet>275</a>            is_boxed,
+<a href=#276 id=276 data-nosnippet>276</a>            alloc_size,
+<a href=#277 id=277 data-nosnippet>277</a>            type_name_ptr,
+<a href=#278 id=278 data-nosnippet>278</a>            type_name_len,
+<a href=#279 id=279 data-nosnippet>279</a>            is_opaque,
+<a href=#280 id=280 data-nosnippet>280</a>        });
+<a href=#281 id=281 data-nosnippet>281</a>        <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>VariantOpsDesc;
+<a href=#282 id=282 data-nosnippet>282</a>        <span class="self">self</span>.owned_variant_descs.push(desc);
+<a href=#283 id=283 data-nosnippet>283</a>        make_variant_ops(size, align, has_rc, desc_ptr)
+<a href=#284 id=284 data-nosnippet>284</a>    }
+<a href=#285 id=285 data-nosnippet>285</a>
+<a href=#286 id=286 data-nosnippet>286</a>    <span class="doccomment">/// Builds a [`TypeOps`] descriptor whose `drop_elem` drops all captured fields of a closure
+<a href=#287 id=287 data-nosnippet>287</a>    /// environment box and frees the env allocation (`BfClosureEnvHeader` + captures).
+<a href=#288 id=288 data-nosnippet>288</a>    ///
+<a href=#289 id=289 data-nosnippet>289</a>    /// Unlike [`Self::get_or_build`], closure environment descriptors are not keyed in `cache`
+<a href=#290 id=290 data-nosnippet>290</a>    /// because callers deduplicate them by [`Recipe::Environment`].
+<a href=#291 id=291 data-nosnippet>291</a>    ///
+<a href=#292 id=292 data-nosnippet>292</a>    /// # Arguments
+<a href=#293 id=293 data-nosnippet>293</a>    ///
+<a href=#294 id=294 data-nosnippet>294</a>    /// * `captures` - Ordered types of values captured by the closure.
+<a href=#295 id=295 data-nosnippet>295</a>    /// * `type_defs` - Nominal type definitions referenced by any captured type.
+<a href=#296 id=296 data-nosnippet>296</a>    ///
+<a href=#297 id=297 data-nosnippet>297</a>    /// # Returns
+<a href=#298 id=298 data-nosnippet>298</a>    ///
+<a href=#299 id=299 data-nosnippet>299</a>    /// Arena-owned descriptor pointer valid for the lifetime of `self`.
+<a href=#300 id=300 data-nosnippet>300</a>    </span><span class="kw">pub fn </span>build_closure_env_ops(
+<a href=#301 id=301 data-nosnippet>301</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>,
+<a href=#302 id=302 data-nosnippet>302</a>        captures: <span class="kw-2">&amp;</span>[IrType],
+<a href=#303 id=303 data-nosnippet>303</a>        type_defs: <span class="kw-2">&amp;</span>[IrTypeDef],
+<a href=#304 id=304 data-nosnippet>304</a>    ) -&gt; <span class="kw-2">*const </span>TypeOps {
+<a href=#305 id=305 data-nosnippet>305</a>        <span class="kw">let </span>(offsets, <span class="kw">_</span>, alloc_size) = bf_ir::compute_closure_env_layout(captures);
+<a href=#306 id=306 data-nosnippet>306</a>        <span class="kw">let </span><span class="kw-2">mut </span>rf_vec = Vec::with_capacity(captures.len());
+<a href=#307 id=307 data-nosnippet>307</a>        <span class="kw">for </span>(cty, off) <span class="kw">in </span>captures.iter().zip(offsets) {
+<a href=#308 id=308 data-nosnippet>308</a>            <span class="kw">let </span>ops = <span class="self">self</span>.get_or_build(cty, type_defs);
+<a href=#309 id=309 data-nosnippet>309</a>            rf_vec.push(RecordFieldOps {
+<a href=#310 id=310 data-nosnippet>310</a>                name_ptr: ptr::null(),
+<a href=#311 id=311 data-nosnippet>311</a>                name_len: <span class="number">0</span>,
+<a href=#312 id=312 data-nosnippet>312</a>                offset: off,
+<a href=#313 id=313 data-nosnippet>313</a>                ops,
+<a href=#314 id=314 data-nosnippet>314</a>            });
+<a href=#315 id=315 data-nosnippet>315</a>        }
+<a href=#316 id=316 data-nosnippet>316</a>        <span class="kw">let </span>(fields_ptr, fields_len) = <span class="kw">if </span>rf_vec.is_empty() {
+<a href=#317 id=317 data-nosnippet>317</a>            (ptr::null(), <span class="number">0</span>)
+<a href=#318 id=318 data-nosnippet>318</a>        } <span class="kw">else </span>{
+<a href=#319 id=319 data-nosnippet>319</a>            <span class="kw">let </span>slice = rf_vec.into_boxed_slice();
+<a href=#320 id=320 data-nosnippet>320</a>            <span class="kw">let </span>p = slice.as_ptr();
+<a href=#321 id=321 data-nosnippet>321</a>            <span class="kw">let </span>l = slice.len();
+<a href=#322 id=322 data-nosnippet>322</a>            <span class="self">self</span>.owned_record_fields.push(slice);
+<a href=#323 id=323 data-nosnippet>323</a>            (p, l)
+<a href=#324 id=324 data-nosnippet>324</a>        };
+<a href=#325 id=325 data-nosnippet>325</a>        <span class="kw">let </span>desc = Box::new(ClosureEnvOpsDesc {
+<a href=#326 id=326 data-nosnippet>326</a>            alloc_size,
+<a href=#327 id=327 data-nosnippet>327</a>            fields_ptr,
+<a href=#328 id=328 data-nosnippet>328</a>            fields_len,
+<a href=#329 id=329 data-nosnippet>329</a>        });
+<a href=#330 id=330 data-nosnippet>330</a>        <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>ClosureEnvOpsDesc;
+<a href=#331 id=331 data-nosnippet>331</a>        <span class="self">self</span>.owned_closure_env_descs.push(desc);
+<a href=#332 id=332 data-nosnippet>332</a>        <span class="self">self</span>.alloc_ops(make_closure_env_ops(desc_ptr))
+<a href=#333 id=333 data-nosnippet>333</a>    }
+<a href=#334 id=334 data-nosnippet>334</a>
+<a href=#335 id=335 data-nosnippet>335</a>    <span class="doccomment">/// Returns the canonical, arena-owned [`TypeOps`] pointer for `ty`, building and caching it
+<a href=#336 id=336 data-nosnippet>336</a>    /// on first request.
+<a href=#337 id=337 data-nosnippet>337</a>    ///
+<a href=#338 id=338 data-nosnippet>338</a>    /// Primitives reuse `'static` runtime singletons; structural types are memoized by `ty`;
+<a href=#339 id=339 data-nosnippet>339</a>    /// `CheckedOverflow` lowers to a two-arm `Ok`/`Overflow` structural variant; and recursive
+<a href=#340 id=340 data-nosnippet>340</a>    /// `Nominal` types resolve cycles by overwriting a pre-cached placeholder slot in place.
+<a href=#341 id=341 data-nosnippet>341</a>    ///
+<a href=#342 id=342 data-nosnippet>342</a>    /// # Arguments
+<a href=#343 id=343 data-nosnippet>343</a>    ///
+<a href=#344 id=344 data-nosnippet>344</a>    /// * `ty` - Lowered IR type requiring a runtime descriptor.
+<a href=#345 id=345 data-nosnippet>345</a>    /// * `type_defs` - Program's nominal type definitions indexed by `IrNominalRef::id`.
+<a href=#346 id=346 data-nosnippet>346</a>    ///
+<a href=#347 id=347 data-nosnippet>347</a>    /// # Returns
+<a href=#348 id=348 data-nosnippet>348</a>    ///
+<a href=#349 id=349 data-nosnippet>349</a>    /// Stable pointer to a [`TypeOps`] descriptor valid for the lifetime of `self`.
+<a href=#350 id=350 data-nosnippet>350</a>    ///
+<a href=#351 id=351 data-nosnippet>351</a>    /// # Panics
+<a href=#352 id=352 data-nosnippet>352</a>    ///
+<a href=#353 id=353 data-nosnippet>353</a>    /// Panics if a `Nominal` type references an out-of-bounds index in `type_defs`.
+<a href=#354 id=354 data-nosnippet>354</a>    </span><span class="kw">pub fn </span>get_or_build(<span class="kw-2">&amp;mut </span><span class="self">self</span>, ty: <span class="kw-2">&amp;</span>IrType, type_defs: <span class="kw-2">&amp;</span>[IrTypeDef]) -&gt; <span class="kw-2">*const </span>TypeOps {
+<a href=#355 id=355 data-nosnippet>355</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>ptr) = <span class="self">self</span>.cache.get(ty) {
+<a href=#356 id=356 data-nosnippet>356</a>            <span class="kw">return </span>ptr;
+<a href=#357 id=357 data-nosnippet>357</a>        }
+<a href=#358 id=358 data-nosnippet>358</a>        <span class="kw">let </span>ptr: <span class="kw-2">*const </span>TypeOps = <span class="kw">match </span>ty {
+<a href=#359 id=359 data-nosnippet>359</a>            IrType::Int(IntKind::I8) =&gt; OPS_I8 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#360 id=360 data-nosnippet>360</a>            IrType::Int(IntKind::I16) =&gt; OPS_I16 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#361 id=361 data-nosnippet>361</a>            IrType::Int(IntKind::I32) =&gt; OPS_I32 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#362 id=362 data-nosnippet>362</a>            IrType::Int(IntKind::I64 | IntKind::Isize) =&gt; OPS_I64 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#363 id=363 data-nosnippet>363</a>            IrType::Int(IntKind::I128) =&gt; OPS_I128 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#364 id=364 data-nosnippet>364</a>            IrType::Int(IntKind::U8) =&gt; OPS_U8 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#365 id=365 data-nosnippet>365</a>            IrType::Int(IntKind::U16) =&gt; OPS_U16 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#366 id=366 data-nosnippet>366</a>            IrType::Int(IntKind::U32) =&gt; OPS_U32 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#367 id=367 data-nosnippet>367</a>            IrType::Int(IntKind::U64 | IntKind::Usize) | IrType::ClosureEnv =&gt; {
+<a href=#368 id=368 data-nosnippet>368</a>                OPS_U64 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps
+<a href=#369 id=369 data-nosnippet>369</a>            }
+<a href=#370 id=370 data-nosnippet>370</a>            IrType::Int(IntKind::U128) =&gt; OPS_U128 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#371 id=371 data-nosnippet>371</a>            IrType::Float(FloatKind::F32) =&gt; OPS_F32 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#372 id=372 data-nosnippet>372</a>            IrType::Float(FloatKind::F64) =&gt; OPS_F64 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#373 id=373 data-nosnippet>373</a>            IrType::Bool =&gt; OPS_BOOL <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#374 id=374 data-nosnippet>374</a>            IrType::RawPtr(<span class="kw">_</span>) =&gt; OPS_U64 <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#375 id=375 data-nosnippet>375</a>            IrType::Char =&gt; OPS_CHAR <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#376 id=376 data-nosnippet>376</a>            IrType::Str =&gt; <span class="kw-2">&amp;</span>OPS_STR <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#377 id=377 data-nosnippet>377</a>            IrType::Weak(target) =&gt; {
+<a href=#378 id=378 data-nosnippet>378</a>                <span class="kw">let </span><span class="kw-2">mut </span>ops = bf_rt::make_weak_ops(target.mem_layout().<span class="number">0</span>);
+<a href=#379 id=379 data-nosnippet>379</a>                ops.inner_a = <span class="self">self</span>.get_or_build(target, type_defs);
+<a href=#380 id=380 data-nosnippet>380</a>                <span class="self">self</span>.alloc_ops(ops)
+<a href=#381 id=381 data-nosnippet>381</a>            }
+<a href=#382 id=382 data-nosnippet>382</a>            IrType::Handle(kind, ..) =&gt; <span class="self">self</span>.alloc_ops(bf_rt::handle_ops(<span class="kw">match </span>kind {
+<a href=#383 id=383 data-nosnippet>383</a>                bf_hir::HandleKind::Inbox =&gt; bf_rt::Trace::Inbox,
+<a href=#384 id=384 data-nosnippet>384</a>                bf_hir::HandleKind::Thread =&gt; bf_rt::Trace::Thread,
+<a href=#385 id=385 data-nosnippet>385</a>                bf_hir::HandleKind::Reply =&gt; bf_rt::Trace::Reply,
+<a href=#386 id=386 data-nosnippet>386</a>                <span class="kw">_ </span>=&gt; bf_rt::Trace::Exclusive,
+<a href=#387 id=387 data-nosnippet>387</a>            })),
+<a href=#388 id=388 data-nosnippet>388</a>            IrType::Dyn(<span class="kw">_</span>) =&gt; <span class="self">self</span>.alloc_ops(bf_rt::make_dyn_ops()),
+<a href=#389 id=389 data-nosnippet>389</a>            IrType::Fn { .. } =&gt; <span class="self">self</span>.alloc_ops(make_fn_ops()),
+<a href=#390 id=390 data-nosnippet>390</a>            IrType::RcStats =&gt; <span class="kw-2">&amp;</span>OPS_RC_STATS <span class="kw">as </span><span class="kw-2">*const </span>TypeOps,
+<a href=#391 id=391 data-nosnippet>391</a>            IrType::Unit | IrType::Never | IrType::Range(RangeKind::Full, <span class="kw">_</span>) =&gt; {
+<a href=#392 id=392 data-nosnippet>392</a>                <span class="kw-2">&amp;</span>OPS_UNIT <span class="kw">as </span><span class="kw-2">*const </span>TypeOps
+<a href=#393 id=393 data-nosnippet>393</a>            }
+<a href=#394 id=394 data-nosnippet>394</a>            IrType::DynArray(elem) =&gt; {
+<a href=#395 id=395 data-nosnippet>395</a>                <span class="kw">let </span>inner = <span class="self">self</span>.get_or_build(elem, type_defs);
+<a href=#396 id=396 data-nosnippet>396</a>                <span class="self">self</span>.alloc_ops(make_dyn_array_ops(inner))
+<a href=#397 id=397 data-nosnippet>397</a>            }
+<a href=#398 id=398 data-nosnippet>398</a>            IrType::RawVal(elem) =&gt; {
+<a href=#399 id=399 data-nosnippet>399</a>                <span class="kw">let </span>inner = <span class="self">self</span>.get_or_build(elem, type_defs);
+<a href=#400 id=400 data-nosnippet>400</a>                <span class="self">self</span>.alloc_ops(make_rawval_ops(inner))
+<a href=#401 id=401 data-nosnippet>401</a>            }
+<a href=#402 id=402 data-nosnippet>402</a>            IrType::Nullable(inner) =&gt; {
+<a href=#403 id=403 data-nosnippet>403</a>                <span class="kw">let </span>inner_ops = <span class="self">self</span>.get_or_build(inner, type_defs);
+<a href=#404 id=404 data-nosnippet>404</a>                <span class="comment">// SAFETY: `inner_ops` is either a `'static` singleton or an arena-owned slot that
+<a href=#405 id=405 data-nosnippet>405</a>                // outlives this descriptor; for cyclic nominals it already holds exact size/align
+<a href=#406 id=406 data-nosnippet>406</a>                // and placeholder RC hooks.
+<a href=#407 id=407 data-nosnippet>407</a>                </span><span class="self">self</span>.alloc_ops(<span class="kw">unsafe </span>{ make_nullable_ops(inner_ops, inner.uses_null_niche()) })
 <a href=#408 id=408 data-nosnippet>408</a>            }
-<a href=#409 id=409 data-nosnippet>409</a>            IrType::Nullable(inner) =&gt; {
-<a href=#410 id=410 data-nosnippet>410</a>                <span class="kw">let </span>inner_ops = <span class="self">self</span>.get_or_build(inner, type_defs);
-<a href=#411 id=411 data-nosnippet>411</a>                <span class="comment">// SAFETY: `inner_ops` is either a `'static` singleton or an arena-owned slot that
-<a href=#412 id=412 data-nosnippet>412</a>                // outlives this descriptor; for cyclic nominals it already holds exact size/align
-<a href=#413 id=413 data-nosnippet>413</a>                // and placeholder RC hooks.
-<a href=#414 id=414 data-nosnippet>414</a>                </span><span class="self">self</span>.alloc_ops(<span class="kw">unsafe </span>{ make_nullable_ops(inner_ops, inner.uses_null_niche()) })
-<a href=#415 id=415 data-nosnippet>415</a>            }
-<a href=#416 id=416 data-nosnippet>416</a>            IrType::CheckedOverflow(inner) =&gt; {
-<a href=#417 id=417 data-nosnippet>417</a>                <span class="kw">let </span><span class="kw-2">mut </span>arms = BTreeMap::new();
-<a href=#418 id=418 data-nosnippet>418</a>                arms.insert(<span class="string">"Ok"</span>.to_string(), <span class="macro">vec!</span>[(<span class="kw-2">**</span>inner).clone()]);
-<a href=#419 id=419 data-nosnippet>419</a>                arms.insert(<span class="string">"Overflow"</span>.to_string(), Vec::new());
-<a href=#420 id=420 data-nosnippet>420</a>                <span class="kw">return </span><span class="self">self</span>.get_or_build(<span class="kw-2">&amp;</span>IrType::Variant(arms), type_defs);
-<a href=#421 id=421 data-nosnippet>421</a>            }
-<a href=#422 id=422 data-nosnippet>422</a>            IrType::Variant(arms) =&gt; {
-<a href=#423 id=423 data-nosnippet>423</a>                <span class="kw">let </span>(sz, align) = mem_layout(ty);
-<a href=#424 id=424 data-nosnippet>424</a>                <span class="kw">let </span>is_boxed = ty.is_boxed();
-<a href=#425 id=425 data-nosnippet>425</a>                <span class="kw">let </span>(tag_off, payload_off, alloc_sz) = <span class="kw">if </span>is_boxed {
-<a href=#426 id=426 data-nosnippet>426</a>                    <span class="kw">let </span>(po, asz) = ty.boxed_alloc_metrics(type_defs);
-<a href=#427 id=427 data-nosnippet>427</a>                    (HEAP_HEADER_BYTES, po, asz)
-<a href=#428 id=428 data-nosnippet>428</a>                } <span class="kw">else </span>{
-<a href=#429 id=429 data-nosnippet>429</a>                    <span class="kw">let </span>(<span class="kw">_</span>, p_align) = variant_payload_layout(arms);
-<a href=#430 id=430 data-nosnippet>430</a>                    (<span class="number">0</span>, align_up(<span class="number">1</span>, p_align.max(<span class="number">8</span>)), <span class="number">0</span>)
-<a href=#431 id=431 data-nosnippet>431</a>                };
-<a href=#432 id=432 data-nosnippet>432</a>                <span class="kw">let </span>built = <span class="self">self</span>.build_variant_ops_struct(
-<a href=#433 id=433 data-nosnippet>433</a>                    arms,
-<a href=#434 id=434 data-nosnippet>434</a>                    sz,
-<a href=#435 id=435 data-nosnippet>435</a>                    align,
-<a href=#436 id=436 data-nosnippet>436</a>                    ty.is_rc(),
-<a href=#437 id=437 data-nosnippet>437</a>                    is_boxed,
-<a href=#438 id=438 data-nosnippet>438</a>                    tag_off,
-<a href=#439 id=439 data-nosnippet>439</a>                    payload_off,
-<a href=#440 id=440 data-nosnippet>440</a>                    alloc_sz,
-<a href=#441 id=441 data-nosnippet>441</a>                    <span class="string">""</span>,
-<a href=#442 id=442 data-nosnippet>442</a>                    <span class="bool-val">false</span>,
-<a href=#443 id=443 data-nosnippet>443</a>                    type_defs,
-<a href=#444 id=444 data-nosnippet>444</a>                );
-<a href=#445 id=445 data-nosnippet>445</a>                <span class="self">self</span>.alloc_ops(built)
-<a href=#446 id=446 data-nosnippet>446</a>            }
-<a href=#447 id=447 data-nosnippet>447</a>            IrType::Record(fields) =&gt; {
-<a href=#448 id=448 data-nosnippet>448</a>                <span class="kw">let </span>(sz, align) = mem_layout(ty);
-<a href=#449 id=449 data-nosnippet>449</a>                <span class="kw">let </span>is_boxed = ty.is_boxed();
-<a href=#450 id=450 data-nosnippet>450</a>                <span class="kw">let </span>(payload_offset, alloc_size) = <span class="kw">if </span>is_boxed {
-<a href=#451 id=451 data-nosnippet>451</a>                    ty.boxed_alloc_metrics(type_defs)
-<a href=#452 id=452 data-nosnippet>452</a>                } <span class="kw">else </span>{
-<a href=#453 id=453 data-nosnippet>453</a>                    (<span class="number">0</span>, <span class="number">0</span>)
-<a href=#454 id=454 data-nosnippet>454</a>                };
-<a href=#455 id=455 data-nosnippet>455</a>                <span class="kw">let </span>ftys: Vec&lt;IrType&gt; = fields.values().cloned().collect();
-<a href=#456 id=456 data-nosnippet>456</a>                <span class="kw">let </span>(offsets, <span class="kw">_</span>, <span class="kw">_</span>) = composite_field_offsets(<span class="kw-2">&amp;</span>ftys);
-<a href=#457 id=457 data-nosnippet>457</a>                <span class="kw">let </span><span class="kw-2">mut </span>rf_vec = Vec::with_capacity(fields.len());
-<a href=#458 id=458 data-nosnippet>458</a>                <span class="kw">for </span>((fname, fty), foff) <span class="kw">in </span>fields.iter().zip(offsets) {
-<a href=#459 id=459 data-nosnippet>459</a>                    <span class="kw">let </span>(name_ptr, name_len) = <span class="self">self</span>.intern_bytes(fname);
-<a href=#460 id=460 data-nosnippet>460</a>                    <span class="kw">let </span>fops = <span class="self">self</span>.get_or_build(fty, type_defs);
-<a href=#461 id=461 data-nosnippet>461</a>                    rf_vec.push(RecordFieldOps {
-<a href=#462 id=462 data-nosnippet>462</a>                        name_ptr,
-<a href=#463 id=463 data-nosnippet>463</a>                        name_len,
-<a href=#464 id=464 data-nosnippet>464</a>                        offset: foff,
-<a href=#465 id=465 data-nosnippet>465</a>                        ops: fops,
-<a href=#466 id=466 data-nosnippet>466</a>                    });
-<a href=#467 id=467 data-nosnippet>467</a>                }
-<a href=#468 id=468 data-nosnippet>468</a>                <span class="kw">let </span>(fields_ptr, fields_len) = <span class="kw">if </span>rf_vec.is_empty() {
-<a href=#469 id=469 data-nosnippet>469</a>                    (ptr::null(), <span class="number">0</span>)
-<a href=#470 id=470 data-nosnippet>470</a>                } <span class="kw">else </span>{
-<a href=#471 id=471 data-nosnippet>471</a>                    <span class="kw">let </span>slice = rf_vec.into_boxed_slice();
-<a href=#472 id=472 data-nosnippet>472</a>                    <span class="kw">let </span>p = slice.as_ptr();
-<a href=#473 id=473 data-nosnippet>473</a>                    <span class="kw">let </span>l = slice.len();
-<a href=#474 id=474 data-nosnippet>474</a>                    <span class="self">self</span>.owned_record_fields.push(slice);
-<a href=#475 id=475 data-nosnippet>475</a>                    (p, l)
-<a href=#476 id=476 data-nosnippet>476</a>                };
-<a href=#477 id=477 data-nosnippet>477</a>                <span class="kw">let </span>desc = Box::new(RecordOpsDesc {
-<a href=#478 id=478 data-nosnippet>478</a>                    fields_ptr,
-<a href=#479 id=479 data-nosnippet>479</a>                    fields_len,
-<a href=#480 id=480 data-nosnippet>480</a>                    type_name_ptr: ptr::null(),
-<a href=#481 id=481 data-nosnippet>481</a>                    type_name_len: <span class="number">0</span>,
-<a href=#482 id=482 data-nosnippet>482</a>                    is_tuple: <span class="bool-val">false</span>,
-<a href=#483 id=483 data-nosnippet>483</a>                    is_opaque: <span class="bool-val">false</span>,
-<a href=#484 id=484 data-nosnippet>484</a>                    is_boxed,
-<a href=#485 id=485 data-nosnippet>485</a>                    payload_offset,
-<a href=#486 id=486 data-nosnippet>486</a>                    alloc_size,
-<a href=#487 id=487 data-nosnippet>487</a>                });
-<a href=#488 id=488 data-nosnippet>488</a>                <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc;
-<a href=#489 id=489 data-nosnippet>489</a>                <span class="self">self</span>.owned_record_descs.push(desc);
-<a href=#490 id=490 data-nosnippet>490</a>                <span class="self">self</span>.alloc_ops(make_record_ops(sz, align, ty.is_rc(), desc_ptr))
-<a href=#491 id=491 data-nosnippet>491</a>            }
-<a href=#492 id=492 data-nosnippet>492</a>            IrType::Tuple(elems) =&gt; {
-<a href=#493 id=493 data-nosnippet>493</a>                <span class="kw">let </span>(sz, align) = mem_layout(ty);
-<a href=#494 id=494 data-nosnippet>494</a>                <span class="kw">let </span>is_boxed = ty.is_boxed();
-<a href=#495 id=495 data-nosnippet>495</a>                <span class="kw">let </span>(payload_offset, alloc_size) = <span class="kw">if </span>is_boxed {
-<a href=#496 id=496 data-nosnippet>496</a>                    ty.boxed_alloc_metrics(type_defs)
-<a href=#497 id=497 data-nosnippet>497</a>                } <span class="kw">else </span>{
-<a href=#498 id=498 data-nosnippet>498</a>                    (<span class="number">0</span>, <span class="number">0</span>)
-<a href=#499 id=499 data-nosnippet>499</a>                };
-<a href=#500 id=500 data-nosnippet>500</a>                <span class="kw">let </span>(offsets, <span class="kw">_</span>, <span class="kw">_</span>) = composite_field_offsets(elems);
-<a href=#501 id=501 data-nosnippet>501</a>                <span class="kw">let </span><span class="kw-2">mut </span>rf_vec = Vec::with_capacity(elems.len());
-<a href=#502 id=502 data-nosnippet>502</a>                <span class="kw">for </span>(ety, eoff) <span class="kw">in </span>elems.iter().zip(offsets) {
-<a href=#503 id=503 data-nosnippet>503</a>                    <span class="kw">let </span>eops = <span class="self">self</span>.get_or_build(ety, type_defs);
-<a href=#504 id=504 data-nosnippet>504</a>                    rf_vec.push(RecordFieldOps {
-<a href=#505 id=505 data-nosnippet>505</a>                        name_ptr: ptr::null(),
-<a href=#506 id=506 data-nosnippet>506</a>                        name_len: <span class="number">0</span>,
-<a href=#507 id=507 data-nosnippet>507</a>                        offset: eoff,
-<a href=#508 id=508 data-nosnippet>508</a>                        ops: eops,
-<a href=#509 id=509 data-nosnippet>509</a>                    });
-<a href=#510 id=510 data-nosnippet>510</a>                }
-<a href=#511 id=511 data-nosnippet>511</a>                <span class="kw">let </span>(fields_ptr, fields_len) = <span class="kw">if </span>rf_vec.is_empty() {
-<a href=#512 id=512 data-nosnippet>512</a>                    (ptr::null(), <span class="number">0</span>)
-<a href=#513 id=513 data-nosnippet>513</a>                } <span class="kw">else </span>{
-<a href=#514 id=514 data-nosnippet>514</a>                    <span class="kw">let </span>slice = rf_vec.into_boxed_slice();
-<a href=#515 id=515 data-nosnippet>515</a>                    <span class="kw">let </span>p = slice.as_ptr();
-<a href=#516 id=516 data-nosnippet>516</a>                    <span class="kw">let </span>l = slice.len();
-<a href=#517 id=517 data-nosnippet>517</a>                    <span class="self">self</span>.owned_record_fields.push(slice);
-<a href=#518 id=518 data-nosnippet>518</a>                    (p, l)
-<a href=#519 id=519 data-nosnippet>519</a>                };
-<a href=#520 id=520 data-nosnippet>520</a>                <span class="kw">let </span>desc = Box::new(RecordOpsDesc {
-<a href=#521 id=521 data-nosnippet>521</a>                    fields_ptr,
-<a href=#522 id=522 data-nosnippet>522</a>                    fields_len,
-<a href=#523 id=523 data-nosnippet>523</a>                    type_name_ptr: ptr::null(),
-<a href=#524 id=524 data-nosnippet>524</a>                    type_name_len: <span class="number">0</span>,
-<a href=#525 id=525 data-nosnippet>525</a>                    is_tuple: <span class="bool-val">true</span>,
-<a href=#526 id=526 data-nosnippet>526</a>                    is_opaque: <span class="bool-val">false</span>,
-<a href=#527 id=527 data-nosnippet>527</a>                    is_boxed,
-<a href=#528 id=528 data-nosnippet>528</a>                    payload_offset,
-<a href=#529 id=529 data-nosnippet>529</a>                    alloc_size,
-<a href=#530 id=530 data-nosnippet>530</a>                });
-<a href=#531 id=531 data-nosnippet>531</a>                <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc;
-<a href=#532 id=532 data-nosnippet>532</a>                <span class="self">self</span>.owned_record_descs.push(desc);
-<a href=#533 id=533 data-nosnippet>533</a>                <span class="self">self</span>.alloc_ops(make_record_ops(sz, align, ty.is_rc(), desc_ptr))
-<a href=#534 id=534 data-nosnippet>534</a>            }
-<a href=#535 id=535 data-nosnippet>535</a>            IrType::Array(elem, len) =&gt; {
-<a href=#536 id=536 data-nosnippet>536</a>                <span class="kw">let </span>(sz, align) = mem_layout(ty);
-<a href=#537 id=537 data-nosnippet>537</a>                <span class="kw">let </span>is_boxed = ty.is_boxed();
-<a href=#538 id=538 data-nosnippet>538</a>                <span class="kw">let </span>(esz, eal) = mem_layout(elem);
-<a href=#539 id=539 data-nosnippet>539</a>                <span class="kw">let </span>stride = align_up(esz, eal.max(<span class="number">1</span>));
-<a href=#540 id=540 data-nosnippet>540</a>                <span class="kw">let </span>(payload_offset, alloc_size) = <span class="kw">if </span>is_boxed {
-<a href=#541 id=541 data-nosnippet>541</a>                    ty.boxed_alloc_metrics(type_defs)
-<a href=#542 id=542 data-nosnippet>542</a>                } <span class="kw">else </span>{
-<a href=#543 id=543 data-nosnippet>543</a>                    (<span class="number">0</span>, <span class="number">0</span>)
-<a href=#544 id=544 data-nosnippet>544</a>                };
-<a href=#545 id=545 data-nosnippet>545</a>                <span class="kw">let </span>elem_ops = <span class="self">self</span>.get_or_build(elem, type_defs);
-<a href=#546 id=546 data-nosnippet>546</a>                <span class="kw">let </span>desc = Box::new(ArrayOpsDesc {
-<a href=#547 id=547 data-nosnippet>547</a>                    elem_ops,
-<a href=#548 id=548 data-nosnippet>548</a>                    len: <span class="kw-2">*</span>len,
-<a href=#549 id=549 data-nosnippet>549</a>                    stride,
-<a href=#550 id=550 data-nosnippet>550</a>                    is_boxed,
-<a href=#551 id=551 data-nosnippet>551</a>                    payload_offset,
-<a href=#552 id=552 data-nosnippet>552</a>                    alloc_size,
-<a href=#553 id=553 data-nosnippet>553</a>                });
-<a href=#554 id=554 data-nosnippet>554</a>                <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>ArrayOpsDesc;
-<a href=#555 id=555 data-nosnippet>555</a>                <span class="self">self</span>.owned_array_descs.push(desc);
-<a href=#556 id=556 data-nosnippet>556</a>                <span class="self">self</span>.alloc_ops(make_array_ops(sz, align, ty.is_rc(), desc_ptr))
-<a href=#557 id=557 data-nosnippet>557</a>            }
-<a href=#558 id=558 data-nosnippet>558</a>            IrType::Nominal(n) =&gt; {
-<a href=#559 id=559 data-nosnippet>559</a>                <span class="comment">// Pre-allocate and cache the stable `Box&lt;TypeOps&gt;` slot before recursing into
-<a href=#560 id=560 data-nosnippet>560</a>                // fields or arms so cyclic recursive types (`List`, `Tree`, `Node`) terminate.
-<a href=#561 id=561 data-nosnippet>561</a>                </span><span class="kw">let </span>def = <span class="kw-2">&amp;</span>type_defs[n.id.<span class="number">0 </span><span class="kw">as </span>usize];
-<a href=#562 id=562 data-nosnippet>562</a>                <span class="kw">let </span>slot_ptr = <span class="self">self</span>.alloc_placeholder(ty, def);
-<a href=#563 id=563 data-nosnippet>563</a>                <span class="kw">let </span>display_name = <span class="kw">if </span>def.is_opaque {
-<a href=#564 id=564 data-nosnippet>564</a>                    <span class="macro">format!</span>(<span class="string">"&lt;{}::{}&gt;"</span>, def.module, def.name)
-<a href=#565 id=565 data-nosnippet>565</a>                } <span class="kw">else </span>{
-<a href=#566 id=566 data-nosnippet>566</a>                    def.name.clone()
-<a href=#567 id=567 data-nosnippet>567</a>                };
-<a href=#568 id=568 data-nosnippet>568</a>                <span class="kw">let </span>final_ops = <span class="kw">match </span><span class="kw-2">&amp;</span>def.kind {
-<a href=#569 id=569 data-nosnippet>569</a>                    IrTypeDefKind::Record { fields } =&gt; {
-<a href=#570 id=570 data-nosnippet>570</a>                        <span class="kw">let </span><span class="kw-2">mut </span>rf_vec = Vec::with_capacity(fields.len());
-<a href=#571 id=571 data-nosnippet>571</a>                        <span class="kw">for </span>f <span class="kw">in </span>fields {
-<a href=#572 id=572 data-nosnippet>572</a>                            <span class="kw">let </span>(name_ptr, name_len) = <span class="self">self</span>.intern_bytes(<span class="kw-2">&amp;</span>f.name);
-<a href=#573 id=573 data-nosnippet>573</a>                            <span class="comment">// `repr_c` structs embed nested records and arrays directly instead of
-<a href=#574 id=574 data-nosnippet>574</a>                            // storing Perceus box pointers.
-<a href=#575 id=575 data-nosnippet>575</a>                            </span><span class="kw">let </span>fops = <span class="kw">if </span>def.repr_c {
-<a href=#576 id=576 data-nosnippet>576</a>                                <span class="self">self</span>.inline_ops(<span class="kw-2">&amp;</span>f.ty, type_defs)
-<a href=#577 id=577 data-nosnippet>577</a>                            } <span class="kw">else </span>{
-<a href=#578 id=578 data-nosnippet>578</a>                                <span class="self">self</span>.get_or_build(<span class="kw-2">&amp;</span>f.ty, type_defs)
-<a href=#579 id=579 data-nosnippet>579</a>                            };
-<a href=#580 id=580 data-nosnippet>580</a>                            rf_vec.push(RecordFieldOps {
-<a href=#581 id=581 data-nosnippet>581</a>                                name_ptr,
-<a href=#582 id=582 data-nosnippet>582</a>                                name_len,
-<a href=#583 id=583 data-nosnippet>583</a>                                offset: f.offset <span class="kw">as </span>usize,
-<a href=#584 id=584 data-nosnippet>584</a>                                ops: fops,
-<a href=#585 id=585 data-nosnippet>585</a>                            });
-<a href=#586 id=586 data-nosnippet>586</a>                        }
-<a href=#587 id=587 data-nosnippet>587</a>                        <span class="kw">let </span>(fields_ptr, fields_len) = <span class="kw">if </span>rf_vec.is_empty() {
-<a href=#588 id=588 data-nosnippet>588</a>                            (ptr::null(), <span class="number">0</span>)
-<a href=#589 id=589 data-nosnippet>589</a>                        } <span class="kw">else </span>{
-<a href=#590 id=590 data-nosnippet>590</a>                            <span class="kw">let </span>slice = rf_vec.into_boxed_slice();
-<a href=#591 id=591 data-nosnippet>591</a>                            <span class="kw">let </span>p = slice.as_ptr();
-<a href=#592 id=592 data-nosnippet>592</a>                            <span class="kw">let </span>l = slice.len();
-<a href=#593 id=593 data-nosnippet>593</a>                            <span class="self">self</span>.owned_record_fields.push(slice);
-<a href=#594 id=594 data-nosnippet>594</a>                            (p, l)
-<a href=#595 id=595 data-nosnippet>595</a>                        };
-<a href=#596 id=596 data-nosnippet>596</a>                        <span class="kw">let </span>(type_name_ptr, type_name_len) = <span class="self">self</span>.intern_bytes(<span class="kw-2">&amp;</span>display_name);
-<a href=#597 id=597 data-nosnippet>597</a>                        <span class="kw">let </span>desc = Box::new(RecordOpsDesc {
-<a href=#598 id=598 data-nosnippet>598</a>                            fields_ptr,
-<a href=#599 id=599 data-nosnippet>599</a>                            fields_len,
-<a href=#600 id=600 data-nosnippet>600</a>                            type_name_ptr,
-<a href=#601 id=601 data-nosnippet>601</a>                            type_name_len,
-<a href=#602 id=602 data-nosnippet>602</a>                            is_tuple: <span class="bool-val">false</span>,
-<a href=#603 id=603 data-nosnippet>603</a>                            is_opaque: def.is_opaque,
-<a href=#604 id=604 data-nosnippet>604</a>                            is_boxed: def.is_boxed,
-<a href=#605 id=605 data-nosnippet>605</a>                            payload_offset: def.payload_offset <span class="kw">as </span>usize,
-<a href=#606 id=606 data-nosnippet>606</a>                            alloc_size: def.alloc_size <span class="kw">as </span>usize,
-<a href=#607 id=607 data-nosnippet>607</a>                        });
-<a href=#608 id=608 data-nosnippet>608</a>                        <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc;
-<a href=#609 id=609 data-nosnippet>609</a>                        <span class="self">self</span>.owned_record_descs.push(desc);
-<a href=#610 id=610 data-nosnippet>610</a>                        make_record_ops(def.size <span class="kw">as </span>usize, def.align <span class="kw">as </span>usize, def.has_rc, desc_ptr)
-<a href=#611 id=611 data-nosnippet>611</a>                    }
-<a href=#612 id=612 data-nosnippet>612</a>                    IrTypeDefKind::Adt { arms } =&gt; {
-<a href=#613 id=613 data-nosnippet>613</a>                        <span class="kw">let </span>tag_offset = <span class="kw">if </span>def.is_boxed { HEAP_HEADER_BYTES } <span class="kw">else </span>{ <span class="number">0 </span>};
-<a href=#614 id=614 data-nosnippet>614</a>                        <span class="self">self</span>.build_variant_ops_struct(
-<a href=#615 id=615 data-nosnippet>615</a>                            arms,
-<a href=#616 id=616 data-nosnippet>616</a>                            def.size <span class="kw">as </span>usize,
-<a href=#617 id=617 data-nosnippet>617</a>                            def.align <span class="kw">as </span>usize,
-<a href=#618 id=618 data-nosnippet>618</a>                            def.has_rc,
-<a href=#619 id=619 data-nosnippet>619</a>                            def.is_boxed,
-<a href=#620 id=620 data-nosnippet>620</a>                            tag_offset,
-<a href=#621 id=621 data-nosnippet>621</a>                            def.payload_offset <span class="kw">as </span>usize,
-<a href=#622 id=622 data-nosnippet>622</a>                            def.alloc_size <span class="kw">as </span>usize,
-<a href=#623 id=623 data-nosnippet>623</a>                            <span class="kw-2">&amp;</span>display_name,
-<a href=#624 id=624 data-nosnippet>624</a>                            def.is_opaque,
-<a href=#625 id=625 data-nosnippet>625</a>                            type_defs,
-<a href=#626 id=626 data-nosnippet>626</a>                        )
-<a href=#627 id=627 data-nosnippet>627</a>                    }
-<a href=#628 id=628 data-nosnippet>628</a>                    IrTypeDefKind::Newtype { inner } =&gt; {
-<a href=#629 id=629 data-nosnippet>629</a>                        <span class="kw">let </span>inner_ops = <span class="self">self</span>.get_or_build(inner, type_defs);
-<a href=#630 id=630 data-nosnippet>630</a>                        <span class="kw">let </span>(type_name_ptr, type_name_len) = <span class="self">self</span>.intern_bytes(<span class="kw-2">&amp;</span>display_name);
-<a href=#631 id=631 data-nosnippet>631</a>                        <span class="kw">let </span>desc = Box::new(NewtypeOpsDesc {
-<a href=#632 id=632 data-nosnippet>632</a>                            inner_ops,
-<a href=#633 id=633 data-nosnippet>633</a>                            type_name_ptr,
-<a href=#634 id=634 data-nosnippet>634</a>                            type_name_len,
-<a href=#635 id=635 data-nosnippet>635</a>                            is_opaque: def.is_opaque,
-<a href=#636 id=636 data-nosnippet>636</a>                            is_boxed: def.is_boxed,
-<a href=#637 id=637 data-nosnippet>637</a>                            payload_offset: def.payload_offset <span class="kw">as </span>usize,
-<a href=#638 id=638 data-nosnippet>638</a>                            alloc_size: def.alloc_size <span class="kw">as </span>usize,
-<a href=#639 id=639 data-nosnippet>639</a>                        });
-<a href=#640 id=640 data-nosnippet>640</a>                        <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>NewtypeOpsDesc;
-<a href=#641 id=641 data-nosnippet>641</a>                        <span class="self">self</span>.owned_newtype_descs.push(desc);
-<a href=#642 id=642 data-nosnippet>642</a>                        make_newtype_ops(
-<a href=#643 id=643 data-nosnippet>643</a>                            def.size <span class="kw">as </span>usize,
-<a href=#644 id=644 data-nosnippet>644</a>                            def.align <span class="kw">as </span>usize,
-<a href=#645 id=645 data-nosnippet>645</a>                            def.has_rc,
-<a href=#646 id=646 data-nosnippet>646</a>                            desc_ptr,
-<a href=#647 id=647 data-nosnippet>647</a>                        )
-<a href=#648 id=648 data-nosnippet>648</a>                    }
-<a href=#649 id=649 data-nosnippet>649</a>                };
-<a href=#650 id=650 data-nosnippet>650</a>                <span class="comment">// SAFETY: `slot_ptr` points to the heap-boxed `TypeOps` already registered in
-<a href=#651 id=651 data-nosnippet>651</a>                // `self.owned_ops` and `self.cache`; overwriting it patches the placeholder for
-<a href=#652 id=652 data-nosnippet>652</a>                // every recursive back-edge that captured this address.
-<a href=#653 id=653 data-nosnippet>653</a>                </span><span class="kw">unsafe </span>{ <span class="kw-2">*</span>slot_ptr = final_ops };
-<a href=#654 id=654 data-nosnippet>654</a>                <span class="kw">return </span>slot_ptr <span class="kw">as </span><span class="kw-2">*const </span>TypeOps;
-<a href=#655 id=655 data-nosnippet>655</a>            }
-<a href=#656 id=656 data-nosnippet>656</a>            IrType::Range(kind, <span class="prelude-val">Some</span>(elem)) =&gt; {
-<a href=#657 id=657 data-nosnippet>657</a>                <span class="kw">let </span>e_ops = <span class="self">self</span>.get_or_build(elem, type_defs);
-<a href=#658 id=658 data-nosnippet>658</a>                <span class="kw">let </span>(sz, align) = mem_layout(ty);
-<a href=#659 id=659 data-nosnippet>659</a>                <span class="comment">// Pack range shape into `TypeOps::extra`:
-<a href=#660 id=660 data-nosnippet>660</a>                // bit 0 = has_start, bit 1 = has_end, bit 2 = inclusive.
-<a href=#661 id=661 data-nosnippet>661</a>                </span><span class="kw">let </span>has_start = <span class="macro">matches!</span>(
-<a href=#662 id=662 data-nosnippet>662</a>                    kind,
-<a href=#663 id=663 data-nosnippet>663</a>                    RangeKind::HalfOpen | RangeKind::Inclusive | RangeKind::From
+<a href=#409 id=409 data-nosnippet>409</a>            IrType::CheckedOverflow(inner) =&gt; {
+<a href=#410 id=410 data-nosnippet>410</a>                <span class="kw">let </span><span class="kw-2">mut </span>arms = BTreeMap::new();
+<a href=#411 id=411 data-nosnippet>411</a>                arms.insert(<span class="string">"Ok"</span>.to_string(), <span class="macro">vec!</span>[(<span class="kw-2">**</span>inner).clone()]);
+<a href=#412 id=412 data-nosnippet>412</a>                arms.insert(<span class="string">"Overflow"</span>.to_string(), Vec::new());
+<a href=#413 id=413 data-nosnippet>413</a>                <span class="kw">return </span><span class="self">self</span>.get_or_build(<span class="kw-2">&amp;</span>IrType::Variant(arms), type_defs);
+<a href=#414 id=414 data-nosnippet>414</a>            }
+<a href=#415 id=415 data-nosnippet>415</a>            IrType::Variant(arms) =&gt; {
+<a href=#416 id=416 data-nosnippet>416</a>                <span class="kw">let </span>(sz, align) = mem_layout(ty);
+<a href=#417 id=417 data-nosnippet>417</a>                <span class="kw">let </span>is_boxed = ty.is_boxed();
+<a href=#418 id=418 data-nosnippet>418</a>                <span class="kw">let </span>(tag_off, payload_off, alloc_sz) = <span class="kw">if </span>is_boxed {
+<a href=#419 id=419 data-nosnippet>419</a>                    <span class="kw">let </span>(po, asz) = ty.boxed_alloc_metrics(type_defs);
+<a href=#420 id=420 data-nosnippet>420</a>                    (HEAP_HEADER_BYTES, po, asz)
+<a href=#421 id=421 data-nosnippet>421</a>                } <span class="kw">else </span>{
+<a href=#422 id=422 data-nosnippet>422</a>                    <span class="kw">let </span>(<span class="kw">_</span>, p_align) = variant_payload_layout(arms);
+<a href=#423 id=423 data-nosnippet>423</a>                    (<span class="number">0</span>, align_up(<span class="number">1</span>, p_align.max(<span class="number">8</span>)), <span class="number">0</span>)
+<a href=#424 id=424 data-nosnippet>424</a>                };
+<a href=#425 id=425 data-nosnippet>425</a>                <span class="kw">let </span>built = <span class="self">self</span>.build_variant_ops_struct(
+<a href=#426 id=426 data-nosnippet>426</a>                    arms,
+<a href=#427 id=427 data-nosnippet>427</a>                    sz,
+<a href=#428 id=428 data-nosnippet>428</a>                    align,
+<a href=#429 id=429 data-nosnippet>429</a>                    ty.is_rc(),
+<a href=#430 id=430 data-nosnippet>430</a>                    is_boxed,
+<a href=#431 id=431 data-nosnippet>431</a>                    tag_off,
+<a href=#432 id=432 data-nosnippet>432</a>                    payload_off,
+<a href=#433 id=433 data-nosnippet>433</a>                    alloc_sz,
+<a href=#434 id=434 data-nosnippet>434</a>                    <span class="string">""</span>,
+<a href=#435 id=435 data-nosnippet>435</a>                    <span class="bool-val">false</span>,
+<a href=#436 id=436 data-nosnippet>436</a>                    type_defs,
+<a href=#437 id=437 data-nosnippet>437</a>                );
+<a href=#438 id=438 data-nosnippet>438</a>                <span class="self">self</span>.alloc_ops(built)
+<a href=#439 id=439 data-nosnippet>439</a>            }
+<a href=#440 id=440 data-nosnippet>440</a>            IrType::Record(fields) =&gt; {
+<a href=#441 id=441 data-nosnippet>441</a>                <span class="kw">let </span>(sz, align) = mem_layout(ty);
+<a href=#442 id=442 data-nosnippet>442</a>                <span class="kw">let </span>is_boxed = ty.is_boxed();
+<a href=#443 id=443 data-nosnippet>443</a>                <span class="kw">let </span>(payload_offset, alloc_size) = <span class="kw">if </span>is_boxed {
+<a href=#444 id=444 data-nosnippet>444</a>                    ty.boxed_alloc_metrics(type_defs)
+<a href=#445 id=445 data-nosnippet>445</a>                } <span class="kw">else </span>{
+<a href=#446 id=446 data-nosnippet>446</a>                    (<span class="number">0</span>, <span class="number">0</span>)
+<a href=#447 id=447 data-nosnippet>447</a>                };
+<a href=#448 id=448 data-nosnippet>448</a>                <span class="kw">let </span>ftys: Vec&lt;IrType&gt; = fields.values().cloned().collect();
+<a href=#449 id=449 data-nosnippet>449</a>                <span class="kw">let </span>(offsets, <span class="kw">_</span>, <span class="kw">_</span>) = composite_field_offsets(<span class="kw-2">&amp;</span>ftys);
+<a href=#450 id=450 data-nosnippet>450</a>                <span class="kw">let </span><span class="kw-2">mut </span>rf_vec = Vec::with_capacity(fields.len());
+<a href=#451 id=451 data-nosnippet>451</a>                <span class="kw">for </span>((fname, fty), foff) <span class="kw">in </span>fields.iter().zip(offsets) {
+<a href=#452 id=452 data-nosnippet>452</a>                    <span class="kw">let </span>(name_ptr, name_len) = <span class="self">self</span>.intern_bytes(fname);
+<a href=#453 id=453 data-nosnippet>453</a>                    <span class="kw">let </span>fops = <span class="self">self</span>.get_or_build(fty, type_defs);
+<a href=#454 id=454 data-nosnippet>454</a>                    rf_vec.push(RecordFieldOps {
+<a href=#455 id=455 data-nosnippet>455</a>                        name_ptr,
+<a href=#456 id=456 data-nosnippet>456</a>                        name_len,
+<a href=#457 id=457 data-nosnippet>457</a>                        offset: foff,
+<a href=#458 id=458 data-nosnippet>458</a>                        ops: fops,
+<a href=#459 id=459 data-nosnippet>459</a>                    });
+<a href=#460 id=460 data-nosnippet>460</a>                }
+<a href=#461 id=461 data-nosnippet>461</a>                <span class="kw">let </span>(fields_ptr, fields_len) = <span class="kw">if </span>rf_vec.is_empty() {
+<a href=#462 id=462 data-nosnippet>462</a>                    (ptr::null(), <span class="number">0</span>)
+<a href=#463 id=463 data-nosnippet>463</a>                } <span class="kw">else </span>{
+<a href=#464 id=464 data-nosnippet>464</a>                    <span class="kw">let </span>slice = rf_vec.into_boxed_slice();
+<a href=#465 id=465 data-nosnippet>465</a>                    <span class="kw">let </span>p = slice.as_ptr();
+<a href=#466 id=466 data-nosnippet>466</a>                    <span class="kw">let </span>l = slice.len();
+<a href=#467 id=467 data-nosnippet>467</a>                    <span class="self">self</span>.owned_record_fields.push(slice);
+<a href=#468 id=468 data-nosnippet>468</a>                    (p, l)
+<a href=#469 id=469 data-nosnippet>469</a>                };
+<a href=#470 id=470 data-nosnippet>470</a>                <span class="kw">let </span>desc = Box::new(RecordOpsDesc {
+<a href=#471 id=471 data-nosnippet>471</a>                    fields_ptr,
+<a href=#472 id=472 data-nosnippet>472</a>                    fields_len,
+<a href=#473 id=473 data-nosnippet>473</a>                    type_name_ptr: ptr::null(),
+<a href=#474 id=474 data-nosnippet>474</a>                    type_name_len: <span class="number">0</span>,
+<a href=#475 id=475 data-nosnippet>475</a>                    is_tuple: <span class="bool-val">false</span>,
+<a href=#476 id=476 data-nosnippet>476</a>                    is_opaque: <span class="bool-val">false</span>,
+<a href=#477 id=477 data-nosnippet>477</a>                    is_boxed,
+<a href=#478 id=478 data-nosnippet>478</a>                    payload_offset,
+<a href=#479 id=479 data-nosnippet>479</a>                    alloc_size,
+<a href=#480 id=480 data-nosnippet>480</a>                });
+<a href=#481 id=481 data-nosnippet>481</a>                <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc;
+<a href=#482 id=482 data-nosnippet>482</a>                <span class="self">self</span>.owned_record_descs.push(desc);
+<a href=#483 id=483 data-nosnippet>483</a>                <span class="self">self</span>.alloc_ops(make_record_ops(sz, align, ty.is_rc(), desc_ptr))
+<a href=#484 id=484 data-nosnippet>484</a>            }
+<a href=#485 id=485 data-nosnippet>485</a>            IrType::Tuple(elems) =&gt; {
+<a href=#486 id=486 data-nosnippet>486</a>                <span class="kw">let </span>(sz, align) = mem_layout(ty);
+<a href=#487 id=487 data-nosnippet>487</a>                <span class="kw">let </span>is_boxed = ty.is_boxed();
+<a href=#488 id=488 data-nosnippet>488</a>                <span class="kw">let </span>(payload_offset, alloc_size) = <span class="kw">if </span>is_boxed {
+<a href=#489 id=489 data-nosnippet>489</a>                    ty.boxed_alloc_metrics(type_defs)
+<a href=#490 id=490 data-nosnippet>490</a>                } <span class="kw">else </span>{
+<a href=#491 id=491 data-nosnippet>491</a>                    (<span class="number">0</span>, <span class="number">0</span>)
+<a href=#492 id=492 data-nosnippet>492</a>                };
+<a href=#493 id=493 data-nosnippet>493</a>                <span class="kw">let </span>(offsets, <span class="kw">_</span>, <span class="kw">_</span>) = composite_field_offsets(elems);
+<a href=#494 id=494 data-nosnippet>494</a>                <span class="kw">let </span><span class="kw-2">mut </span>rf_vec = Vec::with_capacity(elems.len());
+<a href=#495 id=495 data-nosnippet>495</a>                <span class="kw">for </span>(ety, eoff) <span class="kw">in </span>elems.iter().zip(offsets) {
+<a href=#496 id=496 data-nosnippet>496</a>                    <span class="kw">let </span>eops = <span class="self">self</span>.get_or_build(ety, type_defs);
+<a href=#497 id=497 data-nosnippet>497</a>                    rf_vec.push(RecordFieldOps {
+<a href=#498 id=498 data-nosnippet>498</a>                        name_ptr: ptr::null(),
+<a href=#499 id=499 data-nosnippet>499</a>                        name_len: <span class="number">0</span>,
+<a href=#500 id=500 data-nosnippet>500</a>                        offset: eoff,
+<a href=#501 id=501 data-nosnippet>501</a>                        ops: eops,
+<a href=#502 id=502 data-nosnippet>502</a>                    });
+<a href=#503 id=503 data-nosnippet>503</a>                }
+<a href=#504 id=504 data-nosnippet>504</a>                <span class="kw">let </span>(fields_ptr, fields_len) = <span class="kw">if </span>rf_vec.is_empty() {
+<a href=#505 id=505 data-nosnippet>505</a>                    (ptr::null(), <span class="number">0</span>)
+<a href=#506 id=506 data-nosnippet>506</a>                } <span class="kw">else </span>{
+<a href=#507 id=507 data-nosnippet>507</a>                    <span class="kw">let </span>slice = rf_vec.into_boxed_slice();
+<a href=#508 id=508 data-nosnippet>508</a>                    <span class="kw">let </span>p = slice.as_ptr();
+<a href=#509 id=509 data-nosnippet>509</a>                    <span class="kw">let </span>l = slice.len();
+<a href=#510 id=510 data-nosnippet>510</a>                    <span class="self">self</span>.owned_record_fields.push(slice);
+<a href=#511 id=511 data-nosnippet>511</a>                    (p, l)
+<a href=#512 id=512 data-nosnippet>512</a>                };
+<a href=#513 id=513 data-nosnippet>513</a>                <span class="kw">let </span>desc = Box::new(RecordOpsDesc {
+<a href=#514 id=514 data-nosnippet>514</a>                    fields_ptr,
+<a href=#515 id=515 data-nosnippet>515</a>                    fields_len,
+<a href=#516 id=516 data-nosnippet>516</a>                    type_name_ptr: ptr::null(),
+<a href=#517 id=517 data-nosnippet>517</a>                    type_name_len: <span class="number">0</span>,
+<a href=#518 id=518 data-nosnippet>518</a>                    is_tuple: <span class="bool-val">true</span>,
+<a href=#519 id=519 data-nosnippet>519</a>                    is_opaque: <span class="bool-val">false</span>,
+<a href=#520 id=520 data-nosnippet>520</a>                    is_boxed,
+<a href=#521 id=521 data-nosnippet>521</a>                    payload_offset,
+<a href=#522 id=522 data-nosnippet>522</a>                    alloc_size,
+<a href=#523 id=523 data-nosnippet>523</a>                });
+<a href=#524 id=524 data-nosnippet>524</a>                <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc;
+<a href=#525 id=525 data-nosnippet>525</a>                <span class="self">self</span>.owned_record_descs.push(desc);
+<a href=#526 id=526 data-nosnippet>526</a>                <span class="self">self</span>.alloc_ops(make_record_ops(sz, align, ty.is_rc(), desc_ptr))
+<a href=#527 id=527 data-nosnippet>527</a>            }
+<a href=#528 id=528 data-nosnippet>528</a>            IrType::Array(elem, len) =&gt; {
+<a href=#529 id=529 data-nosnippet>529</a>                <span class="kw">let </span>(sz, align) = mem_layout(ty);
+<a href=#530 id=530 data-nosnippet>530</a>                <span class="kw">let </span>is_boxed = ty.is_boxed();
+<a href=#531 id=531 data-nosnippet>531</a>                <span class="kw">let </span>(esz, eal) = mem_layout(elem);
+<a href=#532 id=532 data-nosnippet>532</a>                <span class="kw">let </span>stride = align_up(esz, eal.max(<span class="number">1</span>));
+<a href=#533 id=533 data-nosnippet>533</a>                <span class="kw">let </span>(payload_offset, alloc_size) = <span class="kw">if </span>is_boxed {
+<a href=#534 id=534 data-nosnippet>534</a>                    ty.boxed_alloc_metrics(type_defs)
+<a href=#535 id=535 data-nosnippet>535</a>                } <span class="kw">else </span>{
+<a href=#536 id=536 data-nosnippet>536</a>                    (<span class="number">0</span>, <span class="number">0</span>)
+<a href=#537 id=537 data-nosnippet>537</a>                };
+<a href=#538 id=538 data-nosnippet>538</a>                <span class="kw">let </span>elem_ops = <span class="self">self</span>.get_or_build(elem, type_defs);
+<a href=#539 id=539 data-nosnippet>539</a>                <span class="kw">let </span>desc = Box::new(ArrayOpsDesc {
+<a href=#540 id=540 data-nosnippet>540</a>                    elem_ops,
+<a href=#541 id=541 data-nosnippet>541</a>                    len: <span class="kw-2">*</span>len,
+<a href=#542 id=542 data-nosnippet>542</a>                    stride,
+<a href=#543 id=543 data-nosnippet>543</a>                    is_boxed,
+<a href=#544 id=544 data-nosnippet>544</a>                    payload_offset,
+<a href=#545 id=545 data-nosnippet>545</a>                    alloc_size,
+<a href=#546 id=546 data-nosnippet>546</a>                });
+<a href=#547 id=547 data-nosnippet>547</a>                <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>ArrayOpsDesc;
+<a href=#548 id=548 data-nosnippet>548</a>                <span class="self">self</span>.owned_array_descs.push(desc);
+<a href=#549 id=549 data-nosnippet>549</a>                <span class="self">self</span>.alloc_ops(make_array_ops(sz, align, ty.is_rc(), desc_ptr))
+<a href=#550 id=550 data-nosnippet>550</a>            }
+<a href=#551 id=551 data-nosnippet>551</a>            IrType::Nominal(n) =&gt; {
+<a href=#552 id=552 data-nosnippet>552</a>                <span class="comment">// Pre-allocate and cache the stable `Box&lt;TypeOps&gt;` slot before recursing into
+<a href=#553 id=553 data-nosnippet>553</a>                // fields or arms so cyclic recursive types (`List`, `Tree`, `Node`) terminate.
+<a href=#554 id=554 data-nosnippet>554</a>                </span><span class="kw">let </span>def = <span class="kw-2">&amp;</span>type_defs[n.id.<span class="number">0 </span><span class="kw">as </span>usize];
+<a href=#555 id=555 data-nosnippet>555</a>                <span class="kw">let </span>slot_ptr = <span class="self">self</span>.alloc_placeholder(ty, def);
+<a href=#556 id=556 data-nosnippet>556</a>                <span class="kw">let </span>display_name = <span class="kw">if </span>def.is_opaque {
+<a href=#557 id=557 data-nosnippet>557</a>                    <span class="macro">format!</span>(<span class="string">"&lt;{}::{}&gt;"</span>, def.module, def.name)
+<a href=#558 id=558 data-nosnippet>558</a>                } <span class="kw">else </span>{
+<a href=#559 id=559 data-nosnippet>559</a>                    def.name.clone()
+<a href=#560 id=560 data-nosnippet>560</a>                };
+<a href=#561 id=561 data-nosnippet>561</a>                <span class="kw">let </span>final_ops = <span class="kw">match </span><span class="kw-2">&amp;</span>def.kind {
+<a href=#562 id=562 data-nosnippet>562</a>                    IrTypeDefKind::Record { fields } =&gt; {
+<a href=#563 id=563 data-nosnippet>563</a>                        <span class="kw">let </span><span class="kw-2">mut </span>rf_vec = Vec::with_capacity(fields.len());
+<a href=#564 id=564 data-nosnippet>564</a>                        <span class="kw">for </span>f <span class="kw">in </span>fields {
+<a href=#565 id=565 data-nosnippet>565</a>                            <span class="kw">let </span>(name_ptr, name_len) = <span class="self">self</span>.intern_bytes(<span class="kw-2">&amp;</span>f.name);
+<a href=#566 id=566 data-nosnippet>566</a>                            <span class="comment">// `repr_c` structs embed nested records and arrays directly instead of
+<a href=#567 id=567 data-nosnippet>567</a>                            // storing Perceus box pointers.
+<a href=#568 id=568 data-nosnippet>568</a>                            </span><span class="kw">let </span>fops = <span class="kw">if </span>def.repr_c {
+<a href=#569 id=569 data-nosnippet>569</a>                                <span class="self">self</span>.inline_ops(<span class="kw-2">&amp;</span>f.ty, type_defs)
+<a href=#570 id=570 data-nosnippet>570</a>                            } <span class="kw">else </span>{
+<a href=#571 id=571 data-nosnippet>571</a>                                <span class="self">self</span>.get_or_build(<span class="kw-2">&amp;</span>f.ty, type_defs)
+<a href=#572 id=572 data-nosnippet>572</a>                            };
+<a href=#573 id=573 data-nosnippet>573</a>                            rf_vec.push(RecordFieldOps {
+<a href=#574 id=574 data-nosnippet>574</a>                                name_ptr,
+<a href=#575 id=575 data-nosnippet>575</a>                                name_len,
+<a href=#576 id=576 data-nosnippet>576</a>                                offset: f.offset <span class="kw">as </span>usize,
+<a href=#577 id=577 data-nosnippet>577</a>                                ops: fops,
+<a href=#578 id=578 data-nosnippet>578</a>                            });
+<a href=#579 id=579 data-nosnippet>579</a>                        }
+<a href=#580 id=580 data-nosnippet>580</a>                        <span class="kw">let </span>(fields_ptr, fields_len) = <span class="kw">if </span>rf_vec.is_empty() {
+<a href=#581 id=581 data-nosnippet>581</a>                            (ptr::null(), <span class="number">0</span>)
+<a href=#582 id=582 data-nosnippet>582</a>                        } <span class="kw">else </span>{
+<a href=#583 id=583 data-nosnippet>583</a>                            <span class="kw">let </span>slice = rf_vec.into_boxed_slice();
+<a href=#584 id=584 data-nosnippet>584</a>                            <span class="kw">let </span>p = slice.as_ptr();
+<a href=#585 id=585 data-nosnippet>585</a>                            <span class="kw">let </span>l = slice.len();
+<a href=#586 id=586 data-nosnippet>586</a>                            <span class="self">self</span>.owned_record_fields.push(slice);
+<a href=#587 id=587 data-nosnippet>587</a>                            (p, l)
+<a href=#588 id=588 data-nosnippet>588</a>                        };
+<a href=#589 id=589 data-nosnippet>589</a>                        <span class="kw">let </span>(type_name_ptr, type_name_len) = <span class="self">self</span>.intern_bytes(<span class="kw-2">&amp;</span>display_name);
+<a href=#590 id=590 data-nosnippet>590</a>                        <span class="kw">let </span>desc = Box::new(RecordOpsDesc {
+<a href=#591 id=591 data-nosnippet>591</a>                            fields_ptr,
+<a href=#592 id=592 data-nosnippet>592</a>                            fields_len,
+<a href=#593 id=593 data-nosnippet>593</a>                            type_name_ptr,
+<a href=#594 id=594 data-nosnippet>594</a>                            type_name_len,
+<a href=#595 id=595 data-nosnippet>595</a>                            is_tuple: <span class="bool-val">false</span>,
+<a href=#596 id=596 data-nosnippet>596</a>                            is_opaque: def.is_opaque,
+<a href=#597 id=597 data-nosnippet>597</a>                            is_boxed: def.is_boxed,
+<a href=#598 id=598 data-nosnippet>598</a>                            payload_offset: def.payload_offset <span class="kw">as </span>usize,
+<a href=#599 id=599 data-nosnippet>599</a>                            alloc_size: def.alloc_size <span class="kw">as </span>usize,
+<a href=#600 id=600 data-nosnippet>600</a>                        });
+<a href=#601 id=601 data-nosnippet>601</a>                        <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc;
+<a href=#602 id=602 data-nosnippet>602</a>                        <span class="self">self</span>.owned_record_descs.push(desc);
+<a href=#603 id=603 data-nosnippet>603</a>                        make_record_ops(def.size <span class="kw">as </span>usize, def.align <span class="kw">as </span>usize, def.has_rc, desc_ptr)
+<a href=#604 id=604 data-nosnippet>604</a>                    }
+<a href=#605 id=605 data-nosnippet>605</a>                    IrTypeDefKind::Adt { arms } =&gt; {
+<a href=#606 id=606 data-nosnippet>606</a>                        <span class="kw">let </span>tag_offset = <span class="kw">if </span>def.is_boxed { HEAP_HEADER_BYTES } <span class="kw">else </span>{ <span class="number">0 </span>};
+<a href=#607 id=607 data-nosnippet>607</a>                        <span class="self">self</span>.build_variant_ops_struct(
+<a href=#608 id=608 data-nosnippet>608</a>                            arms,
+<a href=#609 id=609 data-nosnippet>609</a>                            def.size <span class="kw">as </span>usize,
+<a href=#610 id=610 data-nosnippet>610</a>                            def.align <span class="kw">as </span>usize,
+<a href=#611 id=611 data-nosnippet>611</a>                            def.has_rc,
+<a href=#612 id=612 data-nosnippet>612</a>                            def.is_boxed,
+<a href=#613 id=613 data-nosnippet>613</a>                            tag_offset,
+<a href=#614 id=614 data-nosnippet>614</a>                            def.payload_offset <span class="kw">as </span>usize,
+<a href=#615 id=615 data-nosnippet>615</a>                            def.alloc_size <span class="kw">as </span>usize,
+<a href=#616 id=616 data-nosnippet>616</a>                            <span class="kw-2">&amp;</span>display_name,
+<a href=#617 id=617 data-nosnippet>617</a>                            def.is_opaque,
+<a href=#618 id=618 data-nosnippet>618</a>                            type_defs,
+<a href=#619 id=619 data-nosnippet>619</a>                        )
+<a href=#620 id=620 data-nosnippet>620</a>                    }
+<a href=#621 id=621 data-nosnippet>621</a>                    IrTypeDefKind::Newtype { inner } =&gt; {
+<a href=#622 id=622 data-nosnippet>622</a>                        <span class="kw">let </span>inner_ops = <span class="self">self</span>.get_or_build(inner, type_defs);
+<a href=#623 id=623 data-nosnippet>623</a>                        <span class="kw">let </span>(type_name_ptr, type_name_len) = <span class="self">self</span>.intern_bytes(<span class="kw-2">&amp;</span>display_name);
+<a href=#624 id=624 data-nosnippet>624</a>                        <span class="kw">let </span>desc = Box::new(NewtypeOpsDesc {
+<a href=#625 id=625 data-nosnippet>625</a>                            inner_ops,
+<a href=#626 id=626 data-nosnippet>626</a>                            type_name_ptr,
+<a href=#627 id=627 data-nosnippet>627</a>                            type_name_len,
+<a href=#628 id=628 data-nosnippet>628</a>                            is_opaque: def.is_opaque,
+<a href=#629 id=629 data-nosnippet>629</a>                            is_boxed: def.is_boxed,
+<a href=#630 id=630 data-nosnippet>630</a>                            payload_offset: def.payload_offset <span class="kw">as </span>usize,
+<a href=#631 id=631 data-nosnippet>631</a>                            alloc_size: def.alloc_size <span class="kw">as </span>usize,
+<a href=#632 id=632 data-nosnippet>632</a>                        });
+<a href=#633 id=633 data-nosnippet>633</a>                        <span class="kw">let </span>desc_ptr = <span class="kw-2">&amp;*</span>desc <span class="kw">as </span><span class="kw-2">*const </span>NewtypeOpsDesc;
+<a href=#634 id=634 data-nosnippet>634</a>                        <span class="self">self</span>.owned_newtype_descs.push(desc);
+<a href=#635 id=635 data-nosnippet>635</a>                        make_newtype_ops(
+<a href=#636 id=636 data-nosnippet>636</a>                            def.size <span class="kw">as </span>usize,
+<a href=#637 id=637 data-nosnippet>637</a>                            def.align <span class="kw">as </span>usize,
+<a href=#638 id=638 data-nosnippet>638</a>                            def.has_rc,
+<a href=#639 id=639 data-nosnippet>639</a>                            desc_ptr,
+<a href=#640 id=640 data-nosnippet>640</a>                        )
+<a href=#641 id=641 data-nosnippet>641</a>                    }
+<a href=#642 id=642 data-nosnippet>642</a>                };
+<a href=#643 id=643 data-nosnippet>643</a>                <span class="comment">// SAFETY: `slot_ptr` points to the heap-boxed `TypeOps` already registered in
+<a href=#644 id=644 data-nosnippet>644</a>                // `self.owned_ops` and `self.cache`; overwriting it patches the placeholder for
+<a href=#645 id=645 data-nosnippet>645</a>                // every recursive back-edge that captured this address.
+<a href=#646 id=646 data-nosnippet>646</a>                </span><span class="kw">unsafe </span>{ <span class="kw-2">*</span>slot_ptr = final_ops };
+<a href=#647 id=647 data-nosnippet>647</a>                <span class="kw">return </span>slot_ptr <span class="kw">as </span><span class="kw-2">*const </span>TypeOps;
+<a href=#648 id=648 data-nosnippet>648</a>            }
+<a href=#649 id=649 data-nosnippet>649</a>            IrType::Range(kind, <span class="prelude-val">Some</span>(elem)) =&gt; {
+<a href=#650 id=650 data-nosnippet>650</a>                <span class="kw">let </span>e_ops = <span class="self">self</span>.get_or_build(elem, type_defs);
+<a href=#651 id=651 data-nosnippet>651</a>                <span class="kw">let </span>(sz, align) = mem_layout(ty);
+<a href=#652 id=652 data-nosnippet>652</a>                <span class="comment">// Pack range shape into `TypeOps::extra`:
+<a href=#653 id=653 data-nosnippet>653</a>                // bit 0 = has_start, bit 1 = has_end, bit 2 = inclusive.
+<a href=#654 id=654 data-nosnippet>654</a>                </span><span class="kw">let </span>has_start = <span class="macro">matches!</span>(
+<a href=#655 id=655 data-nosnippet>655</a>                    kind,
+<a href=#656 id=656 data-nosnippet>656</a>                    RangeKind::HalfOpen | RangeKind::Inclusive | RangeKind::From
+<a href=#657 id=657 data-nosnippet>657</a>                );
+<a href=#658 id=658 data-nosnippet>658</a>                <span class="kw">let </span>has_end = <span class="macro">matches!</span>(
+<a href=#659 id=659 data-nosnippet>659</a>                    kind,
+<a href=#660 id=660 data-nosnippet>660</a>                    RangeKind::HalfOpen
+<a href=#661 id=661 data-nosnippet>661</a>                        | RangeKind::Inclusive
+<a href=#662 id=662 data-nosnippet>662</a>                        | RangeKind::To
+<a href=#663 id=663 data-nosnippet>663</a>                        | RangeKind::ToInclusive
 <a href=#664 id=664 data-nosnippet>664</a>                );
-<a href=#665 id=665 data-nosnippet>665</a>                <span class="kw">let </span>has_end = <span class="macro">matches!</span>(
-<a href=#666 id=666 data-nosnippet>666</a>                    kind,
-<a href=#667 id=667 data-nosnippet>667</a>                    RangeKind::HalfOpen
-<a href=#668 id=668 data-nosnippet>668</a>                        | RangeKind::Inclusive
-<a href=#669 id=669 data-nosnippet>669</a>                        | RangeKind::To
-<a href=#670 id=670 data-nosnippet>670</a>                        | RangeKind::ToInclusive
-<a href=#671 id=671 data-nosnippet>671</a>                );
-<a href=#672 id=672 data-nosnippet>672</a>                <span class="kw">let </span>inclusive = <span class="macro">matches!</span>(kind, RangeKind::Inclusive | RangeKind::ToInclusive);
-<a href=#673 id=673 data-nosnippet>673</a>                <span class="kw">let </span>flags = (has_start <span class="kw">as </span>usize)
-<a href=#674 id=674 data-nosnippet>674</a>                    | ((has_end <span class="kw">as </span>usize) &lt;&lt; <span class="number">1</span>)
-<a href=#675 id=675 data-nosnippet>675</a>                    | ((inclusive <span class="kw">as </span>usize) &lt;&lt; <span class="number">2</span>);
-<a href=#676 id=676 data-nosnippet>676</a>                <span class="self">self</span>.alloc_ops(TypeOps {
-<a href=#677 id=677 data-nosnippet>677</a>                    trace: bf_rt::Trace::Plain,
-<a href=#678 id=678 data-nosnippet>678</a>                    size: sz,
-<a href=#679 id=679 data-nosnippet>679</a>                    align,
-<a href=#680 id=680 data-nosnippet>680</a>                    dup_fn: <span class="prelude-val">None</span>,
-<a href=#681 id=681 data-nosnippet>681</a>                    drop_fn: <span class="prelude-val">None</span>,
-<a href=#682 id=682 data-nosnippet>682</a>                    eq_fn: range_eq,
-<a href=#683 id=683 data-nosnippet>683</a>                    hash_fn: range_hash,
-<a href=#684 id=684 data-nosnippet>684</a>                    to_str_fn: range_to_str,
-<a href=#685 id=685 data-nosnippet>685</a>                    inner_a: e_ops,
-<a href=#686 id=686 data-nosnippet>686</a>                    inner_b: ptr::null(),
-<a href=#687 id=687 data-nosnippet>687</a>                    extra: flags,
-<a href=#688 id=688 data-nosnippet>688</a>                })
-<a href=#689 id=689 data-nosnippet>689</a>            }
-<a href=#690 id=690 data-nosnippet>690</a>            IrType::Range(<span class="kw">_</span>, <span class="prelude-val">None</span>) | IrType::RcRawSnapshot | IrType::ReuseToken(<span class="kw">_</span>) =&gt; {
-<a href=#691 id=691 data-nosnippet>691</a>                <span class="kw-2">&amp;</span>OPS_UNIT <span class="kw">as </span><span class="kw-2">*const </span>TypeOps
-<a href=#692 id=692 data-nosnippet>692</a>            }
-<a href=#693 id=693 data-nosnippet>693</a>        };
-<a href=#694 id=694 data-nosnippet>694</a>        <span class="self">self</span>.cache.insert(ty.clone(), ptr);
-<a href=#695 id=695 data-nosnippet>695</a>        ptr
-<a href=#696 id=696 data-nosnippet>696</a>    }
-<a href=#697 id=697 data-nosnippet>697</a>
-<a href=#698 id=698 data-nosnippet>698</a>    <span class="doccomment">/// Moves `ops` into a heap `Box` owned by `self` and returns its stable raw pointer.
-<a href=#699 id=699 data-nosnippet>699</a>    </span><span class="kw">fn </span>alloc_ops(<span class="kw-2">&amp;mut </span><span class="self">self</span>, ops: TypeOps) -&gt; <span class="kw-2">*const </span>TypeOps {
-<a href=#700 id=700 data-nosnippet>700</a>        <span class="kw">let </span>boxed = Box::new(ops);
-<a href=#701 id=701 data-nosnippet>701</a>        <span class="kw">let </span>ptr = <span class="kw-2">&amp;*</span>boxed <span class="kw">as </span><span class="kw-2">*const </span>TypeOps;
-<a href=#702 id=702 data-nosnippet>702</a>        <span class="self">self</span>.owned_ops.push(boxed);
-<a href=#703 id=703 data-nosnippet>703</a>        ptr
-<a href=#704 id=704 data-nosnippet>704</a>    }
-<a href=#705 id=705 data-nosnippet>705</a>}
-<a href=#706 id=706 data-nosnippet>706</a>
-<a href=#707 id=707 data-nosnippet>707</a><span class="doccomment">/// Equality callback for non-empty `Range` values described by `TypeOps`.
-<a href=#708 id=708 data-nosnippet>708</a>///
-<a href=#709 id=709 data-nosnippet>709</a>/// Compares the first stored endpoint (start or end) and, when both endpoint flags (`extra &amp; 3`)
-<a href=#710 id=710 data-nosnippet>710</a>/// are set, the second endpoint located at byte offset `inner.size`.
-<a href=#711 id=711 data-nosnippet>711</a></span><span class="kw">unsafe extern </span><span class="string">"C" </span><span class="kw">fn </span>range_eq(a: <span class="kw-2">*const </span>u8, b: <span class="kw-2">*const </span>u8, ops: <span class="kw-2">*const </span>TypeOps) -&gt; u8 {
-<a href=#712 id=712 data-nosnippet>712</a>    <span class="kw">let </span>o = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>ops };
-<a href=#713 id=713 data-nosnippet>713</a>    <span class="kw">let </span>inner = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>o.inner_a };
-<a href=#714 id=714 data-nosnippet>714</a>    <span class="kw">let </span>two_endpoints = (o.extra &amp; <span class="number">3</span>) == <span class="number">3</span>;
-<a href=#715 id=715 data-nosnippet>715</a>    <span class="kw">if </span>!<span class="kw">unsafe </span>{ inner.eq_elem(a, b) } {
-<a href=#716 id=716 data-nosnippet>716</a>        <span class="kw">return </span><span class="number">0</span>;
-<a href=#717 id=717 data-nosnippet>717</a>    }
-<a href=#718 id=718 data-nosnippet>718</a>    <span class="kw">if </span>two_endpoints {
-<a href=#719 id=719 data-nosnippet>719</a>        <span class="kw">let </span>eq2 = <span class="kw">unsafe </span>{ inner.eq_elem(a.add(inner.size), b.add(inner.size)) };
-<a href=#720 id=720 data-nosnippet>720</a>        <span class="kw">return if </span>eq2 { <span class="number">1 </span>} <span class="kw">else </span>{ <span class="number">0 </span>};
-<a href=#721 id=721 data-nosnippet>721</a>    }
-<a href=#722 id=722 data-nosnippet>722</a>    <span class="number">1
-<a href=#723 id=723 data-nosnippet>723</a></span>}
-<a href=#724 id=724 data-nosnippet>724</a>
-<a href=#725 id=725 data-nosnippet>725</a><span class="doccomment">/// Hash callback for non-empty `Range` values described by `TypeOps`.
-<a href=#726 id=726 data-nosnippet>726</a>///
-<a href=#727 id=727 data-nosnippet>727</a>/// Mixes the packed range-kind flags (`o.extra`) before the endpoint hashes so ranges sharing
-<a href=#728 id=728 data-nosnippet>728</a>/// endpoints with different kinds (for example `1..5` vs `1..=5`) hash distinctly.
-<a href=#729 id=729 data-nosnippet>729</a></span><span class="kw">unsafe extern </span><span class="string">"C" </span><span class="kw">fn </span>range_hash(a: <span class="kw-2">*const </span>u8, ops: <span class="kw-2">*const </span>TypeOps) -&gt; u64 {
-<a href=#730 id=730 data-nosnippet>730</a>    <span class="kw">let </span>o = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>ops };
-<a href=#731 id=731 data-nosnippet>731</a>    <span class="kw">let </span>inner = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>o.inner_a };
-<a href=#732 id=732 data-nosnippet>732</a>    <span class="kw">let </span><span class="kw-2">mut </span>h = bf_rt::SipHash13::new();
-<a href=#733 id=733 data-nosnippet>733</a>    h.write_u64(o.extra <span class="kw">as </span>u64);
-<a href=#734 id=734 data-nosnippet>734</a>    h.write_u64(<span class="kw">unsafe </span>{ inner.hash_elem(a) });
-<a href=#735 id=735 data-nosnippet>735</a>    <span class="kw">if </span>(o.extra &amp; <span class="number">3</span>) == <span class="number">3 </span>{
-<a href=#736 id=736 data-nosnippet>736</a>        h.write_u64(<span class="kw">unsafe </span>{ inner.hash_elem(a.add(inner.size)) });
-<a href=#737 id=737 data-nosnippet>737</a>    }
-<a href=#738 id=738 data-nosnippet>738</a>    h.finish()
-<a href=#739 id=739 data-nosnippet>739</a>}
-<a href=#740 id=740 data-nosnippet>740</a>
-<a href=#741 id=741 data-nosnippet>741</a><span class="doccomment">/// Formatting callback for non-empty `Range` values, producing `"&lt;start&gt;..&lt;end&gt;"` or
-<a href=#742 id=742 data-nosnippet>742</a>/// `"&lt;start&gt;..=&lt;end&gt;"` with omitted bounds rendered as empty strings.
-<a href=#743 id=743 data-nosnippet>743</a>///
-<a href=#744 id=744 data-nosnippet>744</a>/// Temporary endpoint strings returned by `inner.to_str_elem` are dropped after copying into Rust
-<a href=#745 id=745 data-nosnippet>745</a>/// `String`s.
-<a href=#746 id=746 data-nosnippet>746</a></span><span class="kw">unsafe extern </span><span class="string">"C" </span><span class="kw">fn </span>range_to_str(a: <span class="kw-2">*const </span>u8, ops: <span class="kw-2">*const </span>TypeOps) -&gt; <span class="kw-2">*mut </span>bf_rt::BfBufHeader {
-<a href=#747 id=747 data-nosnippet>747</a>    <span class="kw">let </span>o = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>ops };
-<a href=#748 id=748 data-nosnippet>748</a>    <span class="kw">let </span>inner = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>o.inner_a };
-<a href=#749 id=749 data-nosnippet>749</a>    <span class="kw">let </span>has_start = (o.extra &amp; <span class="number">1</span>) != <span class="number">0</span>;
-<a href=#750 id=750 data-nosnippet>750</a>    <span class="kw">let </span>has_end = (o.extra &amp; <span class="number">2</span>) != <span class="number">0</span>;
-<a href=#751 id=751 data-nosnippet>751</a>    <span class="kw">let </span>inclusive = (o.extra &amp; <span class="number">4</span>) != <span class="number">0</span>;
-<a href=#752 id=752 data-nosnippet>752</a>    <span class="kw">let </span>sep = <span class="kw">if </span>inclusive { <span class="string">"..=" </span>} <span class="kw">else </span>{ <span class="string">".." </span>};
-<a href=#753 id=753 data-nosnippet>753</a>    <span class="kw">let </span>s1 = <span class="kw">if </span>has_start {
-<a href=#754 id=754 data-nosnippet>754</a>        <span class="kw">let </span>s = <span class="kw">unsafe </span>{ inner.to_str_elem(a) };
-<a href=#755 id=755 data-nosnippet>755</a>        <span class="kw">let </span>r = <span class="kw">unsafe </span>{ bf_rt::str_as_rust(s) }.to_string();
-<a href=#756 id=756 data-nosnippet>756</a>        <span class="kw">unsafe </span>{ bf_rt::bf_rt_str_drop(s) };
-<a href=#757 id=757 data-nosnippet>757</a>        r
-<a href=#758 id=758 data-nosnippet>758</a>    } <span class="kw">else </span>{
-<a href=#759 id=759 data-nosnippet>759</a>        String::new()
-<a href=#760 id=760 data-nosnippet>760</a>    };
-<a href=#761 id=761 data-nosnippet>761</a>    <span class="kw">let </span>s2 = <span class="kw">if </span>has_end {
-<a href=#762 id=762 data-nosnippet>762</a>        <span class="kw">let </span>off = <span class="kw">if </span>has_start { inner.size } <span class="kw">else </span>{ <span class="number">0 </span>};
-<a href=#763 id=763 data-nosnippet>763</a>        <span class="kw">let </span>s = <span class="kw">unsafe </span>{ inner.to_str_elem(a.add(off)) };
-<a href=#764 id=764 data-nosnippet>764</a>        <span class="kw">let </span>r = <span class="kw">unsafe </span>{ bf_rt::str_as_rust(s) }.to_string();
-<a href=#765 id=765 data-nosnippet>765</a>        <span class="kw">unsafe </span>{ bf_rt::bf_rt_str_drop(s) };
-<a href=#766 id=766 data-nosnippet>766</a>        r
-<a href=#767 id=767 data-nosnippet>767</a>    } <span class="kw">else </span>{
-<a href=#768 id=768 data-nosnippet>768</a>        String::new()
-<a href=#769 id=769 data-nosnippet>769</a>    };
-<a href=#770 id=770 data-nosnippet>770</a>    bf_rt::alloc_str_from_rust(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"{s1}{sep}{s2}"</span>))
-<a href=#771 id=771 data-nosnippet>771</a>}
-<a href=#772 id=772 data-nosnippet>772</a>
-<a href=#773 id=773 data-nosnippet>773</a><span class="doccomment">/// Serializable instruction describing a single entry in a native descriptor table.
-<a href=#774 id=774 data-nosnippet>774</a>///
-<a href=#775 id=775 data-nosnippet>775</a>/// Native objects reference descriptors by process-independent integer indices; at process startup
-<a href=#776 id=776 data-nosnippet>776</a>/// [`NativeDescriptors::load`] replays each `Recipe` to materialize runtime pointers.
-<a href=#777 id=777 data-nosnippet>777</a></span><span class="attr">#[derive(serde::Serialize, serde::Deserialize, Hash, Eq, PartialEq, Clone)]
-<a href=#778 id=778 data-nosnippet>778</a></span><span class="kw">pub enum </span>Recipe {
-<a href=#779 id=779 data-nosnippet>779</a>    <span class="doccomment">/// Materializes a [`TypeOps`] descriptor for a value type via [`TypeOpsArena::get_or_build`].
-<a href=#780 id=780 data-nosnippet>780</a>    </span>Value(IrType),
-<a href=#781 id=781 data-nosnippet>781</a>    <span class="doccomment">/// Materializes a closure-environment descriptor via [`TypeOpsArena::build_closure_env_ops`].
-<a href=#782 id=782 data-nosnippet>782</a>    </span>Environment(Vec&lt;IrType&gt;),
-<a href=#783 id=783 data-nosnippet>783</a>    <span class="doccomment">/// Resolves to the process-wide [`bf_rt::WorkerLease`] pointer keeping the arena alive.
-<a href=#784 id=784 data-nosnippet>784</a>    </span>Lease,
-<a href=#785 id=785 data-nosnippet>785</a>}
-<a href=#786 id=786 data-nosnippet>786</a>
-<a href=#787 id=787 data-nosnippet>787</a><span class="doccomment">/// Process-lifetime table of reconstructed descriptor and lease pointers loaded from serialized
-<a href=#788 id=788 data-nosnippet>788</a>/// native program metadata (`bf_program_metadata`).
-<a href=#789 id=789 data-nosnippet>789</a></span><span class="kw">pub struct </span>NativeDescriptors {
-<a href=#790 id=790 data-nosnippet>790</a>    <span class="doccomment">/// Shared lease keeping the backing [`TypeOpsArena`] alive for all worker threads.
-<a href=#791 id=791 data-nosnippet>791</a>    </span>_lease: std::sync::Arc&lt;bf_rt::WorkerLease&gt;,
-<a href=#792 id=792 data-nosnippet>792</a>    <span class="doccomment">/// Resolved raw pointer addresses (`*const TypeOps` or `*const WorkerLease`) indexed by recipe ID.
-<a href=#793 id=793 data-nosnippet>793</a>    </span>pointers: Vec&lt;usize&gt;,
-<a href=#794 id=794 data-nosnippet>794</a>}
-<a href=#795 id=795 data-nosnippet>795</a>
-<a href=#796 id=796 data-nosnippet>796</a><span class="kw">impl </span>NativeDescriptors {
-<a href=#797 id=797 data-nosnippet>797</a>    <span class="doccomment">/// Deserializes `(Vec&lt;IrTypeDef&gt;, Vec&lt;Recipe&gt;)` JSON metadata and reconstructs the immutable
-<a href=#798 id=798 data-nosnippet>798</a>    /// descriptor graph in a fresh [`TypeOpsArena`].
-<a href=#799 id=799 data-nosnippet>799</a>    ///
-<a href=#800 id=800 data-nosnippet>800</a>    /// # Arguments
+<a href=#665 id=665 data-nosnippet>665</a>                <span class="kw">let </span>inclusive = <span class="macro">matches!</span>(kind, RangeKind::Inclusive | RangeKind::ToInclusive);
+<a href=#666 id=666 data-nosnippet>666</a>                <span class="kw">let </span>flags = (has_start <span class="kw">as </span>usize)
+<a href=#667 id=667 data-nosnippet>667</a>                    | ((has_end <span class="kw">as </span>usize) &lt;&lt; <span class="number">1</span>)
+<a href=#668 id=668 data-nosnippet>668</a>                    | ((inclusive <span class="kw">as </span>usize) &lt;&lt; <span class="number">2</span>);
+<a href=#669 id=669 data-nosnippet>669</a>                <span class="self">self</span>.alloc_ops(TypeOps {
+<a href=#670 id=670 data-nosnippet>670</a>                    trace: bf_rt::Trace::Plain,
+<a href=#671 id=671 data-nosnippet>671</a>                    size: sz,
+<a href=#672 id=672 data-nosnippet>672</a>                    align,
+<a href=#673 id=673 data-nosnippet>673</a>                    dup_fn: <span class="prelude-val">None</span>,
+<a href=#674 id=674 data-nosnippet>674</a>                    drop_fn: <span class="prelude-val">None</span>,
+<a href=#675 id=675 data-nosnippet>675</a>                    eq_fn: range_eq,
+<a href=#676 id=676 data-nosnippet>676</a>                    hash_fn: range_hash,
+<a href=#677 id=677 data-nosnippet>677</a>                    to_str_fn: range_to_str,
+<a href=#678 id=678 data-nosnippet>678</a>                    inner_a: e_ops,
+<a href=#679 id=679 data-nosnippet>679</a>                    inner_b: ptr::null(),
+<a href=#680 id=680 data-nosnippet>680</a>                    extra: flags,
+<a href=#681 id=681 data-nosnippet>681</a>                })
+<a href=#682 id=682 data-nosnippet>682</a>            }
+<a href=#683 id=683 data-nosnippet>683</a>            IrType::Range(<span class="kw">_</span>, <span class="prelude-val">None</span>) | IrType::RcRawSnapshot | IrType::ReuseToken(<span class="kw">_</span>) =&gt; {
+<a href=#684 id=684 data-nosnippet>684</a>                <span class="kw-2">&amp;</span>OPS_UNIT <span class="kw">as </span><span class="kw-2">*const </span>TypeOps
+<a href=#685 id=685 data-nosnippet>685</a>            }
+<a href=#686 id=686 data-nosnippet>686</a>        };
+<a href=#687 id=687 data-nosnippet>687</a>        <span class="self">self</span>.cache.insert(ty.clone(), ptr);
+<a href=#688 id=688 data-nosnippet>688</a>        ptr
+<a href=#689 id=689 data-nosnippet>689</a>    }
+<a href=#690 id=690 data-nosnippet>690</a>
+<a href=#691 id=691 data-nosnippet>691</a>    <span class="doccomment">/// Moves `ops` into a heap `Box` owned by `self` and returns its stable raw pointer.
+<a href=#692 id=692 data-nosnippet>692</a>    </span><span class="kw">fn </span>alloc_ops(<span class="kw-2">&amp;mut </span><span class="self">self</span>, ops: TypeOps) -&gt; <span class="kw-2">*const </span>TypeOps {
+<a href=#693 id=693 data-nosnippet>693</a>        <span class="kw">let </span>boxed = Box::new(ops);
+<a href=#694 id=694 data-nosnippet>694</a>        <span class="kw">let </span>ptr = <span class="kw-2">&amp;*</span>boxed <span class="kw">as </span><span class="kw-2">*const </span>TypeOps;
+<a href=#695 id=695 data-nosnippet>695</a>        <span class="self">self</span>.owned_ops.push(boxed);
+<a href=#696 id=696 data-nosnippet>696</a>        ptr
+<a href=#697 id=697 data-nosnippet>697</a>    }
+<a href=#698 id=698 data-nosnippet>698</a>}
+<a href=#699 id=699 data-nosnippet>699</a>
+<a href=#700 id=700 data-nosnippet>700</a><span class="doccomment">/// Equality callback for non-empty `Range` values described by `TypeOps`.
+<a href=#701 id=701 data-nosnippet>701</a>///
+<a href=#702 id=702 data-nosnippet>702</a>/// Compares the first stored endpoint (start or end) and, when both endpoint flags (`extra &amp; 3`)
+<a href=#703 id=703 data-nosnippet>703</a>/// are set, the second endpoint located at byte offset `inner.size`.
+<a href=#704 id=704 data-nosnippet>704</a></span><span class="kw">unsafe extern </span><span class="string">"C" </span><span class="kw">fn </span>range_eq(a: <span class="kw-2">*const </span>u8, b: <span class="kw-2">*const </span>u8, ops: <span class="kw-2">*const </span>TypeOps) -&gt; u8 {
+<a href=#705 id=705 data-nosnippet>705</a>    <span class="kw">let </span>o = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>ops };
+<a href=#706 id=706 data-nosnippet>706</a>    <span class="kw">let </span>inner = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>o.inner_a };
+<a href=#707 id=707 data-nosnippet>707</a>    <span class="kw">let </span>two_endpoints = (o.extra &amp; <span class="number">3</span>) == <span class="number">3</span>;
+<a href=#708 id=708 data-nosnippet>708</a>    <span class="kw">if </span>!<span class="kw">unsafe </span>{ inner.eq_elem(a, b) } {
+<a href=#709 id=709 data-nosnippet>709</a>        <span class="kw">return </span><span class="number">0</span>;
+<a href=#710 id=710 data-nosnippet>710</a>    }
+<a href=#711 id=711 data-nosnippet>711</a>    <span class="kw">if </span>two_endpoints {
+<a href=#712 id=712 data-nosnippet>712</a>        <span class="kw">let </span>eq2 = <span class="kw">unsafe </span>{ inner.eq_elem(a.add(inner.size), b.add(inner.size)) };
+<a href=#713 id=713 data-nosnippet>713</a>        <span class="kw">return if </span>eq2 { <span class="number">1 </span>} <span class="kw">else </span>{ <span class="number">0 </span>};
+<a href=#714 id=714 data-nosnippet>714</a>    }
+<a href=#715 id=715 data-nosnippet>715</a>    <span class="number">1
+<a href=#716 id=716 data-nosnippet>716</a></span>}
+<a href=#717 id=717 data-nosnippet>717</a>
+<a href=#718 id=718 data-nosnippet>718</a><span class="doccomment">/// Hash callback for non-empty `Range` values described by `TypeOps`.
+<a href=#719 id=719 data-nosnippet>719</a>///
+<a href=#720 id=720 data-nosnippet>720</a>/// Mixes the packed range-kind flags (`o.extra`) before the endpoint hashes so ranges sharing
+<a href=#721 id=721 data-nosnippet>721</a>/// endpoints with different kinds (for example `1..5` vs `1..=5`) hash distinctly.
+<a href=#722 id=722 data-nosnippet>722</a></span><span class="kw">unsafe extern </span><span class="string">"C" </span><span class="kw">fn </span>range_hash(a: <span class="kw-2">*const </span>u8, ops: <span class="kw-2">*const </span>TypeOps) -&gt; u64 {
+<a href=#723 id=723 data-nosnippet>723</a>    <span class="kw">let </span>o = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>ops };
+<a href=#724 id=724 data-nosnippet>724</a>    <span class="kw">let </span>inner = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>o.inner_a };
+<a href=#725 id=725 data-nosnippet>725</a>    <span class="kw">let </span><span class="kw-2">mut </span>h = bf_rt::SipHash13::new();
+<a href=#726 id=726 data-nosnippet>726</a>    h.write_u64(o.extra <span class="kw">as </span>u64);
+<a href=#727 id=727 data-nosnippet>727</a>    h.write_u64(<span class="kw">unsafe </span>{ inner.hash_elem(a) });
+<a href=#728 id=728 data-nosnippet>728</a>    <span class="kw">if </span>(o.extra &amp; <span class="number">3</span>) == <span class="number">3 </span>{
+<a href=#729 id=729 data-nosnippet>729</a>        h.write_u64(<span class="kw">unsafe </span>{ inner.hash_elem(a.add(inner.size)) });
+<a href=#730 id=730 data-nosnippet>730</a>    }
+<a href=#731 id=731 data-nosnippet>731</a>    h.finish()
+<a href=#732 id=732 data-nosnippet>732</a>}
+<a href=#733 id=733 data-nosnippet>733</a>
+<a href=#734 id=734 data-nosnippet>734</a><span class="doccomment">/// Formatting callback for non-empty `Range` values, producing `"&lt;start&gt;..&lt;end&gt;"` or
+<a href=#735 id=735 data-nosnippet>735</a>/// `"&lt;start&gt;..=&lt;end&gt;"` with omitted bounds rendered as empty strings.
+<a href=#736 id=736 data-nosnippet>736</a>///
+<a href=#737 id=737 data-nosnippet>737</a>/// Temporary endpoint strings returned by `inner.to_str_elem` are dropped after copying into Rust
+<a href=#738 id=738 data-nosnippet>738</a>/// `String`s.
+<a href=#739 id=739 data-nosnippet>739</a></span><span class="kw">unsafe extern </span><span class="string">"C" </span><span class="kw">fn </span>range_to_str(a: <span class="kw-2">*const </span>u8, ops: <span class="kw-2">*const </span>TypeOps) -&gt; <span class="kw-2">*mut </span>bf_rt::BfBufHeader {
+<a href=#740 id=740 data-nosnippet>740</a>    <span class="kw">let </span>o = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>ops };
+<a href=#741 id=741 data-nosnippet>741</a>    <span class="kw">let </span>inner = <span class="kw">unsafe </span>{ <span class="kw-2">&amp;*</span>o.inner_a };
+<a href=#742 id=742 data-nosnippet>742</a>    <span class="kw">let </span>has_start = (o.extra &amp; <span class="number">1</span>) != <span class="number">0</span>;
+<a href=#743 id=743 data-nosnippet>743</a>    <span class="kw">let </span>has_end = (o.extra &amp; <span class="number">2</span>) != <span class="number">0</span>;
+<a href=#744 id=744 data-nosnippet>744</a>    <span class="kw">let </span>inclusive = (o.extra &amp; <span class="number">4</span>) != <span class="number">0</span>;
+<a href=#745 id=745 data-nosnippet>745</a>    <span class="kw">let </span>sep = <span class="kw">if </span>inclusive { <span class="string">"..=" </span>} <span class="kw">else </span>{ <span class="string">".." </span>};
+<a href=#746 id=746 data-nosnippet>746</a>    <span class="kw">let </span>s1 = <span class="kw">if </span>has_start {
+<a href=#747 id=747 data-nosnippet>747</a>        <span class="kw">let </span>s = <span class="kw">unsafe </span>{ inner.to_str_elem(a) };
+<a href=#748 id=748 data-nosnippet>748</a>        <span class="kw">let </span>r = <span class="kw">unsafe </span>{ bf_rt::str_as_rust(s) }.to_string();
+<a href=#749 id=749 data-nosnippet>749</a>        <span class="kw">unsafe </span>{ bf_rt::bf_rt_str_drop(s) };
+<a href=#750 id=750 data-nosnippet>750</a>        r
+<a href=#751 id=751 data-nosnippet>751</a>    } <span class="kw">else </span>{
+<a href=#752 id=752 data-nosnippet>752</a>        String::new()
+<a href=#753 id=753 data-nosnippet>753</a>    };
+<a href=#754 id=754 data-nosnippet>754</a>    <span class="kw">let </span>s2 = <span class="kw">if </span>has_end {
+<a href=#755 id=755 data-nosnippet>755</a>        <span class="kw">let </span>off = <span class="kw">if </span>has_start { inner.size } <span class="kw">else </span>{ <span class="number">0 </span>};
+<a href=#756 id=756 data-nosnippet>756</a>        <span class="kw">let </span>s = <span class="kw">unsafe </span>{ inner.to_str_elem(a.add(off)) };
+<a href=#757 id=757 data-nosnippet>757</a>        <span class="kw">let </span>r = <span class="kw">unsafe </span>{ bf_rt::str_as_rust(s) }.to_string();
+<a href=#758 id=758 data-nosnippet>758</a>        <span class="kw">unsafe </span>{ bf_rt::bf_rt_str_drop(s) };
+<a href=#759 id=759 data-nosnippet>759</a>        r
+<a href=#760 id=760 data-nosnippet>760</a>    } <span class="kw">else </span>{
+<a href=#761 id=761 data-nosnippet>761</a>        String::new()
+<a href=#762 id=762 data-nosnippet>762</a>    };
+<a href=#763 id=763 data-nosnippet>763</a>    bf_rt::alloc_str_from_rust(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"{s1}{sep}{s2}"</span>))
+<a href=#764 id=764 data-nosnippet>764</a>}
+<a href=#765 id=765 data-nosnippet>765</a>
+<a href=#766 id=766 data-nosnippet>766</a><span class="doccomment">/// Serializable instruction describing a single entry in a native descriptor table.
+<a href=#767 id=767 data-nosnippet>767</a>///
+<a href=#768 id=768 data-nosnippet>768</a>/// Native objects reference descriptors by process-independent integer indices; at process startup
+<a href=#769 id=769 data-nosnippet>769</a>/// [`NativeDescriptors::load`] replays each `Recipe` to materialize runtime pointers.
+<a href=#770 id=770 data-nosnippet>770</a></span><span class="attr">#[derive(serde::Serialize, serde::Deserialize, Hash, Eq, PartialEq, Clone)]
+<a href=#771 id=771 data-nosnippet>771</a></span><span class="kw">pub enum </span>Recipe {
+<a href=#772 id=772 data-nosnippet>772</a>    <span class="doccomment">/// Materializes a [`TypeOps`] descriptor for a value type via [`TypeOpsArena::get_or_build`].
+<a href=#773 id=773 data-nosnippet>773</a>    </span>Value(IrType),
+<a href=#774 id=774 data-nosnippet>774</a>    <span class="doccomment">/// Materializes a closure-environment descriptor via [`TypeOpsArena::build_closure_env_ops`].
+<a href=#775 id=775 data-nosnippet>775</a>    </span>Environment(Vec&lt;IrType&gt;),
+<a href=#776 id=776 data-nosnippet>776</a>    <span class="doccomment">/// Resolves to the process-wide [`bf_rt::WorkerLease`] pointer keeping the arena alive.
+<a href=#777 id=777 data-nosnippet>777</a>    </span>Lease,
+<a href=#778 id=778 data-nosnippet>778</a>}
+<a href=#779 id=779 data-nosnippet>779</a>
+<a href=#780 id=780 data-nosnippet>780</a><span class="doccomment">/// Process-lifetime table of reconstructed descriptor and lease pointers loaded from serialized
+<a href=#781 id=781 data-nosnippet>781</a>/// native program metadata (`bf_program_metadata`).
+<a href=#782 id=782 data-nosnippet>782</a></span><span class="kw">pub struct </span>NativeDescriptors {
+<a href=#783 id=783 data-nosnippet>783</a>    <span class="doccomment">/// Shared lease keeping the backing [`TypeOpsArena`] alive for all worker threads.
+<a href=#784 id=784 data-nosnippet>784</a>    </span>_lease: std::sync::Arc&lt;bf_rt::WorkerLease&gt;,
+<a href=#785 id=785 data-nosnippet>785</a>    <span class="doccomment">/// Resolved raw pointer addresses (`*const TypeOps` or `*const WorkerLease`) indexed by recipe ID.
+<a href=#786 id=786 data-nosnippet>786</a>    </span>pointers: Vec&lt;usize&gt;,
+<a href=#787 id=787 data-nosnippet>787</a>}
+<a href=#788 id=788 data-nosnippet>788</a>
+<a href=#789 id=789 data-nosnippet>789</a><span class="kw">impl </span>NativeDescriptors {
+<a href=#790 id=790 data-nosnippet>790</a>    <span class="doccomment">/// Deserializes `(Vec&lt;IrTypeDef&gt;, Vec&lt;Recipe&gt;)` JSON metadata and reconstructs the immutable
+<a href=#791 id=791 data-nosnippet>791</a>    /// descriptor graph in a fresh [`TypeOpsArena`].
+<a href=#792 id=792 data-nosnippet>792</a>    ///
+<a href=#793 id=793 data-nosnippet>793</a>    /// # Arguments
+<a href=#794 id=794 data-nosnippet>794</a>    ///
+<a href=#795 id=795 data-nosnippet>795</a>    /// * `bytes` - UTF-8 JSON payload matching the tuple produced by `bf-codegen`.
+<a href=#796 id=796 data-nosnippet>796</a>    ///
+<a href=#797 id=797 data-nosnippet>797</a>    /// # Returns
+<a href=#798 id=798 data-nosnippet>798</a>    ///
+<a href=#799 id=799 data-nosnippet>799</a>    /// A table holding resolved pointers for every recipe and retaining the owning arena via
+<a href=#800 id=800 data-nosnippet>800</a>    /// [`bf_rt::WorkerLease`].
 <a href=#801 id=801 data-nosnippet>801</a>    ///
-<a href=#802 id=802 data-nosnippet>802</a>    /// * `bytes` - UTF-8 JSON payload matching the tuple produced by `bf-codegen`.
+<a href=#802 id=802 data-nosnippet>802</a>    /// # Panics
 <a href=#803 id=803 data-nosnippet>803</a>    ///
-<a href=#804 id=804 data-nosnippet>804</a>    /// # Returns
-<a href=#805 id=805 data-nosnippet>805</a>    ///
-<a href=#806 id=806 data-nosnippet>806</a>    /// A table holding resolved pointers for every recipe and retaining the owning arena via
-<a href=#807 id=807 data-nosnippet>807</a>    /// [`bf_rt::WorkerLease`].
-<a href=#808 id=808 data-nosnippet>808</a>    ///
-<a href=#809 id=809 data-nosnippet>809</a>    /// # Panics
-<a href=#810 id=810 data-nosnippet>810</a>    ///
-<a href=#811 id=811 data-nosnippet>811</a>    /// Panics if `bytes` cannot be deserialized as `(Vec&lt;IrTypeDef&gt;, Vec&lt;Recipe&gt;)`.
-<a href=#812 id=812 data-nosnippet>812</a>    </span><span class="kw">pub fn </span>load(bytes: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="self">Self </span>{
-<a href=#813 id=813 data-nosnippet>813</a>        <span class="kw">let </span>(defs, recipes): (Vec&lt;IrTypeDef&gt;, Vec&lt;Recipe&gt;) =
-<a href=#814 id=814 data-nosnippet>814</a>            serde_json::from_slice(bytes).expect(<span class="string">"native metadata"</span>);
-<a href=#815 id=815 data-nosnippet>815</a>        <span class="kw">let </span><span class="kw-2">mut </span>arena = TypeOpsArena::default();
-<a href=#816 id=816 data-nosnippet>816</a>        <span class="kw">let </span>lease = std::sync::Arc::new(bf_rt::WorkerLease::new());
-<a href=#817 id=817 data-nosnippet>817</a>        <span class="kw">let </span>pointers = recipes
-<a href=#818 id=818 data-nosnippet>818</a>            .iter()
-<a href=#819 id=819 data-nosnippet>819</a>            .map(|r| <span class="kw">match </span>r {
-<a href=#820 id=820 data-nosnippet>820</a>                Recipe::Value(t) =&gt; arena.get_or_build(t, <span class="kw-2">&amp;</span>defs) <span class="kw">as </span>usize,
-<a href=#821 id=821 data-nosnippet>821</a>                Recipe::Environment(ts) =&gt; arena.build_closure_env_ops(ts, <span class="kw-2">&amp;</span>defs) <span class="kw">as </span>usize,
-<a href=#822 id=822 data-nosnippet>822</a>                Recipe::Lease =&gt; std::sync::Arc::as_ptr(<span class="kw-2">&amp;</span>lease) <span class="kw">as </span>usize,
-<a href=#823 id=823 data-nosnippet>823</a>            })
-<a href=#824 id=824 data-nosnippet>824</a>            .collect();
-<a href=#825 id=825 data-nosnippet>825</a>        <span class="comment">// Publish the completed arena into the fresh lease so workers share its lifetime.
-<a href=#826 id=826 data-nosnippet>826</a>        </span><span class="macro">assert!</span>(lease.set(Box::new(arena)).is_ok());
-<a href=#827 id=827 data-nosnippet>827</a>        <span class="self">Self </span>{
-<a href=#828 id=828 data-nosnippet>828</a>            _lease: lease,
-<a href=#829 id=829 data-nosnippet>829</a>            pointers,
-<a href=#830 id=830 data-nosnippet>830</a>        }
-<a href=#831 id=831 data-nosnippet>831</a>    }
-<a href=#832 id=832 data-nosnippet>832</a>
-<a href=#833 id=833 data-nosnippet>833</a>    <span class="doccomment">/// Returns the raw pointer address materialized for recipe index `i`.
-<a href=#834 id=834 data-nosnippet>834</a>    ///
-<a href=#835 id=835 data-nosnippet>835</a>    /// # Panics
-<a href=#836 id=836 data-nosnippet>836</a>    ///
-<a href=#837 id=837 data-nosnippet>837</a>    /// Panics if `i` is out of bounds for this descriptor table.
-<a href=#838 id=838 data-nosnippet>838</a>    </span><span class="kw">pub fn </span>get(<span class="kw-2">&amp;</span><span class="self">self</span>, i: usize) -&gt; usize {
-<a href=#839 id=839 data-nosnippet>839</a>        <span class="self">self</span>.pointers[i]
-<a href=#840 id=840 data-nosnippet>840</a>    }
-<a href=#841 id=841 data-nosnippet>841</a>}
-<a href=#842 id=842 data-nosnippet>842</a>
-<a href=#843 id=843 data-nosnippet>843</a><span class="doccomment">/// Copies a `repr_c` record field across the standalone (possibly boxed) and embedded (flat
-<a href=#844 id=844 data-nosnippet>844</a>/// inline) representation boundary.
-<a href=#845 id=845 data-nosnippet>845</a>///
-<a href=#846 id=846 data-nosnippet>846</a>/// # Arguments
-<a href=#847 id=847 data-nosnippet>847</a>///
-<a href=#848 id=848 data-nosnippet>848</a>/// * `obj` - Pointer to the enclosing `repr_c` record object (header included when boxed).
-<a href=#849 id=849 data-nosnippet>849</a>/// * `ops` - Descriptor for the enclosing `repr_c` record.
-<a href=#850 id=850 data-nosnippet>850</a>/// * `index` - Zero-based field index inside `ops`'s `RecordOpsDesc`.
-<a href=#851 id=851 data-nosnippet>851</a>/// * `slot` - Source storage when `write != 0`, or destination storage when `write == 0`, for the
-<a href=#852 id=852 data-nosnippet>852</a>///   field's standalone Blowfish representation described by `child`.
-<a href=#853 id=853 data-nosnippet>853</a>/// * `child` - Standalone [`TypeOps`] descriptor for the field type.
-<a href=#854 id=854 data-nosnippet>854</a>/// * `write` - Non-zero to write from `slot` into `obj` (consuming `slot`), or `0` to read from
-<a href=#855 id=855 data-nosnippet>855</a>///   `obj` into freshly initialized storage at `slot`.
-<a href=#856 id=856 data-nosnippet>856</a>///
-<a href=#857 id=857 data-nosnippet>857</a>/// # Safety
-<a href=#858 id=858 data-nosnippet>858</a>///
-<a href=#859 id=859 data-nosnippet>859</a>/// `obj` must hold the record described by `ops` and `index` must select a field of standalone
-<a href=#860 id=860 data-nosnippet>860</a>/// type `child`. A write consumes one owned value in `slot` and drops it after copying. A read
-<a href=#861 id=861 data-nosnippet>861</a>/// initializes fresh, disjoint storage at `slot`.
-<a href=#862 id=862 data-nosnippet>862</a></span><span class="attr">#[<span class="kw">unsafe</span>(no_mangle)]
-<a href=#863 id=863 data-nosnippet>863</a></span><span class="kw">pub unsafe extern </span><span class="string">"C" </span><span class="kw">fn </span>bf_rt_c_field(
-<a href=#864 id=864 data-nosnippet>864</a>    obj: <span class="kw-2">*mut </span>u8,
-<a href=#865 id=865 data-nosnippet>865</a>    ops: <span class="kw-2">*const </span>TypeOps,
-<a href=#866 id=866 data-nosnippet>866</a>    index: usize,
-<a href=#867 id=867 data-nosnippet>867</a>    slot: <span class="kw-2">*mut </span>u8,
-<a href=#868 id=868 data-nosnippet>868</a>    child: <span class="kw-2">*const </span>TypeOps,
-<a href=#869 id=869 data-nosnippet>869</a>    write: usize,
-<a href=#870 id=870 data-nosnippet>870</a>) {
-<a href=#871 id=871 data-nosnippet>871</a>    <span class="kw">unsafe </span>{
-<a href=#872 id=872 data-nosnippet>872</a>        <span class="kw">let </span>d = <span class="kw-2">&amp;*</span>((<span class="kw-2">*</span>ops).extra <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc);
-<a href=#873 id=873 data-nosnippet>873</a>        <span class="kw">let </span>field = <span class="kw-2">&amp;*</span>d.fields_ptr.add(index);
-<a href=#874 id=874 data-nosnippet>874</a>        transfer(
-<a href=#875 id=875 data-nosnippet>875</a>            obj.add(d.payload_offset + field.offset),
-<a href=#876 id=876 data-nosnippet>876</a>            <span class="kw-2">&amp;*</span>field.ops,
-<a href=#877 id=877 data-nosnippet>877</a>            slot,
-<a href=#878 id=878 data-nosnippet>878</a>            <span class="kw-2">&amp;*</span>child,
-<a href=#879 id=879 data-nosnippet>879</a>            write != <span class="number">0</span>,
-<a href=#880 id=880 data-nosnippet>880</a>        );
-<a href=#881 id=881 data-nosnippet>881</a>        <span class="kw">if </span>write != <span class="number">0 </span>{
-<a href=#882 id=882 data-nosnippet>882</a>            (<span class="kw-2">*</span>child).drop_elem(slot)
-<a href=#883 id=883 data-nosnippet>883</a>        }
-<a href=#884 id=884 data-nosnippet>884</a>    }
-<a href=#885 id=885 data-nosnippet>885</a>}
-<a href=#886 id=886 data-nosnippet>886</a>
-<a href=#887 id=887 data-nosnippet>887</a><span class="doccomment">/// Recursively copies bytes between an `inline` embedded C-layout location and a standalone
-<a href=#888 id=888 data-nosnippet>888</a>/// Blowfish `slot`.
-<a href=#889 id=889 data-nosnippet>889</a>///
-<a href=#890 id=890 data-nosnippet>890</a>/// Boxed standalone records and arrays store a heap pointer in `slot`; reads allocate a fresh
-<a href=#891 id=891 data-nosnippet>891</a>/// box via [`crate::bf_rt_alloc_box`] before writing into its payload, while writes read out of
-<a href=#892 id=892 data-nosnippet>892</a>/// the existing box's payload. Arrays whose elements carry destructors are traversed
-<a href=#893 id=893 data-nosnippet>893</a>/// element-by-element so nested boxed composites convert between standalone and inline strides.
-<a href=#894 id=894 data-nosnippet>894</a></span><span class="kw">unsafe fn </span>transfer(inline: <span class="kw-2">*mut </span>u8, flat: <span class="kw-2">&amp;</span>TypeOps, slot: <span class="kw-2">*mut </span>u8, normal: <span class="kw-2">&amp;</span>TypeOps, write: bool) {
-<a href=#895 id=895 data-nosnippet>895</a>    <span class="kw">unsafe </span>{
-<a href=#896 id=896 data-nosnippet>896</a>        <span class="kw">let </span>(offset, size) = <span class="kw">match </span>normal.trace {
-<a href=#897 id=897 data-nosnippet>897</a>            <span class="kw">crate</span>::Trace::Record =&gt; {
-<a href=#898 id=898 data-nosnippet>898</a>                <span class="kw">let </span>d = <span class="kw-2">&amp;*</span>(normal.extra <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc);
-<a href=#899 id=899 data-nosnippet>899</a>                (d.payload_offset, d.alloc_size)
-<a href=#900 id=900 data-nosnippet>900</a>            }
-<a href=#901 id=901 data-nosnippet>901</a>            <span class="kw">crate</span>::Trace::Array =&gt; {
-<a href=#902 id=902 data-nosnippet>902</a>                <span class="kw">let </span>d = <span class="kw-2">&amp;*</span>(normal.extra <span class="kw">as </span><span class="kw-2">*const </span>ArrayOpsDesc);
-<a href=#903 id=903 data-nosnippet>903</a>                (d.payload_offset, d.alloc_size)
-<a href=#904 id=904 data-nosnippet>904</a>            }
-<a href=#905 id=905 data-nosnippet>905</a>            <span class="kw">_ </span>=&gt; (<span class="number">0</span>, <span class="number">0</span>),
-<a href=#906 id=906 data-nosnippet>906</a>        };
-<a href=#907 id=907 data-nosnippet>907</a>        <span class="kw">let </span>data = <span class="kw">if </span>size == <span class="number">0 </span>{
-<a href=#908 id=908 data-nosnippet>908</a>            slot
-<a href=#909 id=909 data-nosnippet>909</a>        } <span class="kw">else </span>{
-<a href=#910 id=910 data-nosnippet>910</a>            <span class="kw">let </span>p = slot.cast::&lt;<span class="kw-2">*mut </span>u8&gt;();
-<a href=#911 id=911 data-nosnippet>911</a>            <span class="kw">if </span>!write {
-<a href=#912 id=912 data-nosnippet>912</a>                p.write(<span class="kw">crate</span>::bf_rt_alloc_box(size, <span class="number">16</span>))
-<a href=#913 id=913 data-nosnippet>913</a>            }
-<a href=#914 id=914 data-nosnippet>914</a>            p.read().add(offset)
-<a href=#915 id=915 data-nosnippet>915</a>        };
-<a href=#916 id=916 data-nosnippet>916</a>        <span class="kw">if </span><span class="macro">matches!</span>(normal.trace, <span class="kw">crate</span>::Trace::Array) {
-<a href=#917 id=917 data-nosnippet>917</a>            <span class="kw">let </span>a = <span class="kw-2">&amp;*</span>(normal.extra <span class="kw">as </span><span class="kw-2">*const </span>ArrayOpsDesc);
-<a href=#918 id=918 data-nosnippet>918</a>            <span class="kw">let </span>b = <span class="kw-2">&amp;*</span>(flat.extra <span class="kw">as </span><span class="kw-2">*const </span>ArrayOpsDesc);
-<a href=#919 id=919 data-nosnippet>919</a>            <span class="comment">// Elements with a drop hook may themselves be boxed composites needing per-element
-<a href=#920 id=920 data-nosnippet>920</a>            // conversion between `a.stride` (standalone) and `b.stride` (inline).
-<a href=#921 id=921 data-nosnippet>921</a>            </span><span class="kw">if </span>(<span class="kw-2">*</span>a.elem_ops).drop_fn.is_some() {
-<a href=#922 id=922 data-nosnippet>922</a>                <span class="kw">for </span>j <span class="kw">in </span><span class="number">0</span>..a.len {
-<a href=#923 id=923 data-nosnippet>923</a>                    transfer(
-<a href=#924 id=924 data-nosnippet>924</a>                        inline.add(j * b.stride),
-<a href=#925 id=925 data-nosnippet>925</a>                        <span class="kw-2">&amp;*</span>b.elem_ops,
-<a href=#926 id=926 data-nosnippet>926</a>                        data.add(j * a.stride),
-<a href=#927 id=927 data-nosnippet>927</a>                        <span class="kw-2">&amp;*</span>a.elem_ops,
-<a href=#928 id=928 data-nosnippet>928</a>                        write,
-<a href=#929 id=929 data-nosnippet>929</a>                    )
-<a href=#930 id=930 data-nosnippet>930</a>                }
-<a href=#931 id=931 data-nosnippet>931</a>                <span class="kw">return</span>;
-<a href=#932 id=932 data-nosnippet>932</a>            }
-<a href=#933 id=933 data-nosnippet>933</a>        }
-<a href=#934 id=934 data-nosnippet>934</a>        <span class="kw">if </span>write {
-<a href=#935 id=935 data-nosnippet>935</a>            ptr::copy_nonoverlapping(data, inline, flat.size)
-<a href=#936 id=936 data-nosnippet>936</a>        } <span class="kw">else </span>{
-<a href=#937 id=937 data-nosnippet>937</a>            ptr::copy_nonoverlapping(inline, data, flat.size)
-<a href=#938 id=938 data-nosnippet>938</a>        }
-<a href=#939 id=939 data-nosnippet>939</a>    }
-<a href=#940 id=940 data-nosnippet>940</a>}
+<a href=#804 id=804 data-nosnippet>804</a>    /// Panics if `bytes` cannot be deserialized as `(Vec&lt;IrTypeDef&gt;, Vec&lt;Recipe&gt;)`.
+<a href=#805 id=805 data-nosnippet>805</a>    </span><span class="kw">pub fn </span>load(bytes: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="self">Self </span>{
+<a href=#806 id=806 data-nosnippet>806</a>        <span class="kw">let </span>(defs, recipes): (Vec&lt;IrTypeDef&gt;, Vec&lt;Recipe&gt;) =
+<a href=#807 id=807 data-nosnippet>807</a>            serde_json::from_slice(bytes).expect(<span class="string">"native metadata"</span>);
+<a href=#808 id=808 data-nosnippet>808</a>        <span class="kw">let </span><span class="kw-2">mut </span>arena = TypeOpsArena::default();
+<a href=#809 id=809 data-nosnippet>809</a>        <span class="kw">let </span>lease = std::sync::Arc::new(bf_rt::WorkerLease::new());
+<a href=#810 id=810 data-nosnippet>810</a>        <span class="kw">let </span>pointers = recipes
+<a href=#811 id=811 data-nosnippet>811</a>            .iter()
+<a href=#812 id=812 data-nosnippet>812</a>            .map(|r| <span class="kw">match </span>r {
+<a href=#813 id=813 data-nosnippet>813</a>                Recipe::Value(t) =&gt; arena.get_or_build(t, <span class="kw-2">&amp;</span>defs) <span class="kw">as </span>usize,
+<a href=#814 id=814 data-nosnippet>814</a>                Recipe::Environment(ts) =&gt; arena.build_closure_env_ops(ts, <span class="kw-2">&amp;</span>defs) <span class="kw">as </span>usize,
+<a href=#815 id=815 data-nosnippet>815</a>                Recipe::Lease =&gt; std::sync::Arc::as_ptr(<span class="kw-2">&amp;</span>lease) <span class="kw">as </span>usize,
+<a href=#816 id=816 data-nosnippet>816</a>            })
+<a href=#817 id=817 data-nosnippet>817</a>            .collect();
+<a href=#818 id=818 data-nosnippet>818</a>        <span class="comment">// Publish the completed arena into the fresh lease so workers share its lifetime.
+<a href=#819 id=819 data-nosnippet>819</a>        </span><span class="macro">assert!</span>(lease.set(Box::new(arena)).is_ok());
+<a href=#820 id=820 data-nosnippet>820</a>        <span class="self">Self </span>{
+<a href=#821 id=821 data-nosnippet>821</a>            _lease: lease,
+<a href=#822 id=822 data-nosnippet>822</a>            pointers,
+<a href=#823 id=823 data-nosnippet>823</a>        }
+<a href=#824 id=824 data-nosnippet>824</a>    }
+<a href=#825 id=825 data-nosnippet>825</a>
+<a href=#826 id=826 data-nosnippet>826</a>    <span class="doccomment">/// Returns the raw pointer address materialized for recipe index `i`.
+<a href=#827 id=827 data-nosnippet>827</a>    ///
+<a href=#828 id=828 data-nosnippet>828</a>    /// # Panics
+<a href=#829 id=829 data-nosnippet>829</a>    ///
+<a href=#830 id=830 data-nosnippet>830</a>    /// Panics if `i` is out of bounds for this descriptor table.
+<a href=#831 id=831 data-nosnippet>831</a>    </span><span class="kw">pub fn </span>get(<span class="kw-2">&amp;</span><span class="self">self</span>, i: usize) -&gt; usize {
+<a href=#832 id=832 data-nosnippet>832</a>        <span class="self">self</span>.pointers[i]
+<a href=#833 id=833 data-nosnippet>833</a>    }
+<a href=#834 id=834 data-nosnippet>834</a>}
+<a href=#835 id=835 data-nosnippet>835</a>
+<a href=#836 id=836 data-nosnippet>836</a><span class="doccomment">/// Copies a `repr_c` record field across the standalone (possibly boxed) and embedded (flat
+<a href=#837 id=837 data-nosnippet>837</a>/// inline) representation boundary.
+<a href=#838 id=838 data-nosnippet>838</a>///
+<a href=#839 id=839 data-nosnippet>839</a>/// # Arguments
+<a href=#840 id=840 data-nosnippet>840</a>///
+<a href=#841 id=841 data-nosnippet>841</a>/// * `obj` - Pointer to the enclosing `repr_c` record object (header included when boxed).
+<a href=#842 id=842 data-nosnippet>842</a>/// * `ops` - Descriptor for the enclosing `repr_c` record.
+<a href=#843 id=843 data-nosnippet>843</a>/// * `index` - Zero-based field index inside `ops`'s `RecordOpsDesc`.
+<a href=#844 id=844 data-nosnippet>844</a>/// * `slot` - Source storage when `write != 0`, or destination storage when `write == 0`, for the
+<a href=#845 id=845 data-nosnippet>845</a>///   field's standalone Blowfish representation described by `child`.
+<a href=#846 id=846 data-nosnippet>846</a>/// * `child` - Standalone [`TypeOps`] descriptor for the field type.
+<a href=#847 id=847 data-nosnippet>847</a>/// * `write` - Non-zero to write from `slot` into `obj` (consuming `slot`), or `0` to read from
+<a href=#848 id=848 data-nosnippet>848</a>///   `obj` into freshly initialized storage at `slot`.
+<a href=#849 id=849 data-nosnippet>849</a>///
+<a href=#850 id=850 data-nosnippet>850</a>/// # Safety
+<a href=#851 id=851 data-nosnippet>851</a>///
+<a href=#852 id=852 data-nosnippet>852</a>/// `obj` must hold the record described by `ops` and `index` must select a field of standalone
+<a href=#853 id=853 data-nosnippet>853</a>/// type `child`. A write consumes one owned value in `slot` and drops it after copying. A read
+<a href=#854 id=854 data-nosnippet>854</a>/// initializes fresh, disjoint storage at `slot`.
+<a href=#855 id=855 data-nosnippet>855</a></span><span class="attr">#[<span class="kw">unsafe</span>(no_mangle)]
+<a href=#856 id=856 data-nosnippet>856</a></span><span class="kw">pub unsafe extern </span><span class="string">"C" </span><span class="kw">fn </span>bf_rt_c_field(
+<a href=#857 id=857 data-nosnippet>857</a>    obj: <span class="kw-2">*mut </span>u8,
+<a href=#858 id=858 data-nosnippet>858</a>    ops: <span class="kw-2">*const </span>TypeOps,
+<a href=#859 id=859 data-nosnippet>859</a>    index: usize,
+<a href=#860 id=860 data-nosnippet>860</a>    slot: <span class="kw-2">*mut </span>u8,
+<a href=#861 id=861 data-nosnippet>861</a>    child: <span class="kw-2">*const </span>TypeOps,
+<a href=#862 id=862 data-nosnippet>862</a>    write: usize,
+<a href=#863 id=863 data-nosnippet>863</a>) {
+<a href=#864 id=864 data-nosnippet>864</a>    <span class="kw">unsafe </span>{
+<a href=#865 id=865 data-nosnippet>865</a>        <span class="kw">let </span>d = <span class="kw-2">&amp;*</span>((<span class="kw-2">*</span>ops).extra <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc);
+<a href=#866 id=866 data-nosnippet>866</a>        <span class="kw">let </span>field = <span class="kw-2">&amp;*</span>d.fields_ptr.add(index);
+<a href=#867 id=867 data-nosnippet>867</a>        transfer(
+<a href=#868 id=868 data-nosnippet>868</a>            obj.add(d.payload_offset + field.offset),
+<a href=#869 id=869 data-nosnippet>869</a>            <span class="kw-2">&amp;*</span>field.ops,
+<a href=#870 id=870 data-nosnippet>870</a>            slot,
+<a href=#871 id=871 data-nosnippet>871</a>            <span class="kw-2">&amp;*</span>child,
+<a href=#872 id=872 data-nosnippet>872</a>            write != <span class="number">0</span>,
+<a href=#873 id=873 data-nosnippet>873</a>        );
+<a href=#874 id=874 data-nosnippet>874</a>        <span class="kw">if </span>write != <span class="number">0 </span>{
+<a href=#875 id=875 data-nosnippet>875</a>            (<span class="kw-2">*</span>child).drop_elem(slot)
+<a href=#876 id=876 data-nosnippet>876</a>        }
+<a href=#877 id=877 data-nosnippet>877</a>    }
+<a href=#878 id=878 data-nosnippet>878</a>}
+<a href=#879 id=879 data-nosnippet>879</a>
+<a href=#880 id=880 data-nosnippet>880</a><span class="doccomment">/// Recursively copies bytes between an `inline` embedded C-layout location and a standalone
+<a href=#881 id=881 data-nosnippet>881</a>/// Blowfish `slot`.
+<a href=#882 id=882 data-nosnippet>882</a>///
+<a href=#883 id=883 data-nosnippet>883</a>/// Boxed standalone records and arrays store a heap pointer in `slot`; reads allocate a fresh
+<a href=#884 id=884 data-nosnippet>884</a>/// box via [`crate::bf_rt_alloc_box`] before writing into its payload, while writes read out of
+<a href=#885 id=885 data-nosnippet>885</a>/// the existing box's payload. Arrays whose elements carry destructors are traversed
+<a href=#886 id=886 data-nosnippet>886</a>/// element-by-element so nested boxed composites convert between standalone and inline strides.
+<a href=#887 id=887 data-nosnippet>887</a></span><span class="kw">unsafe fn </span>transfer(inline: <span class="kw-2">*mut </span>u8, flat: <span class="kw-2">&amp;</span>TypeOps, slot: <span class="kw-2">*mut </span>u8, normal: <span class="kw-2">&amp;</span>TypeOps, write: bool) {
+<a href=#888 id=888 data-nosnippet>888</a>    <span class="kw">unsafe </span>{
+<a href=#889 id=889 data-nosnippet>889</a>        <span class="kw">let </span>(offset, size) = <span class="kw">match </span>normal.trace {
+<a href=#890 id=890 data-nosnippet>890</a>            <span class="kw">crate</span>::Trace::Record =&gt; {
+<a href=#891 id=891 data-nosnippet>891</a>                <span class="kw">let </span>d = <span class="kw-2">&amp;*</span>(normal.extra <span class="kw">as </span><span class="kw-2">*const </span>RecordOpsDesc);
+<a href=#892 id=892 data-nosnippet>892</a>                (d.payload_offset, d.alloc_size)
+<a href=#893 id=893 data-nosnippet>893</a>            }
+<a href=#894 id=894 data-nosnippet>894</a>            <span class="kw">crate</span>::Trace::Array =&gt; {
+<a href=#895 id=895 data-nosnippet>895</a>                <span class="kw">let </span>d = <span class="kw-2">&amp;*</span>(normal.extra <span class="kw">as </span><span class="kw-2">*const </span>ArrayOpsDesc);
+<a href=#896 id=896 data-nosnippet>896</a>                (d.payload_offset, d.alloc_size)
+<a href=#897 id=897 data-nosnippet>897</a>            }
+<a href=#898 id=898 data-nosnippet>898</a>            <span class="kw">_ </span>=&gt; (<span class="number">0</span>, <span class="number">0</span>),
+<a href=#899 id=899 data-nosnippet>899</a>        };
+<a href=#900 id=900 data-nosnippet>900</a>        <span class="kw">let </span>data = <span class="kw">if </span>size == <span class="number">0 </span>{
+<a href=#901 id=901 data-nosnippet>901</a>            slot
+<a href=#902 id=902 data-nosnippet>902</a>        } <span class="kw">else </span>{
+<a href=#903 id=903 data-nosnippet>903</a>            <span class="kw">let </span>p = slot.cast::&lt;<span class="kw-2">*mut </span>u8&gt;();
+<a href=#904 id=904 data-nosnippet>904</a>            <span class="kw">if </span>!write {
+<a href=#905 id=905 data-nosnippet>905</a>                p.write(<span class="kw">crate</span>::bf_rt_alloc_box(size, <span class="number">16</span>))
+<a href=#906 id=906 data-nosnippet>906</a>            }
+<a href=#907 id=907 data-nosnippet>907</a>            p.read().add(offset)
+<a href=#908 id=908 data-nosnippet>908</a>        };
+<a href=#909 id=909 data-nosnippet>909</a>        <span class="kw">if </span><span class="macro">matches!</span>(normal.trace, <span class="kw">crate</span>::Trace::Array) {
+<a href=#910 id=910 data-nosnippet>910</a>            <span class="kw">let </span>a = <span class="kw-2">&amp;*</span>(normal.extra <span class="kw">as </span><span class="kw-2">*const </span>ArrayOpsDesc);
+<a href=#911 id=911 data-nosnippet>911</a>            <span class="kw">let </span>b = <span class="kw-2">&amp;*</span>(flat.extra <span class="kw">as </span><span class="kw-2">*const </span>ArrayOpsDesc);
+<a href=#912 id=912 data-nosnippet>912</a>            <span class="comment">// Elements with a drop hook may themselves be boxed composites needing per-element
+<a href=#913 id=913 data-nosnippet>913</a>            // conversion between `a.stride` (standalone) and `b.stride` (inline).
+<a href=#914 id=914 data-nosnippet>914</a>            </span><span class="kw">if </span>(<span class="kw-2">*</span>a.elem_ops).drop_fn.is_some() {
+<a href=#915 id=915 data-nosnippet>915</a>                <span class="kw">for </span>j <span class="kw">in </span><span class="number">0</span>..a.len {
+<a href=#916 id=916 data-nosnippet>916</a>                    transfer(
+<a href=#917 id=917 data-nosnippet>917</a>                        inline.add(j * b.stride),
+<a href=#918 id=918 data-nosnippet>918</a>                        <span class="kw-2">&amp;*</span>b.elem_ops,
+<a href=#919 id=919 data-nosnippet>919</a>                        data.add(j * a.stride),
+<a href=#920 id=920 data-nosnippet>920</a>                        <span class="kw-2">&amp;*</span>a.elem_ops,
+<a href=#921 id=921 data-nosnippet>921</a>                        write,
+<a href=#922 id=922 data-nosnippet>922</a>                    )
+<a href=#923 id=923 data-nosnippet>923</a>                }
+<a href=#924 id=924 data-nosnippet>924</a>                <span class="kw">return</span>;
+<a href=#925 id=925 data-nosnippet>925</a>            }
+<a href=#926 id=926 data-nosnippet>926</a>        }
+<a href=#927 id=927 data-nosnippet>927</a>        <span class="kw">if </span>write {
+<a href=#928 id=928 data-nosnippet>928</a>            ptr::copy_nonoverlapping(data, inline, flat.size)
+<a href=#929 id=929 data-nosnippet>929</a>        } <span class="kw">else </span>{
+<a href=#930 id=930 data-nosnippet>930</a>            ptr::copy_nonoverlapping(inline, data, flat.size)
+<a href=#931 id=931 data-nosnippet>931</a>        }
+<a href=#932 id=932 data-nosnippet>932</a>    }
+<a href=#933 id=933 data-nosnippet>933</a>}
 </code></pre></div></section></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
   <a class="bf-brand" data-bf-href="index.html" href="index.html">
     <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">

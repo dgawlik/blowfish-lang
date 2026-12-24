@@ -38,8 +38,8 @@ bf build sum.bf --release -o sum.exe
 ## Practical Performance Habits
 
 1. **Release builds & overflow mode:** Use `bf build --release` for Cranelift optimizations and wrapping integer arithmetic (add `--checked-overflow` if you want checked integer traps in release too).
-2. **Preallocate buffers and vectors:** Use `Vec.with_capacity[T](n)` and `Bytes.with_capacity(n)` inside hot loops. Build large strings incrementally in a `Bytes` buffer and call `Str.from_utf8(out)` once rather than concatenating `s = s + part` in a loop.
-3. **Compact retained slices:** `Bytes.slice(...)` is O(1) zero-copy, so call `.compact()` before inserting small slices into a long-lived `Map` or `Vec` so they do not pin a multi-megabyte parent buffer.
-4. **Drop snapshots before mutating:** Finish reading aliases before modifying a `mut` collection or record so Perceus keeps `header == 1` and reuses memory in place (verify with `testing.rc_stats`).
-5. **Isolate worker state & bound mailboxes:** Give each `spawn(inbox, cap: N)` worker its own local accumulator and send coarse `Bytes` chunks over a bounded mailbox rather than tiny per-line messages.
+2. **Preallocate buffers and vectors:** Use `Vec.with_capacity[T](n)` and `Buffer.with_capacity(n)` inside hot loops. Build large strings incrementally in a `Buffer` and call `out.to_str_utf8()` once rather than concatenating `s = s + part` in a loop.
+3. **Avoid pinning oversized buffers:** `Array[u8].slice(range)` copies only the requested sub-range into a compact `Array[u8]`, so small extracted keys never keep multi-megabyte input blocks alive.
+4. **Drop snapshots before mutating:** Finish reading aliases before modifying a `mut` array, collection, or record so Perceus keeps `header == 1` and reuses memory in place via FBIP tokens (verify with `testing.rc_stats` and `bf dump perceus`).
+5. **Isolate worker state & bound mailboxes:** Give each `spawn(inbox, cap: N)` worker its own local accumulator and send coarse `Array[u8]` chunks over a bounded mailbox rather than tiny per-line messages.
 6. **Keep exact hot math in integers:** Accumulating scaled integers (such as tenths of a degree) avoids float parsing and rounding overhead on tight loops.

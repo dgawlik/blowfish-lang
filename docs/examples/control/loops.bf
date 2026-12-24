@@ -22,7 +22,7 @@ effect fn main() {
     hits.push(10)
     hits.push(20)
     let mut popped = 0
-    while let #Ok(v) = hits.pop() {
+    while let #Ok(v) = hits.try_pop() {
         popped = popped + v
     }
 

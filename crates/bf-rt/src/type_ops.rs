@@ -4,13 +4,13 @@
 //! let the Blowfish runtime perform reference-count management (`dup`/`drop`), structural
 //! equality (`==`), hashing (`hash`), string formatting (`to_str`), copy-on-write array
 //! updates, Perceus reuse, and cross-thread transfer traversal ([`crate::Trace`]) on any
-//! concrete type—including arbitrarily nested `Vec[T]`, `Map[K, V]`, `RawVal[T]`, `T?`,
+//! concrete type—including arbitrarily nested `Array[T]`, `RawVal[T]`, `T?`,
 //! structural/nominal variants, records, tuples, fixed-size arrays, nominal newtypes,
 //! closures, dynamic objects, and weak references.
 //!
 //! # Architecture
 //! - **Static primitives**: Pre-built `OPS_*` descriptors for integers, floats, `bool`, `char`,
-//!   unit, `Str`, `Bytes`, and [`RcStats`].
+//!   unit, `Str`, and [`RcStats`].
 //! - **Composite descriptors**: `#[repr(C)]` metadata tables ([`VariantOpsDesc`],
 //!   [`RecordOpsDesc`], [`ArrayOpsDesc`], [`NewtypeOpsDesc`], [`ClosureEnvOpsDesc`]) stored in
 //!   [`TypeOps::extra`], paired with constructors (`make_*_ops`). In practice, these graphs
@@ -25,12 +25,13 @@
 //!   allocation/reuse (`bf_rt_box_*`, `bf_rt_boxed_*`), closure cleanup/formatting, and generic
 //!   `TypeOps` dispatch (`bf_rt_ops_*`).
 
-use crate::bytes_rt::{BfBytes, bf_rt_bytes_eq, bf_rt_bytes_hash, bf_rt_bytes_to_str};
+use crate::array_rt::{
+    bf_rt_array_drop, bf_rt_array_eq, bf_rt_array_hash, bf_rt_array_to_str,
+};
 use crate::hash::{
     SipHash13, bf_rt_hash_combine, bf_rt_hash_f32, bf_rt_hash_f64, bf_rt_hash_u128,
     bf_rt_hash_u64, bf_rt_hash_unit,
 };
-use crate::map_rt::{bf_rt_map_drop, bf_rt_map_eq, bf_rt_map_hash, bf_rt_map_to_str};
 use crate::mem::{
     BfBufHeader, BfHeader, RcStats, align_up, bf_alloc, bf_free, bf_rt_rc_dup,
     bf_rt_record_fbip_reuse,
@@ -42,7 +43,6 @@ use crate::str_rt::{
     bf_rt_str_eq, bf_rt_str_hash, bf_rt_u64_to_str, bf_rt_u128_to_str, bf_rt_unit_to_str,
     str_as_rust,
 };
-use crate::vec_rt::{bf_rt_vec_drop, bf_rt_vec_eq, bf_rt_vec_hash, bf_rt_vec_to_str};
 use std::ptr;
 
 /// C-ABI runtime type descriptor (vtable + layout + transfer metadata) for a single value type.
@@ -486,40 +486,6 @@ pub static OPS_STR: TypeOps = TypeOps {
     extra: 0,
 };
 
-// `Bytes` TypeOps (`BfBytes`, 24 bytes); `BfBytes.buf` shares `BfBufHeader` with `Str`.
-unsafe extern "C" fn bytes_elem_dup(p: *const u8, _: *const TypeOps) {
-    let b = unsafe { &*(p as *const BfBytes) };
-    unsafe { bf_rt_str_dup(b.buf) };
-}
-unsafe extern "C" fn bytes_elem_drop(p: *mut u8, _: *const TypeOps) {
-    let b = unsafe { &*(p as *const BfBytes) };
-    unsafe { bf_rt_str_drop(b.buf) };
-}
-unsafe extern "C" fn bytes_elem_eq(a: *const u8, b: *const u8, _: *const TypeOps) -> u8 {
-    unsafe { bf_rt_bytes_eq(a as *const BfBytes, b as *const BfBytes) }
-}
-unsafe extern "C" fn bytes_elem_hash(a: *const u8, _: *const TypeOps) -> u64 {
-    unsafe { bf_rt_bytes_hash(a as *const BfBytes) }
-}
-unsafe extern "C" fn bytes_elem_to_str(a: *const u8, _: *const TypeOps) -> *mut BfBufHeader {
-    unsafe { bf_rt_bytes_to_str(a as *const BfBytes) }
-}
-
-/// Static [`TypeOps`] descriptor for the unboxed 24-byte [`BfBytes`] slice view.
-pub static OPS_BYTES: TypeOps = TypeOps {
-    trace: crate::Trace::Buffer,
-    size: std::mem::size_of::<BfBytes>(),
-    align: std::mem::align_of::<BfBytes>(),
-    dup_fn: Some(bytes_elem_dup),
-    drop_fn: Some(bytes_elem_drop),
-    eq_fn: bytes_elem_eq,
-    hash_fn: bytes_elem_hash,
-    to_str_fn: bytes_elem_to_str,
-    inner_a: ptr::null(),
-    inner_b: ptr::null(),
-    extra: 0,
-};
-
 // `RcStats` TypeOps (48 bytes)
 unsafe extern "C" fn rc_stats_eq(a: *const u8, b: *const u8, _: *const TypeOps) -> u8 {
     let sa = unsafe { *(a as *const RcStats) };
@@ -561,96 +527,49 @@ pub static OPS_RC_STATS: TypeOps = TypeOps {
 };
 
 // -----------------------------------------------------------------------------
-// Generic container / composite TypeOps constructors (Vec, Map, RawVal, Nullable, Variant, Range)
+// Generic container / composite TypeOps constructors (Array, RawVal, Nullable, Variant, Range)
 // -----------------------------------------------------------------------------
 
-unsafe extern "C" fn vec_elem_dup(p: *const u8, _: *const TypeOps) {
+unsafe extern "C" fn dyn_array_elem_dup(p: *const u8, _: *const TypeOps) {
     let ptr = unsafe { *(p as *const *mut BfHeader) };
     unsafe { bf_rt_rc_dup(ptr) };
 }
-unsafe extern "C" fn vec_elem_drop(p: *mut u8, ops: *const TypeOps) {
+unsafe extern "C" fn dyn_array_elem_drop(p: *mut u8, ops: *const TypeOps) {
     let ptr = unsafe { *(p as *const *mut BfBufHeader) };
     let elem_ops = unsafe { (*ops).inner_a };
-    unsafe { bf_rt_vec_drop(ptr, elem_ops) };
+    unsafe { bf_rt_array_drop(ptr, elem_ops) };
 }
-unsafe extern "C" fn vec_elem_eq(a: *const u8, b: *const u8, ops: *const TypeOps) -> u8 {
+unsafe extern "C" fn dyn_array_elem_eq(a: *const u8, b: *const u8, ops: *const TypeOps) -> u8 {
     let va = unsafe { *(a as *const *const BfBufHeader) };
     let vb = unsafe { *(b as *const *const BfBufHeader) };
     let elem_ops = unsafe { (*ops).inner_a };
-    unsafe { bf_rt_vec_eq(va, vb, elem_ops) }
+    unsafe { bf_rt_array_eq(va, vb, elem_ops) }
 }
-unsafe extern "C" fn vec_elem_hash(a: *const u8, ops: *const TypeOps) -> u64 {
+unsafe extern "C" fn dyn_array_elem_hash(a: *const u8, ops: *const TypeOps) -> u64 {
     let v = unsafe { *(a as *const *const BfBufHeader) };
     let elem_ops = unsafe { (*ops).inner_a };
-    unsafe { bf_rt_vec_hash(v, elem_ops) }
+    unsafe { bf_rt_array_hash(v, elem_ops) }
 }
-unsafe extern "C" fn vec_elem_to_str(a: *const u8, ops: *const TypeOps) -> *mut BfBufHeader {
+unsafe extern "C" fn dyn_array_elem_to_str(a: *const u8, ops: *const TypeOps) -> *mut BfBufHeader {
     let v = unsafe { *(a as *const *const BfBufHeader) };
     let elem_ops = unsafe { (*ops).inner_a };
-    unsafe { bf_rt_vec_to_str(v, elem_ops) }
+    unsafe { bf_rt_array_to_str(v, elem_ops) }
 }
 
-/// Constructs a [`TypeOps`] descriptor for `Vec[T]`, storing `elem_ops` in [`TypeOps::inner_a`].
-///
-/// The returned descriptor represents a `*mut BfBufHeader` handle and must not outlive `elem_ops`.
-pub fn make_vec_ops(elem_ops: *const TypeOps) -> TypeOps {
+/// Constructs a [`TypeOps`] descriptor for runtime-sized `Array[T]`, storing `elem_ops` in
+/// [`TypeOps::inner_a`].
+pub fn make_dyn_array_ops(elem_ops: *const TypeOps) -> TypeOps {
     TypeOps {
-        trace: crate::Trace::Vector,
+        trace: crate::Trace::DynArray,
         size: std::mem::size_of::<*mut BfBufHeader>(),
         align: std::mem::align_of::<*mut BfBufHeader>(),
-        dup_fn: Some(vec_elem_dup),
-        drop_fn: Some(vec_elem_drop),
-        eq_fn: vec_elem_eq,
-        hash_fn: vec_elem_hash,
-        to_str_fn: vec_elem_to_str,
+        dup_fn: Some(dyn_array_elem_dup),
+        drop_fn: Some(dyn_array_elem_drop),
+        eq_fn: dyn_array_elem_eq,
+        hash_fn: dyn_array_elem_hash,
+        to_str_fn: dyn_array_elem_to_str,
         inner_a: elem_ops,
         inner_b: ptr::null(),
-        extra: 0,
-    }
-}
-
-unsafe extern "C" fn map_elem_dup(p: *const u8, _: *const TypeOps) {
-    let ptr = unsafe { *(p as *const *mut BfHeader) };
-    unsafe { bf_rt_rc_dup(ptr) };
-}
-unsafe extern "C" fn map_elem_drop(p: *mut u8, ops: *const TypeOps) {
-    let ptr = unsafe { *(p as *const *mut BfBufHeader) };
-    let (k_ops, v_ops) = unsafe { ((*ops).inner_a, (*ops).inner_b) };
-    unsafe { bf_rt_map_drop(ptr, k_ops, v_ops) };
-}
-unsafe extern "C" fn map_elem_eq(a: *const u8, b: *const u8, ops: *const TypeOps) -> u8 {
-    let ma = unsafe { *(a as *const *const BfBufHeader) };
-    let mb = unsafe { *(b as *const *const BfBufHeader) };
-    let (k_ops, v_ops) = unsafe { ((*ops).inner_a, (*ops).inner_b) };
-    unsafe { bf_rt_map_eq(ma, mb, k_ops, v_ops) }
-}
-unsafe extern "C" fn map_elem_hash(a: *const u8, ops: *const TypeOps) -> u64 {
-    let m = unsafe { *(a as *const *const BfBufHeader) };
-    let (k_ops, v_ops) = unsafe { ((*ops).inner_a, (*ops).inner_b) };
-    unsafe { bf_rt_map_hash(m, k_ops, v_ops) }
-}
-unsafe extern "C" fn map_elem_to_str(a: *const u8, ops: *const TypeOps) -> *mut BfBufHeader {
-    let m = unsafe { *(a as *const *const BfBufHeader) };
-    let (k_ops, v_ops) = unsafe { ((*ops).inner_a, (*ops).inner_b) };
-    unsafe { bf_rt_map_to_str(m, k_ops, v_ops) }
-}
-
-/// Constructs a [`TypeOps`] descriptor for `Map[K, V]`, storing `k_ops` and `v_ops` in
-/// [`TypeOps::inner_a`] and [`TypeOps::inner_b`].
-///
-/// Both child descriptors must outlive every use of the returned [`TypeOps`].
-pub fn make_map_ops(k_ops: *const TypeOps, v_ops: *const TypeOps) -> TypeOps {
-    TypeOps {
-        trace: crate::Trace::Map,
-        size: std::mem::size_of::<*mut BfBufHeader>(),
-        align: std::mem::align_of::<*mut BfBufHeader>(),
-        dup_fn: Some(map_elem_dup),
-        drop_fn: Some(map_elem_drop),
-        eq_fn: map_elem_eq,
-        hash_fn: map_elem_hash,
-        to_str_fn: map_elem_to_str,
-        inner_a: k_ops,
-        inner_b: v_ops,
         extra: 0,
     }
 }
@@ -1521,6 +1440,80 @@ pub extern "C" fn bf_rt_array_oob_trap(idx: usize, len: usize) -> ! {
     crate::panic_str(&format!(
         "array index out of bounds: index {idx} >= length {len}"
     ))
+}
+
+/// Perceus FBIP `DropReuse` step for a heap-boxed fixed-size array `[T; N]` (`> 32B`).
+///
+/// Consumes `arr_ptr` and returns a linear writable buffer token:
+/// - Fast path (`header == 1`): records an FBIP reuse via [`bf_rt_record_fbip_reuse`] and
+///   returns `arr_ptr` in-place with zero heap allocations.
+/// - Slow path (`header != 1`): allocates a fresh `header = 1` array of `desc.alloc_size` bytes,
+///   copies and retains all `desc.len` elements, releases `arr_ptr`, and returns the fresh buffer.
+///
+/// # Safety
+/// `arr_ptr` must be a valid owned boxed array described by `ops`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_boxed_array_reuse_prepare(
+    arr_ptr: *mut u8,
+    ops: *const TypeOps,
+) -> *mut u8 {
+    let desc = unsafe { &*((*ops).extra as *const ArrayOpsDesc) };
+    let eops = unsafe { &*desc.elem_ops };
+    let hdr = unsafe { crate::weak::header(arr_ptr.cast()) };
+    if hdr == 1 {
+        bf_rt_record_fbip_reuse();
+        return arr_ptr;
+    }
+    let new_ptr = unsafe { bf_alloc(desc.alloc_size, eops.align.max(8)) };
+    unsafe {
+        *(new_ptr as *mut i64) = 1;
+        let src_base = arr_ptr.add(desc.payload_offset);
+        let dst_base = new_ptr.add(desc.payload_offset);
+        if desc.len > 0 && desc.stride > 0 {
+            ptr::copy_nonoverlapping(src_base, dst_base, desc.len * desc.stride);
+        }
+        if eops.dup_fn.is_some() {
+            for i in 0..desc.len {
+                eops.dup_elem(dst_base.add(i * desc.stride));
+            }
+        }
+        bf_rt_box_drop(arr_ptr, ops);
+    }
+    new_ptr
+}
+
+/// Perceus FBIP `AllocReuseArray` step for a heap-boxed fixed-size array `[T; N]` (`> 32B`).
+///
+/// Consumes the linear reuse token from [`bf_rt_boxed_array_reuse_prepare`] and owned `*val`,
+/// bounds-checks `idx < desc.len`, drops the displaced element at `idx`, moves `*val` into
+/// `idx`, and returns the updated boxed array handle.
+///
+/// # Panics
+/// Traps via [`bf_rt_array_oob_trap`] if `idx >= desc.len`.
+///
+/// # Safety
+/// `tok` must be a uniquely writable boxed-array token from [`bf_rt_boxed_array_reuse_prepare`],
+/// and `val` must point to an initialized owned element matching `desc.elem_ops`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_boxed_array_write_reuse(
+    tok: *mut u8,
+    idx: usize,
+    val: *const u8,
+    ops: *const TypeOps,
+) -> *mut u8 {
+    let desc = unsafe { &*((*ops).extra as *const ArrayOpsDesc) };
+    if idx >= desc.len {
+        bf_rt_array_oob_trap(idx, desc.len);
+    }
+    let eops = unsafe { &*desc.elem_ops };
+    let slot = unsafe { tok.add(desc.payload_offset + idx * desc.stride) };
+    unsafe {
+        eops.drop_elem(slot);
+        if eops.size > 0 {
+            ptr::copy_nonoverlapping(val, slot, eops.size);
+        }
+    }
+    tok
 }
 
 /// CoW element write `arr[idx] = val` on a Perceus-boxed fixed-size array `[T; N]` (`> 32B`).

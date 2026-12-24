@@ -49,11 +49,11 @@ effect fn test_bad_rows_and_empty_input() {
 // Only the global mean should round, including negative ties.
 effect fn test_round_robin() {
     let path = "one-brc-" + rand.u64().to_str() + ".txt"
-    let mut bytes = Bytes.new()
+    let mut bytes = Buffer.new()
     for i in 0..127 {
-        bytes.append(b"A;0.0\nA;0.1\nA;0.0\nB;-9.9\nB;-9.8\n")
+        bytes.extend_from_array(b"A;0.0\nA;0.1\nA;0.0\nB;-9.9\nB;-9.8\n")
     }
-    fs.write_bytes(path, bytes)?
+    fs.write_bytes(path, bytes.to_array())?
     let expected = "\{A=0.0/0.0/0.1, B=-9.9/-9.8/-9.8}"
     for workers in [1, 2, 3, 8, 12] {
         for size in [11, 64, 257, 8192] {

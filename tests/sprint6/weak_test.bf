@@ -48,15 +48,19 @@ fn test_immortal() {
 }
 
 fn test_bytes_view() {
-    let bytes = Bytes.from("ab" + "cdef")
-    let a = Weak.new(bytes.slice(1..4)?)
-    let b = Weak.new(bytes.slice(2..5)?)
-    let c = Weak.new(bytes.slice(1..4)?)
+    let bytes = ("ab" + "cdef").as_bytes()
+    let slice_a = bytes.slice(1..4)
+    let slice_b = bytes.slice(2..5)
+    let a = Weak.new(slice_a)
+    let b = Weak.new(slice_b)
+    let c = Weak.new(slice_a)
     testing.assert(a != b)?
     testing.assert_eq(a, c)?
     testing.assert_eq(hash(a), hash(c))?
     testing.assert_eq(a.upgrade() ?? b"", b"bcd")?
     testing.assert_eq(b.upgrade() ?? b"", b"cde")?
+    testing.assert_eq(slice_a, b"bcd")?
+    testing.assert_eq(slice_b, b"cde")?
     testing.assert_eq(bytes.len(), 6)?
     #Ok(())
 }

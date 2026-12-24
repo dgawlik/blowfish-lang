@@ -23,7 +23,7 @@ effect fn main() {
         let reading: Reading = { degrees: 7, name: "Oslo" }
         let mut fields = http.headers()
         fields.push(("Content-Type", "application/json"))
-        let body = Bytes.from(json.try_encode(reading)?)
+        let body = (json.try_encode(reading)?).as_bytes()
         http.respond(peer, req, 200, fields, body)?
     } else {
         http.respond(peer, req, 404, http.headers(), b"Not found")?

@@ -61,9 +61,9 @@ body > .bf-internals-bar {
 </script>
 
 </head><body class="rustdoc fn"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">parse_source</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../bf/index.html">bf</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="index.html">bf</a></div><h1>Function <span class="fn">parse_<wbr>source</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/bf/main.rs.html#336-343">Source</a> </span></div><pre class="rust item-decl"><code>pub(crate) fn parse_source(
-    db: &amp;SourceDb,
-    id: SourceId,
-    diags: &amp;mut DiagnosticBag,
+    db: &amp;<a class="struct" href="../bf_diagnostics/struct.SourceDb.html" title="struct bf_diagnostics::SourceDb">SourceDb</a>,
+    id: <a class="struct" href="../bf_diagnostics/struct.SourceId.html" title="struct bf_diagnostics::SourceId">SourceId</a>,
+    diags: &amp;mut <a class="struct" href="../bf_diagnostics/struct.DiagnosticBag.html" title="struct bf_diagnostics::DiagnosticBag">DiagnosticBag</a>,
 ) -&gt; Program</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Lexes and parses a single source file registered in <code>db</code>.</p>
 <p>When <code>BF_STRIP_DOCS</code> is set (from <code>--strip-docs</code>), doc comment and module
 doc tokens are removed prior to parsing so documentation text does not enter

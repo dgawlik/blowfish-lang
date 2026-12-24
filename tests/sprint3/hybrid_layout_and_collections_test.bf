@@ -113,13 +113,13 @@ fn test_fixed_arrays_unboxed_boxed_cow_and_oob() {
 }
 
 fn test_collections_of_sprint3_composites_and_boxed_pop() {
-    // `Vec[Rec32]`: `pop()` returns `[#Ok(Rec32) | #Empty]` which is 40B > 32B -> BOXED VARIANT!
+    // `Vec[Rec32]`: `pop()` returns `Rec32?` (32B payload + tag -> > 32B boxed/multi-word)
     let mut vr: Vec[Rec32] = Vec.new()
     vr.push(Rec32 { a: 1, b: 2, c: 3, d: 4 })
     vr.push(Rec32 { a: 5, b: 6, c: 7, d: 8 })
     match vr.pop() {
-        #Ok(r) => testing.assert_eq(r.a + r.d, 13)?,
-        #Empty => testing.fail("expected #Ok")?,
+        null => testing.fail("expected non-null")?,
+        r => testing.assert_eq(r.a + r.d, 13)?,
     }
     testing.assert_eq(vr.len(), 1)?
 
@@ -173,19 +173,19 @@ fn take_first(v: [#Pair(Str, Str) | #Empty]) -> Str {
     }
 }
 
-fn take_boxed(v: [#View(Bytes) | #Wide(Int, Int, Int, Int)]) -> Bytes {
+fn take_boxed(v: [#View(Buffer) | #Wide(Int, Int, Int, Int)]) -> Buffer {
     match v {
         #View(view) => view
-        #Wide(_, _, _, _) => b""
+        #Wide(_, _, _, _) => Buffer.new()
     }
 }
 
 fn test_payload_ownership() {
     testing.assert_eq(take_first(#Pair("a" + "b", "c" + "d")), "ab")?
-    let boxed: [#View(Bytes) | #Wide(Int, Int, Int, Int)] = #View(Bytes.from("keep"))
+    let boxed: [#View(Buffer) | #Wide(Int, Int, Int, Int)] = #View(Buffer.from_str("keep"))
     let mut copy = take_boxed(boxed)
     copy.push(0x21)
-    testing.assert_eq(copy, b"keep!")?
-    testing.assert_eq(take_boxed(boxed), b"keep")?
+    testing.assert_eq(copy.to_array(), b"keep!")?
+    testing.assert_eq(take_boxed(boxed).to_array(), b"keep")?
     #Ok(())
 }

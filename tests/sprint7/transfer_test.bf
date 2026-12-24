@@ -1,14 +1,14 @@
 use std::testing
 use std::mem::{Weak, RawVal}
 
-type Bundle = { first: Vec[Str], second: Map[Str, Bytes], weak: Weak[RawVal[Str]] }
+type Bundle = { first: Vec[Str], second: Map[Str, Array[u8]], weak: Weak[RawVal[Str]] }
 
 effect fn test_composite_return() {
     let source = RawVal.alloc("referent" + "!")
     let mut list = Vec.new[Str]()
     list.push("item" + "!")
-    let mut map = Map.new[Str, Bytes]()
-    map.insert("key", Bytes.from("ab" + "cdef"))
+    let mut map = Map.new[Str, Array[u8]]()
+    map.insert("key", ("ab" + "cdef").as_bytes())
     let packet = Bundle { first: list, second: map, weak: Weak.new(source) }
     let worker = spawn { packet }
     let got = worker.try_join()?
@@ -37,18 +37,18 @@ effect fn test_dynamic_and_closure_capture() {
 }
 
 effect fn test_mailbox_bytes_views() {
-    let bytes = Bytes.from("abc" + "def")
-    let w: Thread[Bytes, Bytes] = spawn(q) {
+    let bytes = ("abc" + "def").as_bytes()
+    let w: Thread[Array[u8], Array[u8]] = spawn(q) {
         match q.recv() {
             #Msg(data) => {
-                let mut copy = data
+                let mut copy = Buffer.from(data)
                 copy.push(33)
-                copy
+                copy.to_array()
             }
             #Closed => b""
         }
     }
-    w.send(bytes.slice(1..4)?)?
+    w.send(bytes.slice(1..4))?
     testing.assert_eq(w.join(), b"bcd!")?
     testing.assert_eq(bytes, b"abcdef")?
     #Ok(())

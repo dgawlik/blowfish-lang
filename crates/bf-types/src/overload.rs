@@ -142,7 +142,7 @@ pub(super) fn match_ty(
             a == b || crate::widening::can_widen(&bf_hir::HirType::Float(*a), &bf_hir::HirType::Float(*b))
         }
         (Ty::Concrete(a), Ty::Concrete(b)) => a == b || crate::widening::can_widen(a, b),
-        (Ty::Vec(a), Ty::Vec(b))
+        (Ty::DynArray(a), Ty::DynArray(b))
         | (Ty::Weak(a), Ty::Weak(b))
         | (Ty::RawVal(a), Ty::RawVal(b))
         | (Ty::CheckedOverflow(a), Ty::CheckedOverflow(b)) => {
@@ -156,10 +156,6 @@ pub(super) fn match_ty(
             match_ty(subst, nominal_defs, non_null, b, tv_binds, cv_binds)
         }
         (Ty::Handle(a, ka, va), Ty::Handle(b, kb, vb)) if a == b => {
-            match_ty(subst, nominal_defs, ka, kb, tv_binds, cv_binds)
-                && match_ty(subst, nominal_defs, va, vb, tv_binds, cv_binds)
-        }
-        (Ty::Map(ka, va), Ty::Map(kb, vb)) => {
             match_ty(subst, nominal_defs, ka, kb, tv_binds, cv_binds)
                 && match_ty(subst, nominal_defs, va, vb, tv_binds, cv_binds)
         }
@@ -343,6 +339,15 @@ fn types_compatible(subst: &TypeSubst, a: &Ty, b: &Ty) -> bool {
     let ra = subst.resolve(a);
     let rb = subst.resolve(b);
     ra == rb
+        || matches!(
+            (&ra, &rb),
+            (Ty::IntLit(_), Ty::Concrete(bf_hir::HirType::Int(_)))
+                | (Ty::Concrete(bf_hir::HirType::Int(_)), Ty::IntLit(_))
+                | (Ty::IntLit(_), Ty::IntLit(_))
+                | (Ty::FloatLit(_), Ty::Concrete(bf_hir::HirType::Float(_)))
+                | (Ty::Concrete(bf_hir::HirType::Float(_)), Ty::FloatLit(_))
+                | (Ty::FloatLit(_), Ty::FloatLit(_))
+        )
 }
 
 /// Matches a receiver record's field map and openness against a parameter record pattern.
@@ -461,15 +466,11 @@ fn subst_simple_ty(
 ) -> Ty {
     match subst.resolve(ty) {
         Ty::Var(id) => tv_map.get(&id).cloned().unwrap_or(Ty::Var(id)),
-        Ty::Vec(i) => Ty::Vec(Box::new(subst_simple_ty(subst, &i, tv_map, cv_map))),
+        Ty::DynArray(i) => Ty::DynArray(Box::new(subst_simple_ty(subst, &i, tv_map, cv_map))),
         Ty::Handle(kind, a, b) => Ty::Handle(
             kind,
             Box::new(subst_simple_ty(subst, &a, tv_map, cv_map)),
             Box::new(subst_simple_ty(subst, &b, tv_map, cv_map)),
-        ),
-        Ty::Map(k, v) => Ty::Map(
-            Box::new(subst_simple_ty(subst, &k, tv_map, cv_map)),
-            Box::new(subst_simple_ty(subst, &v, tv_map, cv_map)),
         ),
         Ty::Weak(i) => Ty::Weak(Box::new(subst_simple_ty(subst, &i, tv_map, cv_map))),
         Ty::RawVal(i) => Ty::RawVal(Box::new(subst_simple_ty(subst, &i, tv_map, cv_map))),
@@ -542,7 +543,7 @@ pub(crate) fn subsumes(
         (Ty::IntLit(_), Ty::Concrete(bf_hir::HirType::Int(bf_hir::IntKind::I64)))
         | (Ty::FloatLit(_), Ty::Concrete(bf_hir::HirType::Float(bf_hir::FloatKind::F64))) => true,
         (Ty::Concrete(ca), Ty::Concrete(cb)) => ca == cb,
-        (Ty::Vec(ea), Ty::Vec(eb))
+        (Ty::DynArray(ea), Ty::DynArray(eb))
         | (Ty::Weak(ea), Ty::Weak(eb))
         | (Ty::RawVal(ea), Ty::RawVal(eb))
         | (Ty::Nullable(ea), Ty::Nullable(eb))
@@ -550,9 +551,6 @@ pub(crate) fn subsumes(
             subsumes(subst, nominal_defs, ea, eb)
         }
         (Ty::Handle(a, ka, va), Ty::Handle(b, kb, vb)) if a == b => {
-            subsumes(subst, nominal_defs, ka, kb) && subsumes(subst, nominal_defs, va, vb)
-        }
-        (Ty::Map(ka, va), Ty::Map(kb, vb)) => {
             subsumes(subst, nominal_defs, ka, kb) && subsumes(subst, nominal_defs, va, vb)
         }
         (Ty::Tuple(ea), Ty::Tuple(eb)) if ea.len() == eb.len() => ea

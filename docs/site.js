@@ -1,39 +1,22 @@
 /**
- * @fileoverview Client-side enhancements for the Blowfish Language Manual static
- * HTML pages.
+ * Client-side progressive-enhancement script for the Blowfish documentation site.
  *
- * Loaded via `<script defer src="site.js"></script>` immediately after
- * `docs/search.js` (which defines `window.chapters`). Interactive controls
- * (`#theme`, `#find`, and `.copy` buttons) start `hidden` in the static markup
- * so pages degrade gracefully without JavaScript; this script progressively
- * enables them and wires up five independent features:
- * 1. Light/dark theme toggle persisted in `localStorage` with OS fallback.
- * 2. Responsive chapter navigation drawer (`#chapters` / `#menu`).
- * 3. Scroll-spy highlighter synchronizing the right-hand outline (`aside nav`).
- * 4. Copy-to-clipboard buttons on code `<figure>` blocks with selection fallback.
- * 5. Full-text modal search (`#search`) over the precomputed `window.chapters` index.
+ * Expects the generated HTML template to provide the navigation, search modal,
+ * and theme toggle elements by ID (`#theme`, `#menu`, `#chapters`, `#search`,
+ * `#query`, `#results`, `#find`), section headings/links (`article h2`,
+ * `aside nav a`), code copy buttons (`.copy` inside `figure` containing `code`),
+ * a shortcut `<kbd>` label, and a global search index:
  *
- * Expects the standard manual page DOM IDs and landmarks produced for each
- * chapter HTML file (`#theme`, `#menu`, `#chapters`, `#search`, `#query`,
- * `#results`, `#find`, `article h2`, `aside nav a`, and `figure .copy`).
+ *   window.chapters: Array<[url: string, chapter: string, heading: string, body: string]>
+ *
+ * Controls that require JavaScript start `hidden` in markup and are revealed
+ * here so pages remain usable without scripting.
  */
 
 /**
- * Scored match produced by {@link search} from a `window.chapters` tuple
- * (`[url, chapter, heading, body]`).
+ * Shorthand wrapper around `document.getElementById`.
  *
- * @typedef {object} SearchHit
- * @property {string} url - Relative page URL and section fragment for the result link.
- * @property {string} chapter - Display title of the enclosing manual chapter.
- * @property {string} heading - Display title of the matched section heading.
- * @property {number} score - Sum of lowest matching field indexes across query terms
- *   (lower is better: heading = 0, chapter = 1, body = 2).
- */
-
-/**
- * Shorthand lookup for required page-level DOM elements by `id`.
- *
- * @param {string} id - Element identifier to retrieve from `document`.
+ * @param {string} id - Element ID to look up.
  * @returns {HTMLElement | null} The matching element, or `null` if absent.
  */
 const get = id => document.getElementById(id);
@@ -47,11 +30,9 @@ const results = get('results');
 // --- Theme switching ---
 
 /**
- * Applies the selected color theme to the document root and updates the toggle
- * button's icon glyph and pressed state for assistive technology.
+ * Applies the selected color theme to the document and updates the toggle UI.
  *
  * @param {boolean} dark - `true` to enable dark mode, `false` for light mode.
- * @returns {void}
  */
 function setTheme(dark) {
   document.documentElement.classList.toggle('dark', dark);
@@ -59,8 +40,9 @@ function setTheme(dark) {
   theme.setAttribute('aria-pressed', String(dark));
 }
 let mode;
-// Guard storage access for private browsing or restricted `file://` origins.
+// Guard localStorage access for restricted environments (e.g., private mode or file://).
 try { mode = localStorage.getItem('blowfish-theme'); } catch {}
+// Fall back to the OS color-scheme preference when no explicit choice is stored.
 setTheme(mode ? mode === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches);
 theme.hidden = false;
 theme.onclick = () => {
@@ -69,17 +51,16 @@ theme.onclick = () => {
   try { localStorage.setItem('blowfish-theme', dark ? 'dark' : 'light'); } catch {}
 };
 
-// --- Chapter navigation drawer ---
+// --- Responsive chapter drawer ---
 
 const current = nav.querySelector('[aria-current]');
 
 /**
- * Opens or closes the responsive chapter sidebar drawer, synchronizing its
- * `aria-expanded` state and scrolling the active chapter entry into view when
- * opened.
+ * Opens or closes the collapsible chapter navigation drawer and updates ARIA state.
  *
- * @param {boolean} open - `true` to display the drawer, `false` to collapse it.
- * @returns {void}
+ * When opening, scrolls the active chapter entry into view if it is clipped.
+ *
+ * @param {boolean} open - `true` to show the drawer, `false` to hide it.
  */
 function showMenu(open) {
   nav.classList.toggle('open', open);
@@ -87,40 +68,41 @@ function showMenu(open) {
   if (open) current.scrollIntoView({block: 'nearest'});
 }
 menu.onclick = () => showMenu(!nav.classList.contains('open'));
+// Dismiss the drawer when clicking outside both the nav panel and its trigger button.
 document.addEventListener('click', event => {
   if (!nav.contains(event.target) && !menu.contains(event.target)) showMenu(false);
 });
-// Center the active chapter link on initial load when it starts below the fold.
+// Center the active chapter in the sidebar scroll container on initial load if below the fold.
 if (current.offsetTop > nav.clientHeight) nav.scrollTop = current.offsetTop - nav.clientHeight / 2;
 
-// --- Scroll-spy page outline ---
+// --- Page outline scroll-spy ---
 
 const headings = [...document.querySelectorAll('article h2')];
 const links = [...document.querySelectorAll('aside nav a')];
 
 /**
- * Highlights the right-hand "On this page" link corresponding to the section
- * currently in view.
+ * Highlights the table-of-contents link matching the section currently in view.
  *
- * Tracks the last `article h2` whose top edge has scrolled within 140px of the
- * viewport top so the active indicator accounts for the sticky header height.
- * Assumes `headings` and `links` appear in matching document order.
- *
- * @returns {void}
+ * Tracks the last `article h2` that has scrolled above the sticky-header threshold,
+ * and forces the final entry active at the bottom of the document so short trailing
+ * sections remain selectable.
  */
 function outline() {
   let index = 0;
+  // 140px offset clears the sticky header so the active section switches as headings arrive.
   headings.forEach((h, i) => { if (h.getBoundingClientRect().top < 140) index = i; });
-  // Allow a 3px rounding margin for sub-pixel layouts and browser zoom so the final section activates at page bottom.
+  // 3px tolerance absorbs sub-pixel scroll rounding when pinned at the bottom of the page.
   if (innerHeight + scrollY >= document.documentElement.scrollHeight - 3) index = headings.length - 1;
   links.forEach((a, i) => a.classList.toggle('active', index === i));
 }
-// Mark the listener passive so the browser can scroll without waiting for JS execution.
+// Passive listener prevents scroll blocking since outline() never calls preventDefault().
 window.addEventListener('scroll', outline, {passive: true});
 outline();
 
 // --- Code-block copy buttons ---
 
+// Reveal copy controls and attach clipboard handlers with a selection fallback for
+// insecure origins or environments where Clipboard API permissions are denied.
 for (const button of document.querySelectorAll('.copy')) {
   button.hidden = false;
   button.onclick = async () => {
@@ -129,7 +111,6 @@ for (const button of document.querySelectorAll('.copy')) {
       await navigator.clipboard.writeText(code.textContent);
       button.textContent = 'Copied';
     } catch {
-      // Fallback for insecure or restricted contexts where the Clipboard API is denied.
       const selection = getSelection();
       selection.selectAllChildren(code);
       button.textContent = 'Selected';
@@ -138,30 +119,25 @@ for (const button of document.querySelectorAll('.copy')) {
   };
 }
 
-// --- Full-text manual search modal ---
+// --- Client-side documentation search ---
 
 /**
- * Filters and renders `window.chapters` entries matching the current search
- * input inside `#results`.
+ * Filters `window.chapters` against the current `#query` input and renders results.
  *
- * Every whitespace-delimited query term must match at least one tuple field
- * (`heading`, `chapter`, or `body`, case-insensitive). Hits are ranked by the
- * sum of each term's best (lowest) matching field index, placing headings ahead
- * of chapter titles and body prose. When the query is empty, only top-level
- * chapter overview entries (`chapter === heading`) are listed. At most 30
- * results are rendered, exclusively via `textContent` to prevent HTML injection
- * from index strings.
+ * Uses case-insensitive AND matching across whitespace-separated terms. An empty
+ * query lists top-level chapter entries (`chapter === heading`) as a quick index.
+ * Ranking prioritizes heading hits (0) over chapter titles (1) over body text (2);
+ * entries missing any term are excluded. Results are capped at 30 items and
+ * inserted strictly as plain text via DOM APIs to avoid HTML injection.
  *
- * @returns {void}
+ * Side effects: mutates `#results` children, text content, and scroll position.
  */
-// Rank headings ahead of code and prose. Only plain text goes into results.
 function search() {
   const terms = query.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
-  /** @type {SearchHit[]} */
   const hits = [];
   for (const [url, chapter, heading, body] of window.chapters) {
-    // Empty queries double as a quick chapter directory.
     if (!terms.length && chapter !== heading) continue;
+    // Lower index means a higher-signal match: heading (0) < chapter (1) < body (2).
     const fields = [heading, chapter, body].map(s => s.toLowerCase());
     const ranks = terms.map(t => fields.findIndex(s => s.includes(t)));
     if (!ranks.includes(-1)) hits.push({url, chapter, heading, score: ranks.reduce((a,b) => a+b, 0)});
@@ -172,6 +148,7 @@ function search() {
     const a = document.createElement('a');
     a.href = hit.url;
     a.textContent = hit.heading;
+    // Show the parent chapter label only for sub-section hits to reduce visual clutter.
     if (hit.heading !== hit.chapter) {
       const label = document.createElement('small');
       label.textContent = hit.chapter;
@@ -191,12 +168,17 @@ get('find').onclick = () => {
   search();
   query.focus();
 };
-// Reflect the native macOS modifier label in the search button shortcut hint.
+// Advertise the platform-native shortcut label on macOS.
 if (/Mac/.test(navigator.platform)) document.querySelector('kbd').textContent = '⌘ K';
 query.oninput = search;
-// Dismiss the dialog when clicking the backdrop outside the modal box itself.
+// Clicking the native <dialog> backdrop delivers the event with target === modal.
 modal.onclick = event => { if (event.target === modal) modal.close(); };
-// Global keyboard shortcuts for the drawer and search modal (Escape, Ctrl/Cmd+K, Enter, and Arrow navigation).
+
+// Global keyboard shortcuts for the drawer and search modal:
+// - Escape closes the chapter drawer (native <dialog> handles Escape for the modal).
+// - Ctrl/Cmd+K opens search, or highlights the current query if already open.
+// - Enter inside #query jumps to the top result; ArrowUp/ArrowDown move focus
+//   cyclically between #query and the rendered result links.
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape') showMenu(false);
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
@@ -212,7 +194,6 @@ document.addEventListener('keydown', event => {
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault();
     const down = event.key === 'ArrowDown';
-    // Cycle focus seamlessly between the search input and result links.
     const target = event.target === query ? (down ? results.firstElementChild : results.lastElementChild)
       : (down ? event.target.nextElementSibling : event.target.previousElementSibling);
     (target || query).focus();

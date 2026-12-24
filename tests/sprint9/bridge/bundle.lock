@@ -22,7 +22,7 @@
       "possible_build_scripts_or_proc_macros": true,
       "rust_bridge": {
         "path": "ffi/bridge.rs",
-        "sha256": "8a2843d8dabed4ce3297484e53d6699eb897285526afe787bab057ba01acab76"
+        "sha256": "00dd18e60aff1c94bcc260787ffdde50506163b76106d8254558dc3247d75ea3"
       },
       "rust_crates": {
         "unicode-ident": {

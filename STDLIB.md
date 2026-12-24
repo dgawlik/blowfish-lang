@@ -10,15 +10,16 @@
 Blowfish's standard library is split into three layers:
 
 1. **Built-in Prelude (always in scope, no `use` required):**
-   - Primitive & built-in types (`Int`/`i8..u128`, `Float`/`f32`/`f64`, `Bool`, `Char`, `Str`, `Bytes`, `Unit`, `Never`, `[T; N]`, `T?`, ranges, `Vec[T]`, `Map[K, V]`, `RawVal[T]`, `Weak[T]`, `RawPtr[T]`, `Meta`, `RcStats`, OS handles `File`/`TcpStream`/`TcpListener`/`UdpSocket`/`ChildProcess`, concurrency handles `Thread[Msg, Ret]`/`Inbox[Msg]`/`Reply[R]`, and built-in iterators).
+   - Primitive & built-in types (`Int`/`i8..u128`, `Float`/`f32`/`f64`, `Bool`, `Char`, `Str`, `Unit`, `Never`, `[T; N]`, `Array[T]`, `T?`, ranges, `RawVal[T]`, `Weak[T]`, `RawPtr[T]`, `Meta`, `RcStats`, OS handles `File`/`TcpStream`/`TcpListener`/`UdpSocket`/`ChildProcess`, concurrency handles `Thread[Msg, Ret]`/`Inbox[Msg]`/`Reply[R]`, and built-in iterators `ArrayIter`, `DynArrayIter`, `StrIter`, `CharIndices`).
+   - Auto-imported pure-Blowfish collections: `Vec[T]` (`std::vec`), `Map[K, V]` (`std::map`), and `Buffer` (`std::buffer`).
    - Prelude interfaces: `From[S]`, `Eq`, `Ord`, `Display`, `Hashable`, `Index[Idx]`, `IndexMut[Idx]`.
    - Built-in free functions: `panic`, `to_str`, `hash`, `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl`, `shr`.
    - Pre-imported namespaces: `io` (`std::io`) and `testing` (`std::testing`) are pre-imported into every module automatically (explicit `use std::io` / `use std::testing` is still idiomatic and recommended).
 2. **Compiler-Intrinsic `std::*` Modules:**
-   - `std::io`, `std::collections`, `std::mem`, `std::ffi`, `std::meta`, `std::testing`, `std::proc`.
+   - `std::io`, `std::mem`, `std::ffi`, `std::meta`, `std::testing`, `std::proc`.
 3. **Embedded Blowfish-Written Modules (`stdlib/*.bf`):**
    - Compiled from real `.bf` source files embedded into `bf` and `bf-analyzer` via `crates/bf-stdlib` (override locally during development with `BF_STDLIB_DIR`):
-   - **Pure:** `std::math`, `std::ascii`, `std::str`, `std::path`, `std::iter`, `std::json`.
+   - **Pure:** `std::vec`, `std::map`, `std::buffer`, `std::collections` (re-exporting `Vec`/`Map`/`Buffer`), `std::math`, `std::ascii`, `std::str`, `std::path`, `std::iter`, `std::json`.
    - **Effectful:** `std::fs`, `std::net`, `std::http`, `std::time`, `std::rand`.
 
 > **Internal Namespace (`std::__os`):** Low-level OS intrinsics live under `std::__os` and are strictly private to `std::*` modules. Importing or calling `std::__os::*` from user code is a compile-time error (`E_PRIVATE_ITEM`).
@@ -80,8 +81,8 @@ interface IndexMut[Idx]: Index[Idx] {
   - `Display`: satisfied by every type.
   - `Eq`, `Hashable`: satisfied by every type not containing a function type or a foreign `opaque type`.
   - `Ord`: satisfied by all integers, all floats, `Char`, and `Str`.
-  - `Index` / `IndexMut`: built-in for `Vec[T]`, `[T; N]`, `Bytes` (`Idx = usize`), and `Map[K, V]` (`Idx = K`).
-  - `From[S]`: also enables `.to[Target]()` syntax (including built-in `Str.to[Bytes]()` and `[u8; N].to[Bytes]()`).
+  - `Index` / `IndexMut`: built-in for `[T; N]` and `Array[T]` (`Idx = usize`), and implemented in pure Blowfish for `Vec[T]`, `Map[K, V]`, and `Buffer`.
+  - `From[S]`: also enables `.to[Target]()` syntax (including `Vec.from(arr)`, `Buffer.from(arr)` / `Buffer.from_vec` / `Buffer.from_str`, and user `impl From`).
 
 ### 2.2 Built-in Free Functions & Universal Methods
 
@@ -103,7 +104,7 @@ Universal value methods:
 - `x.to_str() -> Str`
 - `x.hash() -> u64`
 - `x.inner() -> Inner` — unwraps non-opaque nominal newtypes and nominal ADTs (not nominal records; private outside the defining module for `opaque type`).
-- `x.to[Target]() -> Target` — invokes `Target.from(x)` (or built-in `Bytes` conversions).
+- `x.to[Target]() -> Target` — invokes `Target.from(x)` via `From`.
 
 ### 2.3 Numeric Parsing & Explicit Conversions
 
@@ -126,11 +127,11 @@ Universal value methods:
 
 ### 2.5 `Str` (Immutable UTF-8 String)
 
-Character positions and indexing operate on **Unicode scalar values** (`Char`). Use `byte_len()` or `Bytes.from(s)` for UTF-8 byte offsets.
+Character positions and indexing operate on **Unicode scalar values** (`Char`). Use `byte_len()` or `s.as_bytes()` for UTF-8 byte offsets.
 
 | Operation | Signature | Description |
 | :--- | :--- | :--- |
-| `Str.from_utf8` | `Str.from_utf8(bytes: Bytes) -> [#Ok(Str) \| #InvalidUtf8(usize)]` | Validate UTF-8; error carries failing byte index. |
+| `Str.from_utf8` | `Str.from_utf8(bytes: Array[u8]) -> [#Ok(Str) \| #InvalidUtf8(usize)]` | Validate UTF-8; error carries failing byte index. |
 | Indexing | `s[index: usize] -> Char` | Zero-based scalar lookup (traps out of bounds). |
 | `for` loop | `for c in s { ... }` | Iterates `Char` scalars linearly. |
 | `len` / `char_count` | `s.len() -> usize` / `s.char_count() -> usize` | Unicode scalar count (O(N) UTF-8 scan). |
@@ -143,71 +144,56 @@ Character positions and indexing operate on **Unicode scalar values** (`Char`). 
 | `to_uppercase` | `s.to_uppercase() -> Str` | Full Unicode uppercase mapping. |
 | `parse` | `s.parse[Int]() -> [#Ok(Int) \| #InvalidInt(Str)]` | Equivalent to `Int.parse(s)`. |
 | `parse` | `s.parse[Float]() -> [#Ok(Float) \| #InvalidFloat(Str)]` | Equivalent to `Float.parse(s)`. |
-| `to[Bytes]` | `s.to[Bytes]() -> Bytes` | View/convert UTF-8 bytes of `s`. |
+| `as_bytes` | `s.as_bytes() -> Array[u8]` | Returns UTF-8 bytes of `s` as an `Array[u8]`. |
 | `iter` / `chars` | `s.iter() -> StrIter` / `s.chars() -> StrIter` | Iterator yielding `Char`. |
 | `char_indices` | `s.char_indices() -> CharIndices` | Iterator yielding `(usize, Char)` (byte offset, scalar). |
-| `bytes` | `s.bytes() -> BytesIter` | Iterator yielding raw UTF-8 `u8` bytes. |
+| `bytes` | `s.bytes() -> DynArrayIter[u8]` | Iterator yielding raw UTF-8 `u8` bytes. |
 
-See also [`std::str`](#48-stdstr) for search, split, replace, trim, and padding helpers.
+See also [`std::str`](#411-stdstr) for search, split, replace, trim, and padding helpers.
 
-### 2.6 `Bytes` (Zero-Copy Sliceable CoW Byte Buffer)
+### 2.6 Runtime-Sized Arrays `Array[T]` (Built-in Heap Array)
+
+`Array[T]` is Blowfish's sole runtime-sized built-in collection primitive: a fixed-length-at-creation, Perceus-RC heap array whose element writes lower to explicit linear FBIP reuse tokens (`drop_reuse` → `alloc_reuse_array`). Byte literals `b"..."` evaluate to immortal `.rodata` `Array[u8]`.
 
 **Constructors:**
-- `Bytes.new() -> Bytes` — empty buffer backed by an immortal sentinel (`header == 0`, zero heap allocation).
-- `Bytes.with_capacity(capacity: usize) -> Bytes` — empty buffer with preallocated unique capacity (`header == 1`).
-- `Bytes.from(value: Str | Vec[u8] | [u8; N]) -> Bytes` — convert string bytes, byte vector, or byte array.
+- `Array.empty[T]() -> Array[T]` — empty array backed by an immortal sentinel (`header == 0`, zero heap allocation).
+- `Array.new[T](len: usize, fill: T) -> Array[T]` — allocates a length-`len` array initialized with `fill`.
+- `Array.from[T, const N: usize](fixed: [T; N]) -> Array[T]` — copies a fixed-size `[T; N]` into a heap `Array[T]`.
 
-**Read & Slice Methods:**
-- `b[index: usize] -> u8` (traps out of bounds) / `b.get(index: usize) -> u8?`
-- `b.len() -> usize`, `b.is_empty() -> Bool`
-- `b.slice(range) -> [#Ok(Bytes) | #OutOfBounds]` — O(1) zero-copy view over any range form (`lo..hi`, `lo..=hi`, `lo..`, `..hi`, `..=hi`, `..`).
-- `b.compact() -> Bytes` — copies only the visible view into a fresh exact-size buffer so retained small slices do not pin large parent buffers.
-- `b.try_to_array[const N: usize]() -> [#Ok([u8; N]) | #LengthMismatch]` — copies into a fixed `[u8; N]` iff `b.len() == N`.
-- `b.iter() -> BytesIter` (and `for byte in b { ... }`).
-- Endian decoders (all return `[#Ok(T) | #OutOfBounds]`):
-  - `b.read_u16_be(off: usize)`, `b.read_u16_le(off: usize)`
-  - `b.read_u32_be(off: usize)`, `b.read_u32_le(off: usize)`
-  - `b.read_u64_be(off: usize)`, `b.read_u64_le(off: usize)`
-  - `b.read_f32_be(off: usize)`, `b.read_f32_le(off: usize)`
-  - `b.read_f64_be(off: usize)`, `b.read_f64_le(off: usize)`
-
-**Mutation Methods (`mut self`, in-place when unique whole buffer, CoW otherwise):**
-- `b[index] = byte`
-- `b.push(mut self, byte: u8) -> Unit`
-- `b.append(mut self, other: Bytes) -> Unit`
-- `b.clear(mut self) -> Unit`
-- `b.truncate(mut self, length: usize) -> Unit`
-- Endian appenders (all return `Unit`):
-  - `b.write_u16_be(mut self, v: u16)`, `b.write_u16_le(mut self, v: u16)`
-  - `b.write_u32_be(mut self, v: u32)`, `b.write_u32_le(mut self, v: u32)`
-  - `b.write_u64_be(mut self, v: u64)`, `b.write_u64_le(mut self, v: u64)`
+**Indexing, Read & Slice Methods:**
+- `a[index: usize] -> T` (traps out of bounds), `a[index] = val` (on `mut a`; FBIP in-place when `header == 1`, CoW clone otherwise)
+- `for item in a { ... }` (CoW snapshot iteration)
+- `a.len() -> usize`, `a.is_empty() -> Bool`
+- `a.get(index: usize) -> T?`
+- `a.try_get(index: usize) -> [#Ok(T) | #OutOfBounds]` (lossless for `Array[U?]`)
+- `a.slice(range) -> Array[T]` — copies the clamped sub-range (`lo..hi`, `lo..=hi`, `lo..`, `..hi`, `..=hi`, `..`) into a fresh compact `Array[T]`.
+- `a.iter() -> DynArrayIter[T]`
 
 **Effect-Polymorphic Combinators:**
-- `b.map(f: effect<e> fn(u8) -> U) -> Vec[U]`
-- `b.filter(f: effect<e> fn(u8) -> Bool) -> Vec[u8]`
-- `b.fold(init: A, f: effect<e> fn(A, u8) -> A) -> A`
+- `a.map(f: effect<e> fn(T) -> U) -> Array[U]`
+- `a.filter(f: effect<e> fn(T) -> Bool) -> Array[T]`
+- `a.fold(init: A, f: effect<e> fn(A, T) -> A) -> A`
 
 ### 2.7 Fixed-Size Arrays `[T; N]`
 
-- Indexing: `a[i: usize] -> T`, `a[i] = v` (on `mut a`); `for x in a { ... }`
+- Indexing: `a[i: usize] -> T`, `a[i] = v` (on `mut a`; FBIP reuse token when heap-boxed `> 32`B); `for x in a { ... }`
 - `a.len() -> usize` (compile-time `N`), `a.is_empty() -> Bool`
 - `a.get(index: usize) -> T?`
 - `a.try_get(index: usize) -> [#Ok(T) | #OutOfBounds]`
 - `a.iter() -> ArrayIter[T, N]`
-- `a.to[Bytes]() -> Bytes` (when `T == u8`)
 - Effect-polymorphic combinators:
   - `a.map(f: effect<e> fn(T) -> U) -> [U; N]` (preserves fixed length `N`)
-  - `a.filter(f: effect<e> fn(T) -> Bool) -> Vec[T]`
+  - `a.filter(f: effect<e> fn(T) -> Bool) -> Array[T]`
   - `a.fold(init: A, f: effect<e> fn(A, T) -> A) -> A`
 
 ### 2.8 Ranges & Built-in Iterators
 
 - **Range types:** `Range[T]` (`a..b`), `RangeInclusive[T]` (`a..=b`), `RangeFrom[T]` (`a..`), `RangeTo[T]` (`..b`), `RangeToInclusive[T]` (`..=b`), `RangeFull` (`..`).
-- Bounded ranges (`Range[T]`, `RangeInclusive[T]`) support `for x in r`, `r.map(f) -> Vec[U]`, `r.filter(f) -> Vec[T]`, and `r.fold(init, f) -> A`.
-- **Built-in iterators** (`VecIter[T]`, `ArrayIter[T, N]`, `BytesIter`, `StrIter`, `CharIndices`) expose:
+- Bounded ranges (`Range[T]`, `RangeInclusive[T]`) support `for x in r`, `r.map(f) -> Array[U]`, `r.filter(f) -> Array[T]`, and `r.fold(init, f) -> A`.
+- **Built-in iterators** (`ArrayIter[T, N]`, `DynArrayIter[T]`, `StrIter`, `CharIndices`) expose:
   - `it.next(mut self) -> [#Next(Elem) | #Done]`
   - `it.map(f) -> Vec[U]`, `it.filter(f) -> Vec[Elem]`, `it.fold(init, f) -> A`
-- **User-defined iterators:** Any type providing UFCS `fn iter(self) -> It` and/or `fn next(mut self) -> [#Next(T) | #Done]` works directly in `for` loops and gains `.map`, `.filter`, and `.fold`.
+- **User-defined & stdlib iterators (`VecIter`, `MapIter`, etc.):** Any type providing UFCS `fn iter(self) -> It` and/or `fn next(mut self) -> [#Next(T) | #Done]` works directly in `for` loops and gains `.map`, `.filter`, and `.fold`.
 
 ---
 
@@ -227,44 +213,7 @@ Pre-imported as `io`. Every function requires `effect fn` (effect tag `io`).
 | `env_get` | `effect fn env_get(name: Str) -> [#Ok(Str) \| #IoError(Str) \| #NotFound]` | Reads environment variable `name`. |
 | `exit` | `effect fn exit(code: Int) -> Never` | Terminates process immediately (user exit codes `0..=99`). |
 
-### 3.2 `std::collections`
-
-Import via `use std::collections::{Vec, Map}` (also available directly in prelude).
-
-#### `Vec[T]`
-- **Constructors:** `Vec.new[T]() -> Vec[T]`, `Vec.with_capacity[T](capacity: usize) -> Vec[T]` (type argument optional when inferable).
-- **Indexing & iteration:** `v[i: usize] -> T`, `v[i] = val` (on `mut v`), `for item in v { ... }` (CoW snapshot iteration).
-- **Read methods:**
-  - `v.len() -> usize`, `v.cap() -> usize`, `v.is_empty() -> Bool`
-  - `v.get(index: usize) -> T?`
-  - `v.try_get(index: usize) -> [#Ok(T) | #OutOfBounds]` (unambiguous for `Vec[U?]`)
-  - `v.iter() -> VecIter[T]`
-- **Mutation methods (`mut self`, in-place when `rc == 1`, CoW otherwise):**
-  - `v.push(mut self, value: T) -> Unit`
-  - `v.pop(mut self) -> [#Ok(T) | #Empty]`
-  - `v.swap_remove(mut self, index: usize) -> [#Ok(T) | #OutOfBounds]`
-  - `v.clear(mut self) -> Unit`
-  - `v.shrink_to_fit(mut self) -> Unit`
-- **Effect-polymorphic combinators:**
-  - `v.map(f: effect<e> fn(T) -> U) -> Vec[U]`
-  - `v.filter(f: effect<e> fn(T) -> Bool) -> Vec[T]`
-  - `v.fold(init: A, f: effect<e> fn(A, T) -> A) -> A`
-
-#### `Map[K, V]`
-Requires `K` to support `Hashable` and `Eq`. Uses a per-process random SipHash seed (no `.iter()` — track keys in a `Vec` or store `Vec[(K, V)]` for deterministic iteration).
-- **Constructor:** `Map.new[K, V]() -> Map[K, V]`
-- **Indexing:** `m[k: K] -> V` (traps if absent), `m[k] = v` (on `mut m`)
-- **Read methods:**
-  - `m.len() -> usize`, `m.is_empty() -> Bool`
-  - `m.contains_key(key: K) -> Bool`
-  - `m.get(key: K) -> V?`
-  - `m.try_get(key: K) -> [#Ok(V) | #Missing]`
-- **Mutation methods (`mut self`):**
-  - `m.insert(mut self, key: K, value: V) -> Unit`
-  - `m.remove(mut self, key: K) -> [#Ok(V) | #Missing]`
-  - `m.clear(mut self) -> Unit`
-
-### 3.3 `std::mem`
+### 3.2 `std::mem`
 
 Import via `use std::mem::{RawVal, Weak}`.
 
@@ -276,12 +225,12 @@ Import via `use std::mem::{RawVal, Weak}`.
 - `r.clone() -> RawVal[T]`
 
 #### `Weak[T]` (Non-Owning Sidecar Weak Reference)
-Allowed non-null targets `T`: `Str`, `Bytes`, `Vec[U]`, `Map[K, V]`, `RawVal[U]`, `Thread[Msg, Ret]`, and `dyn Interface`.
+Allowed non-null targets `T`: `Str`, `Array[U]`, `RawVal[U]`, `Thread[Msg, Ret]`, and `dyn Interface`.
 - `Weak.new[T](target: T) -> Weak[T]`
 - `w.upgrade() -> T?` (bind once and check `!= null`)
 - `w.is_alive() -> Bool` (advisory only; do not guard `upgrade()` with `is_alive()`)
 
-### 3.4 `std::ffi`
+### 3.3 `std::ffi`
 
 Import via `use std::ffi::RawPtr`.
 
@@ -289,7 +238,7 @@ Import via `use std::ffi::RawPtr`.
 - `RawPtr[T]?` uses the `0x0` null-pointer niche and represents nullable C pointers (`T*`).
 - Safe Blowfish code cannot dereference or perform arithmetic on `RawPtr[T]`; it can only pass/return it across FFI boundaries (and format/hash/compare it).
 
-### 3.5 `std::meta` (Metadata Introspection & Compile-Time Structural Reflection)
+### 3.4 `std::meta` (Metadata Introspection & Compile-Time Structural Reflection)
 
 Import via `use std::meta`. All functions are **pure** and expanded at compile time / `.rodata`.
 
@@ -316,11 +265,11 @@ Meta = {
 Visitors must name pure, non-closure, non-associated functions declared in the same module (with non-`mut` parameters). Fallible `try_*` forms require the enclosing function to return a closed `[#Ok(V) | #Err...]` variant and propagate errors like `?`.
 
 **Shape Queries & Static Field Read:**
-- `meta.kind[T]() -> Str` — `"record"`, `"variant"`, `"newtype"`, `"opaque"`, `"tuple"`, `"array"`, `"vec"`, `"map"`, `"weak"`, `"nullable"`, `"bytes"`, `"str"`, `"unit"`, `"bool"`, `"char"`, integer/float width name (`"i8"`..`"usize"`, `"f32"`, `"f64"`), or `"other"`.
+- `meta.kind[T]() -> Str` — `"record"`, `"variant"`, `"newtype"`, `"opaque"`, `"tuple"`, `"array"`, `"dyn_array"`, `"weak"`, `"nullable"`, `"str"`, `"unit"`, `"bool"`, `"char"`, integer/float width name (`"i8"`..`"usize"`, `"f32"`, `"f64"`), or `"other"`.
 - `meta.arity[T]() -> usize` — field count (transparent record), element count (tuple / `[T; N]`), or arm count (transparent variant).
 - `meta.field_count[T]() -> usize` — field count of a transparent record.
-- `meta.field_names[T]() -> Vec[Str]` — canonical field names of a transparent record.
-- `meta.tag_names[T]() -> Vec[Str]` — canonical tag names (without `#`) of a transparent variant.
+- `meta.field_names[T]() -> Array[Str]` — canonical field names of a transparent record.
+- `meta.tag_names[T]() -> Array[Str]` — canonical tag names (without `#`) of a transparent variant.
 - `meta.field[F](record, "literal_field_name") -> F` — statically reads a named field of type `F` from a transparent record.
 
 **Type-Shape Dispatch:**
@@ -331,23 +280,23 @@ Visitors must name pure, non-closure, non-associated functions declared in the s
     - `via`: calls the matching interface impl and returns its value directly.
     - `lift`: calls the matching interface impl and wraps the result in `#Ok(...)`.
   - Fallback: `otherwise`.
-  - Shape cases: `record`, `variant`, `newtype`, `opaque`, `tuple`, `array` (handler takes `[E, const N: usize]`), `empty_array` (matches `[T; 0]` before `array`), `vec`, `nullable`, `map`, `weak`, `bool`, `char`, `str`, `bytes`, `unit`, `f32`, `f64`, `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `other`.
+  - Shape cases: `record`, `variant`, `newtype`, `opaque`, `tuple`, `array` (handler takes `[E, const N: usize]`), `empty_array` (matches `[T; 0]` before `array`), `dyn_array` (`Array[E]`), `nullable`, `weak`, `bool`, `char`, `str`, `unit`, `f32`, `f64`, `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `other`.
 
 **Structural Traversal & Construction:**
 
 | Operation | Signature | Visitor Signature |
 | :--- | :--- | :--- |
-| `map_fields` / `try_map_fields` | `meta.map_fields[R](record, visitor) -> Vec[R]` | `fn[F](name: Str, index: usize, value: F) -> R` (or `Result[R]`) |
+| `map_fields` / `try_map_fields` | `meta.map_fields[R](record, visitor) -> Array[R]` | `fn[F](name: Str, index: usize, value: F) -> R` (or `Result[R]`) |
 | `fold_fields` / `try_fold_fields` | `meta.fold_fields[Acc](record, seed: Acc, visitor) -> Acc` | `fn[F](acc: Acc, name: Str, index: usize, value: F) -> Acc` (or `Result[Acc]`) |
 | `build_fields` / `try_build_fields` | `meta.build_fields[T](source, visitor) -> T` | `fn[F](source: In, name: Str, index: usize, optional: Bool) -> F` (or `Result[F]`) |
-| `map_tuple` / `try_map_tuple` | `meta.map_tuple[R](tuple, visitor) -> Vec[R]` | `fn[E](index: usize, value: E) -> R` (or `Result[R]`) |
+| `map_tuple` / `try_map_tuple` | `meta.map_tuple[R](tuple, visitor) -> Array[R]` | `fn[E](index: usize, value: E) -> R` (or `Result[R]`) |
 | `build_tuple` / `try_build_tuple` | `meta.build_tuple[T](source, visitor) -> T` | `fn[E](source: In, index: usize) -> E` (or `Result[E]`); also constructs `[U; 0]` |
 | `visit_variant` | `meta.visit_variant[R](val, visitor) -> R` | `fn[P](tag: Str, payload: P) -> R` (`()` for 0-arg, `U` for 1-arg, tuple for 2+) |
 | `build_variant` / `try_build_variant` | `meta.build_variant[T](source, tag: Str, visitor, unknown) -> T` | `visitor: fn[P](source: In) -> P`, `unknown: fn(source: In) -> T` (or `Result[...]`) |
 | `visit_inner` | `meta.visit_inner[R](newtype_val, visitor) -> R` | `fn[Inner](inner: Inner) -> R` |
 | `build_inner` / `try_build_inner` | `meta.build_inner[T](source, visitor) -> T` | `fn[Inner](source: In) -> Inner` (or `Result[Inner]`) |
 
-### 3.6 `std::testing`
+### 3.5 `std::testing`
 
 Pre-imported as `testing`. Used inside `*_test.bf` files with zero-argument `test_*` functions.
 
@@ -364,19 +313,19 @@ Pre-imported as `testing`. Used inside `*_test.bf` files with zero-argument `tes
 | `assert_no_leaks` | `testing.assert_no_leaks(fn() { ... }) -> [#Ok(()) \| #Fail(Str)]` | Fails if allocations inside the block leak live bytes or sidecars. |
 | `expect_exit` | `testing.expect_exit(code: i32, effect fn() { ... }) -> [#Ok(()) \| #Fail(Str)]` | Runs the thunk in an isolated subprocess and asserts it exits with `code` (e.g. `101` for traps). |
 
-### 3.7 `std::proc`
+### 3.6 `std::proc`
 
 Import via `use std::proc`. All operations carry effect `proc`.
 
 - `proc.spawn(cmd: Str) -> [#Ok(ChildProcess) | #IoError(Str) | #NotFound]`
-- `proc.spawn(cmd: Str, args: Vec[Str]) -> [#Ok(ChildProcess) | #IoError(Str) | #NotFound]`
+- `proc.spawn(cmd: Str, args: Array[Str]) -> [#Ok(ChildProcess) | #IoError(Str) | #NotFound]`
 
 **`ChildProcess` handle methods (effect `proc`):**
 - `child.wait() -> [#Ok(Int) | #IoError(Str) | #Closed]` (returns exit status as `Int`)
 - `child.kill() -> [#Ok(()) | #IoError(Str) | #Closed]`
 - `child.close() -> [#Ok(()) | #IoError(Str) | #Closed]`
 
-### 3.8 Concurrency (`spawn`, `try_spawn`, `Thread`, `Inbox`, `Reply`)
+### 3.7 Concurrency (`spawn`, `try_spawn`, `Thread`, `Inbox`, `Reply`)
 
 All concurrency expressions and handle methods require `effect fn` (effect tag `conc`).
 
@@ -408,7 +357,87 @@ All concurrency expressions and handle methods require `effect fn` (effect tag `
 
 ## 4. Embedded Blowfish Standard Library Modules (`stdlib/*.bf`)
 
-### 4.1 `std::fs`
+### 4.1 `std::vec` (`Vec[T]`, `VecIter[T]`)
+
+Source: [stdlib/vec.bf](./stdlib/vec.bf). Auto-imported as `Vec` in the prelude and re-exported by `std::collections`. Pure-Blowfish resizable vector backed by `Array[Slot[T]]` (`type Slot[T] = [#Empty | #Some(T)]`) with geometric doubling (`0 -> 4 -> 8 -> ...`), O(1) FBIP in-place mutation when uniquely owned, and lossless support for `Vec[T?]`.
+
+**Constructors:**
+- `Vec.new[T]() -> Vec[T]` (zero-allocation empty backing array)
+- `Vec.with_capacity[T](cap: usize) -> Vec[T]`
+- `Vec.from[T](arr: Array[T]) -> Vec[T]` (also `std::vec::from_array`, `impl From[Array[T]]`)
+- `Vec.from_elem[T](val: T, count: usize) -> Vec[T]`
+
+**Capacity & Sizing:**
+- `v.len() -> usize`, `v.is_empty() -> Bool`, `v.capacity() -> usize`, `v.cap() -> usize`
+- `v.reserve(mut self, additional: usize)`, `v.reserve_exact(mut self, additional: usize)`
+- `v.shrink_to_fit(mut self)`, `v.shrink_to(mut self, min_cap: usize)`
+- `v.truncate(mut self, new_len: usize)`, `v.resize(mut self, new_len: usize, val: T)`, `v.resize_with(mut self, new_len: usize, f: effect<e> fn() -> T)`
+
+**Access & Mutation:**
+- `v[idx: usize] -> T`, `v[idx] = val` (`Index[usize]` / `IndexMut[usize]` with slot-vacating zero-clone `index_modify`)
+- `v.get(idx: usize) -> T?`, `v.try_get(idx: usize) -> [#Ok(T) | #OutOfBounds]`, `v.first() -> T?`, `v.last() -> T?`
+- `v.push(mut self, val: T)`, `v.pop(mut self) -> T?`, `v.try_pop(mut self) -> [#Ok(T) | #Empty]`
+- `v.insert(mut self, idx: usize, val: T)`, `v.remove(mut self, idx: usize) -> T`, `v.swap_remove(mut self, idx: usize) -> T`, `v.swap(mut self, a: usize, b: usize)`
+- `v.clear(mut self)`, `v.append(mut self, mut other: Vec[T])`, `v.extend_from_array(mut self, arr: Array[T])`, `v.extend_from_vec(mut self, other: Vec[T])`
+- `v.reverse(mut self)`, `v.split_off(mut self, at: usize) -> Vec[T]`, `v.drain(mut self, start: usize, end: usize) -> Vec[T]`, `v.slice(start: usize, end: usize) -> Vec[T]`
+- `v.retain(mut self, pred: effect<e> fn(T) -> Bool)`, `v.dedup(mut self)` (`T: Eq`), `v.dedup_by(mut self, same: effect<e> fn(T, T) -> Bool)`
+- `v.sort(mut self)` (`T: Ord`, stable merge sort), `v.sort_by(mut self, cmp: effect<e> fn(T, T) -> [#Less | #Equal | #Greater])`
+
+**Queries, Conversion & Iteration:**
+- `v.contains(target: T) -> Bool` (`T: Eq`), `v.position(pred: effect<e> fn(T) -> Bool) -> usize?`, `v.binary_search(target: T) -> [#Ok(usize) | #Err(usize)]` (`T: Ord`)
+- `v.starts_with(prefix: Vec[T]) -> Bool` (`T: Eq`), `v.ends_with(suffix: Vec[T]) -> Bool` (`T: Eq`)
+- `v.to_array() -> Array[T]`
+- `v.iter() -> VecIter[T]` (`next(mut self) -> [#Next(T) | #Done]`; supports `for x in v`)
+- `v.map(f) -> Vec[U]`, `v.filter(pred) -> Vec[T]`, `v.fold(init, f) -> A`, `v.any(pred) -> Bool`, `v.all(pred) -> Bool`
+- **Interfaces:** `Index[usize]`, `IndexMut[usize]`, `Eq` (`T: Eq`), `Ord` (`T: Ord`), `Display` (`T: Display`), `Hashable` (`T: Hashable`), `From[Array[T]]`.
+
+### 4.2 `std::map` (`Map[K, V]`, `MapIter[K, V]`)
+
+Source: [stdlib/map.bf](./stdlib/map.bf). Auto-imported as `Map` in the prelude and re-exported by `std::collections`. Pure-Blowfish open-addressed hash table backed by `Array[Bucket[K, V]]` with cached `u64` hashes, tombstone reclamation, and 70% load-factor rehashing.
+
+**Constructors:**
+- `Map.new[K, V]() -> Map[K, V]`
+- `Map.with_capacity[K, V](expected_len: usize) -> Map[K, V]`
+
+**Read, Mutation & Iteration:**
+- `m[key: K] -> V` (traps if absent), `m[key] = val` (`Index[K]` / `IndexMut[K]` with slot-vacating `index_modify`)
+- `m.len() -> usize`, `m.is_empty() -> Bool`, `m.capacity() -> usize`
+- `m.contains_key(key: K) -> Bool`, `m.get(key: K) -> V?`, `m.try_get(key: K) -> [#Ok(V) | #Missing]`
+- `m.insert(mut self, key: K, val: V) -> V?` (returns previous value if key was present)
+- `m.remove(mut self, key: K) -> [#Ok(V) | #Missing]`
+- `m.clear(mut self)`, `m.get_or_insert(mut self, key: K, default: V) -> V`
+- `m.retain(mut self, pred: effect<e> fn(K, V) -> Bool)`
+- `m.keys() -> Vec[K]`, `m.values() -> Vec[V]`, `m.entries() -> Vec[(K, V)]`
+- `m.iter() -> MapIter[K, V]` (`next(mut self) -> [#Next((K, V)) | #Done]`; supports `for (k, v) in m` in hash-bucket order)
+- **Interfaces:** `Index[K]`, `IndexMut[K]`, `Eq` (`K: Hashable + Eq, V: Eq`), `Display` (`K: Display, V: Display`), `Hashable` (`K: Hashable, V: Hashable`, order-independent XOR hash).
+
+### 4.3 `std::buffer` (`Buffer`) & `std::collections`
+
+Source: [stdlib/buffer.bf](./stdlib/buffer.bf) and [stdlib/collections.bf](./stdlib/collections.bf). Auto-imported as `Buffer` in the prelude (`std::collections` re-exports `Vec`, `VecIter`, `Map`, `MapIter`, and `Buffer`). Pure-Blowfish growable byte buffer wrapping `Vec[u8]`.
+
+**Constructors:**
+- `Buffer.new() -> Buffer`, `Buffer.with_capacity(cap: usize) -> Buffer`
+- `Buffer.from(arr: Array[u8]) -> Buffer` (also `std::buffer::from_array`)
+- `Buffer.from_vec(v: Vec[u8]) -> Buffer`, `Buffer.from_str(s: Str) -> Buffer`
+
+**Capacity, Access & Slicing:**
+- `b.len() -> usize`, `b.is_empty() -> Bool`, `b.capacity() -> usize`, `b.cap() -> usize`
+- `b.reserve(mut self, additional: usize)`, `b.reserve_exact(mut self, additional: usize)`, `b.shrink_to_fit(mut self)`, `b.clear(mut self)`, `b.truncate(mut self, new_len: usize)`, `b.resize(mut self, new_len: usize, fill: u8)`
+- `b[idx: usize] -> u8`, `b[idx] = byte`, `b.get(idx: usize) -> u8?`, `b.try_get(idx: usize) -> [#Ok(u8) | #OutOfBounds]`, `b.first() -> u8?`, `b.last() -> u8?`
+- `b.slice(start: usize, end: usize) -> [#Ok(Buffer) | #OutOfBounds]`, `b.split_off(mut self, at: usize) -> Buffer`
+- `b.starts_with(prefix: Buffer) -> Bool`, `b.ends_with(suffix: Buffer) -> Bool`, `b.find_byte(byte: u8) -> usize?`
+
+**Mutation & Binary Endian I/O:**
+- `b.push(mut self, byte: u8)`, `b.pop(mut self) -> u8?`, `b.append(mut self, other: Buffer)`, `b.extend_from_array(mut self, arr: Array[u8])`, `b.extend_from_vec(mut self, v: Vec[u8])`, `b.push_str(mut self, s: Str)`
+- Endian readers (return `[#Ok(T) | #OutOfBounds]`): `read_u16_be`, `read_u16_le`, `read_u32_be`, `read_u32_le`, `read_u64_be`, `read_u64_le`
+- Endian appenders (`mut self`): `write_u16_be`, `write_u16_le`, `write_u32_be`, `write_u32_le`, `write_u64_be`, `write_u64_le`
+
+**Conversions, Iteration & Interfaces:**
+- `b.to_array() -> Array[u8]`, `b.to_vec() -> Vec[u8]`, `b.to_str_utf8() -> [#Ok(Str) | #InvalidUtf8(usize)]`
+- `b.iter() -> VecIter[u8]`, `b.map(f) -> Vec[U]`, `b.filter(pred) -> Buffer`, `b.fold(init, f) -> A`
+- **Interfaces:** `Index[usize]`, `IndexMut[usize]`, `Eq`, `Ord`, `Display`, `Hashable`, `From[Array[u8]]`, `From[Vec[u8]]`, `From[Str]`.
+
+### 4.4 `std::fs`
 
 Source: [stdlib/fs.bf](./stdlib/fs.bf). All functions and `File` methods carry effect `fs`.
 
@@ -417,39 +446,39 @@ Source: [stdlib/fs.bf](./stdlib/fs.bf). All functions and `File` methods carry e
 | `open` | `pub effect fn open(path: Str) -> [#Ok(File) \| #IoError(Str) \| #NotFound]` |
 | `create` | `pub effect fn create(path: Str) -> [#Ok(File) \| #IoError(Str)]` |
 | `read_text` | `pub effect fn read_text(path: Str) -> [#Ok(Str) \| #IoError(Str) \| #NotFound]` |
-| `read` / `read_bytes` | `pub effect fn read(path: Str) -> [#Ok(Bytes) \| #IoError(Str) \| #NotFound]` |
+| `read` / `read_bytes` | `pub effect fn read(path: Str) -> [#Ok(Array[u8]) \| #IoError(Str) \| #NotFound]` |
 | `write_text` | `pub effect fn write_text(path: Str, text: Str) -> [#Ok(()) \| #IoError(Str)]` |
-| `write` / `write_bytes` | `pub effect fn write(path: Str, bytes: Bytes) -> [#Ok(()) \| #IoError(Str)]` |
+| `write` / `write_bytes` | `pub effect fn write(path: Str, bytes: Array[u8]) -> [#Ok(()) \| #IoError(Str)]` |
 | `append` / `append_text` | `pub effect fn append(path: Str, text: Str) -> [#Ok(()) \| #IoError(Str)]` |
 | `rename` | `pub effect fn rename(from: Str, to: Str) -> [#Ok(()) \| #IoError(Str) \| #NotFound]` |
 | `delete` / `remove` | `pub effect fn delete(path: Str) -> [#Ok(()) \| #IoError(Str) \| #NotFound]` |
-| `list` / `read_dir` | `pub effect fn list(path: Str) -> [#Ok(Vec[Str]) \| #IoError(Str) \| #NotFound]` |
+| `list` / `read_dir` | `pub effect fn list(path: Str) -> [#Ok(Array[Str]) \| #IoError(Str) \| #NotFound]` |
 | `mkdir` / `create_dir` | `pub effect fn mkdir(path: Str) -> [#Ok(()) \| #IoError(Str)]` |
 | `stat` | `pub effect fn stat(path: Str) -> [#Ok(u64) \| #IoError(Str) \| #NotFound]` (file size in bytes) |
 | `exists` | `pub effect fn exists(path: Str) -> Bool` |
 
 **`File` handle methods (effect `fs`):**
-- `f.read(count: usize) -> [#Ok(Bytes) | #IoError(Str) | #Timeout | #Closed]`
-- `f.write(bytes: Bytes) -> [#Ok(()) | #IoError(Str) | #Timeout | #Closed]`
+- `f.read(count: usize) -> [#Ok(Array[u8]) | #IoError(Str) | #Timeout | #Closed]`
+- `f.write(bytes: Array[u8]) -> [#Ok(()) | #IoError(Str) | #Timeout | #Closed]`
 - `f.close() -> [#Ok(()) | #IoError(Str) | #Closed]`
 
-### 4.2 `std::net`
+### 4.5 `std::net`
 
 Source: [stdlib/net.bf](./stdlib/net.bf). Effectful functions and socket methods carry effect `net`.
 
 - **Pure helper:**
   - `pub fn is_ipv6(address: Str) -> Bool`
 - **Functions (effect `net`):**
-  - `pub effect fn dns(host: Str) -> [#Ok(Vec[Str]) | #IoError(Str)]` (alias: `resolve`)
+  - `pub effect fn dns(host: Str) -> [#Ok(Array[Str]) | #IoError(Str)]` (alias: `resolve`)
   - `pub effect fn connect(addr: Str) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout]` (alias: `tcp_connect`)
-  - `pub effect fn connect_tls(addr: Str, timeout_ms: u64, ca: Bytes) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout]` (empty `ca` uses default roots; PEM bundle replaces them; HTTP/1.1 ALPN)
-  - `pub effect fn accept_tls(listener: TcpListener, chain: Bytes, key: Bytes) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout | #Closed]` (leaf-first PEM certificate chain + unencrypted PEM private key; HTTP/1.1 ALPN; 5000 ms default I/O timeout)
+  - `pub effect fn connect_tls(addr: Str, timeout_ms: u64, ca: Array[u8]) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout]` (empty `ca` uses default roots; PEM bundle replaces them; HTTP/1.1 ALPN)
+  - `pub effect fn accept_tls(listener: TcpListener, chain: Array[u8], key: Array[u8]) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout | #Closed]` (leaf-first PEM certificate chain + unencrypted PEM private key; HTTP/1.1 ALPN; 5000 ms default I/O timeout)
   - `pub effect fn bind(addr: Str) -> [#Ok(TcpListener) | #IoError(Str)]` (alias: `tcp_bind`)
   - `pub effect fn udp_bind(addr: Str) -> [#Ok(UdpSocket) | #IoError(Str)]`
-  - `pub effect fn send_to(sock: UdpSocket, addr: Str, data: Bytes) -> [#Ok(usize) | #IoError(Str) | #Timeout | #Closed]`
+  - `pub effect fn send_to(sock: UdpSocket, addr: Str, data: Array[u8]) -> [#Ok(usize) | #IoError(Str) | #Timeout | #Closed]`
 - **`TcpStream` methods (effect `net`):**
-  - `s.read(count: usize) -> [#Ok(Bytes) | #IoError(Str) | #Timeout | #Closed]`
-  - `s.write(bytes: Bytes) -> [#Ok(()) | #IoError(Str) | #Timeout | #Closed]`
+  - `s.read(count: usize) -> [#Ok(Array[u8]) | #IoError(Str) | #Timeout | #Closed]`
+  - `s.write(bytes: Array[u8]) -> [#Ok(()) | #IoError(Str) | #Timeout | #Closed]`
   - `s.set_read_timeout(ms: u64) -> [#Ok(()) | #IoError(Str) | #Closed]`
   - `s.local_addr() -> [#Ok(Str) | #IoError(Str) | #Closed]`
   - `s.close() -> [#Ok(()) | #IoError(Str) | #Closed]`
@@ -458,13 +487,13 @@ Source: [stdlib/net.bf](./stdlib/net.bf). Effectful functions and socket methods
   - `l.local_addr() -> [#Ok(Str) | #IoError(Str) | #Closed]`
   - `l.close() -> [#Ok(()) | #IoError(Str) | #Closed]`
 - **`UdpSocket` methods (effect `net`):**
-  - `u.send_to(addr: Str, data: Bytes) -> [#Ok(usize) | #IoError(Str) | #Timeout | #Closed]`
-  - `u.recv_from(count: usize) -> [#Ok(Bytes) | #IoError(Str) | #Timeout | #Closed]` (alias: `recv`)
+  - `u.send_to(addr: Str, data: Array[u8]) -> [#Ok(usize) | #IoError(Str) | #Timeout | #Closed]`
+  - `u.recv_from(count: usize) -> [#Ok(Array[u8]) | #IoError(Str) | #Timeout | #Closed]` (alias: `recv`)
   - `u.set_read_timeout(ms: u64) -> [#Ok(()) | #IoError(Str) | #Closed]`
   - `u.local_addr() -> [#Ok(Str) | #IoError(Str) | #Closed]`
   - `u.close() -> [#Ok(()) | #IoError(Str) | #Closed]`
 
-### 4.3 `std::http`
+### 4.6 `std::http`
 
 Source: [stdlib/http.bf](./stdlib/http.bf). HTTP/1.1 client and server (plain TCP and TLS).
 
@@ -473,34 +502,34 @@ Source: [stdlib/http.bf](./stdlib/http.bf). HTTP/1.1 client and server (plain TC
 pub alias Headers = Vec[(Str, Str)]
 pub alias Result[T] = [#Ok(T) | #HttpError(Str) | #IoError(Str) | #Closed | #Timeout]
 pub type Url = { secure: Bool, authority: Str, address: Str, target: Str }
-pub type Request = { method: Str, target: Str, headers: Headers, body: Bytes }
-pub type Response = { status: Int, headers: Headers, body: Bytes }
+pub type Request = { method: Str, target: Str, headers: Headers, body: Array[u8] }
+pub type Response = { status: Int, headers: Headers, body: Array[u8] }
 ```
 
 **Pure Functions:**
 - `pub fn headers() -> Headers`
-- `pub fn text(body: Bytes) -> [#Ok(Str) | #HttpError(Str)]`
+- `pub fn text(body: Array[u8]) -> [#Ok(Str) | #HttpError(Str)]`
 - `pub fn header(fields: Headers, name: Str) -> Str?` (ASCII case-insensitive lookup)
 - `pub fn parse_url(url: Str) -> [#Ok(Url) | #HttpError(Str)]`
 
 **Effectful Functions (effect `net`):**
 - `pub effect fn read_request(sock: TcpStream) -> Result[Request]`
 - `pub effect fn read_response(sock: TcpStream, method: Str) -> Result[Response]`
-- `pub effect fn respond(sock: TcpStream, req: Request, status: Int, fields: Headers, body: Bytes) -> Result[()]`
-- `pub effect fn accept_tls(listener: TcpListener, chain: Bytes, key: Bytes) -> Result[TcpStream]`
-- `pub effect fn request_timeout(method: Str, url: Str, fields: Headers, body: Bytes, timeout_ms: u64) -> Result[Response]`
-- `pub effect fn request_with_ca(method: Str, url: Str, fields: Headers, body: Bytes, ca: Bytes) -> Result[Response]`
-- `pub effect fn request(method: Str, url: Str, fields: Headers, body: Bytes) -> Result[Response]` (5000 ms default per-read timeout)
+- `pub effect fn respond(sock: TcpStream, req: Request, status: Int, fields: Headers, body: Array[u8]) -> Result[()]`
+- `pub effect fn accept_tls(listener: TcpListener, chain: Array[u8], key: Array[u8]) -> Result[TcpStream]`
+- `pub effect fn request_timeout(method: Str, url: Str, fields: Headers, body: Array[u8], timeout_ms: u64) -> Result[Response]`
+- `pub effect fn request_with_ca(method: Str, url: Str, fields: Headers, body: Array[u8], ca: Array[u8]) -> Result[Response]`
+- `pub effect fn request(method: Str, url: Str, fields: Headers, body: Array[u8]) -> Result[Response]` (5000 ms default per-read timeout)
 - Convenience verbs:
   - `pub effect fn get(url: Str) -> Result[Response]`
   - `pub effect fn head(url: Str) -> Result[Response]`
   - `pub effect fn options(url: Str) -> Result[Response]`
   - `pub effect fn delete(url: Str) -> Result[Response]`
-  - `pub effect fn post(url: Str, content_type: Str, body: Bytes) -> Result[Response]`
-  - `pub effect fn put(url: Str, content_type: Str, body: Bytes) -> Result[Response]`
-  - `pub effect fn patch(url: Str, content_type: Str, body: Bytes) -> Result[Response]`
+  - `pub effect fn post(url: Str, content_type: Str, body: Array[u8]) -> Result[Response]`
+  - `pub effect fn put(url: Str, content_type: Str, body: Array[u8]) -> Result[Response]`
+  - `pub effect fn patch(url: Str, content_type: Str, body: Array[u8]) -> Result[Response]`
 
-### 4.4 `std::time`
+### 4.7 `std::time`
 
 Source: [stdlib/time.bf](./stdlib/time.bf).
 
@@ -509,16 +538,16 @@ Source: [stdlib/time.bf](./stdlib/time.bf).
 - `pub effect fn sleep(ms: u64) -> Unit` / `sleep_ms(ms: u64) -> Unit` (`effect<time>`)
 - `pub fn elapsed_ms(start_ms: u64, end_ms: u64) -> u64` (**pure**; saturating `end_ms - start_ms`)
 
-### 4.5 `std::rand`
+### 4.8 `std::rand`
 
 Source: [stdlib/rand.bf](./stdlib/rand.bf). All functions carry effect `rand`.
 
 - `pub effect fn u64() -> u64`
-- `pub effect fn fill(count: usize) -> [#Ok(Bytes) | #IoError(Str)]` (alias: `bytes`)
+- `pub effect fn fill(count: usize) -> [#Ok(Array[u8]) | #IoError(Str)]` (alias: `bytes`)
 - `pub effect fn bool() -> Bool`
 - `pub effect fn range(lo: u64, hi: u64) -> u64` (uniform in `[lo, hi)`, or `lo` if `hi <= lo`)
 
-### 4.6 `std::math`
+### 4.9 `std::math`
 
 Source: [stdlib/math.bf](./stdlib/math.bf). All items are **pure**.
 
@@ -544,7 +573,7 @@ Source: [stdlib/math.bf](./stdlib/math.bf). All items are **pure**.
   - `pub fn is_even(x: Int) -> Bool`
   - `pub fn is_odd(x: Int) -> Bool`
 
-### 4.7 `std::ascii`
+### 4.10 `std::ascii`
 
 Source: [stdlib/ascii.bf](./stdlib/ascii.bf). All functions are **pure**.
 
@@ -553,10 +582,10 @@ Source: [stdlib/ascii.bf](./stdlib/ascii.bf). All functions are **pure**.
 - `pub fn is_hex_digit(c: u8) -> Bool`
 - `pub fn is_letter(c: u8) -> Bool`
 - `pub fn equal_ignore_case(left: Str, right: Str) -> Bool`
-- `pub fn find_byte(data: Bytes, start: usize, byte: u8) -> usize` (returns `data.len()` if absent)
-- `pub fn parse_uint(data: Bytes, base: usize, limit: usize) -> usize?` (base `2..=36`; returns `null` on invalid digits or exceeding `limit`)
+- `pub fn find_byte(data: Array[u8], start: usize, byte: u8) -> usize` (returns `data.len()` if absent)
+- `pub fn parse_uint(data: Array[u8], base: usize, limit: usize) -> usize?` (base `2..=36`; returns `null` on invalid digits or exceeding `limit`)
 
-### 4.8 `std::str`
+### 4.11 `std::str`
 
 Source: [stdlib/str.bf](./stdlib/str.bf). All items are **pure**. Character indexes and widths count Unicode scalars (`Char`).
 
@@ -594,7 +623,7 @@ pub interface Pattern {
 - `pub fn pad_left(text: Str, width: usize, pad: Str) -> Str`
 - `pub fn pad_right(text: Str, width: usize, pad: Str) -> Str`
 
-### 4.9 `std::path`
+### 4.12 `std::path`
 
 Source: [stdlib/path.bf](./stdlib/path.bf). All functions are **pure** (handles both `/` and `\` separators).
 
@@ -606,7 +635,7 @@ Source: [stdlib/path.bf](./stdlib/path.bf). All functions are **pure** (handles 
 - `pub fn stem(path: Str) -> Str?`
 - `pub fn has_extension(path: Str, ext: Str) -> Bool`
 
-### 4.10 `std::iter`
+### 4.13 `std::iter`
 
 Source: [stdlib/iter.bf](./stdlib/iter.bf). All functions are **pure**.
 
@@ -619,7 +648,7 @@ Source: [stdlib/iter.bf](./stdlib/iter.bf). All functions are **pure**.
 - `pub fn contains[T](items: Vec[T], target: T) -> Bool`
 - `pub fn reverse[T](items: Vec[T]) -> Vec[T]`
 
-### 4.11 `std::json`
+### 4.14 `std::json`
 
 Source: [stdlib/json.bf](./stdlib/json.bf). All items are **pure**. Implements RFC 8259 parsing (max nesting depth `128`), deterministic serialization (objects preserve ordered `Vec[(Str, Json)]` entries), value helpers, and compile-time structural codecs built on `std::meta`.
 
@@ -645,7 +674,7 @@ pub interface ToJson {
 pub interface FromJson {
     fn from_json(val: Json) -> [#Ok(Self) | #JsonError(Str)]
 }
-// Built-in impls of `ToJson` and `FromJson` exist for `Json`.
+// Built-in impls of `ToJson` and `FromJson` exist for `Json`, `Vec[T]`, and `Buffer`.
 ```
 
 **Constructors:**
@@ -663,12 +692,12 @@ pub interface FromJson {
 
 **Parsing & Serialization:**
 - `parse(input: Str) -> ParseResult`
-- `parse_bytes(src: Bytes) -> ParseResult`
+- `parse_bytes(src: Array[u8]) -> ParseResult`
 - `stringify(val: Json) -> Str` (non-finite floats serialize as `null`)
 - `stringify_pretty(val: Json, indent: usize) -> Str` (`indent == 0` matches `stringify`)
 
 **Typed Structural Codecs:**
-Automatically converts primitives, `Unit` (`null`), `Bytes` (`[u8]` array), `T?`, `Vec[T]`, `[T; N]`, tuples, structural & non-opaque nominal records (missing `T?` defaults to `null`; unknown keys ignored), newtypes, externally tagged variants/ADTs (`{"Tag": payload}`, `{"UnitTag": null}`), and `Json` itself. Honors `ToJson` / `FromJson` on nominal and `opaque` types.
+Automatically converts primitives, `Unit` (`null`), `Array[T]` (including `Array[u8]`), `T?`, `Vec[T]`, `Buffer` (`[u8]` array), `[T; N]`, tuples, structural & non-opaque nominal records (missing `T?` defaults to `null`; unknown keys ignored), newtypes, externally tagged variants/ADTs (`{"Tag": payload}`, `{"UnitTag": null}`), and `Json` itself. Honors `ToJson` / `FromJson` on nominal and `opaque` types.
 
 | Function | Signature | Notes |
 | :--- | :--- | :--- |
@@ -676,7 +705,7 @@ Automatically converts primitives, `Unit` (`null`), `Bytes` (`[u8]` array), `T?`
 | `from_value` | `pub fn from_value[T](value: Json) -> CodecResult[T]` | Fallible conversion from `Json` with field/index error paths. |
 | `try_encode` | `pub fn try_encode[T](value: T) -> CodecResult[Str]` | Fallible compact JSON serialization. |
 | `decode` | `pub fn decode[T](text: Str) -> CodecResult[T]` | Parse `Str` and decode into `T`. |
-| `decode_bytes` | `pub fn decode_bytes[T](src: Bytes) -> CodecResult[T]` | Parse UTF-8 `Bytes` and decode into `T`. |
+| `decode_bytes` | `pub fn decode_bytes[T](src: Array[u8]) -> CodecResult[T]` | Parse UTF-8 `Array[u8]` and decode into `T`. |
 | `to_json` | `pub fn to_json[T](value: T) -> Json` | Panics on `#JsonError`; use `to_value` for recoverable errors. |
 | `from_json` | `pub fn from_json[T](value: Json) -> CodecResult[T]` | Alias for `from_value[T]`. |
 | `encode` | `pub fn encode[T](value: T) -> Str` | Compact serialization; panics on `#JsonError`. |

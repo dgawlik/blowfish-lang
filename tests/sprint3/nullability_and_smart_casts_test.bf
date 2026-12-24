@@ -73,9 +73,9 @@ fn test_flat_nullability_and_bare_null() {
     testing.assert(empty != null)?
     testing.assert_eq(empty ?? "bad", "")?
 
-    // Bytes 24B view nullability (`0x0` niche on buf ptr)
-    let b_null: Bytes? = null
-    let b_empty: Bytes? = Bytes.new()
+    // `Array[u8]` nullability (`0x0` niche on buf ptr)
+    let b_null: Array[u8]? = null
+    let b_empty: Array[u8]? = Array.empty[u8]()
     testing.assert(b_null == null)?
     testing.assert(b_empty != null)?
     #Ok(())

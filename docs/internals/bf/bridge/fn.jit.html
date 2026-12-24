@@ -69,7 +69,7 @@ compiles the module for JIT execution.</p>
 <p>Resolution proceeds in two stages:</p>
 <ol>
 <li>Each package with <code>extern "rust"</code> imports is compiled into a <code>cdylib</code> shim,
-initialized with [<code>bf_rt::FFI_API</code>], and registered under <code>__bf_import_{idx}</code>.</li>
+initialized with <a href="../../bf_rt/static.FFI_API.html" title="static bf_rt::FFI_API"><code>bf_rt::FFI_API</code></a>, and registered under <code>__bf_import_{idx}</code>.</li>
 <li><code>extern "C"</code> imports are resolved from local dynamic libraries and system
 libraries first. Any symbols still unresolved are linked from local static
 archives via <a href="../native/fn.link_c_jit_dylib.html" title="fn bf::native::link_c_jit_dylib"><code>native::link_c_jit_dylib</code></a> (Cargo-free), falling back to

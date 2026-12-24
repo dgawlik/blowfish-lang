@@ -154,7 +154,7 @@
 <p>When pure data crosses a thread boundary (<code>spawn</code>, <code>send</code>, <code>ask</code>, <code>reply.send</code>, or thread return):</p>
 <ul>
 <li><strong>Unique (<code>header == 1</code>):</strong> transfers zero-copy staying thread-local non-atomic.</li>
-<li><strong>Aliased (<code>header &gt; 1</code>):</strong> promotes once to shared-immutable atomic (<code>header &lt; 0</code>). Broadcasting a large <code>Bytes</code> or <code>Vec</code> to many workers copies <strong>0 bytes</strong>; if a worker mutates a <code>mut</code> copy, Perceus CoW-clones lazily on write.</li>
+<li><strong>Aliased (<code>header &gt; 1</code>):</strong> promotes once to shared-immutable atomic (<code>header &lt; 0</code>). Broadcasting a large <code>Array[u8]</code> or <code>Vec</code> to many workers copies <strong>0 bytes</strong>; if a worker mutates a <code>mut</code> copy, Perceus CoW-clones lazily on write.</li>
 <li><strong>OS handles (<code>File</code>, <code>TcpStream</code>, <code>TcpListener</code>, <code>UdpSocket</code>, <code>ChildProcess</code>) and <code>RawPtr[T]</code>:</strong> require exclusive unique ownership on transfer — passing an aliased handle across threads traps fail-fast with <code>AliasedHandleError</code> (exit <code>101</code>).</li>
 </ul>
 </article>

@@ -1,4 +1,4 @@
-// @error E_IMMUTABLE_MUT_METHOD
+// @error E_MUT_REQUIRED
 
 fn bad() {
     let v = Vec.new[Int]()

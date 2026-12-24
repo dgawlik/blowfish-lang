@@ -110,7 +110,7 @@ pub(crate) struct ConstEntry {
     pub is_pub: bool,
     pub ty: Ty,
     pub value: HirConstVal,
-    /// Optional index into `rodata_consts` for composite / `Str` / `Bytes` constants.
+    /// Optional index into `rodata_consts` for composite / `Str` / `Array[u8]` constants.
     pub rodata_id: Option<usize>,
     pub span: Span,
 }
@@ -125,8 +125,7 @@ pub(crate) enum Ty {
     IntLit(u32),
     /// Float literal variable (unifies with `f32`/`f64`; defaults to `f64`).
     FloatLit(u32),
-    Vec(Box<Ty>),
-    Map(Box<Ty>, Box<Ty>),
+    DynArray(Box<Ty>),
     Weak(Box<Ty>),
     Handle(HandleKind, Box<Ty>, Box<Ty>),
     RawVal(Box<Ty>),
@@ -177,9 +176,6 @@ impl Ty {
     }
     pub(crate) fn str() -> Self {
         Ty::Concrete(HirType::Str)
-    }
-    pub(crate) fn bytes() -> Self {
-        Ty::Concrete(HirType::Bytes)
     }
     pub(crate) fn rc_stats() -> Self {
         Ty::Concrete(HirType::RcStats)
@@ -605,13 +601,9 @@ impl TypeSubst {
                     ty.clone()
                 }
             }
-            Ty::Vec(inner) => Ty::Vec(Box::new(self.resolve_depth(inner, depth + 1))),
+            Ty::DynArray(inner) => Ty::DynArray(Box::new(self.resolve_depth(inner, depth + 1))),
             Ty::Handle(kind, k, v) => Ty::Handle(
                 *kind,
-                Box::new(self.resolve_depth(k, depth + 1)),
-                Box::new(self.resolve_depth(v, depth + 1)),
-            ),
-            Ty::Map(k, v) => Ty::Map(
                 Box::new(self.resolve_depth(k, depth + 1)),
                 Box::new(self.resolve_depth(v, depth + 1)),
             ),
@@ -801,13 +793,13 @@ impl TypeSubst {
     pub(crate) fn occurs(&self, id: u32, ty: &Ty) -> bool {
         match self.resolve(ty) {
             Ty::Var(other) | Ty::IntLit(other) | Ty::FloatLit(other) => other == id,
-            Ty::Vec(inner)
+            Ty::DynArray(inner)
             | Ty::Weak(inner)
             | Ty::RawVal(inner)
             | Ty::Nullable(inner)
             | Ty::CheckedOverflow(inner)
             | Ty::Array(inner, _) => self.occurs(id, &inner),
-            Ty::Handle(_, k, v) | Ty::Map(k, v) => self.occurs(id, &k) || self.occurs(id, &v),
+            Ty::Handle(_, k, v) => self.occurs(id, &k) || self.occurs(id, &v),
             Ty::Range(_, Some(e)) => self.occurs(id, &e),
             Ty::Tuple(elems) => elems.iter().any(|e| self.occurs(id, e)),
             Ty::Nominal { args, .. } => args.iter().any(|a| self.occurs(id, a)),
@@ -908,16 +900,13 @@ impl TypeSubst {
                 self.bindings.insert(a_id, Ty::FloatLit(b_id));
                 Ok(Ty::FloatLit(b_id))
             }
-            (Ty::Vec(ia), Ty::Vec(ib)) => Ok(Ty::Vec(Box::new(self.unify_exact(&ia, &ib)?))),
+            (Ty::DynArray(ia), Ty::DynArray(ib)) => {
+                Ok(Ty::DynArray(Box::new(self.unify_exact(&ia, &ib)?)))
+            }
             (Ty::Handle(a, ka, va), Ty::Handle(b, kb, vb)) if a == b => {
                 let k = self.unify_exact(&ka, &kb)?;
                 let v = self.unify_exact(&va, &vb)?;
                 Ok(Ty::Handle(a, Box::new(k), Box::new(v)))
-            }
-            (Ty::Map(ka, va), Ty::Map(kb, vb)) => {
-                let k = self.unify_exact(&ka, &kb)?;
-                let v = self.unify_exact(&va, &vb)?;
-                Ok(Ty::Map(Box::new(k), Box::new(v)))
             }
             (Ty::Weak(ia), Ty::Weak(ib)) => Ok(Ty::Weak(Box::new(self.unify_exact(&ia, &ib)?))),
             (Ty::RawVal(ia), Ty::RawVal(ib)) => {
@@ -1318,7 +1307,7 @@ impl TypeSubst {
             Ty::Var(id) => format!("?T{id}"),
             Ty::IntLit(_) => "{integer}".to_string(),
             Ty::FloatLit(_) => "{float}".to_string(),
-            Ty::Vec(inner) => format!("Vec[{}]", self.format_ty_with_defs(&inner, defs)),
+            Ty::DynArray(inner) => format!("Array[{}]", self.format_ty_with_defs(&inner, defs)),
             Ty::Handle(HandleKind::Thread, a, b) => format!(
                 "Thread[{}, {}]",
                 self.format_ty_with_defs(&a, defs),
@@ -1326,11 +1315,6 @@ impl TypeSubst {
             ),
             Ty::Handle(k, ..) if k.is_exclusive() => format!("{k:?}"),
             Ty::Handle(k, a, _) => format!("{k:?}[{}]", self.format_ty_with_defs(&a, defs)),
-            Ty::Map(k, v) => format!(
-                "Map[{}, {}]",
-                self.format_ty_with_defs(&k, defs),
-                self.format_ty_with_defs(&v, defs)
-            ),
             Ty::Weak(inner) => format!("Weak[{}]", self.format_ty_with_defs(&inner, defs)),
             Ty::RawVal(inner) => format!("RawVal[{}]", self.format_ty_with_defs(&inner, defs)),
             Ty::Nullable(inner) => format!("{}?", self.format_ty_with_defs(&inner, defs)),
@@ -1777,17 +1761,17 @@ pub(crate) enum TypedExprKind {
         callee: Box<TypedExpr>,
         args: Vec<(TypedExpr, Ty)>,
     },
-    /// Higher-order `.map(f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]`.
+    /// Higher-order `.map(f)` on `[T; N]`, `Array[T]`, or bounded `Range[T]`.
     CollectionMap {
         receiver: Box<TypedExpr>,
         func: Box<TypedExpr>,
     },
-    /// Higher-order `.filter(f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]`.
+    /// Higher-order `.filter(f)` on `[T; N]`, `Array[T]`, or bounded `Range[T]`.
     CollectionFilter {
         receiver: Box<TypedExpr>,
         func: Box<TypedExpr>,
     },
-    /// Higher-order `.fold(init, f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]`.
+    /// Higher-order `.fold(init, f)` on `[T; N]`, `Array[T]`, or bounded `Range[T]`.
     CollectionFold {
         receiver: Box<TypedExpr>,
         init: Box<TypedExpr>,
@@ -2001,13 +1985,20 @@ enum ConstEvalState {
     Done,
 }
 
-/// Built-in iterators over collections, UTF-8 strings and ranges.
+/// Shape hint carried across retry passes for mailbox-constrained collections.
+#[derive(Debug, Clone, Copy)]
+enum CollectionHint {
+    FixedArray(usize),
+    DynArray,
+    Nominal(NominalDefId),
+}
+
+/// Built-in iterators over arrays, UTF-8 strings and ranges.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BuiltinIterDefs {
-    pub vec_iter: NominalDefId,
     pub array_iter: NominalDefId,
-    pub bytes_iter: NominalDefId,
+    pub dyn_array_iter: NominalDefId,
     pub str_iter: NominalDefId,
     pub char_indices: NominalDefId,
     pub range_iter: NominalDefId,
@@ -2090,7 +2081,7 @@ pub(crate) struct TypeChecker<'a> {
     /// Variant row vars explicitly written in annotations (`[ #A | ..r ]`), which must stay open.
     pub explicit_open_variant_rows: HashSet<u32>,
     mailbox_defaults: Vec<(Ty, Ty)>,
-    collection_hints: HashMap<Span, Option<usize>>,
+    collection_hints: HashMap<Span, CollectionHint>,
     pending_collections: Vec<(Span, Ty)>,
     /// Tag typo safety tracking (`LANGUAGE.md §3.3`).
     pub constructed_tags: Vec<(String, Span)>,
@@ -2199,8 +2190,8 @@ fn check_pass(
     diags: &mut DiagnosticBag,
     audit_receivers: Option<&mut BTreeMap<usize, &'static str>>,
     editor: Option<&mut Vec<EditorType>>,
-    collection_hints: HashMap<Span, Option<usize>>,
-) -> (HirProgram, HashMap<Span, Option<usize>>) {
+    collection_hints: HashMap<Span, CollectionHint>,
+) -> (HirProgram, HashMap<Span, CollectionHint>) {
     let mod_count = modules.len();
     let mut imported_modules = vec![HashMap::new(); mod_count];
     for map in &mut imported_modules {
@@ -2302,10 +2293,17 @@ fn check_pass(
     for (site, ty) in &checker.pending_collections {
         match checker.subst.resolve(ty) {
             Ty::Array(_, ConstDim::Concrete(n)) => {
-                hints.insert(*site, Some(n));
+                hints.insert(*site, CollectionHint::FixedArray(n));
             }
-            Ty::Vec(_) => {
-                hints.insert(*site, None);
+            Ty::DynArray(_) => {
+                hints.insert(*site, CollectionHint::DynArray);
+            }
+            Ty::Nominal {
+                def_id,
+                args,
+                const_args,
+            } if args.len() == 1 && const_args.is_empty() => {
+                hints.insert(*site, CollectionHint::Nominal(def_id));
             }
             _ => {}
         }
@@ -2316,42 +2314,7 @@ fn check_pass(
 impl<'a> TypeChecker<'a> {
     fn seed_builtin_iter_defs(&mut self) {
         let mod0 = ModuleId(0);
-        // 1. `VecIter[T] = { data: Vec[T], idx: usize }`
-        let t_vec = self.subst.fresh_var_id();
-        let vec_iter = NominalDefId(self.nominal_defs.len() as u32);
-        self.nominal_defs.push(NominalDef {
-            id: vec_iter,
-            module_id: mod0,
-            name: "VecIter".to_string(),
-            is_pub: true,
-            is_opaque: false,
-            type_params: vec!["T".to_string()],
-            type_param_vars: vec![t_vec],
-            const_param_vars: Vec::new(),
-            explicit_params: vec![GenericParamSpec::Type {
-                name: "T".to_string(),
-                var: t_vec,
-            }],
-            body: NominalBodyKind::Record(vec![
-                (
-                    "data".to_string(),
-                    RecordFieldTy {
-                        ty: Ty::Vec(Box::new(Ty::Var(t_vec))),
-                        optional: false,
-                    },
-                ),
-                (
-                    "idx".to_string(),
-                    RecordFieldTy {
-                        ty: Ty::int(IntKind::Usize),
-                        optional: false,
-                    },
-                ),
-            ]),
-            span: Span::dummy(SourceId(0)),
-        });
-
-        // 2. `ArrayIter[T, const N: usize] = { data: [T; N], idx: usize }`
+        // 1. `ArrayIter[T, const N: usize] = { data: [T; N], idx: usize }`
         let t_arr = self.subst.fresh_var_id();
         let n_arr = self.subst.fresh_var_id();
         let array_iter = NominalDefId(self.nominal_defs.len() as u32);
@@ -2394,7 +2357,6 @@ impl<'a> TypeChecker<'a> {
         });
 
         // StrIter and CharIndices advance by the decoded scalar width.
-        // BytesIter uses the same cursor layout but advances one byte.
         let mut buffer_iter = |name: &str, data_ty: Ty| {
             let id = NominalDefId(self.nominal_defs.len() as u32);
             self.nominal_defs.push(NominalDef {
@@ -2427,7 +2389,6 @@ impl<'a> TypeChecker<'a> {
             });
             id
         };
-        let bytes_iter = buffer_iter("BytesIter", Ty::bytes());
         let str_iter = buffer_iter("StrIter", Ty::str());
         let char_indices = buffer_iter("CharIndices", Ty::str());
 
@@ -2480,10 +2441,44 @@ impl<'a> TypeChecker<'a> {
             span: Span::dummy(SourceId(0)),
         });
 
+        // 2b. `DynArrayIter[T] = { data: Array[T], idx: usize }`
+        let t_darr = self.subst.fresh_var_id();
+        let dyn_array_iter = NominalDefId(self.nominal_defs.len() as u32);
+        self.nominal_defs.push(NominalDef {
+            id: dyn_array_iter,
+            module_id: mod0,
+            name: "DynArrayIter".to_string(),
+            is_pub: true,
+            is_opaque: false,
+            type_params: vec!["T".to_string()],
+            type_param_vars: vec![t_darr],
+            const_param_vars: Vec::new(),
+            explicit_params: vec![GenericParamSpec::Type {
+                name: "T".to_string(),
+                var: t_darr,
+            }],
+            body: NominalBodyKind::Record(vec![
+                (
+                    "data".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::DynArray(Box::new(Ty::Var(t_darr))),
+                        optional: false,
+                    },
+                ),
+                (
+                    "idx".to_string(),
+                    RecordFieldTy {
+                        ty: Ty::int(IntKind::Usize),
+                        optional: false,
+                    },
+                ),
+            ]),
+            span: Span::dummy(SourceId(0)),
+        });
+
         self.builtin_iters = Some(BuiltinIterDefs {
-            vec_iter,
             array_iter,
-            bytes_iter,
+            dyn_array_iter,
             str_iter,
             char_indices,
             range_iter,
@@ -2741,6 +2736,38 @@ impl<'a> TypeChecker<'a> {
         // Pass 0.5: Fixed-point `use` & transitive `pub use` export resolution
         // =====================================================================
         self.resolve_all_uses(&use_asts);
+
+        // Inject prelude stdlib collection nominals (`Vec`, `Map`, `Buffer`) into every
+        // module's scope when their backing stdlib module is loaded, unless shadowed by a
+        // local declaration or explicit `use`.
+        const PRELUDE_COLLECTIONS: &[(&str, &str)] = &[
+            ("std::vec", "Vec"),
+            ("std::map", "Map"),
+            ("std::buffer", "Buffer"),
+        ];
+        for &(src_mod_name, type_name) in PRELUDE_COLLECTIONS {
+            if let Some(&src_mod) = self.mod_by_name.get(src_mod_name)
+                && let Some(item) = self.module_exports[src_mod.0 as usize]
+                    .get(type_name)
+                    .cloned()
+            {
+                for m_idx in 0..self.module_names.len() {
+                    let mod_id = ModuleId(m_idx as u32);
+                    if mod_id == src_mod
+                        || self
+                            .nominal_by_mod_name
+                            .contains_key(&(mod_id, type_name.to_string()))
+                        || self
+                            .aliases_by_mod_name
+                            .contains_key(&(mod_id, type_name.to_string()))
+                        || self.imported_items[m_idx].contains_key(type_name)
+                    {
+                        continue;
+                    }
+                    self.imported_items[m_idx].insert(type_name.to_string(), item.clone());
+                }
+            }
+        }
 
         // =====================================================================
         // Pass 1: Resolve nominal `type` bodies, validate aliases, evaluate `const`s,
@@ -3599,13 +3626,13 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.collect_effect_vars_in_ty(&ret, out);
             }
-            Ty::Vec(i)
+            Ty::DynArray(i)
             | Ty::Weak(i)
             | Ty::RawVal(i)
             | Ty::Nullable(i)
             | Ty::CheckedOverflow(i)
             | Ty::Array(i, _) => self.collect_effect_vars_in_ty(&i, out),
-            Ty::Handle(_, k, v) | Ty::Map(k, v) => {
+            Ty::Handle(_, k, v) => {
                 self.collect_effect_vars_in_ty(&k, out);
                 self.collect_effect_vars_in_ty(&v, out);
             }
@@ -3867,14 +3894,18 @@ impl<'a> TypeChecker<'a> {
             Ty::Var(id) => {
                 tvars.insert(id);
             }
-            Ty::Vec(i) | Ty::Weak(i) | Ty::RawVal(i) | Ty::Nullable(i) | Ty::CheckedOverflow(i) => {
+            Ty::DynArray(i)
+            | Ty::Weak(i)
+            | Ty::RawVal(i)
+            | Ty::Nullable(i)
+            | Ty::CheckedOverflow(i) => {
                 self.collect_free_vars(&i, tvars, cvars, rrows, vrows, erows);
             }
             Ty::Array(i, dim) => {
                 self.collect_free_vars(&i, tvars, cvars, rrows, vrows, erows);
                 dim.collect_vars(cvars);
             }
-            Ty::Handle(_, k, v) | Ty::Map(k, v) => {
+            Ty::Handle(_, k, v) => {
                 self.collect_free_vars(&k, tvars, cvars, rrows, vrows, erows);
                 self.collect_free_vars(&v, tvars, cvars, rrows, vrows, erows);
             }
@@ -4187,15 +4218,11 @@ impl<'a> TypeChecker<'a> {
     ) -> Ty {
         match self.subst.resolve(ty) {
             Ty::Var(id) => tv_map.get(&id).cloned().unwrap_or(Ty::Var(id)),
-            Ty::Vec(i) => Ty::Vec(Box::new(
+            Ty::DynArray(i) => Ty::DynArray(Box::new(
                 self.apply_scheme_subst(&i, tv_map, cv_map, rr_map, vr_map, er_map),
             )),
             Ty::Handle(kind, k, v) => Ty::Handle(
                 kind,
-                Box::new(self.apply_scheme_subst(&k, tv_map, cv_map, rr_map, vr_map, er_map)),
-                Box::new(self.apply_scheme_subst(&v, tv_map, cv_map, rr_map, vr_map, er_map)),
-            ),
-            Ty::Map(k, v) => Ty::Map(
                 Box::new(self.apply_scheme_subst(&k, tv_map, cv_map, rr_map, vr_map, er_map)),
                 Box::new(self.apply_scheme_subst(&v, tv_map, cv_map, rr_map, vr_map, er_map)),
             ),
@@ -4733,7 +4760,11 @@ impl<'a> TypeChecker<'a> {
                 }
             },
             ast::ExprKind::BytesLit(b) => match res_ty {
-                Ty::Concrete(HirType::Bytes) => Some(HirConstVal::Bytes(b.clone())),
+                Ty::DynArray(ref inner)
+                    if matches!(self.subst.resolve(inner), Ty::Concrete(HirType::Int(IntKind::U8))) =>
+                {
+                    Some(HirConstVal::Bytes(b.clone()))
+                }
                 _ => {
                     self.diags.error(
                         "E_TYPE_MISMATCH",
@@ -5651,7 +5682,8 @@ impl<'a> TypeChecker<'a> {
         true
     }
 
-    /// Rejects built-in structural `==`/`!=` or `hash` on a foreign `opaque type` (`LANGUAGE.md §3.1`).
+    /// Rejects built-in structural `==`/`!=` or `hash` on a foreign `opaque type` (`LANGUAGE.md §3.1`)
+    /// unless that opaque type implements the corresponding prelude interface (`Eq` / `Hashable`).
     pub(crate) fn check_not_foreign_opaque_for_op(
         &mut self,
         ty: &Ty,
@@ -5659,7 +5691,12 @@ impl<'a> TypeChecker<'a> {
         code: &str,
         op_desc: &str,
     ) {
-        if let Some(def_id) = self.find_foreign_opaque(ty) {
+        let iface = match code {
+            "E_OPAQUE_EQUALITY" => Some("Eq"),
+            "E_OPAQUE_HASH" => Some("Hashable"),
+            _ => None,
+        };
+        if let Some(def_id) = self.find_foreign_opaque_for_iface(ty, iface) {
             let def = &self.nominal_defs[def_id.0 as usize];
             self.diags.error(
                 code,
@@ -5696,14 +5733,11 @@ impl<'a> TypeChecker<'a> {
             // Weak equality and hashing inspect identity only, even for recursive targets.
             Ty::Weak(_) => false,
             Ty::Fn { .. } | Ty::Concrete(HirType::Fn { .. }) => true,
-            Ty::Vec(i)
+            Ty::DynArray(i)
             | Ty::RawVal(i)
             | Ty::Nullable(i)
             | Ty::CheckedOverflow(i)
             | Ty::Array(i, _) => self.contains_fn_type_inner(&i, seen),
-            Ty::Map(k, v) => {
-                self.contains_fn_type_inner(&k, seen) || self.contains_fn_type_inner(&v, seen)
-            }
             Ty::Tuple(es) => es.iter().any(|e| self.contains_fn_type_inner(e, seen)),
             Ty::Nominal {
                 def_id,
@@ -5738,38 +5772,51 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn find_foreign_opaque(&self, ty: &Ty) -> Option<NominalDefId> {
-        match self.subst.resolve(ty) {
+    pub(crate) fn find_foreign_opaque_for_iface(
+        &self,
+        ty: &Ty,
+        iface: Option<&str>,
+    ) -> Option<NominalDefId> {
+        let resolved = self.subst.resolve(ty);
+        match resolved {
             Ty::Weak(_) => None,
-            Ty::Nominal { def_id, args, .. } => {
+            Ty::Nominal { def_id, ref args, .. } => {
                 let def = &self.nominal_defs[def_id.0 as usize];
                 if def.is_opaque && def.module_id != self.cur_module_id {
-                    return Some(def_id);
+                    let has_impl = iface.is_some_and(|key| {
+                        let tuple = [resolved.clone()];
+                        self.interfaces
+                            .heads
+                            .iter()
+                            .any(|h| h.interface == key && self.includes(&h.tuple, &tuple))
+                    });
+                    if !has_impl {
+                        return Some(def_id);
+                    }
                 }
                 for a in args {
-                    if let Some(f) = self.find_foreign_opaque(&a) {
+                    if let Some(f) = self.find_foreign_opaque_for_iface(a, iface) {
                         return Some(f);
                     }
                 }
                 None
             }
-            Ty::Vec(i)
+            Ty::DynArray(i)
             | Ty::RawVal(i)
             | Ty::Nullable(i)
             | Ty::CheckedOverflow(i)
-            | Ty::Array(i, _) => self.find_foreign_opaque(&i),
-            Ty::Map(k, v) => self
-                .find_foreign_opaque(&k)
-                .or_else(|| self.find_foreign_opaque(&v)),
-            Ty::Range(_, Some(e)) => self.find_foreign_opaque(&e),
-            Ty::Tuple(es) => es.iter().find_map(|e| self.find_foreign_opaque(e)),
+            | Ty::Array(i, _) => self.find_foreign_opaque_for_iface(&i, iface),
+            Ty::Range(_, Some(e)) => self.find_foreign_opaque_for_iface(&e, iface),
+            Ty::Tuple(es) => es
+                .iter()
+                .find_map(|e| self.find_foreign_opaque_for_iface(e, iface)),
             Ty::Record { fields, .. } => fields
                 .values()
-                .find_map(|rf| self.find_foreign_opaque(&rf.ty)),
+                .find_map(|rf| self.find_foreign_opaque_for_iface(&rf.ty, iface)),
             Ty::Variant { arms, .. } => arms
                 .values()
                 .flat_map(|ps| ps.iter())
-                .find_map(|p| self.find_foreign_opaque(p)),
+                .find_map(|p| self.find_foreign_opaque_for_iface(p, iface)),
             _ => None,
         }
     }
@@ -5795,6 +5842,25 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn lookup_fn_candidates(&self, name: &str) -> Vec<FnId> {
         self.lookup_fn_candidates_in_module(self.cur_module_id, name)
+    }
+
+    /// Resolves UFCS method candidates visible for `recv_ty`: local/imported functions
+    /// plus `pub` functions defined in the receiver's own nominal defining module.
+    pub(crate) fn lookup_fn_candidates_for_receiver(&self, name: &str, recv_ty: &Ty) -> Vec<FnId> {
+        let mut out = self.lookup_fn_candidates(name);
+        if let Ty::Nominal { def_id, .. } = self.subst.resolve(recv_ty) {
+            let owner_mod = self.nominal_defs[def_id.0 as usize].module_id;
+            if let Some(ids) = self.fn_by_mod_name.get(&(owner_mod, name.to_string())) {
+                for &id in ids {
+                    if (owner_mod == self.cur_module_id || self.fn_sigs[id.0 as usize].is_pub)
+                        && !out.contains(&id)
+                    {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn lookup_module_fns(&mut self, mod_name: &str, fn_name: &str, span: Span) -> Vec<FnId> {
@@ -6023,33 +6089,17 @@ impl<'a> TypeChecker<'a> {
                 // 4. Built-in generic & primitive types
                 let name = path.last().map(|s| s.as_str()).unwrap_or("");
                 match name {
-                    "Vec" => {
+                    "Array" => {
                         if args.len() != 1 {
                             self.diags.error(
                                 "E_TYPE_ARITY",
-                                format!("`Vec` expects 1 type argument, found {}", args.len()),
+                                format!("`Array` expects 1 type argument, found {}", args.len()),
                                 te.span,
                             );
-                            return Ty::Vec(Box::new(self.subst.fresh_var()));
+                            return Ty::DynArray(Box::new(self.subst.fresh_var()));
                         }
                         let elem = self.resolve_type_arg_as_type(&args[0]);
-                        return Ty::Vec(Box::new(elem));
-                    }
-                    "Map" => {
-                        if args.len() != 2 {
-                            self.diags.error(
-                                "E_TYPE_ARITY",
-                                format!("`Map` expects 2 type arguments, found {}", args.len()),
-                                te.span,
-                            );
-                            return Ty::Map(
-                                Box::new(self.subst.fresh_var()),
-                                Box::new(self.subst.fresh_var()),
-                            );
-                        }
-                        let k = self.resolve_type_arg_as_type(&args[0]);
-                        let v = self.resolve_type_arg_as_type(&args[1]);
-                        return Ty::Map(Box::new(k), Box::new(v));
+                        return Ty::DynArray(Box::new(elem));
                     }
                     "RawPtr" => {
                         if let [ast::TypeArg::Type(arg)] = args.as_slice()
@@ -6209,7 +6259,6 @@ impl<'a> TypeChecker<'a> {
                     "Bool" => Ty::bool(),
                     "Char" => Ty::char(),
                     "Str" => Ty::str(),
-                    "Bytes" => Ty::bytes(),
                     "RcStats" => Ty::rc_stats(),
                     "Unit" => Ty::unit(),
                     "Never" => Ty::never(),
@@ -7217,7 +7266,7 @@ impl<'a> TypeChecker<'a> {
             },
             ast::ExprKind::BytesLit(b) => TypedExpr {
                 kind: TypedExprKind::BytesLit(b.clone()),
-                ty: Ty::bytes(),
+                ty: Ty::DynArray(Box::new(Ty::int(IntKind::U8))),
                 span: expr.span,
             },
             ast::ExprKind::InterpStr(parts) => self.check_interp_str(parts, expr.span),
@@ -8920,6 +8969,83 @@ impl<'a> TypeChecker<'a> {
         args: &[ast::CallArg],
         span: Span,
     ) -> TypedExpr {
+        // 0. Desugar `f(..., mut base[idx], ...)` when `base` is a user/nominal `IndexMut`
+        //    container (e.g., `Vec`, `Map`) into `base.index_modify(idx, fn(mut $slot) { ... })`.
+        //    Built-in `Array[T]` / `[T; N]` indexing is handled directly by IR place writeback.
+        if let Some((arg_idx, base, index)) = args.iter().enumerate().find_map(|(i, a)| {
+            if a.is_mut
+                && let ast::ExprKind::Index { receiver, index } = &a.expr.kind
+            {
+                Some((i, receiver.as_ref(), index.as_ref()))
+            } else {
+                None
+            }
+        }) {
+            let base_t = self.check_expr(base, None);
+            if matches!(self.subst.resolve(&base_t.ty), Ty::Nominal { .. }) {
+                let slot_name = format!("$slot_{}", self.alloc_local().0);
+                let param = ast::Param {
+                    is_mut: true,
+                    name: bf_diagnostics::Spanned::new(slot_name.clone(), span),
+                    ty: None,
+                    span,
+                };
+                let mut inner_args = args.to_vec();
+                inner_args[arg_idx] = ast::CallArg {
+                    expr: ast::Expr {
+                        kind: ast::ExprKind::Ident(slot_name),
+                        span: args[arg_idx].expr.span,
+                    },
+                    span: args[arg_idx].span,
+                    is_mut: true,
+                };
+                let inner_call = ast::Expr {
+                    kind: ast::ExprKind::Call {
+                        callee: Box::new(callee.clone()),
+                        type_args: type_args.to_vec(),
+                        args: inner_args,
+                    },
+                    span,
+                };
+                let closure_effect = self.cur_is_effectful().then_some(ast::EffectSpec {
+                    explicit_tags: None,
+                    span,
+                });
+                let callback = ast::Expr {
+                    kind: ast::ExprKind::Closure {
+                        effect: closure_effect,
+                        params: vec![param],
+                        ret_type: None,
+                        body: ast::Block {
+                            stmts: vec![],
+                            tail_expr: Some(Box::new(inner_call)),
+                            span,
+                        },
+                    },
+                    span,
+                };
+                let call_args = [
+                    ast::CallArg {
+                        expr: index.clone(),
+                        span: index.span,
+                        is_mut: false,
+                    },
+                    ast::CallArg {
+                        expr: callback,
+                        span,
+                        is_mut: false,
+                    },
+                ];
+                return self.check_method_call(
+                    base,
+                    &bf_diagnostics::Spanned::new("index_modify".into(), span),
+                    &[],
+                    &call_args,
+                    span,
+                );
+            }
+        }
+
         // 1. Nominal newtype or nominal ADT constructor: `UserId(42)`, `Shape(#Circle(3.0))`, `Box[Int](42)`
         if let ast::ExprKind::TypeRef {
             path,
@@ -9343,7 +9469,11 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.collect_fn_arg_effects(&ret, concrete, has_open);
             }
-            Ty::Vec(i) | Ty::Nullable(i) | Ty::Array(i, _) | Ty::Weak(i) | Ty::RawVal(i) => {
+            Ty::DynArray(i)
+            | Ty::Nullable(i)
+            | Ty::Array(i, _)
+            | Ty::Weak(i)
+            | Ty::RawVal(i) => {
                 self.collect_fn_arg_effects(&i, concrete, has_open);
             }
             Ty::Tuple(es) => {
@@ -9576,10 +9706,13 @@ impl<'a> TypeChecker<'a> {
                 if method.node == "from"
                     && args.len() == 1
                     && self.interfaces.heads.iter().any(|h| h.interface == "From")
-                    && (self
-                        .lookup_nominal_path_readonly(self.cur_module_id, path)
-                        .is_some()
-                        || path == &["Str"])
+                    && (path == &["Str"]
+                        || self
+                            .lookup_nominal_path_readonly(self.cur_module_id, path)
+                            .is_some_and(|def_id| {
+                                let d = &self.nominal_defs[def_id.0 as usize];
+                                combined_targs.len() == d.explicit_params.len()
+                            }))
                 {
                     let target = ast::TypeArg::Type(ast::TypeExpr {
                         kind: ast::TypeExprKind::Named {
@@ -9664,11 +9797,17 @@ impl<'a> TypeChecker<'a> {
         if matches!(method.node.as_str(), "map" | "filter" | "fold")
             && matches!(self.subst.resolve(&recv.ty), Ty::Var(_))
         {
-            if let Some(dim) = self.collection_hints.get(&method.span) {
-                let elem = Box::new(self.subst.fresh_var());
-                let shape = match dim {
-                    Some(n) => Ty::Array(elem, ConstDim::Concrete(*n)),
-                    None => Ty::Vec(elem),
+            if let Some(&hint) = self.collection_hints.get(&method.span) {
+                let shape = match hint {
+                    CollectionHint::FixedArray(n) => {
+                        Ty::Array(Box::new(self.subst.fresh_var()), ConstDim::Concrete(n))
+                    }
+                    CollectionHint::DynArray => Ty::DynArray(Box::new(self.subst.fresh_var())),
+                    CollectionHint::Nominal(def_id) => Ty::Nominal {
+                        def_id,
+                        args: vec![self.subst.fresh_var()],
+                        const_args: Vec::new(),
+                    },
                 };
                 self.coerce_or_error(&recv.ty, &shape, receiver.span);
             } else {
@@ -9734,16 +9873,25 @@ impl<'a> TypeChecker<'a> {
                     | "shrink_to_fit"
             ) || self.interfaces.methods.values().any(|m| {
                 m.name == method.node && m.contract.params.first().is_some_and(|p| p.is_mut)
-            }))
+            }) || self
+                .lookup_fn_candidates_for_receiver(&method.node, &recv.ty)
+                .iter()
+                .any(|id| {
+                    self.fn_sigs[id.0 as usize]
+                        .params
+                        .first()
+                        .is_some_and(|(_, _, is_mut, _)| *is_mut)
+                }))
         {
+            let slot_name = format!("$slot_{}", self.alloc_local().0);
             let param = ast::Param {
                 is_mut: true,
-                name: bf_diagnostics::Spanned::new("$slot".into(), span),
+                name: bf_diagnostics::Spanned::new(slot_name.clone(), span),
                 ty: None,
                 span,
             };
             let slot = ast::Expr {
-                kind: ast::ExprKind::Ident(param.name.node.clone()),
+                kind: ast::ExprKind::Ident(slot_name),
                 span,
             };
             let inner = ast::Expr {
@@ -9760,9 +9908,13 @@ impl<'a> TypeChecker<'a> {
                 tail_expr: Some(Box::new(inner)),
                 span,
             };
+            let closure_effect = self.cur_is_effectful().then_some(ast::EffectSpec {
+                explicit_tags: None,
+                span,
+            });
             let callback = ast::Expr {
                 kind: ast::ExprKind::Closure {
-                    effect: None,
+                    effect: closure_effect,
                     params: vec![param],
                     ret_type: None,
                     body,
@@ -9781,6 +9933,15 @@ impl<'a> TypeChecker<'a> {
                     is_mut: false,
                 },
             ];
+            if matches!(base.kind, ast::ExprKind::Index { .. }) {
+                return self.check_method_call(
+                    base,
+                    &bf_diagnostics::Spanned::new("index_modify".into(), span),
+                    &[],
+                    &call_args,
+                    span,
+                );
+            }
             if let Some(result) =
                 self.interface_call(base, &parent.expr, "index_modify", &[], &call_args, span)
             {
@@ -9889,7 +10050,7 @@ impl<'a> TypeChecker<'a> {
         }
 
         // 6. Uniform Function Call Syntax (UFCS) with cross-module overload resolution (`LANGUAGE.md §3.6`).
-        let cands = self.lookup_fn_candidates(&method.node);
+        let cands = self.lookup_fn_candidates_for_receiver(&method.node, &recv.ty);
         if !cands.is_empty() {
             match self.resolve_fn_overload(&cands, &recv.ty) {
                 overload::OverloadResolution::Unique(callee_id) => {
@@ -11147,24 +11308,16 @@ use std::testing
 use std::collections::{Vec, Map}
 use std::mem::RawVal
 
-fn parse_and_build_packet(raw: Bytes) -> [#Ok(Bytes) | #OutOfBounds | #InvalidUtf8(usize)] {
-    let magic = raw.slice(0..4)?
-    let payload_len = raw.read_u32_be(4)?
-    let body = raw.slice(8..(8 + payload_len))?
-    let title = Str.from_utf8(body)?
-
-    let mut out = Bytes.with_capacity(64)
-    out.append(magic)
-    out.write_u32_be(title.len().trunc_to_u32())
-    out.append(Bytes.from(title))
-    #Ok(out)
+fn parse_and_build_packet(raw: Array[u8]) -> [#Ok(Array[u8]) | #InvalidUtf8(usize)] {
+    let title = Str.from_utf8(raw.slice(0..raw.len()))?
+    #Ok(title.as_bytes())
 }
 
 effect fn test_fbip_and_stats() {
     let stats = testing.rc_stats(effect fn() {
-        let mut v = Vec.with_capacity[Int](4)
-        v.push(1)
-        v.push(2)
+        let mut a = Array.new[Int](4, 0)
+        a[0] = 1
+        a[1] = 2
     })
     testing.assert_eq(stats.live_bytes, 0)?
     testing.assert_eq(stats.allocs, stats.frees)?
@@ -11179,10 +11332,10 @@ effect fn test_fbip_and_stats() {
     fn disjoint_place_and_sibling_mutation_rejected() {
         let (_, diags1, _) = check(
             r#"
-fn swap_vecs(mut a: Vec[Int], mut b: Vec[Int]) {}
+fn swap_arrs(mut a: Array[Int], mut b: Array[Int]) {}
 fn bad() {
-    let mut v = Vec.new[Int]()
-    swap_vecs(mut v, mut v)
+    let mut v = Array.empty[Int]()
+    swap_arrs(mut v, mut v)
 }
 "#,
         );
@@ -11190,10 +11343,10 @@ fn bad() {
 
         let (_, diags2, _) = check(
             r#"
-fn take(mut b: Vec[Int], n: Int) {}
+fn take(mut b: Array[Int], n: Int) {}
 fn bad() {
-    let mut b = Vec.new[Int]()
-    take(mut b, { b.push(1); 0 })
+    let mut b = Array.new[Int](2, 0)
+    take(mut b, { b[0] = 1; 0 })
 }
 "#,
         );
@@ -11202,9 +11355,8 @@ fn bad() {
         let (_, diags3, _) = check(
             r#"
 fn bad() {
-    let mut v = Vec.new[Int]()
-    v.push(1)
-    v[0] = { v.push(9); 42 }
+    let mut v = Array.new[Int](2, 0)
+    v[0] = { v[1] = 9; 42 }
 }
 "#,
         );
@@ -11212,9 +11364,13 @@ fn bad() {
 
         let (_, diags4, db4) = check(
             r#"
+fn copy_len(mut a: Array[u8], b: Array[u8]) -> usize {
+    a[0] = b[0]
+    b.len()
+}
 fn ok() {
-    let mut b = Bytes.from("hi")
-    b.append(b)
+    let mut b = Array.new[u8](2, 1)
+    let _ = copy_len(mut b, b)
 }
 "#,
         );

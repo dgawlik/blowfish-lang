@@ -1016,15 +1016,30 @@ def main() -> int:
         validate_site(stage, crates)
 
         if out_dir.exists():
-            out_dir.rename(backup)
-        try:
+            try:
+                out_dir.rename(backup)
+            except PermissionError:
+                # Windows file watchers / IDEs can block renaming an existing directory.
+                # Fall back to syncing staged files in place and pruning removed entries.
+                staged_rel = {p.relative_to(stage) for p in stage.rglob("*")}
+                for existing in sorted(out_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                    if existing.relative_to(out_dir) not in staged_rel:
+                        if existing.is_dir():
+                            shutil.rmtree(existing)
+                        else:
+                            existing.unlink()
+                shutil.copytree(stage, out_dir, dirs_exist_ok=True)
+            else:
+                try:
+                    stage.rename(out_dir)
+                except Exception:
+                    if backup.exists() and not out_dir.exists():
+                        backup.rename(out_dir)
+                    raise
+                if backup.exists():
+                    shutil.rmtree(backup)
+        else:
             stage.rename(out_dir)
-        except Exception:
-            if backup.exists() and not out_dir.exists():
-                backup.rename(out_dir)
-            raise
-        if backup.exists():
-            shutil.rmtree(backup)
     finally:
         if stage.exists():
             shutil.rmtree(stage)

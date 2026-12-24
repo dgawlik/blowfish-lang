@@ -135,16 +135,16 @@ effect fn test_nested_mixed_places_and_slicing() {
     testing.assert(match tg_ok { #Ok(v) => v == 66, #OutOfBounds => false })?
     testing.assert(match tg_err { #Ok(_) => false, #OutOfBounds => true })?
 
-    let bytes_inline = Bytes.from(inline_b)
+    let bytes_inline = Array.from(inline_b)
     testing.assert_eq(Str.from_utf8(bytes_inline)?, "ABCD")?
 
     let boxed_b: [u8; 64] = [90; 64]
-    let bytes_boxed = Bytes.from(boxed_b)
+    let bytes_boxed = Array.from(boxed_b)
     testing.assert_eq(bytes_boxed.len(), 64)?
     testing.assert_eq(bytes_boxed[63], 90)?
 
     let empty_b: [u8; 0] = []
-    let bytes_empty = Bytes.from(empty_b)
+    let bytes_empty = Array.from(empty_b)
     testing.assert_eq(bytes_empty.len(), 0)?
 
     // Pattern rest slicing `[head, ..tail]` on boxed `[Int; 10]` and boxed `[Str; 6]`

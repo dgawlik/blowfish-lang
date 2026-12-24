@@ -236,7 +236,7 @@ fn test_json_number_edge_cases() {
     #Ok(())
 }
 
-fn expect_json_bytes_err(input: Bytes) -> [#Ok(()) | #Fail(Str)] {
+fn expect_json_bytes_err(input: Array[u8]) -> [#Ok(()) | #Fail(Str)] {
     let res: ParseResult = json.parse_bytes(input)
     match res {
         #JsonError(_) => #Ok(())
@@ -269,8 +269,11 @@ fn test_json_fbip_and_metadata() {
     testing.assert_eq(json.len(arr), 8)?
     testing.assert_eq(json.as_int(json.get_index(arr, 7) ?? json.null_val()) ?? -1, 7)?
     testing.assert_eq(arr_stats.allocs, 0)?
+    testing.assert(arr_stats.fbip_reuses >= 8)?
 
-    // Pre-sized unique object updates and inserts in place with zero heap allocations (FBIP).
+    // Pre-sized unique object updates and inserts reuse the backing `Vec` array in place (FBIP).
+    // Note: `Slot[(Str, Json)]` is 40B (> 32B), so each of the 3 `Slot(#Some(...))` values boxes
+    // once (`allocs == 3`), while the backing array performs zero clones/reallocations (`fbip_reuses >= 3`).
     let mut obj = json.object_val(Vec.with_capacity[(Str, Json)](8))
     let obj_stats = testing.rc_stats(fn() {
         let _ = json.set(mut obj, "a", json.int_val(1))
@@ -279,7 +282,8 @@ fn test_json_fbip_and_metadata() {
     })
     testing.assert_eq(json.len(obj), 2)?
     testing.assert_eq(json.as_int(json.get(obj, "a") ?? json.null_val()) ?? 0, 42)?
-    testing.assert_eq(obj_stats.allocs, 0)?
+    testing.assert_eq(obj_stats.allocs, 3)?
+    testing.assert(obj_stats.fbip_reuses >= 3)?
 
     // Documentation metadata is preserved on public types, aliases, and functions.
     testing.assert(meta.info[Json]().doc != null)?

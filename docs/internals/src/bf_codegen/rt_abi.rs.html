@@ -229,779 +229,601 @@ body > .bf-internals-bar {
 <a href=#167 id=167 data-nosnippet>167</a>    <span class="doccomment">/// Parses a `Str` into an integer written via out-pointer, returning `1` on success (`bf_rt_int_parse`).
 <a href=#168 id=168 data-nosnippet>168</a>    </span><span class="kw">pub </span>int_parse: FuncId,
 <a href=#169 id=169 data-nosnippet>169</a>
-<a href=#170 id=170 data-nosnippet>170</a>    <span class="comment">// Bytes view and buffer operations.
-<a href=#171 id=171 data-nosnippet>171</a>    </span><span class="doccomment">/// Initializes an empty `Bytes` view (`bf_rt_bytes_new`).
-<a href=#172 id=172 data-nosnippet>172</a>    </span><span class="kw">pub </span>bytes_new: FuncId,
-<a href=#173 id=173 data-nosnippet>173</a>    <span class="doccomment">/// Initializes an empty `Bytes` view backed by a buffer with reserved capacity (`bf_rt_bytes_with_capacity`).
-<a href=#174 id=174 data-nosnippet>174</a>    </span><span class="kw">pub </span>bytes_with_capacity: FuncId,
-<a href=#175 id=175 data-nosnippet>175</a>    <span class="doccomment">/// Consumes an owned buffer zero-copy into a `Bytes` view (`bf_rt_bytes_from_buf_owned`).
-<a href=#176 id=176 data-nosnippet>176</a>    </span><span class="kw">pub </span>bytes_from_buf_owned: FuncId,
-<a href=#177 id=177 data-nosnippet>177</a>    <span class="doccomment">/// Copies a `Bytes` slice into an exact-size unique buffer starting at offset 0 (`bf_rt_bytes_compact`).
-<a href=#178 id=178 data-nosnippet>178</a>    </span><span class="kw">pub </span>bytes_compact: FuncId,
-<a href=#179 id=179 data-nosnippet>179</a>    <span class="doccomment">/// Fallibly reads a byte at `idx`, writing it to an out-pointer and returning `1` on success (`bf_rt_bytes_get`).
-<a href=#180 id=180 data-nosnippet>180</a>    </span><span class="kw">pub </span>bytes_get: FuncId,
-<a href=#181 id=181 data-nosnippet>181</a>    <span class="doccomment">/// Reads a byte at `idx`, panicking if out of bounds (`bf_rt_bytes_index`).
-<a href=#182 id=182 data-nosnippet>182</a>    </span><span class="kw">pub </span>bytes_index: FuncId,
-<a href=#183 id=183 data-nosnippet>183</a>    <span class="doccomment">/// Sets a byte at `idx` with copy-on-write uniqueness enforcement (`bf_rt_bytes_set`).
-<a href=#184 id=184 data-nosnippet>184</a>    </span><span class="kw">pub </span>bytes_set: FuncId,
-<a href=#185 id=185 data-nosnippet>185</a>    <span class="doccomment">/// Appends a single byte with copy-on-write uniqueness enforcement (`bf_rt_bytes_push`).
-<a href=#186 id=186 data-nosnippet>186</a>    </span><span class="kw">pub </span>bytes_push: FuncId,
-<a href=#187 id=187 data-nosnippet>187</a>    <span class="doccomment">/// Appends all bytes from another `Bytes` view (`bf_rt_bytes_append`).
-<a href=#188 id=188 data-nosnippet>188</a>    </span><span class="kw">pub </span>bytes_append: FuncId,
-<a href=#189 id=189 data-nosnippet>189</a>    <span class="doccomment">/// Clears a `Bytes` view to length 0 (`bf_rt_bytes_clear`).
-<a href=#190 id=190 data-nosnippet>190</a>    </span><span class="kw">pub </span>bytes_clear: FuncId,
-<a href=#191 id=191 data-nosnippet>191</a>    <span class="doccomment">/// Truncates a `Bytes` view to at most the specified length (`bf_rt_bytes_truncate`).
-<a href=#192 id=192 data-nosnippet>192</a>    </span><span class="kw">pub </span>bytes_truncate: FuncId,
-<a href=#193 id=193 data-nosnippet>193</a>    <span class="doccomment">/// Fallibly reads a big-endian `u16` at an offset (`bf_rt_bytes_read_u16_be`).
-<a href=#194 id=194 data-nosnippet>194</a>    </span><span class="kw">pub </span>bytes_read_u16_be: FuncId,
-<a href=#195 id=195 data-nosnippet>195</a>    <span class="doccomment">/// Fallibly reads a little-endian `u16` at an offset (`bf_rt_bytes_read_u16_le`).
-<a href=#196 id=196 data-nosnippet>196</a>    </span><span class="kw">pub </span>bytes_read_u16_le: FuncId,
-<a href=#197 id=197 data-nosnippet>197</a>    <span class="doccomment">/// Fallibly reads a big-endian `u32` at an offset (`bf_rt_bytes_read_u32_be`).
-<a href=#198 id=198 data-nosnippet>198</a>    </span><span class="kw">pub </span>bytes_read_u32_be: FuncId,
-<a href=#199 id=199 data-nosnippet>199</a>    <span class="doccomment">/// Fallibly reads a little-endian `u32` at an offset (`bf_rt_bytes_read_u32_le`).
-<a href=#200 id=200 data-nosnippet>200</a>    </span><span class="kw">pub </span>bytes_read_u32_le: FuncId,
-<a href=#201 id=201 data-nosnippet>201</a>    <span class="doccomment">/// Fallibly reads a big-endian `u64` at an offset (`bf_rt_bytes_read_u64_be`).
-<a href=#202 id=202 data-nosnippet>202</a>    </span><span class="kw">pub </span>bytes_read_u64_be: FuncId,
-<a href=#203 id=203 data-nosnippet>203</a>    <span class="doccomment">/// Fallibly reads a little-endian `u64` at an offset (`bf_rt_bytes_read_u64_le`).
-<a href=#204 id=204 data-nosnippet>204</a>    </span><span class="kw">pub </span>bytes_read_u64_le: FuncId,
-<a href=#205 id=205 data-nosnippet>205</a>    <span class="doccomment">/// Fallibly reads a big-endian `f32` at an offset (`bf_rt_bytes_read_f32_be`).
-<a href=#206 id=206 data-nosnippet>206</a>    </span><span class="kw">pub </span>bytes_read_f32_be: FuncId,
-<a href=#207 id=207 data-nosnippet>207</a>    <span class="doccomment">/// Fallibly reads a little-endian `f32` at an offset (`bf_rt_bytes_read_f32_le`).
-<a href=#208 id=208 data-nosnippet>208</a>    </span><span class="kw">pub </span>bytes_read_f32_le: FuncId,
-<a href=#209 id=209 data-nosnippet>209</a>    <span class="doccomment">/// Fallibly reads a big-endian `f64` at an offset (`bf_rt_bytes_read_f64_be`).
-<a href=#210 id=210 data-nosnippet>210</a>    </span><span class="kw">pub </span>bytes_read_f64_be: FuncId,
-<a href=#211 id=211 data-nosnippet>211</a>    <span class="doccomment">/// Fallibly reads a little-endian `f64` at an offset (`bf_rt_bytes_read_f64_le`).
-<a href=#212 id=212 data-nosnippet>212</a>    </span><span class="kw">pub </span>bytes_read_f64_le: FuncId,
-<a href=#213 id=213 data-nosnippet>213</a>    <span class="doccomment">/// Appends a big-endian `u16` (`bf_rt_bytes_write_u16_be`).
-<a href=#214 id=214 data-nosnippet>214</a>    </span><span class="kw">pub </span>bytes_write_u16_be: FuncId,
-<a href=#215 id=215 data-nosnippet>215</a>    <span class="doccomment">/// Appends a little-endian `u16` (`bf_rt_bytes_write_u16_le`).
-<a href=#216 id=216 data-nosnippet>216</a>    </span><span class="kw">pub </span>bytes_write_u16_le: FuncId,
-<a href=#217 id=217 data-nosnippet>217</a>    <span class="doccomment">/// Appends a big-endian `u32` (`bf_rt_bytes_write_u32_be`).
-<a href=#218 id=218 data-nosnippet>218</a>    </span><span class="kw">pub </span>bytes_write_u32_be: FuncId,
-<a href=#219 id=219 data-nosnippet>219</a>    <span class="doccomment">/// Appends a little-endian `u32` (`bf_rt_bytes_write_u32_le`).
-<a href=#220 id=220 data-nosnippet>220</a>    </span><span class="kw">pub </span>bytes_write_u32_le: FuncId,
-<a href=#221 id=221 data-nosnippet>221</a>    <span class="doccomment">/// Appends a big-endian `u64` (`bf_rt_bytes_write_u64_be`).
-<a href=#222 id=222 data-nosnippet>222</a>    </span><span class="kw">pub </span>bytes_write_u64_be: FuncId,
-<a href=#223 id=223 data-nosnippet>223</a>    <span class="doccomment">/// Appends a little-endian `u64` (`bf_rt_bytes_write_u64_le`).
-<a href=#224 id=224 data-nosnippet>224</a>    </span><span class="kw">pub </span>bytes_write_u64_le: FuncId,
-<a href=#225 id=225 data-nosnippet>225</a>    <span class="doccomment">/// Compares two `Bytes` views for byte-wise equality (`bf_rt_bytes_eq`).
-<a href=#226 id=226 data-nosnippet>226</a>    </span><span class="kw">pub </span>bytes_eq: FuncId,
-<a href=#227 id=227 data-nosnippet>227</a>    <span class="doccomment">/// Computes the SipHash of a `Bytes` view (`bf_rt_bytes_hash`).
-<a href=#228 id=228 data-nosnippet>228</a>    </span><span class="kw">pub </span>bytes_hash: FuncId,
-<a href=#229 id=229 data-nosnippet>229</a>    <span class="doccomment">/// Formats a `Bytes` view as a Blowfish `Str` (`bf_rt_bytes_to_str`).
-<a href=#230 id=230 data-nosnippet>230</a>    </span><span class="kw">pub </span>bytes_to_str: FuncId,
+<a href=#170 id=170 data-nosnippet>170</a>    <span class="comment">// RawVal cells and Functional But In-Place (FBIP) reuse hooks.
+<a href=#171 id=171 data-nosnippet>171</a>    </span><span class="doccomment">/// Allocates a new `RawVal` cell containing the value in `slot` (`bf_rt_rawval_alloc`).
+<a href=#172 id=172 data-nosnippet>172</a>    </span><span class="kw">pub </span>rawval_alloc: FuncId,
+<a href=#173 id=173 data-nosnippet>173</a>    <span class="doccomment">/// Constructs a `RawVal` cell, reusing a non-null token from `rawval_drop_reuse` or `rawval_write_prepare` (`bf_rt_rawval_alloc_reuse`).
+<a href=#174 id=174 data-nosnippet>174</a>    </span><span class="kw">pub </span>rawval_alloc_reuse: FuncId,
+<a href=#175 id=175 data-nosnippet>175</a>    <span class="doccomment">/// Drops a `RawVal` cell's payload and returns a reuse token if uniquely owned (`bf_rt_rawval_drop_reuse`).
+<a href=#176 id=176 data-nosnippet>176</a>    </span><span class="kw">pub </span>rawval_drop_reuse: FuncId,
+<a href=#177 id=177 data-nosnippet>177</a>    <span class="doccomment">/// Drops a `RawVal` cell and frees its storage when the strong count reaches zero (`bf_rt_rawval_drop`).
+<a href=#178 id=178 data-nosnippet>178</a>    </span><span class="kw">pub </span>rawval_drop: FuncId,
+<a href=#179 id=179 data-nosnippet>179</a>    <span class="doccomment">/// Clones the payload inside a `RawVal` cell into an out-pointer (`bf_rt_rawval_read`).
+<a href=#180 id=180 data-nosnippet>180</a>    </span><span class="kw">pub </span>rawval_read: FuncId,
+<a href=#181 id=181 data-nosnippet>181</a>    <span class="doccomment">/// Extracts the payload from a `RawVal` cell, moving without cloning when unique (`bf_rt_rawval_into_inner`).
+<a href=#182 id=182 data-nosnippet>182</a>    </span><span class="kw">pub </span>rawval_into_inner: FuncId,
+<a href=#183 id=183 data-nosnippet>183</a>    <span class="doccomment">/// Deep-clones a `RawVal` cell (`bf_rt_rawval_clone`).
+<a href=#184 id=184 data-nosnippet>184</a>    </span><span class="kw">pub </span>rawval_clone: FuncId,
+<a href=#185 id=185 data-nosnippet>185</a>    <span class="doccomment">/// Compares two `RawVal` cells for payload equality (`bf_rt_rawval_eq`).
+<a href=#186 id=186 data-nosnippet>186</a>    </span><span class="kw">pub </span>rawval_eq: FuncId,
+<a href=#187 id=187 data-nosnippet>187</a>    <span class="doccomment">/// Hashes the payload inside a `RawVal` cell (`bf_rt_rawval_hash`).
+<a href=#188 id=188 data-nosnippet>188</a>    </span><span class="kw">pub </span>rawval_hash: FuncId,
+<a href=#189 id=189 data-nosnippet>189</a>    <span class="doccomment">/// Formats a `RawVal` cell as a Blowfish `Str` (`bf_rt_rawval_to_str`).
+<a href=#190 id=190 data-nosnippet>190</a>    </span><span class="kw">pub </span>rawval_to_str: FuncId,
+<a href=#191 id=191 data-nosnippet>191</a>
+<a href=#192 id=192 data-nosnippet>192</a>    <span class="comment">// std::testing assertions, leak checking, and exit trapping.
+<a href=#193 id=193 data-nosnippet>193</a>    </span><span class="doccomment">/// Builds the failure message for an `assert_eq` mismatch (`bf_rt_testing_assert_eq_fail_msg`).
+<a href=#194 id=194 data-nosnippet>194</a>    </span><span class="kw">pub </span>testing_assert_eq_fail_msg: FuncId,
+<a href=#195 id=195 data-nosnippet>195</a>    <span class="doccomment">/// Builds the failure message for an `assert_ne` mismatch (`bf_rt_testing_assert_ne_fail_msg`).
+<a href=#196 id=196 data-nosnippet>196</a>    </span><span class="kw">pub </span>testing_assert_ne_fail_msg: FuncId,
+<a href=#197 id=197 data-nosnippet>197</a>    <span class="doccomment">/// Compares two RC snapshots and reports whether no heap leaks occurred (`bf_rt_testing_check_no_leaks`).
+<a href=#198 id=198 data-nosnippet>198</a>    </span><span class="kw">pub </span>testing_check_no_leaks: FuncId,
+<a href=#199 id=199 data-nosnippet>199</a>    <span class="doccomment">/// Executes a test thunk expecting a specific process exit status (`bf_rt_testing_expect_exit`).
+<a href=#200 id=200 data-nosnippet>200</a>    </span><span class="kw">pub </span>testing_expect_exit: FuncId,
+<a href=#201 id=201 data-nosnippet>201</a>
+<a href=#202 id=202 data-nosnippet>202</a>    <span class="comment">// Sprint 3 boxed composite, variant, and array runtime hooks (declared after user fns).
+<a href=#203 id=203 data-nosnippet>203</a>    </span><span class="doccomment">/// Transfers a record field between standalone and embedded C-ABI layouts (`bf_rt_c_field`).
+<a href=#204 id=204 data-nosnippet>204</a>    </span><span class="kw">pub </span>c_field: FuncId,
+<a href=#205 id=205 data-nosnippet>205</a>    <span class="doccomment">/// Allocates a reference-counted boxed value (`bf_rt_alloc_box`).
+<a href=#206 id=206 data-nosnippet>206</a>    </span><span class="kw">pub </span>alloc_box: FuncId,
+<a href=#207 id=207 data-nosnippet>207</a>    <span class="doccomment">/// Allocates a boxed value, reusing a prior token if non-null (`bf_rt_box_alloc_reuse`).
+<a href=#208 id=208 data-nosnippet>208</a>    </span><span class="kw">pub </span>box_alloc_reuse: FuncId,
+<a href=#209 id=209 data-nosnippet>209</a>    <span class="doccomment">/// Decrements a boxed value's reference count and drops its payload on zero (`bf_rt_box_drop`).
+<a href=#210 id=210 data-nosnippet>210</a>    </span><span class="kw">pub </span>box_drop: FuncId,
+<a href=#211 id=211 data-nosnippet>211</a>    <span class="doccomment">/// Drops a boxed record and returns a reuse token when uniquely owned (`bf_rt_boxed_record_drop_reuse`).
+<a href=#212 id=212 data-nosnippet>212</a>    </span><span class="kw">pub </span>boxed_record_drop_reuse: FuncId,
+<a href=#213 id=213 data-nosnippet>213</a>    <span class="doccomment">/// Drops a boxed variant and returns a reuse token when uniquely owned (`bf_rt_boxed_variant_drop_reuse`).
+<a href=#214 id=214 data-nosnippet>214</a>    </span><span class="kw">pub </span>boxed_variant_drop_reuse: FuncId,
+<a href=#215 id=215 data-nosnippet>215</a>    <span class="doccomment">/// Traps on an out-of-bounds array index (`bf_rt_array_oob_trap`).
+<a href=#216 id=216 data-nosnippet>216</a>    </span><span class="kw">pub </span>array_oob_trap: FuncId,
+<a href=#217 id=217 data-nosnippet>217</a>    <span class="doccomment">/// Writes to a boxed array element with copy-on-write cloning when shared (`bf_rt_boxed_array_cow_write`).
+<a href=#218 id=218 data-nosnippet>218</a>    </span><span class="kw">pub </span>boxed_array_cow_write: FuncId,
+<a href=#219 id=219 data-nosnippet>219</a>
+<a href=#220 id=220 data-nosnippet>220</a>    <span class="comment">// Sprint 4 arrays, closures, and startup (declared after user fns).
+<a href=#221 id=221 data-nosnippet>221</a>    </span><span class="doccomment">/// Allocates a boxed array filled by cloning a prototype element (`bf_rt_boxed_array_repeat`).
+<a href=#222 id=222 data-nosnippet>222</a>    </span><span class="kw">pub </span>boxed_array_repeat: FuncId,
+<a href=#223 id=223 data-nosnippet>223</a>    <span class="doccomment">/// Allocates a boxed array from a sub-slice of an existing array (`bf_rt_boxed_array_slice`).
+<a href=#224 id=224 data-nosnippet>224</a>    </span><span class="kw">pub </span>boxed_array_slice: FuncId,
+<a href=#225 id=225 data-nosnippet>225</a>    <span class="doccomment">/// Drops a closure environment pointer (null-safe and immortal-safe for `.rodata` fn descriptors) (`bf_rt_closure_drop`).
+<a href=#226 id=226 data-nosnippet>226</a>    </span><span class="kw">pub </span>closure_drop: FuncId,
+<a href=#227 id=227 data-nosnippet>227</a>    <span class="doccomment">/// Formats a function or closure value as a Blowfish `Str` (`bf_rt_fn_to_str`).
+<a href=#228 id=228 data-nosnippet>228</a>    </span><span class="kw">pub </span>fn_to_str: FuncId,
+<a href=#229 id=229 data-nosnippet>229</a>    <span class="doccomment">/// Initializes process-global runtime state such as the SipHash seed (`bf_rt_init`).
+<a href=#230 id=230 data-nosnippet>230</a>    </span><span class="kw">pub </span>rt_init: FuncId,
 <a href=#231 id=231 data-nosnippet>231</a>
-<a href=#232 id=232 data-nosnippet>232</a>    <span class="comment">// Generic Vec operations (parameterized by element `TypeOps`).
-<a href=#233 id=233 data-nosnippet>233</a>    </span><span class="doccomment">/// Allocates an empty `Vec` (`bf_rt_vec_new`).
-<a href=#234 id=234 data-nosnippet>234</a>    </span><span class="kw">pub </span>vec_new: FuncId,
-<a href=#235 id=235 data-nosnippet>235</a>    <span class="doccomment">/// Allocates an empty `Vec` with reserved element capacity (`bf_rt_vec_with_capacity`).
-<a href=#236 id=236 data-nosnippet>236</a>    </span><span class="kw">pub </span>vec_with_capacity: FuncId,
-<a href=#237 id=237 data-nosnippet>237</a>    <span class="doccomment">/// Returns the element count of a `Vec` (`bf_rt_vec_len`).
-<a href=#238 id=238 data-nosnippet>238</a>    </span><span class="kw">pub </span>vec_len: FuncId,
-<a href=#239 id=239 data-nosnippet>239</a>    <span class="doccomment">/// Returns the allocated element capacity of a `Vec` (`bf_rt_vec_cap`).
-<a href=#240 id=240 data-nosnippet>240</a>    </span><span class="kw">pub </span>vec_cap: FuncId,
-<a href=#241 id=241 data-nosnippet>241</a>    <span class="doccomment">/// Decrements a `Vec`'s reference count and drops elements when freed (`bf_rt_vec_drop`).
-<a href=#242 id=242 data-nosnippet>242</a>    </span><span class="kw">pub </span>vec_drop: FuncId,
-<a href=#243 id=243 data-nosnippet>243</a>    <span class="doccomment">/// Appends an element to a `Vec` with copy-on-write uniqueness (`bf_rt_vec_push`).
-<a href=#244 id=244 data-nosnippet>244</a>    </span><span class="kw">pub </span>vec_push: FuncId,
-<a href=#245 id=245 data-nosnippet>245</a>    <span class="doccomment">/// Pops the last element into an out-pointer, returning `1` if non-empty (`bf_rt_vec_pop`).
-<a href=#246 id=246 data-nosnippet>246</a>    </span><span class="kw">pub </span>vec_pop: FuncId,
-<a href=#247 id=247 data-nosnippet>247</a>    <span class="doccomment">/// Removes the element at an index by swapping with the last element (`bf_rt_vec_swap_remove`).
-<a href=#248 id=248 data-nosnippet>248</a>    </span><span class="kw">pub </span>vec_swap_remove: FuncId,
-<a href=#249 id=249 data-nosnippet>249</a>    <span class="doccomment">/// Drops all elements and resets length to 0 (`bf_rt_vec_clear`).
-<a href=#250 id=250 data-nosnippet>250</a>    </span><span class="kw">pub </span>vec_clear: FuncId,
-<a href=#251 id=251 data-nosnippet>251</a>    <span class="doccomment">/// Shrinks a `Vec`'s backing capacity to match its length (`bf_rt_vec_shrink_to_fit`).
-<a href=#252 id=252 data-nosnippet>252</a>    </span><span class="kw">pub </span>vec_shrink_to_fit: FuncId,
-<a href=#253 id=253 data-nosnippet>253</a>    <span class="doccomment">/// Fallibly clones an element at an index into an out-pointer (`bf_rt_vec_get`).
-<a href=#254 id=254 data-nosnippet>254</a>    </span><span class="kw">pub </span>vec_get: FuncId,
-<a href=#255 id=255 data-nosnippet>255</a>    <span class="doccomment">/// Clones an element at an index into an out-pointer, panicking if out of bounds (`bf_rt_vec_index`).
-<a href=#256 id=256 data-nosnippet>256</a>    </span><span class="kw">pub </span>vec_index: FuncId,
-<a href=#257 id=257 data-nosnippet>257</a>    <span class="doccomment">/// Replaces the element at an index with copy-on-write uniqueness (`bf_rt_vec_set`).
-<a href=#258 id=258 data-nosnippet>258</a>    </span><span class="kw">pub </span>vec_set: FuncId,
-<a href=#259 id=259 data-nosnippet>259</a>    <span class="doccomment">/// Moves an element out of a slot for in-place `mut` access, paired with `vec_restore` (`bf_rt_vec_take`).
-<a href=#260 id=260 data-nosnippet>260</a>    </span><span class="kw">pub </span>vec_take: FuncId,
-<a href=#261 id=261 data-nosnippet>261</a>    <span class="doccomment">/// Moves a potentially updated element back into a slot previously opened by `vec_take` (`bf_rt_vec_restore`).
-<a href=#262 id=262 data-nosnippet>262</a>    </span><span class="kw">pub </span>vec_restore: FuncId,
-<a href=#263 id=263 data-nosnippet>263</a>    <span class="doccomment">/// Compares two `Vec` values for element-wise equality (`bf_rt_vec_eq`).
-<a href=#264 id=264 data-nosnippet>264</a>    </span><span class="kw">pub </span>vec_eq: FuncId,
-<a href=#265 id=265 data-nosnippet>265</a>    <span class="doccomment">/// Hashes a `Vec` over its elements (`bf_rt_vec_hash`).
-<a href=#266 id=266 data-nosnippet>266</a>    </span><span class="kw">pub </span>vec_hash: FuncId,
-<a href=#267 id=267 data-nosnippet>267</a>    <span class="doccomment">/// Formats a `Vec` as a Blowfish `Str` (`bf_rt_vec_to_str`).
-<a href=#268 id=268 data-nosnippet>268</a>    </span><span class="kw">pub </span>vec_to_str: FuncId,
-<a href=#269 id=269 data-nosnippet>269</a>
-<a href=#270 id=270 data-nosnippet>270</a>    <span class="comment">// Generic Map operations (parameterized by key/value `TypeOps`).
-<a href=#271 id=271 data-nosnippet>271</a>    </span><span class="doccomment">/// Allocates an empty `Map` (`bf_rt_map_new`).
-<a href=#272 id=272 data-nosnippet>272</a>    </span><span class="kw">pub </span>map_new: FuncId,
-<a href=#273 id=273 data-nosnippet>273</a>    <span class="doccomment">/// Returns the entry count of a `Map` (`bf_rt_map_len`).
-<a href=#274 id=274 data-nosnippet>274</a>    </span><span class="kw">pub </span>map_len: FuncId,
-<a href=#275 id=275 data-nosnippet>275</a>    <span class="doccomment">/// Decrements a `Map`'s reference count and drops entries when freed (`bf_rt_map_drop`).
-<a href=#276 id=276 data-nosnippet>276</a>    </span><span class="kw">pub </span>map_drop: FuncId,
-<a href=#277 id=277 data-nosnippet>277</a>    <span class="doccomment">/// Inserts or replaces a key-value entry with copy-on-write uniqueness (`bf_rt_map_insert`).
-<a href=#278 id=278 data-nosnippet>278</a>    </span><span class="kw">pub </span>map_insert: FuncId,
-<a href=#279 id=279 data-nosnippet>279</a>    <span class="doccomment">/// Removes a key's entry, writing the removed value to an out-pointer if present (`bf_rt_map_remove`).
-<a href=#280 id=280 data-nosnippet>280</a>    </span><span class="kw">pub </span>map_remove: FuncId,
-<a href=#281 id=281 data-nosnippet>281</a>    <span class="doccomment">/// Fallibly looks up a key and copies its value into an out-pointer (`bf_rt_map_get`).
-<a href=#282 id=282 data-nosnippet>282</a>    </span><span class="kw">pub </span>map_get: FuncId,
-<a href=#283 id=283 data-nosnippet>283</a>    <span class="doccomment">/// Specialized fast-path lookup for `Bytes` keys mapped to plain 64-bit integer values (`bf_rt_map_get_bytes_word`).
-<a href=#284 id=284 data-nosnippet>284</a>    </span><span class="kw">pub </span>map_get_bytes_word: FuncId,
-<a href=#285 id=285 data-nosnippet>285</a>    <span class="doccomment">/// Reports whether a key exists in a `Map` (`bf_rt_map_contains_key`).
-<a href=#286 id=286 data-nosnippet>286</a>    </span><span class="kw">pub </span>map_contains_key: FuncId,
-<a href=#287 id=287 data-nosnippet>287</a>    <span class="doccomment">/// Looks up a key and writes its value to an out-pointer, panicking if missing (`bf_rt_map_index`).
-<a href=#288 id=288 data-nosnippet>288</a>    </span><span class="kw">pub </span>map_index: FuncId,
-<a href=#289 id=289 data-nosnippet>289</a>    <span class="doccomment">/// Removes all entries from a `Map` (`bf_rt_map_clear`).
-<a href=#290 id=290 data-nosnippet>290</a>    </span><span class="kw">pub </span>map_clear: FuncId,
-<a href=#291 id=291 data-nosnippet>291</a>    <span class="doccomment">/// Compares two `Map` values for structural equality (`bf_rt_map_eq`).
-<a href=#292 id=292 data-nosnippet>292</a>    </span><span class="kw">pub </span>map_eq: FuncId,
-<a href=#293 id=293 data-nosnippet>293</a>    <span class="doccomment">/// Computes an order-independent hash of a `Map` (`bf_rt_map_hash`).
-<a href=#294 id=294 data-nosnippet>294</a>    </span><span class="kw">pub </span>map_hash: FuncId,
-<a href=#295 id=295 data-nosnippet>295</a>    <span class="doccomment">/// Formats a `Map` as a Blowfish `Str` (`bf_rt_map_to_str`).
-<a href=#296 id=296 data-nosnippet>296</a>    </span><span class="kw">pub </span>map_to_str: FuncId,
-<a href=#297 id=297 data-nosnippet>297</a>
-<a href=#298 id=298 data-nosnippet>298</a>    <span class="comment">// RawVal cells and Functional But In-Place (FBIP) reuse hooks.
-<a href=#299 id=299 data-nosnippet>299</a>    </span><span class="doccomment">/// Allocates a new `RawVal` cell containing the value in `slot` (`bf_rt_rawval_alloc`).
-<a href=#300 id=300 data-nosnippet>300</a>    </span><span class="kw">pub </span>rawval_alloc: FuncId,
-<a href=#301 id=301 data-nosnippet>301</a>    <span class="doccomment">/// Constructs a `RawVal` cell, reusing a non-null token from `rawval_drop_reuse` or `rawval_write_prepare` (`bf_rt_rawval_alloc_reuse`).
-<a href=#302 id=302 data-nosnippet>302</a>    </span><span class="kw">pub </span>rawval_alloc_reuse: FuncId,
-<a href=#303 id=303 data-nosnippet>303</a>    <span class="doccomment">/// Drops a `RawVal` cell's payload and returns a reuse token if uniquely owned (`bf_rt_rawval_drop_reuse`).
-<a href=#304 id=304 data-nosnippet>304</a>    </span><span class="kw">pub </span>rawval_drop_reuse: FuncId,
-<a href=#305 id=305 data-nosnippet>305</a>    <span class="doccomment">/// Drops a `RawVal` cell and frees its storage when the strong count reaches zero (`bf_rt_rawval_drop`).
-<a href=#306 id=306 data-nosnippet>306</a>    </span><span class="kw">pub </span>rawval_drop: FuncId,
-<a href=#307 id=307 data-nosnippet>307</a>    <span class="doccomment">/// Clones the payload inside a `RawVal` cell into an out-pointer (`bf_rt_rawval_read`).
-<a href=#308 id=308 data-nosnippet>308</a>    </span><span class="kw">pub </span>rawval_read: FuncId,
-<a href=#309 id=309 data-nosnippet>309</a>    <span class="doccomment">/// Extracts the payload from a `RawVal` cell, moving without cloning when unique (`bf_rt_rawval_into_inner`).
-<a href=#310 id=310 data-nosnippet>310</a>    </span><span class="kw">pub </span>rawval_into_inner: FuncId,
-<a href=#311 id=311 data-nosnippet>311</a>    <span class="doccomment">/// Deep-clones a `RawVal` cell (`bf_rt_rawval_clone`).
-<a href=#312 id=312 data-nosnippet>312</a>    </span><span class="kw">pub </span>rawval_clone: FuncId,
-<a href=#313 id=313 data-nosnippet>313</a>    <span class="doccomment">/// Compares two `RawVal` cells for payload equality (`bf_rt_rawval_eq`).
-<a href=#314 id=314 data-nosnippet>314</a>    </span><span class="kw">pub </span>rawval_eq: FuncId,
-<a href=#315 id=315 data-nosnippet>315</a>    <span class="doccomment">/// Hashes the payload inside a `RawVal` cell (`bf_rt_rawval_hash`).
-<a href=#316 id=316 data-nosnippet>316</a>    </span><span class="kw">pub </span>rawval_hash: FuncId,
-<a href=#317 id=317 data-nosnippet>317</a>    <span class="doccomment">/// Formats a `RawVal` cell as a Blowfish `Str` (`bf_rt_rawval_to_str`).
-<a href=#318 id=318 data-nosnippet>318</a>    </span><span class="kw">pub </span>rawval_to_str: FuncId,
-<a href=#319 id=319 data-nosnippet>319</a>
-<a href=#320 id=320 data-nosnippet>320</a>    <span class="comment">// std::testing assertions, leak checking, and exit trapping.
-<a href=#321 id=321 data-nosnippet>321</a>    </span><span class="doccomment">/// Builds the failure message for an `assert_eq` mismatch (`bf_rt_testing_assert_eq_fail_msg`).
-<a href=#322 id=322 data-nosnippet>322</a>    </span><span class="kw">pub </span>testing_assert_eq_fail_msg: FuncId,
-<a href=#323 id=323 data-nosnippet>323</a>    <span class="doccomment">/// Builds the failure message for an `assert_ne` mismatch (`bf_rt_testing_assert_ne_fail_msg`).
-<a href=#324 id=324 data-nosnippet>324</a>    </span><span class="kw">pub </span>testing_assert_ne_fail_msg: FuncId,
-<a href=#325 id=325 data-nosnippet>325</a>    <span class="doccomment">/// Compares two RC snapshots and reports whether no heap leaks occurred (`bf_rt_testing_check_no_leaks`).
-<a href=#326 id=326 data-nosnippet>326</a>    </span><span class="kw">pub </span>testing_check_no_leaks: FuncId,
-<a href=#327 id=327 data-nosnippet>327</a>    <span class="doccomment">/// Executes a test thunk expecting a specific process exit status (`bf_rt_testing_expect_exit`).
-<a href=#328 id=328 data-nosnippet>328</a>    </span><span class="kw">pub </span>testing_expect_exit: FuncId,
-<a href=#329 id=329 data-nosnippet>329</a>
-<a href=#330 id=330 data-nosnippet>330</a>    <span class="comment">// Sprint 3 boxed composite, variant, and array runtime hooks (declared after user fns).
-<a href=#331 id=331 data-nosnippet>331</a>    </span><span class="doccomment">/// Transfers a record field between standalone and embedded C-ABI layouts (`bf_rt_c_field`).
-<a href=#332 id=332 data-nosnippet>332</a>    </span><span class="kw">pub </span>c_field: FuncId,
-<a href=#333 id=333 data-nosnippet>333</a>    <span class="doccomment">/// Allocates a reference-counted boxed value (`bf_rt_alloc_box`).
-<a href=#334 id=334 data-nosnippet>334</a>    </span><span class="kw">pub </span>alloc_box: FuncId,
-<a href=#335 id=335 data-nosnippet>335</a>    <span class="doccomment">/// Allocates a boxed value, reusing a prior token if non-null (`bf_rt_box_alloc_reuse`).
-<a href=#336 id=336 data-nosnippet>336</a>    </span><span class="kw">pub </span>box_alloc_reuse: FuncId,
-<a href=#337 id=337 data-nosnippet>337</a>    <span class="doccomment">/// Decrements a boxed value's reference count and drops its payload on zero (`bf_rt_box_drop`).
-<a href=#338 id=338 data-nosnippet>338</a>    </span><span class="kw">pub </span>box_drop: FuncId,
-<a href=#339 id=339 data-nosnippet>339</a>    <span class="doccomment">/// Drops a boxed record and returns a reuse token when uniquely owned (`bf_rt_boxed_record_drop_reuse`).
-<a href=#340 id=340 data-nosnippet>340</a>    </span><span class="kw">pub </span>boxed_record_drop_reuse: FuncId,
-<a href=#341 id=341 data-nosnippet>341</a>    <span class="doccomment">/// Drops a boxed variant and returns a reuse token when uniquely owned (`bf_rt_boxed_variant_drop_reuse`).
-<a href=#342 id=342 data-nosnippet>342</a>    </span><span class="kw">pub </span>boxed_variant_drop_reuse: FuncId,
-<a href=#343 id=343 data-nosnippet>343</a>    <span class="doccomment">/// Traps on an out-of-bounds array index (`bf_rt_array_oob_trap`).
-<a href=#344 id=344 data-nosnippet>344</a>    </span><span class="kw">pub </span>array_oob_trap: FuncId,
-<a href=#345 id=345 data-nosnippet>345</a>    <span class="doccomment">/// Writes to a boxed array element with copy-on-write cloning when shared (`bf_rt_boxed_array_cow_write`).
-<a href=#346 id=346 data-nosnippet>346</a>    </span><span class="kw">pub </span>boxed_array_cow_write: FuncId,
-<a href=#347 id=347 data-nosnippet>347</a>
-<a href=#348 id=348 data-nosnippet>348</a>    <span class="comment">// Sprint 4 arrays, `Bytes.from([u8; N])`, closures, and startup (declared after user fns).
-<a href=#349 id=349 data-nosnippet>349</a>    </span><span class="doccomment">/// Copies raw bytes from a pointer/length pair into a fresh unique `Bytes` view (`bf_rt_bytes_from_raw`).
-<a href=#350 id=350 data-nosnippet>350</a>    </span><span class="kw">pub </span>bytes_from_raw: FuncId,
-<a href=#351 id=351 data-nosnippet>351</a>    <span class="doccomment">/// Allocates a boxed array filled by cloning a prototype element (`bf_rt_boxed_array_repeat`).
-<a href=#352 id=352 data-nosnippet>352</a>    </span><span class="kw">pub </span>boxed_array_repeat: FuncId,
-<a href=#353 id=353 data-nosnippet>353</a>    <span class="doccomment">/// Allocates a boxed array from a sub-slice of an existing array (`bf_rt_boxed_array_slice`).
-<a href=#354 id=354 data-nosnippet>354</a>    </span><span class="kw">pub </span>boxed_array_slice: FuncId,
-<a href=#355 id=355 data-nosnippet>355</a>    <span class="doccomment">/// Drops a closure environment pointer (null-safe and immortal-safe for `.rodata` fn descriptors) (`bf_rt_closure_drop`).
-<a href=#356 id=356 data-nosnippet>356</a>    </span><span class="kw">pub </span>closure_drop: FuncId,
-<a href=#357 id=357 data-nosnippet>357</a>    <span class="doccomment">/// Formats a function or closure value as a Blowfish `Str` (`bf_rt_fn_to_str`).
-<a href=#358 id=358 data-nosnippet>358</a>    </span><span class="kw">pub </span>fn_to_str: FuncId,
-<a href=#359 id=359 data-nosnippet>359</a>    <span class="doccomment">/// Initializes process-global runtime state such as the SipHash seed (`bf_rt_init`).
-<a href=#360 id=360 data-nosnippet>360</a>    </span><span class="kw">pub </span>rt_init: FuncId,
-<a href=#361 id=361 data-nosnippet>361</a>}
-<a href=#362 id=362 data-nosnippet>362</a>
-<a href=#363 id=363 data-nosnippet>363</a><span class="doccomment">/// Registers every `libbf_rt` C-ABI symbol pointer with a Cranelift [`JITBuilder`].
-<a href=#364 id=364 data-nosnippet>364</a>///
-<a href=#365 id=365 data-nosnippet>365</a>/// On static `musl` targets where dynamic symbol lookup is unavailable, this also
-<a href=#366 id=366 data-nosnippet>366</a>/// explicitly binds the C bulk-memory routines (`memcpy`, `memmove`, `memset`,
-<a href=#367 id=367 data-nosnippet>367</a>/// `memcmp`) required by Cranelift-generated code.
-<a href=#368 id=368 data-nosnippet>368</a>///
-<a href=#369 id=369 data-nosnippet>369</a>/// `bf_rt_float_parse` is registered here alongside the eagerly declared symbols
-<a href=#370 id=370 data-nosnippet>370</a>/// so that lazy declaration via [`declare_float_parse`] resolves cleanly at JIT
-<a href=#371 id=371 data-nosnippet>371</a>/// finalization time.
-<a href=#372 id=372 data-nosnippet>372</a>///
-<a href=#373 id=373 data-nosnippet>373</a>/// # Arguments
-<a href=#374 id=374 data-nosnippet>374</a>///
-<a href=#375 id=375 data-nosnippet>375</a>/// * `builder` - The [`JITBuilder`] whose symbol table will be populated prior to
-<a href=#376 id=376 data-nosnippet>376</a>///   constructing a `JITModule`.
-<a href=#377 id=377 data-nosnippet>377</a></span><span class="kw">pub fn </span>register_runtime_symbols(builder: <span class="kw-2">&amp;mut </span>JITBuilder) {
-<a href=#378 id=378 data-nosnippet>378</a>    <span class="comment">// A statically linked musl process has no dynamic symbol lookup. Bind
-<a href=#379 id=379 data-nosnippet>379</a>    // Cranelift's bulk-memory libcalls explicitly in that configuration.
-<a href=#380 id=380 data-nosnippet>380</a>    </span><span class="attr">#[cfg(target_env = <span class="string">"musl"</span>)]
-<a href=#381 id=381 data-nosnippet>381</a>    </span>{
-<a href=#382 id=382 data-nosnippet>382</a>        <span class="kw">use </span>std::ffi::c_void;
-<a href=#383 id=383 data-nosnippet>383</a>        <span class="kw">unsafe extern </span><span class="string">"C" </span>{
-<a href=#384 id=384 data-nosnippet>384</a>            <span class="kw">fn </span>memcpy(dst: <span class="kw-2">*mut </span>c_void, src: <span class="kw-2">*const </span>c_void, size: usize) -&gt; <span class="kw-2">*mut </span>c_void;
-<a href=#385 id=385 data-nosnippet>385</a>            <span class="kw">fn </span>memmove(dst: <span class="kw-2">*mut </span>c_void, src: <span class="kw-2">*const </span>c_void, size: usize) -&gt; <span class="kw-2">*mut </span>c_void;
-<a href=#386 id=386 data-nosnippet>386</a>            <span class="kw">fn </span>memset(dst: <span class="kw-2">*mut </span>c_void, byte: i32, size: usize) -&gt; <span class="kw-2">*mut </span>c_void;
-<a href=#387 id=387 data-nosnippet>387</a>            <span class="kw">fn </span>memcmp(a: <span class="kw-2">*const </span>c_void, b: <span class="kw-2">*const </span>c_void, size: usize) -&gt; i32;
-<a href=#388 id=388 data-nosnippet>388</a>        }
-<a href=#389 id=389 data-nosnippet>389</a>        builder.symbol(<span class="string">"memcpy"</span>, memcpy <span class="kw">as </span><span class="kw-2">*const </span>u8);
-<a href=#390 id=390 data-nosnippet>390</a>        builder.symbol(<span class="string">"memmove"</span>, memmove <span class="kw">as </span><span class="kw-2">*const </span>u8);
-<a href=#391 id=391 data-nosnippet>391</a>        builder.symbol(<span class="string">"memset"</span>, memset <span class="kw">as </span><span class="kw-2">*const </span>u8);
-<a href=#392 id=392 data-nosnippet>392</a>        builder.symbol(<span class="string">"memcmp"</span>, memcmp <span class="kw">as </span><span class="kw-2">*const </span>u8);
-<a href=#393 id=393 data-nosnippet>393</a>    }
-<a href=#394 id=394 data-nosnippet>394</a>    <span class="comment">// Bind each exported `bf_rt` item under its exact Rust/C symbol name so
-<a href=#395 id=395 data-nosnippet>395</a>    // `JITBuilder` matches the strings passed to `decl_ext`.
-<a href=#396 id=396 data-nosnippet>396</a>    </span><span class="macro">macro_rules!</span> sym {
-<a href=#397 id=397 data-nosnippet>397</a>        (<span class="macro-nonterminal">$name</span>:ident) =&gt; {
-<a href=#398 id=398 data-nosnippet>398</a>            builder.symbol(<span class="macro">stringify!</span>(<span class="macro-nonterminal">$name</span>), bf_rt::<span class="macro-nonterminal">$name </span><span class="kw">as </span><span class="kw-2">*const </span>u8);
-<a href=#399 id=399 data-nosnippet>399</a>        };
-<a href=#400 id=400 data-nosnippet>400</a>    }
-<a href=#401 id=401 data-nosnippet>401</a>    <span class="macro">sym!</span>(bf_rt_trap_overflow);
-<a href=#402 id=402 data-nosnippet>402</a>    <span class="macro">sym!</span>(bf_rt_trap_div_zero);
-<a href=#403 id=403 data-nosnippet>403</a>    <span class="macro">sym!</span>(bf_rt_trap_invalid_exit);
-<a href=#404 id=404 data-nosnippet>404</a>    <span class="macro">sym!</span>(bf_rt_panic_bf_str);
-<a href=#405 id=405 data-nosnippet>405</a>    <span class="macro">sym!</span>(bf_rt_io_exit);
-<a href=#406 id=406 data-nosnippet>406</a>    <span class="macro">sym!</span>(bf_rt_print_bf_str);
-<a href=#407 id=407 data-nosnippet>407</a>    <span class="macro">sym!</span>(bf_rt_print_i64);
-<a href=#408 id=408 data-nosnippet>408</a>    <span class="macro">sym!</span>(bf_rt_print_u64);
-<a href=#409 id=409 data-nosnippet>409</a>    <span class="macro">sym!</span>(bf_rt_print_i128);
-<a href=#410 id=410 data-nosnippet>410</a>    <span class="macro">sym!</span>(bf_rt_print_u128);
-<a href=#411 id=411 data-nosnippet>411</a>    <span class="macro">sym!</span>(bf_rt_print_f32);
-<a href=#412 id=412 data-nosnippet>412</a>    <span class="macro">sym!</span>(bf_rt_print_f64);
-<a href=#413 id=413 data-nosnippet>413</a>    <span class="macro">sym!</span>(bf_rt_print_bool);
-<a href=#414 id=414 data-nosnippet>414</a>    <span class="macro">sym!</span>(bf_rt_print_char);
-<a href=#415 id=415 data-nosnippet>415</a>    <span class="macro">sym!</span>(bf_rt_print_unit);
-<a href=#416 id=416 data-nosnippet>416</a>    <span class="macro">sym!</span>(bf_rt_int128_binop);
-<a href=#417 id=417 data-nosnippet>417</a>    <span class="macro">sym!</span>(bf_rt_try_f64_to_int);
-<a href=#418 id=418 data-nosnippet>418</a>    <span class="macro">sym!</span>(bf_rt_f64_to_int128);
-<a href=#419 id=419 data-nosnippet>419</a>    <span class="macro">sym!</span>(bf_rt_int128_to_f64);
-<a href=#420 id=420 data-nosnippet>420</a>    <span class="macro">sym!</span>(bf_rt_int128_to_f32);
-<a href=#421 id=421 data-nosnippet>421</a>    <span class="macro">sym!</span>(bf_rt_try_int_to_int);
-<a href=#422 id=422 data-nosnippet>422</a>
-<a href=#423 id=423 data-nosnippet>423</a>    <span class="macro">sym!</span>(bf_rt_weak_new);
-<a href=#424 id=424 data-nosnippet>424</a>    <span class="macro">sym!</span>(bf_rt_weak_dup);
-<a href=#425 id=425 data-nosnippet>425</a>    <span class="macro">sym!</span>(bf_rt_weak_drop);
-<a href=#426 id=426 data-nosnippet>426</a>    <span class="macro">sym!</span>(bf_rt_weak_upgrade);
-<a href=#427 id=427 data-nosnippet>427</a>    <span class="macro">sym!</span>(bf_rt_weak_is_alive);
-<a href=#428 id=428 data-nosnippet>428</a>    <span class="macro">sym!</span>(bf_rt_rawval_write_prepare);
-<a href=#429 id=429 data-nosnippet>429</a>    <span class="macro">sym!</span>(bf_rt_mark_shared);
-<a href=#430 id=430 data-nosnippet>430</a>    <span class="macro">sym!</span>(bf_rt_os_call);
-<a href=#431 id=431 data-nosnippet>431</a>    <span class="macro">sym!</span>(bf_rt_args);
-<a href=#432 id=432 data-nosnippet>432</a>    <span class="macro">sym!</span>(bf_rt_conc_spawn);
-<a href=#433 id=433 data-nosnippet>433</a>    <span class="macro">sym!</span>(bf_rt_reply_new);
-<a href=#434 id=434 data-nosnippet>434</a>    <span class="macro">sym!</span>(bf_rt_conc_call);
-<a href=#435 id=435 data-nosnippet>435</a>    <span class="macro">sym!</span>(bf_rt_rc_dup);
-<a href=#436 id=436 data-nosnippet>436</a>    <span class="macro">sym!</span>(bf_rt_rc_raw_snapshot);
-<a href=#437 id=437 data-nosnippet>437</a>    <span class="macro">sym!</span>(bf_rt_rc_stats_diff);
-<a href=#438 id=438 data-nosnippet>438</a>    <span class="macro">sym!</span>(bf_rt_ops_dup);
-<a href=#439 id=439 data-nosnippet>439</a>    <span class="macro">sym!</span>(bf_rt_ops_drop);
-<a href=#440 id=440 data-nosnippet>440</a>    <span class="macro">sym!</span>(bf_rt_ops_eq);
-<a href=#441 id=441 data-nosnippet>441</a>    <span class="macro">sym!</span>(bf_rt_ops_hash);
-<a href=#442 id=442 data-nosnippet>442</a>    <span class="macro">sym!</span>(bf_rt_ops_to_str);
-<a href=#443 id=443 data-nosnippet>443</a>
-<a href=#444 id=444 data-nosnippet>444</a>    <span class="comment">// Note: `bf_alloc_str` predates the `bf_rt_` naming prefix used by other hooks.
-<a href=#445 id=445 data-nosnippet>445</a>    </span><span class="macro">sym!</span>(bf_alloc_str);
-<a href=#446 id=446 data-nosnippet>446</a>    <span class="macro">sym!</span>(bf_rt_str_drop);
-<a href=#447 id=447 data-nosnippet>447</a>    <span class="macro">sym!</span>(bf_rt_str_len);
-<a href=#448 id=448 data-nosnippet>448</a>    <span class="macro">sym!</span>(bf_rt_str_char_count);
-<a href=#449 id=449 data-nosnippet>449</a>    <span class="macro">sym!</span>(bf_rt_str_is_char_boundary);
-<a href=#450 id=450 data-nosnippet>450</a>    <span class="macro">sym!</span>(bf_rt_char_is_whitespace);
-<a href=#451 id=451 data-nosnippet>451</a>    <span class="macro">sym!</span>(bf_rt_str_case);
-<a href=#452 id=452 data-nosnippet>452</a>    <span class="macro">sym!</span>(bf_rt_str_get);
-<a href=#453 id=453 data-nosnippet>453</a>    <span class="macro">sym!</span>(bf_rt_str_index);
-<a href=#454 id=454 data-nosnippet>454</a>    <span class="macro">sym!</span>(bf_rt_str_decode);
-<a href=#455 id=455 data-nosnippet>455</a>    <span class="macro">sym!</span>(bf_rt_char_utf8_len);
-<a href=#456 id=456 data-nosnippet>456</a>    <span class="macro">sym!</span>(bf_rt_str_slice);
-<a href=#457 id=457 data-nosnippet>457</a>    <span class="macro">sym!</span>(bf_rt_str_concat);
-<a href=#458 id=458 data-nosnippet>458</a>    <span class="macro">sym!</span>(bf_rt_str_eq);
-<a href=#459 id=459 data-nosnippet>459</a>    <span class="macro">sym!</span>(bf_rt_str_cmp);
-<a href=#460 id=460 data-nosnippet>460</a>    <span class="macro">sym!</span>(bf_rt_str_hash);
-<a href=#461 id=461 data-nosnippet>461</a>    <span class="macro">sym!</span>(bf_rt_str_from_utf8);
-<a href=#462 id=462 data-nosnippet>462</a>    <span class="macro">sym!</span>(bf_rt_int_parse);
-<a href=#463 id=463 data-nosnippet>463</a>    <span class="comment">// Registered eagerly for JIT resolution, but declared lazily via `declare_float_parse`.
-<a href=#464 id=464 data-nosnippet>464</a>    </span><span class="macro">sym!</span>(bf_rt_float_parse);
-<a href=#465 id=465 data-nosnippet>465</a>
-<a href=#466 id=466 data-nosnippet>466</a>    <span class="macro">sym!</span>(bf_rt_bytes_new);
-<a href=#467 id=467 data-nosnippet>467</a>    <span class="macro">sym!</span>(bf_rt_bytes_with_capacity);
-<a href=#468 id=468 data-nosnippet>468</a>    <span class="macro">sym!</span>(bf_rt_bytes_from_buf_owned);
-<a href=#469 id=469 data-nosnippet>469</a>    <span class="macro">sym!</span>(bf_rt_bytes_compact);
-<a href=#470 id=470 data-nosnippet>470</a>    <span class="macro">sym!</span>(bf_rt_bytes_get);
-<a href=#471 id=471 data-nosnippet>471</a>    <span class="macro">sym!</span>(bf_rt_bytes_index);
-<a href=#472 id=472 data-nosnippet>472</a>    <span class="macro">sym!</span>(bf_rt_bytes_set);
-<a href=#473 id=473 data-nosnippet>473</a>    <span class="macro">sym!</span>(bf_rt_bytes_push);
-<a href=#474 id=474 data-nosnippet>474</a>    <span class="macro">sym!</span>(bf_rt_bytes_append);
-<a href=#475 id=475 data-nosnippet>475</a>    <span class="macro">sym!</span>(bf_rt_bytes_clear);
-<a href=#476 id=476 data-nosnippet>476</a>    <span class="macro">sym!</span>(bf_rt_bytes_truncate);
-<a href=#477 id=477 data-nosnippet>477</a>    <span class="macro">sym!</span>(bf_rt_bytes_read_u16_be);
-<a href=#478 id=478 data-nosnippet>478</a>    <span class="macro">sym!</span>(bf_rt_bytes_read_u16_le);
-<a href=#479 id=479 data-nosnippet>479</a>    <span class="macro">sym!</span>(bf_rt_bytes_read_u32_be);
-<a href=#480 id=480 data-nosnippet>480</a>    <span class="macro">sym!</span>(bf_rt_bytes_read_u32_le);
-<a href=#481 id=481 data-nosnippet>481</a>    <span class="macro">sym!</span>(bf_rt_bytes_read_u64_be);
-<a href=#482 id=482 data-nosnippet>482</a>    <span class="macro">sym!</span>(bf_rt_bytes_read_u64_le);
-<a href=#483 id=483 data-nosnippet>483</a>    <span class="macro">sym!</span>(bf_rt_bytes_read_f32_be);
-<a href=#484 id=484 data-nosnippet>484</a>    <span class="macro">sym!</span>(bf_rt_bytes_read_f32_le);
-<a href=#485 id=485 data-nosnippet>485</a>    <span class="macro">sym!</span>(bf_rt_bytes_read_f64_be);
-<a href=#486 id=486 data-nosnippet>486</a>    <span class="macro">sym!</span>(bf_rt_bytes_read_f64_le);
-<a href=#487 id=487 data-nosnippet>487</a>    <span class="macro">sym!</span>(bf_rt_bytes_write_u16_be);
-<a href=#488 id=488 data-nosnippet>488</a>    <span class="macro">sym!</span>(bf_rt_bytes_write_u16_le);
-<a href=#489 id=489 data-nosnippet>489</a>    <span class="macro">sym!</span>(bf_rt_bytes_write_u32_be);
-<a href=#490 id=490 data-nosnippet>490</a>    <span class="macro">sym!</span>(bf_rt_bytes_write_u32_le);
-<a href=#491 id=491 data-nosnippet>491</a>    <span class="macro">sym!</span>(bf_rt_bytes_write_u64_be);
-<a href=#492 id=492 data-nosnippet>492</a>    <span class="macro">sym!</span>(bf_rt_bytes_write_u64_le);
-<a href=#493 id=493 data-nosnippet>493</a>    <span class="macro">sym!</span>(bf_rt_bytes_eq);
-<a href=#494 id=494 data-nosnippet>494</a>    <span class="macro">sym!</span>(bf_rt_bytes_hash);
-<a href=#495 id=495 data-nosnippet>495</a>    <span class="macro">sym!</span>(bf_rt_bytes_to_str);
-<a href=#496 id=496 data-nosnippet>496</a>
-<a href=#497 id=497 data-nosnippet>497</a>    <span class="macro">sym!</span>(bf_rt_vec_new);
-<a href=#498 id=498 data-nosnippet>498</a>    <span class="macro">sym!</span>(bf_rt_vec_with_capacity);
-<a href=#499 id=499 data-nosnippet>499</a>    <span class="macro">sym!</span>(bf_rt_vec_len);
-<a href=#500 id=500 data-nosnippet>500</a>    <span class="macro">sym!</span>(bf_rt_vec_cap);
-<a href=#501 id=501 data-nosnippet>501</a>    <span class="macro">sym!</span>(bf_rt_vec_drop);
-<a href=#502 id=502 data-nosnippet>502</a>    <span class="macro">sym!</span>(bf_rt_vec_push);
-<a href=#503 id=503 data-nosnippet>503</a>    <span class="macro">sym!</span>(bf_rt_vec_pop);
-<a href=#504 id=504 data-nosnippet>504</a>    <span class="macro">sym!</span>(bf_rt_vec_swap_remove);
-<a href=#505 id=505 data-nosnippet>505</a>    <span class="macro">sym!</span>(bf_rt_vec_clear);
-<a href=#506 id=506 data-nosnippet>506</a>    <span class="macro">sym!</span>(bf_rt_vec_shrink_to_fit);
-<a href=#507 id=507 data-nosnippet>507</a>    <span class="macro">sym!</span>(bf_rt_vec_get);
-<a href=#508 id=508 data-nosnippet>508</a>    <span class="macro">sym!</span>(bf_rt_vec_index);
-<a href=#509 id=509 data-nosnippet>509</a>    <span class="macro">sym!</span>(bf_rt_vec_set);
-<a href=#510 id=510 data-nosnippet>510</a>    <span class="macro">sym!</span>(bf_rt_vec_take);
-<a href=#511 id=511 data-nosnippet>511</a>    <span class="macro">sym!</span>(bf_rt_vec_restore);
-<a href=#512 id=512 data-nosnippet>512</a>    <span class="macro">sym!</span>(bf_rt_vec_eq);
-<a href=#513 id=513 data-nosnippet>513</a>    <span class="macro">sym!</span>(bf_rt_vec_hash);
-<a href=#514 id=514 data-nosnippet>514</a>    <span class="macro">sym!</span>(bf_rt_vec_to_str);
-<a href=#515 id=515 data-nosnippet>515</a>
-<a href=#516 id=516 data-nosnippet>516</a>    <span class="macro">sym!</span>(bf_rt_map_new);
-<a href=#517 id=517 data-nosnippet>517</a>    <span class="macro">sym!</span>(bf_rt_map_len);
-<a href=#518 id=518 data-nosnippet>518</a>    <span class="macro">sym!</span>(bf_rt_map_drop);
-<a href=#519 id=519 data-nosnippet>519</a>    <span class="macro">sym!</span>(bf_rt_map_insert);
-<a href=#520 id=520 data-nosnippet>520</a>    <span class="macro">sym!</span>(bf_rt_map_remove);
-<a href=#521 id=521 data-nosnippet>521</a>    <span class="macro">sym!</span>(bf_rt_map_get);
-<a href=#522 id=522 data-nosnippet>522</a>    <span class="macro">sym!</span>(bf_rt_map_get_bytes_word);
-<a href=#523 id=523 data-nosnippet>523</a>    <span class="macro">sym!</span>(bf_rt_map_contains_key);
-<a href=#524 id=524 data-nosnippet>524</a>    <span class="macro">sym!</span>(bf_rt_map_index);
-<a href=#525 id=525 data-nosnippet>525</a>    <span class="macro">sym!</span>(bf_rt_map_clear);
-<a href=#526 id=526 data-nosnippet>526</a>    <span class="macro">sym!</span>(bf_rt_map_eq);
-<a href=#527 id=527 data-nosnippet>527</a>    <span class="macro">sym!</span>(bf_rt_map_hash);
-<a href=#528 id=528 data-nosnippet>528</a>    <span class="macro">sym!</span>(bf_rt_map_to_str);
-<a href=#529 id=529 data-nosnippet>529</a>
-<a href=#530 id=530 data-nosnippet>530</a>    <span class="macro">sym!</span>(bf_rt_rawval_alloc);
-<a href=#531 id=531 data-nosnippet>531</a>    <span class="macro">sym!</span>(bf_rt_rawval_alloc_reuse);
-<a href=#532 id=532 data-nosnippet>532</a>    <span class="macro">sym!</span>(bf_rt_rawval_drop_reuse);
-<a href=#533 id=533 data-nosnippet>533</a>    <span class="macro">sym!</span>(bf_rt_rawval_drop);
-<a href=#534 id=534 data-nosnippet>534</a>    <span class="macro">sym!</span>(bf_rt_rawval_read);
-<a href=#535 id=535 data-nosnippet>535</a>    <span class="macro">sym!</span>(bf_rt_rawval_into_inner);
-<a href=#536 id=536 data-nosnippet>536</a>    <span class="macro">sym!</span>(bf_rt_rawval_clone);
-<a href=#537 id=537 data-nosnippet>537</a>    <span class="macro">sym!</span>(bf_rt_rawval_eq);
-<a href=#538 id=538 data-nosnippet>538</a>    <span class="macro">sym!</span>(bf_rt_rawval_hash);
-<a href=#539 id=539 data-nosnippet>539</a>    <span class="macro">sym!</span>(bf_rt_rawval_to_str);
-<a href=#540 id=540 data-nosnippet>540</a>
-<a href=#541 id=541 data-nosnippet>541</a>    <span class="macro">sym!</span>(bf_rt_testing_assert_eq_fail_msg);
-<a href=#542 id=542 data-nosnippet>542</a>    <span class="macro">sym!</span>(bf_rt_testing_assert_ne_fail_msg);
-<a href=#543 id=543 data-nosnippet>543</a>    <span class="macro">sym!</span>(bf_rt_testing_check_no_leaks);
-<a href=#544 id=544 data-nosnippet>544</a>    <span class="macro">sym!</span>(bf_rt_testing_expect_exit);
-<a href=#545 id=545 data-nosnippet>545</a>
-<a href=#546 id=546 data-nosnippet>546</a>    <span class="macro">sym!</span>(bf_rt_c_field);
-<a href=#547 id=547 data-nosnippet>547</a>    <span class="macro">sym!</span>(bf_rt_alloc_box);
-<a href=#548 id=548 data-nosnippet>548</a>    <span class="macro">sym!</span>(bf_rt_box_alloc_reuse);
-<a href=#549 id=549 data-nosnippet>549</a>    <span class="macro">sym!</span>(bf_rt_box_drop);
-<a href=#550 id=550 data-nosnippet>550</a>    <span class="macro">sym!</span>(bf_rt_boxed_record_drop_reuse);
-<a href=#551 id=551 data-nosnippet>551</a>    <span class="macro">sym!</span>(bf_rt_boxed_variant_drop_reuse);
-<a href=#552 id=552 data-nosnippet>552</a>    <span class="macro">sym!</span>(bf_rt_array_oob_trap);
-<a href=#553 id=553 data-nosnippet>553</a>    <span class="macro">sym!</span>(bf_rt_boxed_array_cow_write);
-<a href=#554 id=554 data-nosnippet>554</a>    <span class="macro">sym!</span>(bf_rt_bytes_from_raw);
-<a href=#555 id=555 data-nosnippet>555</a>    <span class="macro">sym!</span>(bf_rt_boxed_array_repeat);
-<a href=#556 id=556 data-nosnippet>556</a>    <span class="macro">sym!</span>(bf_rt_boxed_array_slice);
-<a href=#557 id=557 data-nosnippet>557</a>    <span class="macro">sym!</span>(bf_rt_closure_drop);
-<a href=#558 id=558 data-nosnippet>558</a>    <span class="macro">sym!</span>(bf_rt_fn_to_str);
-<a href=#559 id=559 data-nosnippet>559</a>    <span class="macro">sym!</span>(bf_rt_init);
-<a href=#560 id=560 data-nosnippet>560</a>}
-<a href=#561 id=561 data-nosnippet>561</a>
-<a href=#562 id=562 data-nosnippet>562</a><span class="doccomment">/// Lazily declares `bf_rt_float_parse` (`(ptr, ptr) -&gt; i8`) in `module`.
-<a href=#563 id=563 data-nosnippet>563</a>///
-<a href=#564 id=564 data-nosnippet>564</a>/// This symbol is kept out of [`declare_runtime_funcs`] so that programs which
-<a href=#565 id=565 data-nosnippet>565</a>/// never call `Float.parse` keep identical Cranelift symbol numbers and import
-<a href=#566 id=566 data-nosnippet>566</a>/// lists.
-<a href=#567 id=567 data-nosnippet>567</a>///
-<a href=#568 id=568 data-nosnippet>568</a>/// # Arguments
-<a href=#569 id=569 data-nosnippet>569</a>///
-<a href=#570 id=570 data-nosnippet>570</a>/// * `module` - The Cranelift module in which to import `bf_rt_float_parse`.
-<a href=#571 id=571 data-nosnippet>571</a>///
-<a href=#572 id=572 data-nosnippet>572</a>/// # Returns
-<a href=#573 id=573 data-nosnippet>573</a>///
-<a href=#574 id=574 data-nosnippet>574</a>/// The [`FuncId`] of the imported `bf_rt_float_parse` function.
-<a href=#575 id=575 data-nosnippet>575</a>///
-<a href=#576 id=576 data-nosnippet>576</a>/// # Errors
-<a href=#577 id=577 data-nosnippet>577</a>///
-<a href=#578 id=578 data-nosnippet>578</a>/// Returns an error string if Cranelift fails to declare the import (for example,
-<a href=#579 id=579 data-nosnippet>579</a>/// on a signature mismatch with a prior declaration).
-<a href=#580 id=580 data-nosnippet>580</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>declare_float_parse(module: <span class="kw-2">&amp;mut </span><span class="kw">impl </span>Module) -&gt; <span class="prelude-ty">Result</span>&lt;FuncId, String&gt; {
-<a href=#581 id=581 data-nosnippet>581</a>    <span class="kw">let </span>c_conv = module.isa().default_call_conv();
-<a href=#582 id=582 data-nosnippet>582</a>    <span class="kw">let </span>p = module.target_config().pointer_type();
-<a href=#583 id=583 data-nosnippet>583</a>    decl_ext(module, <span class="string">"bf_rt_float_parse"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[types::I8])
-<a href=#584 id=584 data-nosnippet>584</a>}
-<a href=#585 id=585 data-nosnippet>585</a>
-<a href=#586 id=586 data-nosnippet>586</a><span class="doccomment">/// Declares an imported external runtime symbol with the given C-ABI signature.
-<a href=#587 id=587 data-nosnippet>587</a>///
-<a href=#588 id=588 data-nosnippet>588</a>/// # Arguments
-<a href=#589 id=589 data-nosnippet>589</a>///
-<a href=#590 id=590 data-nosnippet>590</a>/// * `module` - The Cranelift module to declare the import in.
-<a href=#591 id=591 data-nosnippet>591</a>/// * `name` - Exact exported symbol name in `libbf_rt`.
-<a href=#592 id=592 data-nosnippet>592</a>/// * `c_conv` - Host C calling convention to attach to the signature.
-<a href=#593 id=593 data-nosnippet>593</a>/// * `params` - Cranelift IR parameter types in positional order.
-<a href=#594 id=594 data-nosnippet>594</a>/// * `returns` - Cranelift IR return value types in positional order.
-<a href=#595 id=595 data-nosnippet>595</a>///
-<a href=#596 id=596 data-nosnippet>596</a>/// # Returns
-<a href=#597 id=597 data-nosnippet>597</a>///
-<a href=#598 id=598 data-nosnippet>598</a>/// The [`FuncId`] assigned by `module`.
-<a href=#599 id=599 data-nosnippet>599</a>///
-<a href=#600 id=600 data-nosnippet>600</a>/// # Errors
-<a href=#601 id=601 data-nosnippet>601</a>///
-<a href=#602 id=602 data-nosnippet>602</a>/// Returns a contextualized error string if [`Module::declare_function`] fails.
-<a href=#603 id=603 data-nosnippet>603</a></span><span class="kw">fn </span>decl_ext(
-<a href=#604 id=604 data-nosnippet>604</a>    module: <span class="kw-2">&amp;mut </span><span class="kw">impl </span>Module,
-<a href=#605 id=605 data-nosnippet>605</a>    name: <span class="kw-2">&amp;</span>str,
-<a href=#606 id=606 data-nosnippet>606</a>    c_conv: CallConv,
-<a href=#607 id=607 data-nosnippet>607</a>    params: <span class="kw-2">&amp;</span>[Type],
-<a href=#608 id=608 data-nosnippet>608</a>    returns: <span class="kw-2">&amp;</span>[Type],
-<a href=#609 id=609 data-nosnippet>609</a>) -&gt; <span class="prelude-ty">Result</span>&lt;FuncId, String&gt; {
-<a href=#610 id=610 data-nosnippet>610</a>    <span class="kw">let </span><span class="kw-2">mut </span>sig = Signature::new(c_conv);
-<a href=#611 id=611 data-nosnippet>611</a>    <span class="kw">for </span><span class="kw-2">&amp;</span>p <span class="kw">in </span>params {
-<a href=#612 id=612 data-nosnippet>612</a>        sig.params.push(AbiParam::new(p));
-<a href=#613 id=613 data-nosnippet>613</a>    }
-<a href=#614 id=614 data-nosnippet>614</a>    <span class="kw">for </span><span class="kw-2">&amp;</span>r <span class="kw">in </span>returns {
-<a href=#615 id=615 data-nosnippet>615</a>        sig.returns.push(AbiParam::new(r));
-<a href=#616 id=616 data-nosnippet>616</a>    }
-<a href=#617 id=617 data-nosnippet>617</a>    module
-<a href=#618 id=618 data-nosnippet>618</a>        .declare_function(name, Linkage::Import, <span class="kw-2">&amp;</span>sig)
-<a href=#619 id=619 data-nosnippet>619</a>        .map_err(|e| <span class="macro">format!</span>(<span class="string">"failed to declare runtime symbol `{name}`: {e}"</span>))
-<a href=#620 id=620 data-nosnippet>620</a>}
-<a href=#621 id=621 data-nosnippet>621</a>
-<a href=#622 id=622 data-nosnippet>622</a><span class="doccomment">/// Declares the `libbf_rt` runtime hooks around user function declarations.
-<a href=#623 id=623 data-nosnippet>623</a>///
-<a href=#624 id=624 data-nosnippet>624</a>/// Declares the 21 core Sprint 1 runtime symbols (`u0:0..u0:20`) first, then
-<a href=#625 id=625 data-nosnippet>625</a>/// invokes `declare_user_fns` (so user functions keep deterministic `FuncId`s
-<a href=#626 id=626 data-nosnippet>626</a>/// starting at `u0:21`), and finally declares the remaining Sprint 2–4 Perceus
-<a href=#627 id=627 data-nosnippet>627</a>/// RC, collection, `RawVal`, concurrency, OS, testing, composite, array, closure,
-<a href=#628 id=628 data-nosnippet>628</a>/// and initialization hooks.
-<a href=#629 id=629 data-nosnippet>629</a>///
-<a href=#630 id=630 data-nosnippet>630</a>/// `bf_rt_float_parse` is intentionally excluded here; call
-<a href=#631 id=631 data-nosnippet>631</a>/// [`declare_float_parse`] only when lowering `Float.parse`.
-<a href=#632 id=632 data-nosnippet>632</a>///
-<a href=#633 id=633 data-nosnippet>633</a>/// # Arguments
-<a href=#634 id=634 data-nosnippet>634</a>///
-<a href=#635 id=635 data-nosnippet>635</a>/// * `module` - The target Cranelift module (JIT or native object).
-<a href=#636 id=636 data-nosnippet>636</a>/// * `ptr_ty` - Target pointer integer type (`I64` or `I32`).
-<a href=#637 id=637 data-nosnippet>637</a>/// * `c_conv` - Host C calling convention for all runtime imports.
-<a href=#638 id=638 data-nosnippet>638</a>/// * `declare_user_fns` - Callback that declares all user-defined module functions
-<a href=#639 id=639 data-nosnippet>639</a>///   between the core and extended runtime symbol blocks.
-<a href=#640 id=640 data-nosnippet>640</a>///
-<a href=#641 id=641 data-nosnippet>641</a>/// # Returns
-<a href=#642 id=642 data-nosnippet>642</a>///
-<a href=#643 id=643 data-nosnippet>643</a>/// A tuple `(RuntimeFuncs, T)` containing all eagerly declared runtime handles
-<a href=#644 id=644 data-nosnippet>644</a>/// and the value returned by `declare_user_fns`.
-<a href=#645 id=645 data-nosnippet>645</a>///
-<a href=#646 id=646 data-nosnippet>646</a>/// # Errors
-<a href=#647 id=647 data-nosnippet>647</a>///
-<a href=#648 id=648 data-nosnippet>648</a>/// Returns an error string if declaring any runtime symbol or running
-<a href=#649 id=649 data-nosnippet>649</a>/// `declare_user_fns` fails.
-<a href=#650 id=650 data-nosnippet>650</a></span><span class="kw">pub fn </span>declare_runtime_funcs&lt;M: Module, F, T&gt;(
-<a href=#651 id=651 data-nosnippet>651</a>    module: <span class="kw-2">&amp;mut </span>M,
-<a href=#652 id=652 data-nosnippet>652</a>    ptr_ty: Type,
-<a href=#653 id=653 data-nosnippet>653</a>    c_conv: CallConv,
-<a href=#654 id=654 data-nosnippet>654</a>    declare_user_fns: F,
-<a href=#655 id=655 data-nosnippet>655</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(RuntimeFuncs, T), String&gt;
-<a href=#656 id=656 data-nosnippet>656</a><span class="kw">where
-<a href=#657 id=657 data-nosnippet>657</a>    </span>F: FnOnce(<span class="kw-2">&amp;mut </span>M) -&gt; <span class="prelude-ty">Result</span>&lt;T, String&gt;,
-<a href=#658 id=658 data-nosnippet>658</a>{
-<a href=#659 id=659 data-nosnippet>659</a>    <span class="kw">use </span>types::<span class="kw-2">*</span>;
-<a href=#660 id=660 data-nosnippet>660</a>    <span class="kw">let </span>p = ptr_ty;
-<a href=#661 id=661 data-nosnippet>661</a>    <span class="kw">let </span>trap_overflow = decl_ext(module, <span class="string">"bf_rt_trap_overflow"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#662 id=662 data-nosnippet>662</a>    <span class="kw">let </span>trap_div_zero = decl_ext(module, <span class="string">"bf_rt_trap_div_zero"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#663 id=663 data-nosnippet>663</a>    <span class="kw">let </span>trap_invalid_exit = decl_ext(module, <span class="string">"bf_rt_trap_invalid_exit"</span>, c_conv, <span class="kw-2">&amp;</span>[I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#664 id=664 data-nosnippet>664</a>    <span class="kw">let </span>panic_bf_str = decl_ext(module, <span class="string">"bf_rt_panic_bf_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#665 id=665 data-nosnippet>665</a>    <span class="kw">let </span>io_exit = decl_ext(module, <span class="string">"bf_rt_io_exit"</span>, c_conv, <span class="kw-2">&amp;</span>[I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#666 id=666 data-nosnippet>666</a>    <span class="kw">let </span>print_bf_str = decl_ext(module, <span class="string">"bf_rt_print_bf_str"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#667 id=667 data-nosnippet>667</a>    <span class="kw">let </span>print_i64 = decl_ext(module, <span class="string">"bf_rt_print_i64"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#668 id=668 data-nosnippet>668</a>    <span class="kw">let </span>print_u64 = decl_ext(module, <span class="string">"bf_rt_print_u64"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#669 id=669 data-nosnippet>669</a>    <span class="kw">let </span>print_i128 = decl_ext(module, <span class="string">"bf_rt_print_i128"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I64, I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#670 id=670 data-nosnippet>670</a>    <span class="kw">let </span>print_u128 = decl_ext(module, <span class="string">"bf_rt_print_u128"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I64, I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#671 id=671 data-nosnippet>671</a>    <span class="kw">let </span>print_f32 = decl_ext(module, <span class="string">"bf_rt_print_f32"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, F32], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#672 id=672 data-nosnippet>672</a>    <span class="kw">let </span>print_f64 = decl_ext(module, <span class="string">"bf_rt_print_f64"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, F64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#673 id=673 data-nosnippet>673</a>    <span class="kw">let </span>print_bool = decl_ext(module, <span class="string">"bf_rt_print_bool"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I8], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#674 id=674 data-nosnippet>674</a>    <span class="kw">let </span>print_char = decl_ext(module, <span class="string">"bf_rt_print_char"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I32], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#675 id=675 data-nosnippet>675</a>    <span class="kw">let </span>print_unit = decl_ext(module, <span class="string">"bf_rt_print_unit"</span>, c_conv, <span class="kw-2">&amp;</span>[I8], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#676 id=676 data-nosnippet>676</a>    <span class="kw">let </span>int128_binop = decl_ext(
-<a href=#677 id=677 data-nosnippet>677</a>        module,
-<a href=#678 id=678 data-nosnippet>678</a>        <span class="string">"bf_rt_int128_binop"</span>,
-<a href=#679 id=679 data-nosnippet>679</a>        c_conv,
-<a href=#680 id=680 data-nosnippet>680</a>        <span class="kw-2">&amp;</span>[I8, I8, I8, I64, I64, I64, I64, p, p],
-<a href=#681 id=681 data-nosnippet>681</a>        <span class="kw-2">&amp;</span>[],
-<a href=#682 id=682 data-nosnippet>682</a>    )<span class="question-mark">?</span>;
-<a href=#683 id=683 data-nosnippet>683</a>    <span class="kw">let </span>try_f64_to_int = decl_ext(
-<a href=#684 id=684 data-nosnippet>684</a>        module,
-<a href=#685 id=685 data-nosnippet>685</a>        <span class="string">"bf_rt_try_f64_to_int"</span>,
-<a href=#686 id=686 data-nosnippet>686</a>        c_conv,
-<a href=#687 id=687 data-nosnippet>687</a>        <span class="kw-2">&amp;</span>[F64, I8, I8, p, p],
-<a href=#688 id=688 data-nosnippet>688</a>        <span class="kw-2">&amp;</span>[I8],
-<a href=#689 id=689 data-nosnippet>689</a>    )<span class="question-mark">?</span>;
-<a href=#690 id=690 data-nosnippet>690</a>    <span class="kw">let </span>f64_to_int128 = decl_ext(module, <span class="string">"bf_rt_f64_to_int128"</span>, c_conv, <span class="kw-2">&amp;</span>[F64, I8, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
-<a href=#691 id=691 data-nosnippet>691</a>    <span class="kw">let </span>int128_to_f64 = decl_ext(module, <span class="string">"bf_rt_int128_to_f64"</span>, c_conv, <span class="kw-2">&amp;</span>[I64, I64, I8], <span class="kw-2">&amp;</span>[F64])<span class="question-mark">?</span>;
-<a href=#692 id=692 data-nosnippet>692</a>    <span class="kw">let </span>int128_to_f32 = decl_ext(module, <span class="string">"bf_rt_int128_to_f32"</span>, c_conv, <span class="kw-2">&amp;</span>[I64, I64, I8], <span class="kw-2">&amp;</span>[F32])<span class="question-mark">?</span>;
-<a href=#693 id=693 data-nosnippet>693</a>    <span class="kw">let </span>try_int_to_int = decl_ext(
-<a href=#694 id=694 data-nosnippet>694</a>        module,
-<a href=#695 id=695 data-nosnippet>695</a>        <span class="string">"bf_rt_try_int_to_int"</span>,
-<a href=#696 id=696 data-nosnippet>696</a>        c_conv,
-<a href=#697 id=697 data-nosnippet>697</a>        <span class="kw-2">&amp;</span>[I64, I64, I8, I8, I8, p, p],
-<a href=#698 id=698 data-nosnippet>698</a>        <span class="kw-2">&amp;</span>[I8],
-<a href=#699 id=699 data-nosnippet>699</a>    )<span class="question-mark">?</span>;
-<a href=#700 id=700 data-nosnippet>700</a>
-<a href=#701 id=701 data-nosnippet>701</a>    <span class="comment">// User functions must be declared here so their `FuncId`s remain pinned at `u0:21..`.
-<a href=#702 id=702 data-nosnippet>702</a>    </span><span class="kw">let </span>user_val = declare_user_fns(module)<span class="question-mark">?</span>;
-<a href=#703 id=703 data-nosnippet>703</a>
-<a href=#704 id=704 data-nosnippet>704</a>    <span class="kw">let </span>rt = RuntimeFuncs {
-<a href=#705 id=705 data-nosnippet>705</a>        trap_overflow,
-<a href=#706 id=706 data-nosnippet>706</a>        trap_div_zero,
-<a href=#707 id=707 data-nosnippet>707</a>        trap_invalid_exit,
-<a href=#708 id=708 data-nosnippet>708</a>        panic_bf_str,
-<a href=#709 id=709 data-nosnippet>709</a>        io_exit,
-<a href=#710 id=710 data-nosnippet>710</a>        print_bf_str,
-<a href=#711 id=711 data-nosnippet>711</a>        print_i64,
-<a href=#712 id=712 data-nosnippet>712</a>        print_u64,
-<a href=#713 id=713 data-nosnippet>713</a>        print_i128,
-<a href=#714 id=714 data-nosnippet>714</a>        print_u128,
-<a href=#715 id=715 data-nosnippet>715</a>        print_f32,
-<a href=#716 id=716 data-nosnippet>716</a>        print_f64,
-<a href=#717 id=717 data-nosnippet>717</a>        print_bool,
-<a href=#718 id=718 data-nosnippet>718</a>        print_char,
-<a href=#719 id=719 data-nosnippet>719</a>        print_unit,
-<a href=#720 id=720 data-nosnippet>720</a>        int128_binop,
-<a href=#721 id=721 data-nosnippet>721</a>        try_f64_to_int,
-<a href=#722 id=722 data-nosnippet>722</a>        f64_to_int128,
-<a href=#723 id=723 data-nosnippet>723</a>        int128_to_f64,
-<a href=#724 id=724 data-nosnippet>724</a>        int128_to_f32,
-<a href=#725 id=725 data-nosnippet>725</a>        try_int_to_int,
-<a href=#726 id=726 data-nosnippet>726</a>
-<a href=#727 id=727 data-nosnippet>727</a>        weak_new: decl_ext(module, <span class="string">"bf_rt_weak_new"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#728 id=728 data-nosnippet>728</a>        weak_dup: decl_ext(module, <span class="string">"bf_rt_weak_dup"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#729 id=729 data-nosnippet>729</a>        weak_drop: decl_ext(module, <span class="string">"bf_rt_weak_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#730 id=730 data-nosnippet>730</a>        weak_upgrade: decl_ext(module, <span class="string">"bf_rt_weak_upgrade"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#731 id=731 data-nosnippet>731</a>        weak_is_alive: decl_ext(module, <span class="string">"bf_rt_weak_is_alive"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#732 id=732 data-nosnippet>732</a>        rawval_write_prepare: decl_ext(
-<a href=#733 id=733 data-nosnippet>733</a>            module,
-<a href=#734 id=734 data-nosnippet>734</a>            <span class="string">"bf_rt_rawval_write_prepare"</span>,
-<a href=#735 id=735 data-nosnippet>735</a>            c_conv,
-<a href=#736 id=736 data-nosnippet>736</a>            <span class="kw-2">&amp;</span>[p, p],
-<a href=#737 id=737 data-nosnippet>737</a>            <span class="kw-2">&amp;</span>[p],
-<a href=#738 id=738 data-nosnippet>738</a>        )<span class="question-mark">?</span>,
-<a href=#739 id=739 data-nosnippet>739</a>        mark_shared: decl_ext(module, <span class="string">"bf_rt_mark_shared"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#740 id=740 data-nosnippet>740</a>        os_call: decl_ext(module, <span class="string">"bf_rt_os_call"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#741 id=741 data-nosnippet>741</a>        args: decl_ext(module, <span class="string">"bf_rt_args"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#742 id=742 data-nosnippet>742</a>        conc_spawn: decl_ext(
-<a href=#743 id=743 data-nosnippet>743</a>            module,
-<a href=#744 id=744 data-nosnippet>744</a>            <span class="string">"bf_rt_conc_spawn"</span>,
-<a href=#745 id=745 data-nosnippet>745</a>            c_conv,
-<a href=#746 id=746 data-nosnippet>746</a>            <span class="kw-2">&amp;</span>[p, p, p, p, p, p, p, p, I64],
-<a href=#747 id=747 data-nosnippet>747</a>            <span class="kw-2">&amp;</span>[],
-<a href=#748 id=748 data-nosnippet>748</a>        )<span class="question-mark">?</span>,
-<a href=#749 id=749 data-nosnippet>749</a>        reply_new: decl_ext(module, <span class="string">"bf_rt_reply_new"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#750 id=750 data-nosnippet>750</a>        conc_call: decl_ext(
-<a href=#751 id=751 data-nosnippet>751</a>            module,
-<a href=#752 id=752 data-nosnippet>752</a>            <span class="string">"bf_rt_conc_call"</span>,
-<a href=#753 id=753 data-nosnippet>753</a>            c_conv,
-<a href=#754 id=754 data-nosnippet>754</a>            <span class="kw-2">&amp;</span>[I64, p, p, p, I64, p, p, p],
-<a href=#755 id=755 data-nosnippet>755</a>            <span class="kw-2">&amp;</span>[],
-<a href=#756 id=756 data-nosnippet>756</a>        )<span class="question-mark">?</span>,
-<a href=#757 id=757 data-nosnippet>757</a>        rc_dup: decl_ext(module, <span class="string">"bf_rt_rc_dup"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#758 id=758 data-nosnippet>758</a>        rc_raw_snapshot: decl_ext(module, <span class="string">"bf_rt_rc_raw_snapshot"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#759 id=759 data-nosnippet>759</a>        rc_stats_diff: decl_ext(module, <span class="string">"bf_rt_rc_stats_diff"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#760 id=760 data-nosnippet>760</a>        ops_dup: decl_ext(module, <span class="string">"bf_rt_ops_dup"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#761 id=761 data-nosnippet>761</a>        ops_drop: decl_ext(module, <span class="string">"bf_rt_ops_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#762 id=762 data-nosnippet>762</a>        ops_eq: decl_ext(module, <span class="string">"bf_rt_ops_eq"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#763 id=763 data-nosnippet>763</a>        ops_hash: decl_ext(module, <span class="string">"bf_rt_ops_hash"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I64])<span class="question-mark">?</span>,
-<a href=#764 id=764 data-nosnippet>764</a>        ops_to_str: decl_ext(module, <span class="string">"bf_rt_ops_to_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#765 id=765 data-nosnippet>765</a>
-<a href=#766 id=766 data-nosnippet>766</a>        str_alloc: decl_ext(module, <span class="string">"bf_alloc_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#767 id=767 data-nosnippet>767</a>        str_drop: decl_ext(module, <span class="string">"bf_rt_str_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#768 id=768 data-nosnippet>768</a>        str_len: decl_ext(module, <span class="string">"bf_rt_str_len"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#769 id=769 data-nosnippet>769</a>        str_char_count: decl_ext(module, <span class="string">"bf_rt_str_char_count"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#770 id=770 data-nosnippet>770</a>        str_is_char_boundary: decl_ext(
-<a href=#771 id=771 data-nosnippet>771</a>            module,
-<a href=#772 id=772 data-nosnippet>772</a>            <span class="string">"bf_rt_str_is_char_boundary"</span>,
-<a href=#773 id=773 data-nosnippet>773</a>            c_conv,
-<a href=#774 id=774 data-nosnippet>774</a>            <span class="kw-2">&amp;</span>[p, p],
-<a href=#775 id=775 data-nosnippet>775</a>            <span class="kw-2">&amp;</span>[I8],
-<a href=#776 id=776 data-nosnippet>776</a>        )<span class="question-mark">?</span>,
-<a href=#777 id=777 data-nosnippet>777</a>        char_is_whitespace: decl_ext(module, <span class="string">"bf_rt_char_is_whitespace"</span>, c_conv, <span class="kw-2">&amp;</span>[I32], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#778 id=778 data-nosnippet>778</a>        str_case: decl_ext(module, <span class="string">"bf_rt_str_case"</span>, c_conv, <span class="kw-2">&amp;</span>[p, I8], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#779 id=779 data-nosnippet>779</a>        str_get: decl_ext(module, <span class="string">"bf_rt_str_get"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I32])<span class="question-mark">?</span>,
-<a href=#780 id=780 data-nosnippet>780</a>        str_index: decl_ext(module, <span class="string">"bf_rt_str_index"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I32])<span class="question-mark">?</span>,
-<a href=#781 id=781 data-nosnippet>781</a>        str_decode: decl_ext(module, <span class="string">"bf_rt_str_decode"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I32])<span class="question-mark">?</span>,
-<a href=#782 id=782 data-nosnippet>782</a>        char_utf8_len: decl_ext(module, <span class="string">"bf_rt_char_utf8_len"</span>, c_conv, <span class="kw-2">&amp;</span>[I32], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#783 id=783 data-nosnippet>783</a>        str_slice: decl_ext(module, <span class="string">"bf_rt_str_slice"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, I8, I8], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#784 id=784 data-nosnippet>784</a>        str_concat: decl_ext(module, <span class="string">"bf_rt_str_concat"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#785 id=785 data-nosnippet>785</a>        str_eq: decl_ext(module, <span class="string">"bf_rt_str_eq"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#786 id=786 data-nosnippet>786</a>        str_cmp: decl_ext(module, <span class="string">"bf_rt_str_cmp"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I32])<span class="question-mark">?</span>,
-<a href=#787 id=787 data-nosnippet>787</a>        str_hash: decl_ext(module, <span class="string">"bf_rt_str_hash"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[I64])<span class="question-mark">?</span>,
-<a href=#788 id=788 data-nosnippet>788</a>        str_from_utf8: decl_ext(module, <span class="string">"bf_rt_str_from_utf8"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#789 id=789 data-nosnippet>789</a>        int_parse: decl_ext(module, <span class="string">"bf_rt_int_parse"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#790 id=790 data-nosnippet>790</a>
-<a href=#791 id=791 data-nosnippet>791</a>        bytes_new: decl_ext(module, <span class="string">"bf_rt_bytes_new"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#792 id=792 data-nosnippet>792</a>        bytes_with_capacity: decl_ext(module, <span class="string">"bf_rt_bytes_with_capacity"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#793 id=793 data-nosnippet>793</a>        bytes_from_buf_owned: decl_ext(module, <span class="string">"bf_rt_bytes_from_buf_owned"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#794 id=794 data-nosnippet>794</a>        bytes_compact: decl_ext(module, <span class="string">"bf_rt_bytes_compact"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#795 id=795 data-nosnippet>795</a>        bytes_get: decl_ext(module, <span class="string">"bf_rt_bytes_get"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#796 id=796 data-nosnippet>796</a>        bytes_index: decl_ext(module, <span class="string">"bf_rt_bytes_index"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#797 id=797 data-nosnippet>797</a>        bytes_set: decl_ext(module, <span class="string">"bf_rt_bytes_set"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, I8], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#798 id=798 data-nosnippet>798</a>        bytes_push: decl_ext(module, <span class="string">"bf_rt_bytes_push"</span>, c_conv, <span class="kw-2">&amp;</span>[p, I8], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#799 id=799 data-nosnippet>799</a>        bytes_append: decl_ext(module, <span class="string">"bf_rt_bytes_append"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#800 id=800 data-nosnippet>800</a>        bytes_clear: decl_ext(module, <span class="string">"bf_rt_bytes_clear"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#801 id=801 data-nosnippet>801</a>        bytes_truncate: decl_ext(module, <span class="string">"bf_rt_bytes_truncate"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#802 id=802 data-nosnippet>802</a>        bytes_read_u16_be: decl_ext(module, <span class="string">"bf_rt_bytes_read_u16_be"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#803 id=803 data-nosnippet>803</a>        bytes_read_u16_le: decl_ext(module, <span class="string">"bf_rt_bytes_read_u16_le"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#804 id=804 data-nosnippet>804</a>        bytes_read_u32_be: decl_ext(module, <span class="string">"bf_rt_bytes_read_u32_be"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#805 id=805 data-nosnippet>805</a>        bytes_read_u32_le: decl_ext(module, <span class="string">"bf_rt_bytes_read_u32_le"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#806 id=806 data-nosnippet>806</a>        bytes_read_u64_be: decl_ext(module, <span class="string">"bf_rt_bytes_read_u64_be"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#807 id=807 data-nosnippet>807</a>        bytes_read_u64_le: decl_ext(module, <span class="string">"bf_rt_bytes_read_u64_le"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#808 id=808 data-nosnippet>808</a>        bytes_read_f32_be: decl_ext(module, <span class="string">"bf_rt_bytes_read_f32_be"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#809 id=809 data-nosnippet>809</a>        bytes_read_f32_le: decl_ext(module, <span class="string">"bf_rt_bytes_read_f32_le"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#810 id=810 data-nosnippet>810</a>        bytes_read_f64_be: decl_ext(module, <span class="string">"bf_rt_bytes_read_f64_be"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#811 id=811 data-nosnippet>811</a>        bytes_read_f64_le: decl_ext(module, <span class="string">"bf_rt_bytes_read_f64_le"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#812 id=812 data-nosnippet>812</a>        bytes_write_u16_be: decl_ext(module, <span class="string">"bf_rt_bytes_write_u16_be"</span>, c_conv, <span class="kw-2">&amp;</span>[p, I16], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#813 id=813 data-nosnippet>813</a>        bytes_write_u16_le: decl_ext(module, <span class="string">"bf_rt_bytes_write_u16_le"</span>, c_conv, <span class="kw-2">&amp;</span>[p, I16], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#814 id=814 data-nosnippet>814</a>        bytes_write_u32_be: decl_ext(module, <span class="string">"bf_rt_bytes_write_u32_be"</span>, c_conv, <span class="kw-2">&amp;</span>[p, I32], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#815 id=815 data-nosnippet>815</a>        bytes_write_u32_le: decl_ext(module, <span class="string">"bf_rt_bytes_write_u32_le"</span>, c_conv, <span class="kw-2">&amp;</span>[p, I32], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#816 id=816 data-nosnippet>816</a>        bytes_write_u64_be: decl_ext(module, <span class="string">"bf_rt_bytes_write_u64_be"</span>, c_conv, <span class="kw-2">&amp;</span>[p, I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#817 id=817 data-nosnippet>817</a>        bytes_write_u64_le: decl_ext(module, <span class="string">"bf_rt_bytes_write_u64_le"</span>, c_conv, <span class="kw-2">&amp;</span>[p, I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#818 id=818 data-nosnippet>818</a>        bytes_eq: decl_ext(module, <span class="string">"bf_rt_bytes_eq"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#819 id=819 data-nosnippet>819</a>        bytes_hash: decl_ext(module, <span class="string">"bf_rt_bytes_hash"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[I64])<span class="question-mark">?</span>,
-<a href=#820 id=820 data-nosnippet>820</a>        bytes_to_str: decl_ext(module, <span class="string">"bf_rt_bytes_to_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#821 id=821 data-nosnippet>821</a>
-<a href=#822 id=822 data-nosnippet>822</a>        vec_new: decl_ext(module, <span class="string">"bf_rt_vec_new"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#823 id=823 data-nosnippet>823</a>        vec_with_capacity: decl_ext(module, <span class="string">"bf_rt_vec_with_capacity"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#824 id=824 data-nosnippet>824</a>        vec_len: decl_ext(module, <span class="string">"bf_rt_vec_len"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#825 id=825 data-nosnippet>825</a>        vec_cap: decl_ext(module, <span class="string">"bf_rt_vec_cap"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#826 id=826 data-nosnippet>826</a>        vec_drop: decl_ext(module, <span class="string">"bf_rt_vec_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#827 id=827 data-nosnippet>827</a>        vec_push: decl_ext(module, <span class="string">"bf_rt_vec_push"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#828 id=828 data-nosnippet>828</a>        vec_pop: decl_ext(module, <span class="string">"bf_rt_vec_pop"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#829 id=829 data-nosnippet>829</a>        vec_swap_remove: decl_ext(module, <span class="string">"bf_rt_vec_swap_remove"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#830 id=830 data-nosnippet>830</a>        vec_clear: decl_ext(module, <span class="string">"bf_rt_vec_clear"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#831 id=831 data-nosnippet>831</a>        vec_shrink_to_fit: decl_ext(module, <span class="string">"bf_rt_vec_shrink_to_fit"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#832 id=832 data-nosnippet>832</a>        vec_get: decl_ext(module, <span class="string">"bf_rt_vec_get"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#833 id=833 data-nosnippet>833</a>        vec_index: decl_ext(module, <span class="string">"bf_rt_vec_index"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#834 id=834 data-nosnippet>834</a>        vec_set: decl_ext(module, <span class="string">"bf_rt_vec_set"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#835 id=835 data-nosnippet>835</a>        vec_take: decl_ext(module, <span class="string">"bf_rt_vec_take"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#836 id=836 data-nosnippet>836</a>        vec_restore: decl_ext(module, <span class="string">"bf_rt_vec_restore"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#837 id=837 data-nosnippet>837</a>        vec_eq: decl_ext(module, <span class="string">"bf_rt_vec_eq"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#838 id=838 data-nosnippet>838</a>        vec_hash: decl_ext(module, <span class="string">"bf_rt_vec_hash"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I64])<span class="question-mark">?</span>,
-<a href=#839 id=839 data-nosnippet>839</a>        vec_to_str: decl_ext(module, <span class="string">"bf_rt_vec_to_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#840 id=840 data-nosnippet>840</a>
-<a href=#841 id=841 data-nosnippet>841</a>        map_new: decl_ext(module, <span class="string">"bf_rt_map_new"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#842 id=842 data-nosnippet>842</a>        map_len: decl_ext(module, <span class="string">"bf_rt_map_len"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#843 id=843 data-nosnippet>843</a>        map_drop: decl_ext(module, <span class="string">"bf_rt_map_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#844 id=844 data-nosnippet>844</a>        map_insert: decl_ext(module, <span class="string">"bf_rt_map_insert"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#845 id=845 data-nosnippet>845</a>        map_remove: decl_ext(module, <span class="string">"bf_rt_map_remove"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#846 id=846 data-nosnippet>846</a>        map_get_bytes_word: decl_ext(
-<a href=#847 id=847 data-nosnippet>847</a>            module,
-<a href=#848 id=848 data-nosnippet>848</a>            <span class="string">"bf_rt_map_get_bytes_word"</span>,
-<a href=#849 id=849 data-nosnippet>849</a>            c_conv,
-<a href=#850 id=850 data-nosnippet>850</a>            <span class="kw-2">&amp;</span>[p, p, p],
-<a href=#851 id=851 data-nosnippet>851</a>            <span class="kw-2">&amp;</span>[I8],
-<a href=#852 id=852 data-nosnippet>852</a>        )<span class="question-mark">?</span>,
-<a href=#853 id=853 data-nosnippet>853</a>        map_get: decl_ext(module, <span class="string">"bf_rt_map_get"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#854 id=854 data-nosnippet>854</a>        map_contains_key: decl_ext(module, <span class="string">"bf_rt_map_contains_key"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#855 id=855 data-nosnippet>855</a>        map_index: decl_ext(module, <span class="string">"bf_rt_map_index"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#856 id=856 data-nosnippet>856</a>        map_clear: decl_ext(module, <span class="string">"bf_rt_map_clear"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#857 id=857 data-nosnippet>857</a>        map_eq: decl_ext(module, <span class="string">"bf_rt_map_eq"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#858 id=858 data-nosnippet>858</a>        map_hash: decl_ext(module, <span class="string">"bf_rt_map_hash"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I64])<span class="question-mark">?</span>,
-<a href=#859 id=859 data-nosnippet>859</a>        map_to_str: decl_ext(module, <span class="string">"bf_rt_map_to_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#860 id=860 data-nosnippet>860</a>
-<a href=#861 id=861 data-nosnippet>861</a>        rawval_alloc: decl_ext(module, <span class="string">"bf_rt_rawval_alloc"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#862 id=862 data-nosnippet>862</a>        rawval_alloc_reuse: decl_ext(module, <span class="string">"bf_rt_rawval_alloc_reuse"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#863 id=863 data-nosnippet>863</a>        rawval_drop_reuse: decl_ext(module, <span class="string">"bf_rt_rawval_drop_reuse"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#864 id=864 data-nosnippet>864</a>        rawval_drop: decl_ext(module, <span class="string">"bf_rt_rawval_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#865 id=865 data-nosnippet>865</a>        rawval_read: decl_ext(module, <span class="string">"bf_rt_rawval_read"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#866 id=866 data-nosnippet>866</a>        rawval_into_inner: decl_ext(module, <span class="string">"bf_rt_rawval_into_inner"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#867 id=867 data-nosnippet>867</a>        rawval_clone: decl_ext(module, <span class="string">"bf_rt_rawval_clone"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#868 id=868 data-nosnippet>868</a>        rawval_eq: decl_ext(module, <span class="string">"bf_rt_rawval_eq"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
-<a href=#869 id=869 data-nosnippet>869</a>        rawval_hash: decl_ext(module, <span class="string">"bf_rt_rawval_hash"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I64])<span class="question-mark">?</span>,
-<a href=#870 id=870 data-nosnippet>870</a>        rawval_to_str: decl_ext(module, <span class="string">"bf_rt_rawval_to_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#871 id=871 data-nosnippet>871</a>
-<a href=#872 id=872 data-nosnippet>872</a>        testing_assert_eq_fail_msg: decl_ext(
-<a href=#873 id=873 data-nosnippet>873</a>            module,
-<a href=#874 id=874 data-nosnippet>874</a>            <span class="string">"bf_rt_testing_assert_eq_fail_msg"</span>,
-<a href=#875 id=875 data-nosnippet>875</a>            c_conv,
-<a href=#876 id=876 data-nosnippet>876</a>            <span class="kw-2">&amp;</span>[p, p, p],
-<a href=#877 id=877 data-nosnippet>877</a>            <span class="kw-2">&amp;</span>[p],
-<a href=#878 id=878 data-nosnippet>878</a>        )<span class="question-mark">?</span>,
-<a href=#879 id=879 data-nosnippet>879</a>        testing_assert_ne_fail_msg: decl_ext(
-<a href=#880 id=880 data-nosnippet>880</a>            module,
-<a href=#881 id=881 data-nosnippet>881</a>            <span class="string">"bf_rt_testing_assert_ne_fail_msg"</span>,
-<a href=#882 id=882 data-nosnippet>882</a>            c_conv,
-<a href=#883 id=883 data-nosnippet>883</a>            <span class="kw-2">&amp;</span>[p, p, p],
-<a href=#884 id=884 data-nosnippet>884</a>            <span class="kw-2">&amp;</span>[p],
-<a href=#885 id=885 data-nosnippet>885</a>        )<span class="question-mark">?</span>,
-<a href=#886 id=886 data-nosnippet>886</a>        testing_check_no_leaks: decl_ext(
-<a href=#887 id=887 data-nosnippet>887</a>            module,
-<a href=#888 id=888 data-nosnippet>888</a>            <span class="string">"bf_rt_testing_check_no_leaks"</span>,
-<a href=#889 id=889 data-nosnippet>889</a>            c_conv,
-<a href=#890 id=890 data-nosnippet>890</a>            <span class="kw-2">&amp;</span>[p, p],
-<a href=#891 id=891 data-nosnippet>891</a>            <span class="kw-2">&amp;</span>[I8],
-<a href=#892 id=892 data-nosnippet>892</a>        )<span class="question-mark">?</span>,
-<a href=#893 id=893 data-nosnippet>893</a>        testing_expect_exit: decl_ext(
-<a href=#894 id=894 data-nosnippet>894</a>            module,
-<a href=#895 id=895 data-nosnippet>895</a>            <span class="string">"bf_rt_testing_expect_exit"</span>,
-<a href=#896 id=896 data-nosnippet>896</a>            c_conv,
-<a href=#897 id=897 data-nosnippet>897</a>            <span class="kw-2">&amp;</span>[I32, I32, p],
-<a href=#898 id=898 data-nosnippet>898</a>            <span class="kw-2">&amp;</span>[I8],
-<a href=#899 id=899 data-nosnippet>899</a>        )<span class="question-mark">?</span>,
-<a href=#900 id=900 data-nosnippet>900</a>
-<a href=#901 id=901 data-nosnippet>901</a>        c_field: decl_ext(module, <span class="string">"bf_rt_c_field"</span>, c_conv, <span class="kw-2">&amp;</span>[p; <span class="number">6</span>], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#902 id=902 data-nosnippet>902</a>        alloc_box: decl_ext(module, <span class="string">"bf_rt_alloc_box"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#903 id=903 data-nosnippet>903</a>        box_alloc_reuse: decl_ext(module, <span class="string">"bf_rt_box_alloc_reuse"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#904 id=904 data-nosnippet>904</a>        box_drop: decl_ext(module, <span class="string">"bf_rt_box_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#905 id=905 data-nosnippet>905</a>        boxed_record_drop_reuse: decl_ext(
-<a href=#906 id=906 data-nosnippet>906</a>            module,
-<a href=#907 id=907 data-nosnippet>907</a>            <span class="string">"bf_rt_boxed_record_drop_reuse"</span>,
-<a href=#908 id=908 data-nosnippet>908</a>            c_conv,
-<a href=#909 id=909 data-nosnippet>909</a>            <span class="kw-2">&amp;</span>[p, p],
-<a href=#910 id=910 data-nosnippet>910</a>            <span class="kw-2">&amp;</span>[p],
-<a href=#911 id=911 data-nosnippet>911</a>        )<span class="question-mark">?</span>,
-<a href=#912 id=912 data-nosnippet>912</a>        boxed_variant_drop_reuse: decl_ext(
-<a href=#913 id=913 data-nosnippet>913</a>            module,
-<a href=#914 id=914 data-nosnippet>914</a>            <span class="string">"bf_rt_boxed_variant_drop_reuse"</span>,
-<a href=#915 id=915 data-nosnippet>915</a>            c_conv,
-<a href=#916 id=916 data-nosnippet>916</a>            <span class="kw-2">&amp;</span>[p, p],
-<a href=#917 id=917 data-nosnippet>917</a>            <span class="kw-2">&amp;</span>[p],
-<a href=#918 id=918 data-nosnippet>918</a>        )<span class="question-mark">?</span>,
-<a href=#919 id=919 data-nosnippet>919</a>        array_oob_trap: decl_ext(module, <span class="string">"bf_rt_array_oob_trap"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#920 id=920 data-nosnippet>920</a>        boxed_array_cow_write: decl_ext(
-<a href=#921 id=921 data-nosnippet>921</a>            module,
-<a href=#922 id=922 data-nosnippet>922</a>            <span class="string">"bf_rt_boxed_array_cow_write"</span>,
-<a href=#923 id=923 data-nosnippet>923</a>            c_conv,
-<a href=#924 id=924 data-nosnippet>924</a>            <span class="kw-2">&amp;</span>[p, p, p, p],
-<a href=#925 id=925 data-nosnippet>925</a>            <span class="kw-2">&amp;</span>[p],
-<a href=#926 id=926 data-nosnippet>926</a>        )<span class="question-mark">?</span>,
-<a href=#927 id=927 data-nosnippet>927</a>
-<a href=#928 id=928 data-nosnippet>928</a>        bytes_from_raw: decl_ext(module, <span class="string">"bf_rt_bytes_from_raw"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#929 id=929 data-nosnippet>929</a>        boxed_array_repeat: decl_ext(module, <span class="string">"bf_rt_boxed_array_repeat"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#930 id=930 data-nosnippet>930</a>        boxed_array_slice: decl_ext(
-<a href=#931 id=931 data-nosnippet>931</a>            module,
-<a href=#932 id=932 data-nosnippet>932</a>            <span class="string">"bf_rt_boxed_array_slice"</span>,
-<a href=#933 id=933 data-nosnippet>933</a>            c_conv,
-<a href=#934 id=934 data-nosnippet>934</a>            <span class="kw-2">&amp;</span>[p, p, p, p],
-<a href=#935 id=935 data-nosnippet>935</a>            <span class="kw-2">&amp;</span>[p],
-<a href=#936 id=936 data-nosnippet>936</a>        )<span class="question-mark">?</span>,
-<a href=#937 id=937 data-nosnippet>937</a>        closure_drop: decl_ext(module, <span class="string">"bf_rt_closure_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#938 id=938 data-nosnippet>938</a>        fn_to_str: decl_ext(module, <span class="string">"bf_rt_fn_to_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
-<a href=#939 id=939 data-nosnippet>939</a>        rt_init: decl_ext(module, <span class="string">"bf_rt_init"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
-<a href=#940 id=940 data-nosnippet>940</a>    };
-<a href=#941 id=941 data-nosnippet>941</a>    <span class="prelude-val">Ok</span>((rt, user_val))
-<a href=#942 id=942 data-nosnippet>942</a>}
+<a href=#232 id=232 data-nosnippet>232</a>    <span class="comment">// Runtime-sized `Array[T]` and FBIP array reuse helpers (appended after `rt_init` to preserve existing FuncIds).
+<a href=#233 id=233 data-nosnippet>233</a>    </span><span class="doccomment">/// Returns the immortal empty `Array[T]` sentinel (`bf_rt_array_empty`).
+<a href=#234 id=234 data-nosnippet>234</a>    </span><span class="kw">pub </span>array_empty: FuncId,
+<a href=#235 id=235 data-nosnippet>235</a>    <span class="doccomment">/// Allocates a length-`len` `Array[T]` filled with a prototype value (`bf_rt_array_new`).
+<a href=#236 id=236 data-nosnippet>236</a>    </span><span class="kw">pub </span>array_new: FuncId,
+<a href=#237 id=237 data-nosnippet>237</a>    <span class="doccomment">/// Copies elements from a raw fixed-size array buffer into a new `Array[T]` (`bf_rt_array_from_raw`).
+<a href=#238 id=238 data-nosnippet>238</a>    </span><span class="kw">pub </span>array_from_raw: FuncId,
+<a href=#239 id=239 data-nosnippet>239</a>    <span class="doccomment">/// Returns the element count of an `Array[T]` (`bf_rt_array_len`).
+<a href=#240 id=240 data-nosnippet>240</a>    </span><span class="kw">pub </span>array_len: FuncId,
+<a href=#241 id=241 data-nosnippet>241</a>    <span class="doccomment">/// Decrements an `Array[T]`'s RC and drops its elements on zero (`bf_rt_array_drop`).
+<a href=#242 id=242 data-nosnippet>242</a>    </span><span class="kw">pub </span>array_drop: FuncId,
+<a href=#243 id=243 data-nosnippet>243</a>    <span class="doccomment">/// Fallibly copies an `Array[T]` element into an out-slot (`bf_rt_array_get`).
+<a href=#244 id=244 data-nosnippet>244</a>    </span><span class="kw">pub </span>array_get: FuncId,
+<a href=#245 id=245 data-nosnippet>245</a>    <span class="doccomment">/// Bounds-checked `Array[T]` element read (`bf_rt_array_index`).
+<a href=#246 id=246 data-nosnippet>246</a>    </span><span class="kw">pub </span>array_index: FuncId,
+<a href=#247 id=247 data-nosnippet>247</a>    <span class="doccomment">/// Slices an `Array[T]` range into a fresh `Array[T]` (`bf_rt_array_slice`).
+<a href=#248 id=248 data-nosnippet>248</a>    </span><span class="kw">pub </span>array_slice: FuncId,
+<a href=#249 id=249 data-nosnippet>249</a>    <span class="doccomment">/// Moves an element out of a unique `Array[T]` slot for nested `mut` access (`bf_rt_array_take`).
+<a href=#250 id=250 data-nosnippet>250</a>    </span><span class="kw">pub </span>array_take: FuncId,
+<a href=#251 id=251 data-nosnippet>251</a>    <span class="doccomment">/// Restores an owned element back into a vacated `Array[T]` slot (`bf_rt_array_restore`).
+<a href=#252 id=252 data-nosnippet>252</a>    </span><span class="kw">pub </span>array_restore: FuncId,
+<a href=#253 id=253 data-nosnippet>253</a>    <span class="doccomment">/// FBIP `DropReuse` prepare for `Array[T]` assignment (`bf_rt_array_reuse_prepare`).
+<a href=#254 id=254 data-nosnippet>254</a>    </span><span class="kw">pub </span>array_reuse_prepare: FuncId,
+<a href=#255 id=255 data-nosnippet>255</a>    <span class="doccomment">/// FBIP `AllocReuseArray` write for `Array[T]` assignment (`bf_rt_array_write_reuse`).
+<a href=#256 id=256 data-nosnippet>256</a>    </span><span class="kw">pub </span>array_write_reuse: FuncId,
+<a href=#257 id=257 data-nosnippet>257</a>    <span class="doccomment">/// FBIP `DropReuse` prepare for heap-boxed `[T; N]` assignment (`bf_rt_boxed_array_reuse_prepare`).
+<a href=#258 id=258 data-nosnippet>258</a>    </span><span class="kw">pub </span>boxed_array_reuse_prepare: FuncId,
+<a href=#259 id=259 data-nosnippet>259</a>    <span class="doccomment">/// FBIP `AllocReuseArray` write for heap-boxed `[T; N]` assignment (`bf_rt_boxed_array_write_reuse`).
+<a href=#260 id=260 data-nosnippet>260</a>    </span><span class="kw">pub </span>boxed_array_write_reuse: FuncId,
+<a href=#261 id=261 data-nosnippet>261</a>    <span class="doccomment">/// Copies a `Str`'s UTF-8 payload into an `Array[u8]` (`bf_rt_str_as_bytes`).
+<a href=#262 id=262 data-nosnippet>262</a>    </span><span class="kw">pub </span>str_as_bytes: FuncId,
+<a href=#263 id=263 data-nosnippet>263</a>}
+<a href=#264 id=264 data-nosnippet>264</a>
+<a href=#265 id=265 data-nosnippet>265</a><span class="doccomment">/// Registers every `libbf_rt` C-ABI symbol pointer with a Cranelift [`JITBuilder`].
+<a href=#266 id=266 data-nosnippet>266</a>///
+<a href=#267 id=267 data-nosnippet>267</a>/// On static `musl` targets where dynamic symbol lookup is unavailable, this also
+<a href=#268 id=268 data-nosnippet>268</a>/// explicitly binds the C bulk-memory routines (`memcpy`, `memmove`, `memset`,
+<a href=#269 id=269 data-nosnippet>269</a>/// `memcmp`) required by Cranelift-generated code.
+<a href=#270 id=270 data-nosnippet>270</a>///
+<a href=#271 id=271 data-nosnippet>271</a>/// `bf_rt_float_parse` is registered here alongside the eagerly declared symbols
+<a href=#272 id=272 data-nosnippet>272</a>/// so that lazy declaration via [`declare_float_parse`] resolves cleanly at JIT
+<a href=#273 id=273 data-nosnippet>273</a>/// finalization time.
+<a href=#274 id=274 data-nosnippet>274</a>///
+<a href=#275 id=275 data-nosnippet>275</a>/// # Arguments
+<a href=#276 id=276 data-nosnippet>276</a>///
+<a href=#277 id=277 data-nosnippet>277</a>/// * `builder` - The [`JITBuilder`] whose symbol table will be populated prior to
+<a href=#278 id=278 data-nosnippet>278</a>///   constructing a `JITModule`.
+<a href=#279 id=279 data-nosnippet>279</a></span><span class="kw">pub fn </span>register_runtime_symbols(builder: <span class="kw-2">&amp;mut </span>JITBuilder) {
+<a href=#280 id=280 data-nosnippet>280</a>    <span class="comment">// A statically linked musl process has no dynamic symbol lookup. Bind
+<a href=#281 id=281 data-nosnippet>281</a>    // Cranelift's bulk-memory libcalls explicitly in that configuration.
+<a href=#282 id=282 data-nosnippet>282</a>    </span><span class="attr">#[cfg(target_env = <span class="string">"musl"</span>)]
+<a href=#283 id=283 data-nosnippet>283</a>    </span>{
+<a href=#284 id=284 data-nosnippet>284</a>        <span class="kw">use </span>std::ffi::c_void;
+<a href=#285 id=285 data-nosnippet>285</a>        <span class="kw">unsafe extern </span><span class="string">"C" </span>{
+<a href=#286 id=286 data-nosnippet>286</a>            <span class="kw">fn </span>memcpy(dst: <span class="kw-2">*mut </span>c_void, src: <span class="kw-2">*const </span>c_void, size: usize) -&gt; <span class="kw-2">*mut </span>c_void;
+<a href=#287 id=287 data-nosnippet>287</a>            <span class="kw">fn </span>memmove(dst: <span class="kw-2">*mut </span>c_void, src: <span class="kw-2">*const </span>c_void, size: usize) -&gt; <span class="kw-2">*mut </span>c_void;
+<a href=#288 id=288 data-nosnippet>288</a>            <span class="kw">fn </span>memset(dst: <span class="kw-2">*mut </span>c_void, byte: i32, size: usize) -&gt; <span class="kw-2">*mut </span>c_void;
+<a href=#289 id=289 data-nosnippet>289</a>            <span class="kw">fn </span>memcmp(a: <span class="kw-2">*const </span>c_void, b: <span class="kw-2">*const </span>c_void, size: usize) -&gt; i32;
+<a href=#290 id=290 data-nosnippet>290</a>        }
+<a href=#291 id=291 data-nosnippet>291</a>        builder.symbol(<span class="string">"memcpy"</span>, memcpy <span class="kw">as </span><span class="kw-2">*const </span>u8);
+<a href=#292 id=292 data-nosnippet>292</a>        builder.symbol(<span class="string">"memmove"</span>, memmove <span class="kw">as </span><span class="kw-2">*const </span>u8);
+<a href=#293 id=293 data-nosnippet>293</a>        builder.symbol(<span class="string">"memset"</span>, memset <span class="kw">as </span><span class="kw-2">*const </span>u8);
+<a href=#294 id=294 data-nosnippet>294</a>        builder.symbol(<span class="string">"memcmp"</span>, memcmp <span class="kw">as </span><span class="kw-2">*const </span>u8);
+<a href=#295 id=295 data-nosnippet>295</a>    }
+<a href=#296 id=296 data-nosnippet>296</a>    <span class="comment">// Bind each exported `bf_rt` item under its exact Rust/C symbol name so
+<a href=#297 id=297 data-nosnippet>297</a>    // `JITBuilder` matches the strings passed to `decl_ext`.
+<a href=#298 id=298 data-nosnippet>298</a>    </span><span class="macro">macro_rules!</span> sym {
+<a href=#299 id=299 data-nosnippet>299</a>        (<span class="macro-nonterminal">$name</span>:ident) =&gt; {
+<a href=#300 id=300 data-nosnippet>300</a>            builder.symbol(<span class="macro">stringify!</span>(<span class="macro-nonterminal">$name</span>), bf_rt::<span class="macro-nonterminal">$name </span><span class="kw">as </span><span class="kw-2">*const </span>u8);
+<a href=#301 id=301 data-nosnippet>301</a>        };
+<a href=#302 id=302 data-nosnippet>302</a>    }
+<a href=#303 id=303 data-nosnippet>303</a>    <span class="macro">sym!</span>(bf_rt_trap_overflow);
+<a href=#304 id=304 data-nosnippet>304</a>    <span class="macro">sym!</span>(bf_rt_trap_div_zero);
+<a href=#305 id=305 data-nosnippet>305</a>    <span class="macro">sym!</span>(bf_rt_trap_invalid_exit);
+<a href=#306 id=306 data-nosnippet>306</a>    <span class="macro">sym!</span>(bf_rt_panic_bf_str);
+<a href=#307 id=307 data-nosnippet>307</a>    <span class="macro">sym!</span>(bf_rt_io_exit);
+<a href=#308 id=308 data-nosnippet>308</a>    <span class="macro">sym!</span>(bf_rt_print_bf_str);
+<a href=#309 id=309 data-nosnippet>309</a>    <span class="macro">sym!</span>(bf_rt_print_i64);
+<a href=#310 id=310 data-nosnippet>310</a>    <span class="macro">sym!</span>(bf_rt_print_u64);
+<a href=#311 id=311 data-nosnippet>311</a>    <span class="macro">sym!</span>(bf_rt_print_i128);
+<a href=#312 id=312 data-nosnippet>312</a>    <span class="macro">sym!</span>(bf_rt_print_u128);
+<a href=#313 id=313 data-nosnippet>313</a>    <span class="macro">sym!</span>(bf_rt_print_f32);
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="macro">sym!</span>(bf_rt_print_f64);
+<a href=#315 id=315 data-nosnippet>315</a>    <span class="macro">sym!</span>(bf_rt_print_bool);
+<a href=#316 id=316 data-nosnippet>316</a>    <span class="macro">sym!</span>(bf_rt_print_char);
+<a href=#317 id=317 data-nosnippet>317</a>    <span class="macro">sym!</span>(bf_rt_print_unit);
+<a href=#318 id=318 data-nosnippet>318</a>    <span class="macro">sym!</span>(bf_rt_int128_binop);
+<a href=#319 id=319 data-nosnippet>319</a>    <span class="macro">sym!</span>(bf_rt_try_f64_to_int);
+<a href=#320 id=320 data-nosnippet>320</a>    <span class="macro">sym!</span>(bf_rt_f64_to_int128);
+<a href=#321 id=321 data-nosnippet>321</a>    <span class="macro">sym!</span>(bf_rt_int128_to_f64);
+<a href=#322 id=322 data-nosnippet>322</a>    <span class="macro">sym!</span>(bf_rt_int128_to_f32);
+<a href=#323 id=323 data-nosnippet>323</a>    <span class="macro">sym!</span>(bf_rt_try_int_to_int);
+<a href=#324 id=324 data-nosnippet>324</a>
+<a href=#325 id=325 data-nosnippet>325</a>    <span class="macro">sym!</span>(bf_rt_weak_new);
+<a href=#326 id=326 data-nosnippet>326</a>    <span class="macro">sym!</span>(bf_rt_weak_dup);
+<a href=#327 id=327 data-nosnippet>327</a>    <span class="macro">sym!</span>(bf_rt_weak_drop);
+<a href=#328 id=328 data-nosnippet>328</a>    <span class="macro">sym!</span>(bf_rt_weak_upgrade);
+<a href=#329 id=329 data-nosnippet>329</a>    <span class="macro">sym!</span>(bf_rt_weak_is_alive);
+<a href=#330 id=330 data-nosnippet>330</a>    <span class="macro">sym!</span>(bf_rt_rawval_write_prepare);
+<a href=#331 id=331 data-nosnippet>331</a>    <span class="macro">sym!</span>(bf_rt_mark_shared);
+<a href=#332 id=332 data-nosnippet>332</a>    <span class="macro">sym!</span>(bf_rt_os_call);
+<a href=#333 id=333 data-nosnippet>333</a>    <span class="macro">sym!</span>(bf_rt_args);
+<a href=#334 id=334 data-nosnippet>334</a>    <span class="macro">sym!</span>(bf_rt_conc_spawn);
+<a href=#335 id=335 data-nosnippet>335</a>    <span class="macro">sym!</span>(bf_rt_reply_new);
+<a href=#336 id=336 data-nosnippet>336</a>    <span class="macro">sym!</span>(bf_rt_conc_call);
+<a href=#337 id=337 data-nosnippet>337</a>    <span class="macro">sym!</span>(bf_rt_rc_dup);
+<a href=#338 id=338 data-nosnippet>338</a>    <span class="macro">sym!</span>(bf_rt_rc_raw_snapshot);
+<a href=#339 id=339 data-nosnippet>339</a>    <span class="macro">sym!</span>(bf_rt_rc_stats_diff);
+<a href=#340 id=340 data-nosnippet>340</a>    <span class="macro">sym!</span>(bf_rt_ops_dup);
+<a href=#341 id=341 data-nosnippet>341</a>    <span class="macro">sym!</span>(bf_rt_ops_drop);
+<a href=#342 id=342 data-nosnippet>342</a>    <span class="macro">sym!</span>(bf_rt_ops_eq);
+<a href=#343 id=343 data-nosnippet>343</a>    <span class="macro">sym!</span>(bf_rt_ops_hash);
+<a href=#344 id=344 data-nosnippet>344</a>    <span class="macro">sym!</span>(bf_rt_ops_to_str);
+<a href=#345 id=345 data-nosnippet>345</a>
+<a href=#346 id=346 data-nosnippet>346</a>    <span class="comment">// Note: `bf_alloc_str` predates the `bf_rt_` naming prefix used by other hooks.
+<a href=#347 id=347 data-nosnippet>347</a>    </span><span class="macro">sym!</span>(bf_alloc_str);
+<a href=#348 id=348 data-nosnippet>348</a>    <span class="macro">sym!</span>(bf_rt_str_drop);
+<a href=#349 id=349 data-nosnippet>349</a>    <span class="macro">sym!</span>(bf_rt_str_len);
+<a href=#350 id=350 data-nosnippet>350</a>    <span class="macro">sym!</span>(bf_rt_str_char_count);
+<a href=#351 id=351 data-nosnippet>351</a>    <span class="macro">sym!</span>(bf_rt_str_is_char_boundary);
+<a href=#352 id=352 data-nosnippet>352</a>    <span class="macro">sym!</span>(bf_rt_char_is_whitespace);
+<a href=#353 id=353 data-nosnippet>353</a>    <span class="macro">sym!</span>(bf_rt_str_case);
+<a href=#354 id=354 data-nosnippet>354</a>    <span class="macro">sym!</span>(bf_rt_str_get);
+<a href=#355 id=355 data-nosnippet>355</a>    <span class="macro">sym!</span>(bf_rt_str_index);
+<a href=#356 id=356 data-nosnippet>356</a>    <span class="macro">sym!</span>(bf_rt_str_decode);
+<a href=#357 id=357 data-nosnippet>357</a>    <span class="macro">sym!</span>(bf_rt_char_utf8_len);
+<a href=#358 id=358 data-nosnippet>358</a>    <span class="macro">sym!</span>(bf_rt_str_slice);
+<a href=#359 id=359 data-nosnippet>359</a>    <span class="macro">sym!</span>(bf_rt_str_concat);
+<a href=#360 id=360 data-nosnippet>360</a>    <span class="macro">sym!</span>(bf_rt_str_eq);
+<a href=#361 id=361 data-nosnippet>361</a>    <span class="macro">sym!</span>(bf_rt_str_cmp);
+<a href=#362 id=362 data-nosnippet>362</a>    <span class="macro">sym!</span>(bf_rt_str_hash);
+<a href=#363 id=363 data-nosnippet>363</a>    <span class="macro">sym!</span>(bf_rt_str_from_utf8);
+<a href=#364 id=364 data-nosnippet>364</a>    <span class="macro">sym!</span>(bf_rt_int_parse);
+<a href=#365 id=365 data-nosnippet>365</a>    <span class="comment">// Registered eagerly for JIT resolution, but declared lazily via `declare_float_parse`.
+<a href=#366 id=366 data-nosnippet>366</a>    </span><span class="macro">sym!</span>(bf_rt_float_parse);
+<a href=#367 id=367 data-nosnippet>367</a>
+<a href=#368 id=368 data-nosnippet>368</a>    <span class="macro">sym!</span>(bf_rt_rawval_alloc);
+<a href=#369 id=369 data-nosnippet>369</a>    <span class="macro">sym!</span>(bf_rt_rawval_alloc_reuse);
+<a href=#370 id=370 data-nosnippet>370</a>    <span class="macro">sym!</span>(bf_rt_rawval_drop_reuse);
+<a href=#371 id=371 data-nosnippet>371</a>    <span class="macro">sym!</span>(bf_rt_rawval_drop);
+<a href=#372 id=372 data-nosnippet>372</a>    <span class="macro">sym!</span>(bf_rt_rawval_read);
+<a href=#373 id=373 data-nosnippet>373</a>    <span class="macro">sym!</span>(bf_rt_rawval_into_inner);
+<a href=#374 id=374 data-nosnippet>374</a>    <span class="macro">sym!</span>(bf_rt_rawval_clone);
+<a href=#375 id=375 data-nosnippet>375</a>    <span class="macro">sym!</span>(bf_rt_rawval_eq);
+<a href=#376 id=376 data-nosnippet>376</a>    <span class="macro">sym!</span>(bf_rt_rawval_hash);
+<a href=#377 id=377 data-nosnippet>377</a>    <span class="macro">sym!</span>(bf_rt_rawval_to_str);
+<a href=#378 id=378 data-nosnippet>378</a>
+<a href=#379 id=379 data-nosnippet>379</a>    <span class="macro">sym!</span>(bf_rt_testing_assert_eq_fail_msg);
+<a href=#380 id=380 data-nosnippet>380</a>    <span class="macro">sym!</span>(bf_rt_testing_assert_ne_fail_msg);
+<a href=#381 id=381 data-nosnippet>381</a>    <span class="macro">sym!</span>(bf_rt_testing_check_no_leaks);
+<a href=#382 id=382 data-nosnippet>382</a>    <span class="macro">sym!</span>(bf_rt_testing_expect_exit);
+<a href=#383 id=383 data-nosnippet>383</a>
+<a href=#384 id=384 data-nosnippet>384</a>    <span class="macro">sym!</span>(bf_rt_c_field);
+<a href=#385 id=385 data-nosnippet>385</a>    <span class="macro">sym!</span>(bf_rt_alloc_box);
+<a href=#386 id=386 data-nosnippet>386</a>    <span class="macro">sym!</span>(bf_rt_box_alloc_reuse);
+<a href=#387 id=387 data-nosnippet>387</a>    <span class="macro">sym!</span>(bf_rt_box_drop);
+<a href=#388 id=388 data-nosnippet>388</a>    <span class="macro">sym!</span>(bf_rt_boxed_record_drop_reuse);
+<a href=#389 id=389 data-nosnippet>389</a>    <span class="macro">sym!</span>(bf_rt_boxed_variant_drop_reuse);
+<a href=#390 id=390 data-nosnippet>390</a>    <span class="macro">sym!</span>(bf_rt_array_oob_trap);
+<a href=#391 id=391 data-nosnippet>391</a>    <span class="macro">sym!</span>(bf_rt_boxed_array_cow_write);
+<a href=#392 id=392 data-nosnippet>392</a>    <span class="macro">sym!</span>(bf_rt_boxed_array_repeat);
+<a href=#393 id=393 data-nosnippet>393</a>    <span class="macro">sym!</span>(bf_rt_boxed_array_slice);
+<a href=#394 id=394 data-nosnippet>394</a>    <span class="macro">sym!</span>(bf_rt_closure_drop);
+<a href=#395 id=395 data-nosnippet>395</a>    <span class="macro">sym!</span>(bf_rt_fn_to_str);
+<a href=#396 id=396 data-nosnippet>396</a>    <span class="macro">sym!</span>(bf_rt_init);
+<a href=#397 id=397 data-nosnippet>397</a>
+<a href=#398 id=398 data-nosnippet>398</a>    <span class="macro">sym!</span>(bf_rt_array_empty);
+<a href=#399 id=399 data-nosnippet>399</a>    <span class="macro">sym!</span>(bf_rt_array_new);
+<a href=#400 id=400 data-nosnippet>400</a>    <span class="macro">sym!</span>(bf_rt_array_from_raw);
+<a href=#401 id=401 data-nosnippet>401</a>    <span class="macro">sym!</span>(bf_rt_array_len);
+<a href=#402 id=402 data-nosnippet>402</a>    <span class="macro">sym!</span>(bf_rt_array_drop);
+<a href=#403 id=403 data-nosnippet>403</a>    <span class="macro">sym!</span>(bf_rt_array_get);
+<a href=#404 id=404 data-nosnippet>404</a>    <span class="macro">sym!</span>(bf_rt_array_index);
+<a href=#405 id=405 data-nosnippet>405</a>    <span class="macro">sym!</span>(bf_rt_array_slice);
+<a href=#406 id=406 data-nosnippet>406</a>    <span class="macro">sym!</span>(bf_rt_array_take);
+<a href=#407 id=407 data-nosnippet>407</a>    <span class="macro">sym!</span>(bf_rt_array_restore);
+<a href=#408 id=408 data-nosnippet>408</a>    <span class="macro">sym!</span>(bf_rt_array_reuse_prepare);
+<a href=#409 id=409 data-nosnippet>409</a>    <span class="macro">sym!</span>(bf_rt_array_write_reuse);
+<a href=#410 id=410 data-nosnippet>410</a>    <span class="macro">sym!</span>(bf_rt_boxed_array_reuse_prepare);
+<a href=#411 id=411 data-nosnippet>411</a>    <span class="macro">sym!</span>(bf_rt_boxed_array_write_reuse);
+<a href=#412 id=412 data-nosnippet>412</a>    <span class="macro">sym!</span>(bf_rt_str_as_bytes);
+<a href=#413 id=413 data-nosnippet>413</a>}
+<a href=#414 id=414 data-nosnippet>414</a>
+<a href=#415 id=415 data-nosnippet>415</a><span class="doccomment">/// Lazily declares `bf_rt_float_parse` (`(ptr, ptr) -&gt; i8`) in `module`.
+<a href=#416 id=416 data-nosnippet>416</a>///
+<a href=#417 id=417 data-nosnippet>417</a>/// This symbol is kept out of [`declare_runtime_funcs`] so that programs which
+<a href=#418 id=418 data-nosnippet>418</a>/// never call `Float.parse` keep identical Cranelift symbol numbers and import
+<a href=#419 id=419 data-nosnippet>419</a>/// lists.
+<a href=#420 id=420 data-nosnippet>420</a>///
+<a href=#421 id=421 data-nosnippet>421</a>/// # Arguments
+<a href=#422 id=422 data-nosnippet>422</a>///
+<a href=#423 id=423 data-nosnippet>423</a>/// * `module` - The Cranelift module in which to import `bf_rt_float_parse`.
+<a href=#424 id=424 data-nosnippet>424</a>///
+<a href=#425 id=425 data-nosnippet>425</a>/// # Returns
+<a href=#426 id=426 data-nosnippet>426</a>///
+<a href=#427 id=427 data-nosnippet>427</a>/// The [`FuncId`] of the imported `bf_rt_float_parse` function.
+<a href=#428 id=428 data-nosnippet>428</a>///
+<a href=#429 id=429 data-nosnippet>429</a>/// # Errors
+<a href=#430 id=430 data-nosnippet>430</a>///
+<a href=#431 id=431 data-nosnippet>431</a>/// Returns an error string if Cranelift fails to declare the import (for example,
+<a href=#432 id=432 data-nosnippet>432</a>/// on a signature mismatch with a prior declaration).
+<a href=#433 id=433 data-nosnippet>433</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>declare_float_parse(module: <span class="kw-2">&amp;mut </span><span class="kw">impl </span>Module) -&gt; <span class="prelude-ty">Result</span>&lt;FuncId, String&gt; {
+<a href=#434 id=434 data-nosnippet>434</a>    <span class="kw">let </span>c_conv = module.isa().default_call_conv();
+<a href=#435 id=435 data-nosnippet>435</a>    <span class="kw">let </span>p = module.target_config().pointer_type();
+<a href=#436 id=436 data-nosnippet>436</a>    decl_ext(module, <span class="string">"bf_rt_float_parse"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[types::I8])
+<a href=#437 id=437 data-nosnippet>437</a>}
+<a href=#438 id=438 data-nosnippet>438</a>
+<a href=#439 id=439 data-nosnippet>439</a><span class="doccomment">/// Declares an imported external runtime symbol with the given C-ABI signature.
+<a href=#440 id=440 data-nosnippet>440</a>///
+<a href=#441 id=441 data-nosnippet>441</a>/// # Arguments
+<a href=#442 id=442 data-nosnippet>442</a>///
+<a href=#443 id=443 data-nosnippet>443</a>/// * `module` - The Cranelift module to declare the import in.
+<a href=#444 id=444 data-nosnippet>444</a>/// * `name` - Exact exported symbol name in `libbf_rt`.
+<a href=#445 id=445 data-nosnippet>445</a>/// * `c_conv` - Host C calling convention to attach to the signature.
+<a href=#446 id=446 data-nosnippet>446</a>/// * `params` - Cranelift IR parameter types in positional order.
+<a href=#447 id=447 data-nosnippet>447</a>/// * `returns` - Cranelift IR return value types in positional order.
+<a href=#448 id=448 data-nosnippet>448</a>///
+<a href=#449 id=449 data-nosnippet>449</a>/// # Returns
+<a href=#450 id=450 data-nosnippet>450</a>///
+<a href=#451 id=451 data-nosnippet>451</a>/// The [`FuncId`] assigned by `module`.
+<a href=#452 id=452 data-nosnippet>452</a>///
+<a href=#453 id=453 data-nosnippet>453</a>/// # Errors
+<a href=#454 id=454 data-nosnippet>454</a>///
+<a href=#455 id=455 data-nosnippet>455</a>/// Returns a contextualized error string if [`Module::declare_function`] fails.
+<a href=#456 id=456 data-nosnippet>456</a></span><span class="kw">fn </span>decl_ext(
+<a href=#457 id=457 data-nosnippet>457</a>    module: <span class="kw-2">&amp;mut </span><span class="kw">impl </span>Module,
+<a href=#458 id=458 data-nosnippet>458</a>    name: <span class="kw-2">&amp;</span>str,
+<a href=#459 id=459 data-nosnippet>459</a>    c_conv: CallConv,
+<a href=#460 id=460 data-nosnippet>460</a>    params: <span class="kw-2">&amp;</span>[Type],
+<a href=#461 id=461 data-nosnippet>461</a>    returns: <span class="kw-2">&amp;</span>[Type],
+<a href=#462 id=462 data-nosnippet>462</a>) -&gt; <span class="prelude-ty">Result</span>&lt;FuncId, String&gt; {
+<a href=#463 id=463 data-nosnippet>463</a>    <span class="kw">let </span><span class="kw-2">mut </span>sig = Signature::new(c_conv);
+<a href=#464 id=464 data-nosnippet>464</a>    <span class="kw">for </span><span class="kw-2">&amp;</span>p <span class="kw">in </span>params {
+<a href=#465 id=465 data-nosnippet>465</a>        sig.params.push(AbiParam::new(p));
+<a href=#466 id=466 data-nosnippet>466</a>    }
+<a href=#467 id=467 data-nosnippet>467</a>    <span class="kw">for </span><span class="kw-2">&amp;</span>r <span class="kw">in </span>returns {
+<a href=#468 id=468 data-nosnippet>468</a>        sig.returns.push(AbiParam::new(r));
+<a href=#469 id=469 data-nosnippet>469</a>    }
+<a href=#470 id=470 data-nosnippet>470</a>    module
+<a href=#471 id=471 data-nosnippet>471</a>        .declare_function(name, Linkage::Import, <span class="kw-2">&amp;</span>sig)
+<a href=#472 id=472 data-nosnippet>472</a>        .map_err(|e| <span class="macro">format!</span>(<span class="string">"failed to declare runtime symbol `{name}`: {e}"</span>))
+<a href=#473 id=473 data-nosnippet>473</a>}
+<a href=#474 id=474 data-nosnippet>474</a>
+<a href=#475 id=475 data-nosnippet>475</a><span class="doccomment">/// Declares the `libbf_rt` runtime hooks around user function declarations.
+<a href=#476 id=476 data-nosnippet>476</a>///
+<a href=#477 id=477 data-nosnippet>477</a>/// Declares the 21 core Sprint 1 runtime symbols (`u0:0..u0:20`) first, then
+<a href=#478 id=478 data-nosnippet>478</a>/// invokes `declare_user_fns` (so user functions keep deterministic `FuncId`s
+<a href=#479 id=479 data-nosnippet>479</a>/// starting at `u0:21`), and finally declares the remaining Sprint 2–4 Perceus
+<a href=#480 id=480 data-nosnippet>480</a>/// RC, collection, `RawVal`, concurrency, OS, testing, composite, array, closure,
+<a href=#481 id=481 data-nosnippet>481</a>/// and initialization hooks.
+<a href=#482 id=482 data-nosnippet>482</a>///
+<a href=#483 id=483 data-nosnippet>483</a>/// `bf_rt_float_parse` is intentionally excluded here; call
+<a href=#484 id=484 data-nosnippet>484</a>/// [`declare_float_parse`] only when lowering `Float.parse`.
+<a href=#485 id=485 data-nosnippet>485</a>///
+<a href=#486 id=486 data-nosnippet>486</a>/// # Arguments
+<a href=#487 id=487 data-nosnippet>487</a>///
+<a href=#488 id=488 data-nosnippet>488</a>/// * `module` - The target Cranelift module (JIT or native object).
+<a href=#489 id=489 data-nosnippet>489</a>/// * `ptr_ty` - Target pointer integer type (`I64` or `I32`).
+<a href=#490 id=490 data-nosnippet>490</a>/// * `c_conv` - Host C calling convention for all runtime imports.
+<a href=#491 id=491 data-nosnippet>491</a>/// * `declare_user_fns` - Callback that declares all user-defined module functions
+<a href=#492 id=492 data-nosnippet>492</a>///   between the core and extended runtime symbol blocks.
+<a href=#493 id=493 data-nosnippet>493</a>///
+<a href=#494 id=494 data-nosnippet>494</a>/// # Returns
+<a href=#495 id=495 data-nosnippet>495</a>///
+<a href=#496 id=496 data-nosnippet>496</a>/// A tuple `(RuntimeFuncs, T)` containing all eagerly declared runtime handles
+<a href=#497 id=497 data-nosnippet>497</a>/// and the value returned by `declare_user_fns`.
+<a href=#498 id=498 data-nosnippet>498</a>///
+<a href=#499 id=499 data-nosnippet>499</a>/// # Errors
+<a href=#500 id=500 data-nosnippet>500</a>///
+<a href=#501 id=501 data-nosnippet>501</a>/// Returns an error string if declaring any runtime symbol or running
+<a href=#502 id=502 data-nosnippet>502</a>/// `declare_user_fns` fails.
+<a href=#503 id=503 data-nosnippet>503</a></span><span class="kw">pub fn </span>declare_runtime_funcs&lt;M: Module, F, T&gt;(
+<a href=#504 id=504 data-nosnippet>504</a>    module: <span class="kw-2">&amp;mut </span>M,
+<a href=#505 id=505 data-nosnippet>505</a>    ptr_ty: Type,
+<a href=#506 id=506 data-nosnippet>506</a>    c_conv: CallConv,
+<a href=#507 id=507 data-nosnippet>507</a>    declare_user_fns: F,
+<a href=#508 id=508 data-nosnippet>508</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(RuntimeFuncs, T), String&gt;
+<a href=#509 id=509 data-nosnippet>509</a><span class="kw">where
+<a href=#510 id=510 data-nosnippet>510</a>    </span>F: FnOnce(<span class="kw-2">&amp;mut </span>M) -&gt; <span class="prelude-ty">Result</span>&lt;T, String&gt;,
+<a href=#511 id=511 data-nosnippet>511</a>{
+<a href=#512 id=512 data-nosnippet>512</a>    <span class="kw">use </span>types::<span class="kw-2">*</span>;
+<a href=#513 id=513 data-nosnippet>513</a>    <span class="kw">let </span>p = ptr_ty;
+<a href=#514 id=514 data-nosnippet>514</a>    <span class="kw">let </span>trap_overflow = decl_ext(module, <span class="string">"bf_rt_trap_overflow"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#515 id=515 data-nosnippet>515</a>    <span class="kw">let </span>trap_div_zero = decl_ext(module, <span class="string">"bf_rt_trap_div_zero"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#516 id=516 data-nosnippet>516</a>    <span class="kw">let </span>trap_invalid_exit = decl_ext(module, <span class="string">"bf_rt_trap_invalid_exit"</span>, c_conv, <span class="kw-2">&amp;</span>[I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#517 id=517 data-nosnippet>517</a>    <span class="kw">let </span>panic_bf_str = decl_ext(module, <span class="string">"bf_rt_panic_bf_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#518 id=518 data-nosnippet>518</a>    <span class="kw">let </span>io_exit = decl_ext(module, <span class="string">"bf_rt_io_exit"</span>, c_conv, <span class="kw-2">&amp;</span>[I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#519 id=519 data-nosnippet>519</a>    <span class="kw">let </span>print_bf_str = decl_ext(module, <span class="string">"bf_rt_print_bf_str"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#520 id=520 data-nosnippet>520</a>    <span class="kw">let </span>print_i64 = decl_ext(module, <span class="string">"bf_rt_print_i64"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#521 id=521 data-nosnippet>521</a>    <span class="kw">let </span>print_u64 = decl_ext(module, <span class="string">"bf_rt_print_u64"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#522 id=522 data-nosnippet>522</a>    <span class="kw">let </span>print_i128 = decl_ext(module, <span class="string">"bf_rt_print_i128"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I64, I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#523 id=523 data-nosnippet>523</a>    <span class="kw">let </span>print_u128 = decl_ext(module, <span class="string">"bf_rt_print_u128"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I64, I64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#524 id=524 data-nosnippet>524</a>    <span class="kw">let </span>print_f32 = decl_ext(module, <span class="string">"bf_rt_print_f32"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, F32], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#525 id=525 data-nosnippet>525</a>    <span class="kw">let </span>print_f64 = decl_ext(module, <span class="string">"bf_rt_print_f64"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, F64], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#526 id=526 data-nosnippet>526</a>    <span class="kw">let </span>print_bool = decl_ext(module, <span class="string">"bf_rt_print_bool"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I8], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#527 id=527 data-nosnippet>527</a>    <span class="kw">let </span>print_char = decl_ext(module, <span class="string">"bf_rt_print_char"</span>, c_conv, <span class="kw-2">&amp;</span>[I8, I32], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#528 id=528 data-nosnippet>528</a>    <span class="kw">let </span>print_unit = decl_ext(module, <span class="string">"bf_rt_print_unit"</span>, c_conv, <span class="kw-2">&amp;</span>[I8], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#529 id=529 data-nosnippet>529</a>    <span class="kw">let </span>int128_binop = decl_ext(
+<a href=#530 id=530 data-nosnippet>530</a>        module,
+<a href=#531 id=531 data-nosnippet>531</a>        <span class="string">"bf_rt_int128_binop"</span>,
+<a href=#532 id=532 data-nosnippet>532</a>        c_conv,
+<a href=#533 id=533 data-nosnippet>533</a>        <span class="kw-2">&amp;</span>[I8, I8, I8, I64, I64, I64, I64, p, p],
+<a href=#534 id=534 data-nosnippet>534</a>        <span class="kw-2">&amp;</span>[],
+<a href=#535 id=535 data-nosnippet>535</a>    )<span class="question-mark">?</span>;
+<a href=#536 id=536 data-nosnippet>536</a>    <span class="kw">let </span>try_f64_to_int = decl_ext(
+<a href=#537 id=537 data-nosnippet>537</a>        module,
+<a href=#538 id=538 data-nosnippet>538</a>        <span class="string">"bf_rt_try_f64_to_int"</span>,
+<a href=#539 id=539 data-nosnippet>539</a>        c_conv,
+<a href=#540 id=540 data-nosnippet>540</a>        <span class="kw-2">&amp;</span>[F64, I8, I8, p, p],
+<a href=#541 id=541 data-nosnippet>541</a>        <span class="kw-2">&amp;</span>[I8],
+<a href=#542 id=542 data-nosnippet>542</a>    )<span class="question-mark">?</span>;
+<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">let </span>f64_to_int128 = decl_ext(module, <span class="string">"bf_rt_f64_to_int128"</span>, c_conv, <span class="kw-2">&amp;</span>[F64, I8, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>;
+<a href=#544 id=544 data-nosnippet>544</a>    <span class="kw">let </span>int128_to_f64 = decl_ext(module, <span class="string">"bf_rt_int128_to_f64"</span>, c_conv, <span class="kw-2">&amp;</span>[I64, I64, I8], <span class="kw-2">&amp;</span>[F64])<span class="question-mark">?</span>;
+<a href=#545 id=545 data-nosnippet>545</a>    <span class="kw">let </span>int128_to_f32 = decl_ext(module, <span class="string">"bf_rt_int128_to_f32"</span>, c_conv, <span class="kw-2">&amp;</span>[I64, I64, I8], <span class="kw-2">&amp;</span>[F32])<span class="question-mark">?</span>;
+<a href=#546 id=546 data-nosnippet>546</a>    <span class="kw">let </span>try_int_to_int = decl_ext(
+<a href=#547 id=547 data-nosnippet>547</a>        module,
+<a href=#548 id=548 data-nosnippet>548</a>        <span class="string">"bf_rt_try_int_to_int"</span>,
+<a href=#549 id=549 data-nosnippet>549</a>        c_conv,
+<a href=#550 id=550 data-nosnippet>550</a>        <span class="kw-2">&amp;</span>[I64, I64, I8, I8, I8, p, p],
+<a href=#551 id=551 data-nosnippet>551</a>        <span class="kw-2">&amp;</span>[I8],
+<a href=#552 id=552 data-nosnippet>552</a>    )<span class="question-mark">?</span>;
+<a href=#553 id=553 data-nosnippet>553</a>
+<a href=#554 id=554 data-nosnippet>554</a>    <span class="comment">// User functions must be declared here so their `FuncId`s remain pinned at `u0:21..`.
+<a href=#555 id=555 data-nosnippet>555</a>    </span><span class="kw">let </span>user_val = declare_user_fns(module)<span class="question-mark">?</span>;
+<a href=#556 id=556 data-nosnippet>556</a>
+<a href=#557 id=557 data-nosnippet>557</a>    <span class="kw">let </span>rt = RuntimeFuncs {
+<a href=#558 id=558 data-nosnippet>558</a>        trap_overflow,
+<a href=#559 id=559 data-nosnippet>559</a>        trap_div_zero,
+<a href=#560 id=560 data-nosnippet>560</a>        trap_invalid_exit,
+<a href=#561 id=561 data-nosnippet>561</a>        panic_bf_str,
+<a href=#562 id=562 data-nosnippet>562</a>        io_exit,
+<a href=#563 id=563 data-nosnippet>563</a>        print_bf_str,
+<a href=#564 id=564 data-nosnippet>564</a>        print_i64,
+<a href=#565 id=565 data-nosnippet>565</a>        print_u64,
+<a href=#566 id=566 data-nosnippet>566</a>        print_i128,
+<a href=#567 id=567 data-nosnippet>567</a>        print_u128,
+<a href=#568 id=568 data-nosnippet>568</a>        print_f32,
+<a href=#569 id=569 data-nosnippet>569</a>        print_f64,
+<a href=#570 id=570 data-nosnippet>570</a>        print_bool,
+<a href=#571 id=571 data-nosnippet>571</a>        print_char,
+<a href=#572 id=572 data-nosnippet>572</a>        print_unit,
+<a href=#573 id=573 data-nosnippet>573</a>        int128_binop,
+<a href=#574 id=574 data-nosnippet>574</a>        try_f64_to_int,
+<a href=#575 id=575 data-nosnippet>575</a>        f64_to_int128,
+<a href=#576 id=576 data-nosnippet>576</a>        int128_to_f64,
+<a href=#577 id=577 data-nosnippet>577</a>        int128_to_f32,
+<a href=#578 id=578 data-nosnippet>578</a>        try_int_to_int,
+<a href=#579 id=579 data-nosnippet>579</a>
+<a href=#580 id=580 data-nosnippet>580</a>        weak_new: decl_ext(module, <span class="string">"bf_rt_weak_new"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#581 id=581 data-nosnippet>581</a>        weak_dup: decl_ext(module, <span class="string">"bf_rt_weak_dup"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#582 id=582 data-nosnippet>582</a>        weak_drop: decl_ext(module, <span class="string">"bf_rt_weak_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#583 id=583 data-nosnippet>583</a>        weak_upgrade: decl_ext(module, <span class="string">"bf_rt_weak_upgrade"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#584 id=584 data-nosnippet>584</a>        weak_is_alive: decl_ext(module, <span class="string">"bf_rt_weak_is_alive"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
+<a href=#585 id=585 data-nosnippet>585</a>        rawval_write_prepare: decl_ext(
+<a href=#586 id=586 data-nosnippet>586</a>            module,
+<a href=#587 id=587 data-nosnippet>587</a>            <span class="string">"bf_rt_rawval_write_prepare"</span>,
+<a href=#588 id=588 data-nosnippet>588</a>            c_conv,
+<a href=#589 id=589 data-nosnippet>589</a>            <span class="kw-2">&amp;</span>[p, p],
+<a href=#590 id=590 data-nosnippet>590</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#591 id=591 data-nosnippet>591</a>        )<span class="question-mark">?</span>,
+<a href=#592 id=592 data-nosnippet>592</a>        mark_shared: decl_ext(module, <span class="string">"bf_rt_mark_shared"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#593 id=593 data-nosnippet>593</a>        os_call: decl_ext(module, <span class="string">"bf_rt_os_call"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#594 id=594 data-nosnippet>594</a>        args: decl_ext(module, <span class="string">"bf_rt_args"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#595 id=595 data-nosnippet>595</a>        conc_spawn: decl_ext(
+<a href=#596 id=596 data-nosnippet>596</a>            module,
+<a href=#597 id=597 data-nosnippet>597</a>            <span class="string">"bf_rt_conc_spawn"</span>,
+<a href=#598 id=598 data-nosnippet>598</a>            c_conv,
+<a href=#599 id=599 data-nosnippet>599</a>            <span class="kw-2">&amp;</span>[p, p, p, p, p, p, p, p, I64],
+<a href=#600 id=600 data-nosnippet>600</a>            <span class="kw-2">&amp;</span>[],
+<a href=#601 id=601 data-nosnippet>601</a>        )<span class="question-mark">?</span>,
+<a href=#602 id=602 data-nosnippet>602</a>        reply_new: decl_ext(module, <span class="string">"bf_rt_reply_new"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#603 id=603 data-nosnippet>603</a>        conc_call: decl_ext(
+<a href=#604 id=604 data-nosnippet>604</a>            module,
+<a href=#605 id=605 data-nosnippet>605</a>            <span class="string">"bf_rt_conc_call"</span>,
+<a href=#606 id=606 data-nosnippet>606</a>            c_conv,
+<a href=#607 id=607 data-nosnippet>607</a>            <span class="kw-2">&amp;</span>[I64, p, p, p, I64, p, p, p],
+<a href=#608 id=608 data-nosnippet>608</a>            <span class="kw-2">&amp;</span>[],
+<a href=#609 id=609 data-nosnippet>609</a>        )<span class="question-mark">?</span>,
+<a href=#610 id=610 data-nosnippet>610</a>        rc_dup: decl_ext(module, <span class="string">"bf_rt_rc_dup"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#611 id=611 data-nosnippet>611</a>        rc_raw_snapshot: decl_ext(module, <span class="string">"bf_rt_rc_raw_snapshot"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#612 id=612 data-nosnippet>612</a>        rc_stats_diff: decl_ext(module, <span class="string">"bf_rt_rc_stats_diff"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#613 id=613 data-nosnippet>613</a>        ops_dup: decl_ext(module, <span class="string">"bf_rt_ops_dup"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#614 id=614 data-nosnippet>614</a>        ops_drop: decl_ext(module, <span class="string">"bf_rt_ops_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#615 id=615 data-nosnippet>615</a>        ops_eq: decl_ext(module, <span class="string">"bf_rt_ops_eq"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
+<a href=#616 id=616 data-nosnippet>616</a>        ops_hash: decl_ext(module, <span class="string">"bf_rt_ops_hash"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I64])<span class="question-mark">?</span>,
+<a href=#617 id=617 data-nosnippet>617</a>        ops_to_str: decl_ext(module, <span class="string">"bf_rt_ops_to_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#618 id=618 data-nosnippet>618</a>
+<a href=#619 id=619 data-nosnippet>619</a>        str_alloc: decl_ext(module, <span class="string">"bf_alloc_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#620 id=620 data-nosnippet>620</a>        str_drop: decl_ext(module, <span class="string">"bf_rt_str_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#621 id=621 data-nosnippet>621</a>        str_len: decl_ext(module, <span class="string">"bf_rt_str_len"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#622 id=622 data-nosnippet>622</a>        str_char_count: decl_ext(module, <span class="string">"bf_rt_str_char_count"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#623 id=623 data-nosnippet>623</a>        str_is_char_boundary: decl_ext(
+<a href=#624 id=624 data-nosnippet>624</a>            module,
+<a href=#625 id=625 data-nosnippet>625</a>            <span class="string">"bf_rt_str_is_char_boundary"</span>,
+<a href=#626 id=626 data-nosnippet>626</a>            c_conv,
+<a href=#627 id=627 data-nosnippet>627</a>            <span class="kw-2">&amp;</span>[p, p],
+<a href=#628 id=628 data-nosnippet>628</a>            <span class="kw-2">&amp;</span>[I8],
+<a href=#629 id=629 data-nosnippet>629</a>        )<span class="question-mark">?</span>,
+<a href=#630 id=630 data-nosnippet>630</a>        char_is_whitespace: decl_ext(module, <span class="string">"bf_rt_char_is_whitespace"</span>, c_conv, <span class="kw-2">&amp;</span>[I32], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
+<a href=#631 id=631 data-nosnippet>631</a>        str_case: decl_ext(module, <span class="string">"bf_rt_str_case"</span>, c_conv, <span class="kw-2">&amp;</span>[p, I8], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#632 id=632 data-nosnippet>632</a>        str_get: decl_ext(module, <span class="string">"bf_rt_str_get"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I32])<span class="question-mark">?</span>,
+<a href=#633 id=633 data-nosnippet>633</a>        str_index: decl_ext(module, <span class="string">"bf_rt_str_index"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I32])<span class="question-mark">?</span>,
+<a href=#634 id=634 data-nosnippet>634</a>        str_decode: decl_ext(module, <span class="string">"bf_rt_str_decode"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I32])<span class="question-mark">?</span>,
+<a href=#635 id=635 data-nosnippet>635</a>        char_utf8_len: decl_ext(module, <span class="string">"bf_rt_char_utf8_len"</span>, c_conv, <span class="kw-2">&amp;</span>[I32], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#636 id=636 data-nosnippet>636</a>        str_slice: decl_ext(module, <span class="string">"bf_rt_str_slice"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, I8, I8], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#637 id=637 data-nosnippet>637</a>        str_concat: decl_ext(module, <span class="string">"bf_rt_str_concat"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#638 id=638 data-nosnippet>638</a>        str_eq: decl_ext(module, <span class="string">"bf_rt_str_eq"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
+<a href=#639 id=639 data-nosnippet>639</a>        str_cmp: decl_ext(module, <span class="string">"bf_rt_str_cmp"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I32])<span class="question-mark">?</span>,
+<a href=#640 id=640 data-nosnippet>640</a>        str_hash: decl_ext(module, <span class="string">"bf_rt_str_hash"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[I64])<span class="question-mark">?</span>,
+<a href=#641 id=641 data-nosnippet>641</a>        str_from_utf8: decl_ext(module, <span class="string">"bf_rt_str_from_utf8"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
+<a href=#642 id=642 data-nosnippet>642</a>        int_parse: decl_ext(module, <span class="string">"bf_rt_int_parse"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
+<a href=#643 id=643 data-nosnippet>643</a>
+<a href=#644 id=644 data-nosnippet>644</a>        rawval_alloc: decl_ext(module, <span class="string">"bf_rt_rawval_alloc"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#645 id=645 data-nosnippet>645</a>        rawval_alloc_reuse: decl_ext(module, <span class="string">"bf_rt_rawval_alloc_reuse"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#646 id=646 data-nosnippet>646</a>        rawval_drop_reuse: decl_ext(module, <span class="string">"bf_rt_rawval_drop_reuse"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#647 id=647 data-nosnippet>647</a>        rawval_drop: decl_ext(module, <span class="string">"bf_rt_rawval_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#648 id=648 data-nosnippet>648</a>        rawval_read: decl_ext(module, <span class="string">"bf_rt_rawval_read"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#649 id=649 data-nosnippet>649</a>        rawval_into_inner: decl_ext(module, <span class="string">"bf_rt_rawval_into_inner"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#650 id=650 data-nosnippet>650</a>        rawval_clone: decl_ext(module, <span class="string">"bf_rt_rawval_clone"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#651 id=651 data-nosnippet>651</a>        rawval_eq: decl_ext(module, <span class="string">"bf_rt_rawval_eq"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[I8])<span class="question-mark">?</span>,
+<a href=#652 id=652 data-nosnippet>652</a>        rawval_hash: decl_ext(module, <span class="string">"bf_rt_rawval_hash"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[I64])<span class="question-mark">?</span>,
+<a href=#653 id=653 data-nosnippet>653</a>        rawval_to_str: decl_ext(module, <span class="string">"bf_rt_rawval_to_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#654 id=654 data-nosnippet>654</a>
+<a href=#655 id=655 data-nosnippet>655</a>        testing_assert_eq_fail_msg: decl_ext(
+<a href=#656 id=656 data-nosnippet>656</a>            module,
+<a href=#657 id=657 data-nosnippet>657</a>            <span class="string">"bf_rt_testing_assert_eq_fail_msg"</span>,
+<a href=#658 id=658 data-nosnippet>658</a>            c_conv,
+<a href=#659 id=659 data-nosnippet>659</a>            <span class="kw-2">&amp;</span>[p, p, p],
+<a href=#660 id=660 data-nosnippet>660</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#661 id=661 data-nosnippet>661</a>        )<span class="question-mark">?</span>,
+<a href=#662 id=662 data-nosnippet>662</a>        testing_assert_ne_fail_msg: decl_ext(
+<a href=#663 id=663 data-nosnippet>663</a>            module,
+<a href=#664 id=664 data-nosnippet>664</a>            <span class="string">"bf_rt_testing_assert_ne_fail_msg"</span>,
+<a href=#665 id=665 data-nosnippet>665</a>            c_conv,
+<a href=#666 id=666 data-nosnippet>666</a>            <span class="kw-2">&amp;</span>[p, p, p],
+<a href=#667 id=667 data-nosnippet>667</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#668 id=668 data-nosnippet>668</a>        )<span class="question-mark">?</span>,
+<a href=#669 id=669 data-nosnippet>669</a>        testing_check_no_leaks: decl_ext(
+<a href=#670 id=670 data-nosnippet>670</a>            module,
+<a href=#671 id=671 data-nosnippet>671</a>            <span class="string">"bf_rt_testing_check_no_leaks"</span>,
+<a href=#672 id=672 data-nosnippet>672</a>            c_conv,
+<a href=#673 id=673 data-nosnippet>673</a>            <span class="kw-2">&amp;</span>[p, p],
+<a href=#674 id=674 data-nosnippet>674</a>            <span class="kw-2">&amp;</span>[I8],
+<a href=#675 id=675 data-nosnippet>675</a>        )<span class="question-mark">?</span>,
+<a href=#676 id=676 data-nosnippet>676</a>        testing_expect_exit: decl_ext(
+<a href=#677 id=677 data-nosnippet>677</a>            module,
+<a href=#678 id=678 data-nosnippet>678</a>            <span class="string">"bf_rt_testing_expect_exit"</span>,
+<a href=#679 id=679 data-nosnippet>679</a>            c_conv,
+<a href=#680 id=680 data-nosnippet>680</a>            <span class="kw-2">&amp;</span>[I32, I32, p],
+<a href=#681 id=681 data-nosnippet>681</a>            <span class="kw-2">&amp;</span>[I8],
+<a href=#682 id=682 data-nosnippet>682</a>        )<span class="question-mark">?</span>,
+<a href=#683 id=683 data-nosnippet>683</a>
+<a href=#684 id=684 data-nosnippet>684</a>        c_field: decl_ext(module, <span class="string">"bf_rt_c_field"</span>, c_conv, <span class="kw-2">&amp;</span>[p; <span class="number">6</span>], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#685 id=685 data-nosnippet>685</a>        alloc_box: decl_ext(module, <span class="string">"bf_rt_alloc_box"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#686 id=686 data-nosnippet>686</a>        box_alloc_reuse: decl_ext(module, <span class="string">"bf_rt_box_alloc_reuse"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#687 id=687 data-nosnippet>687</a>        box_drop: decl_ext(module, <span class="string">"bf_rt_box_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#688 id=688 data-nosnippet>688</a>        boxed_record_drop_reuse: decl_ext(
+<a href=#689 id=689 data-nosnippet>689</a>            module,
+<a href=#690 id=690 data-nosnippet>690</a>            <span class="string">"bf_rt_boxed_record_drop_reuse"</span>,
+<a href=#691 id=691 data-nosnippet>691</a>            c_conv,
+<a href=#692 id=692 data-nosnippet>692</a>            <span class="kw-2">&amp;</span>[p, p],
+<a href=#693 id=693 data-nosnippet>693</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#694 id=694 data-nosnippet>694</a>        )<span class="question-mark">?</span>,
+<a href=#695 id=695 data-nosnippet>695</a>        boxed_variant_drop_reuse: decl_ext(
+<a href=#696 id=696 data-nosnippet>696</a>            module,
+<a href=#697 id=697 data-nosnippet>697</a>            <span class="string">"bf_rt_boxed_variant_drop_reuse"</span>,
+<a href=#698 id=698 data-nosnippet>698</a>            c_conv,
+<a href=#699 id=699 data-nosnippet>699</a>            <span class="kw-2">&amp;</span>[p, p],
+<a href=#700 id=700 data-nosnippet>700</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#701 id=701 data-nosnippet>701</a>        )<span class="question-mark">?</span>,
+<a href=#702 id=702 data-nosnippet>702</a>        array_oob_trap: decl_ext(module, <span class="string">"bf_rt_array_oob_trap"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#703 id=703 data-nosnippet>703</a>        boxed_array_cow_write: decl_ext(
+<a href=#704 id=704 data-nosnippet>704</a>            module,
+<a href=#705 id=705 data-nosnippet>705</a>            <span class="string">"bf_rt_boxed_array_cow_write"</span>,
+<a href=#706 id=706 data-nosnippet>706</a>            c_conv,
+<a href=#707 id=707 data-nosnippet>707</a>            <span class="kw-2">&amp;</span>[p, p, p, p],
+<a href=#708 id=708 data-nosnippet>708</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#709 id=709 data-nosnippet>709</a>        )<span class="question-mark">?</span>,
+<a href=#710 id=710 data-nosnippet>710</a>
+<a href=#711 id=711 data-nosnippet>711</a>        boxed_array_repeat: decl_ext(module, <span class="string">"bf_rt_boxed_array_repeat"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#712 id=712 data-nosnippet>712</a>        boxed_array_slice: decl_ext(
+<a href=#713 id=713 data-nosnippet>713</a>            module,
+<a href=#714 id=714 data-nosnippet>714</a>            <span class="string">"bf_rt_boxed_array_slice"</span>,
+<a href=#715 id=715 data-nosnippet>715</a>            c_conv,
+<a href=#716 id=716 data-nosnippet>716</a>            <span class="kw-2">&amp;</span>[p, p, p, p],
+<a href=#717 id=717 data-nosnippet>717</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#718 id=718 data-nosnippet>718</a>        )<span class="question-mark">?</span>,
+<a href=#719 id=719 data-nosnippet>719</a>        closure_drop: decl_ext(module, <span class="string">"bf_rt_closure_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#720 id=720 data-nosnippet>720</a>        fn_to_str: decl_ext(module, <span class="string">"bf_rt_fn_to_str"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#721 id=721 data-nosnippet>721</a>        rt_init: decl_ext(module, <span class="string">"bf_rt_init"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#722 id=722 data-nosnippet>722</a>
+<a href=#723 id=723 data-nosnippet>723</a>        array_empty: decl_ext(module, <span class="string">"bf_rt_array_empty"</span>, c_conv, <span class="kw-2">&amp;</span>[], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#724 id=724 data-nosnippet>724</a>        array_new: decl_ext(module, <span class="string">"bf_rt_array_new"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#725 id=725 data-nosnippet>725</a>        array_from_raw: decl_ext(module, <span class="string">"bf_rt_array_from_raw"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#726 id=726 data-nosnippet>726</a>        array_len: decl_ext(module, <span class="string">"bf_rt_array_len"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#727 id=727 data-nosnippet>727</a>        array_drop: decl_ext(module, <span class="string">"bf_rt_array_drop"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#728 id=728 data-nosnippet>728</a>        array_get: decl_ext(module, <span class="string">"bf_rt_array_get"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[types::I8])<span class="question-mark">?</span>,
+<a href=#729 id=729 data-nosnippet>729</a>        array_index: decl_ext(module, <span class="string">"bf_rt_array_index"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[])<span class="question-mark">?</span>,
+<a href=#730 id=730 data-nosnippet>730</a>        array_slice: decl_ext(module, <span class="string">"bf_rt_array_slice"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#731 id=731 data-nosnippet>731</a>        array_take: decl_ext(module, <span class="string">"bf_rt_array_take"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#732 id=732 data-nosnippet>732</a>        array_restore: decl_ext(module, <span class="string">"bf_rt_array_restore"</span>, c_conv, <span class="kw-2">&amp;</span>[p, p, p, p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#733 id=733 data-nosnippet>733</a>        array_reuse_prepare: decl_ext(
+<a href=#734 id=734 data-nosnippet>734</a>            module,
+<a href=#735 id=735 data-nosnippet>735</a>            <span class="string">"bf_rt_array_reuse_prepare"</span>,
+<a href=#736 id=736 data-nosnippet>736</a>            c_conv,
+<a href=#737 id=737 data-nosnippet>737</a>            <span class="kw-2">&amp;</span>[p, p],
+<a href=#738 id=738 data-nosnippet>738</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#739 id=739 data-nosnippet>739</a>        )<span class="question-mark">?</span>,
+<a href=#740 id=740 data-nosnippet>740</a>        array_write_reuse: decl_ext(
+<a href=#741 id=741 data-nosnippet>741</a>            module,
+<a href=#742 id=742 data-nosnippet>742</a>            <span class="string">"bf_rt_array_write_reuse"</span>,
+<a href=#743 id=743 data-nosnippet>743</a>            c_conv,
+<a href=#744 id=744 data-nosnippet>744</a>            <span class="kw-2">&amp;</span>[p, p, p, p],
+<a href=#745 id=745 data-nosnippet>745</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#746 id=746 data-nosnippet>746</a>        )<span class="question-mark">?</span>,
+<a href=#747 id=747 data-nosnippet>747</a>        boxed_array_reuse_prepare: decl_ext(
+<a href=#748 id=748 data-nosnippet>748</a>            module,
+<a href=#749 id=749 data-nosnippet>749</a>            <span class="string">"bf_rt_boxed_array_reuse_prepare"</span>,
+<a href=#750 id=750 data-nosnippet>750</a>            c_conv,
+<a href=#751 id=751 data-nosnippet>751</a>            <span class="kw-2">&amp;</span>[p, p],
+<a href=#752 id=752 data-nosnippet>752</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#753 id=753 data-nosnippet>753</a>        )<span class="question-mark">?</span>,
+<a href=#754 id=754 data-nosnippet>754</a>        boxed_array_write_reuse: decl_ext(
+<a href=#755 id=755 data-nosnippet>755</a>            module,
+<a href=#756 id=756 data-nosnippet>756</a>            <span class="string">"bf_rt_boxed_array_write_reuse"</span>,
+<a href=#757 id=757 data-nosnippet>757</a>            c_conv,
+<a href=#758 id=758 data-nosnippet>758</a>            <span class="kw-2">&amp;</span>[p, p, p, p],
+<a href=#759 id=759 data-nosnippet>759</a>            <span class="kw-2">&amp;</span>[p],
+<a href=#760 id=760 data-nosnippet>760</a>        )<span class="question-mark">?</span>,
+<a href=#761 id=761 data-nosnippet>761</a>        str_as_bytes: decl_ext(module, <span class="string">"bf_rt_str_as_bytes"</span>, c_conv, <span class="kw-2">&amp;</span>[p], <span class="kw-2">&amp;</span>[p])<span class="question-mark">?</span>,
+<a href=#762 id=762 data-nosnippet>762</a>    };
+<a href=#763 id=763 data-nosnippet>763</a>    <span class="prelude-val">Ok</span>((rt, user_val))
+<a href=#764 id=764 data-nosnippet>764</a>}
 </code></pre></div></section></main><nav class="bf-internals-bar" aria-label="Blowfish Internals Navigation">
   <a class="bf-brand" data-bf-href="index.html" href="index.html">
     <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">

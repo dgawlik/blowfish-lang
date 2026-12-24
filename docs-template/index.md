@@ -118,7 +118,7 @@ Notice five core ideas working together in 13 lines:
 
 ## Manual Roadmap
 
-1. **Getting started:** [Syntax, bindings & operators](syntax.md) · [Numbers, strings & bytes](types.md) · [Control flow & matching](control.md)
+1. **Getting started:** [Syntax, bindings & operators](syntax.md) · [Numbers, strings & buffers](types.md) · [Control flow & matching](control.md)
 2. **Data modeling:** [Records, nominals & rows](records.md) · [Tagged variants & ADTs](variants.md) · [Nullability & narrowing](nullable.md) · [Arrays, vectors & maps](collections.md)
 3. **Functions & abstraction:** [Functions, mut & closures](functions.md) · [Effects & error handling](effects.md) · [Generics & interfaces](generics.md) · [Metadata & reflection](metadata.md) · [JSON & custom codecs](codecs.md)
 4. **Runtime & stdlib:** [Perceus RC, FBIP & Weak](memory.md) · [Threads & mailboxes](concurrency.md) · [Files, paths, proc & time](io-and-os.md) · [Networking, TLS & HTTP](http.md)

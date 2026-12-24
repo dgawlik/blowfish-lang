@@ -6,7 +6,7 @@ const EXPR_LEN: usize = (BASE_LEN + 2) * 2 - 4
 
 // Immortal `.rodata` constants (header == 0, zero runtime heap allocations!)
 const GREETING: Str = "hello immortal rodata"
-const MAGIC_BYTES: Bytes = b"\x89PNG\r\n"
+const MAGIC_BYTES: Array[u8] = b"\x89PNG\r\n"
 const SMALL_BYTES: [u8; 4] = [1, 2, 3, 4]
 const PRIMES: [Int; 5] = [2, 3, 5, 7, 11]
 const BIG_ZEROS: [u8; 64] = [0; 64]

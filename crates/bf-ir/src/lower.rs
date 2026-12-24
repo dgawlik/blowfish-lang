@@ -184,9 +184,7 @@ pub fn lower_type(ty: &HirType) -> IrType {
         HirType::RawPtr(n) => IrType::RawPtr(n.clone()),
         HirType::Char => IrType::Char,
         HirType::Str => IrType::Str,
-        HirType::Bytes => IrType::Bytes,
-        HirType::Vec(elem) => IrType::Vec(Box::new(lower_type(elem))),
-        HirType::Map(k, v) => IrType::Map(Box::new(lower_type(k)), Box::new(lower_type(v))),
+        HirType::DynArray(elem) => IrType::DynArray(Box::new(lower_type(elem))),
         HirType::Handle(k, a, b) => {
             IrType::Handle(*k, Box::new(lower_type(a)), Box::new(lower_type(b)))
         }
@@ -254,7 +252,7 @@ enum Projection {
 enum Parent {
     /// Reconstructs a record or tuple by replacing field `index` in the saved sibling list.
     Product(IrType, usize, Vec<(ValueId, IrType)>),
-    /// Reconstructs an indexed container via `VecRestore` or `IndexWrite`.
+    /// Reconstructs an indexed array container via `IndexWrite` (FBIP-lowered to `DropReuse` + `AllocReuseArray`).
     Index(ValueId, IrType, ValueId, IrType, IrType),
 }
 
@@ -915,7 +913,7 @@ impl<'a> FnBuilder<'a> {
                             body,
                         );
                     }
-                    IrType::Vec(_) | IrType::Bytes | IrType::Array(_, _) => {
+                    IrType::DynArray(_) | IrType::Array(_, _) => {
                         self.lower_for_collection_snapshot(*var_id, ir_var_ty, iter_v, iter_ty, body);
                     }
                     _ => {}
@@ -1130,9 +1128,9 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Lowers `for item in vec/bytes/array` via CoW snapshot iteration (`LANGUAGE.md §3.1`):
+    /// Lowers `for item in array` via CoW snapshot iteration (`LANGUAGE.md §3.1`):
     /// holds an immutable SSA handle `snap_v` and precomputed length `len_v` across the loop so
-    /// mutating the original collection binding inside the body triggers copy-on-write while the
+    /// mutating the original array binding inside the body triggers copy-on-write while the
     /// loop continues reading the original snapshot.
     fn lower_for_collection_snapshot(
         &mut self,
@@ -1143,23 +1141,11 @@ impl<'a> FnBuilder<'a> {
         body: &HirBlock,
     ) {
         let len_v = match &coll_ty {
-            IrType::Vec(_) => {
+            IrType::DynArray(_) => {
                 let len_dst = self.fresh_val();
                 self.emit(IrInst::ReadMethod {
                     dst: len_dst,
-                    op: ReadMethodOp::VecLen,
-                    receiver: snap_v,
-                    recv_ty: coll_ty.clone(),
-                    args: Vec::new(),
-                    arg_tys: Vec::new(),
-                    ret_ty: IrType::Int(IntKind::Usize),
-                })
-            }
-            IrType::Bytes => {
-                let len_dst = self.fresh_val();
-                self.emit(IrInst::ReadMethod {
-                    dst: len_dst,
-                    op: ReadMethodOp::BytesLen,
+                    op: ReadMethodOp::DynArrayLen,
                     receiver: snap_v,
                     recv_ty: coll_ty.clone(),
                     args: Vec::new(),
@@ -2758,9 +2744,6 @@ impl<'a> FnBuilder<'a> {
 
     /// Deconstructs an owned container value along `steps`, returning the extracted leaf value
     /// and a stack of [`Parent`] frames used by [`Self::restore_place`] to rebuild the root.
-    ///
-    /// For `Vec` indexing, emits `VecTake` so the moved-out slot leaves the vector element
-    /// exclusively owned during the callee execution (preventing unintended CoW copies).
     fn split_place(
         &mut self,
         mut value: ValueId,
@@ -2804,12 +2787,12 @@ impl<'a> FnBuilder<'a> {
                 }
                 Projection::Index(ty, i, it, elem) => {
                     let dst = self.fresh_val();
-                    if matches!(ty, IrType::Vec(_)) {
+                    if matches!(ty, IrType::DynArray(_)) {
                         let new_recv = self.fresh_val();
                         self.emit_raw(IrInst::MutMethod {
                             dst,
                             new_recv,
-                            op: MutMethodOp::VecTake,
+                            op: MutMethodOp::DynArrayTake,
                             receiver: value,
                             recv_ty: ty.clone(),
                             args: vec![i],
@@ -2855,12 +2838,12 @@ impl<'a> FnBuilder<'a> {
                 }
                 Parent::Index(receiver, recv_ty, index, idx_ty, val_ty) => {
                     let new_recv = self.fresh_val();
-                    if matches!(recv_ty, IrType::Vec(_)) {
+                    if matches!(recv_ty, IrType::DynArray(_)) {
                         let dst = self.fresh_val();
                         self.emit_raw(IrInst::MutMethod {
                             dst,
                             new_recv,
-                            op: MutMethodOp::VecRestore,
+                            op: MutMethodOp::DynArrayRestore,
                             receiver,
                             recv_ty,
                             args: vec![index, value],
@@ -4309,7 +4292,7 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Lowers `.map(f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]` into SSA loops
+    /// Lowers `.map(f)` on `[T; N]`, `Array[T]`, or bounded `Range[T]` into SSA loops
     /// invoking `f` via `CallIndirect`.
     ///
     /// For fixed-size arrays with `N >= 1`, seeds the output buffer with `MakeArrayRepeat(f(arr[0]), N)`
@@ -4325,9 +4308,171 @@ impl<'a> FnBuilder<'a> {
         let recv_v = self.lower_expr(receiver)?;
         let func_v = self.lower_expr(func)?;
         let out_elem_ty = match result_ty {
-            IrType::Array(e, _) | IrType::Vec(e) => (**e).clone(),
+            IrType::Array(e, _) | IrType::DynArray(e) => (**e).clone(),
             _ => IrType::Unit,
         };
+
+        // Runtime-sized `Array[T].map(f) -> Array[U]` (seeds with element 0, FBIP writes 1..len).
+        if let IrType::DynArray(elem_ty) = &recv_ty {
+            let idx_ty = IrType::Int(IntKind::Usize);
+            let len_d = self.fresh_val();
+            let len_v = self.emit(IrInst::ReadMethod {
+                dst: len_d,
+                op: ReadMethodOp::DynArrayLen,
+                receiver: recv_v,
+                recv_ty: recv_ty.clone(),
+                args: Vec::new(),
+                arg_tys: Vec::new(),
+                ret_ty: idx_ty.clone(),
+            });
+            let zero = {
+                let d = self.fresh_val();
+                self.emit(IrInst::ConstUint {
+                    dst: d,
+                    ty: idx_ty.clone(),
+                    val: 0,
+                })
+            };
+            let one = self.emit_int_one(&idx_ty);
+            let is_empty_d = self.fresh_val();
+            let is_empty = self.emit(IrInst::Cmp {
+                dst: is_empty_d,
+                op: IrCmpOp::Eq,
+                ty: idx_ty.clone(),
+                lhs: len_v,
+                rhs: zero,
+            });
+
+            let empty_bb = self.new_block();
+            let nonempty_bb = self.new_block();
+            let hdr_bb = self.new_block();
+            let body_bb = self.new_block();
+            let exit_bb = self.new_block();
+            let exit_out = self.add_block_param(exit_bb, result_ty.clone());
+
+            self.terminate(IrTerminator::BrIf {
+                cond: is_empty,
+                then_bb: empty_bb,
+                then_args: Vec::new(),
+                else_bb: nonempty_bb,
+                else_args: Vec::new(),
+            });
+
+            self.switch_to(empty_bb);
+            let emp_d = self.fresh_val();
+            let emp = self.emit(IrInst::CtorCall {
+                dst: emp_d,
+                op: CtorOp::DynArrayEmpty,
+                args: Vec::new(),
+                arg_tys: Vec::new(),
+                ret_ty: result_ty.clone(),
+            });
+            self.terminate(IrTerminator::Jump {
+                target: exit_bb,
+                args: vec![emp],
+            });
+
+            self.switch_to(nonempty_bb);
+            let e0_d = self.fresh_val();
+            let e0 = self.emit(IrInst::IndexRead {
+                dst: e0_d,
+                receiver: recv_v,
+                recv_ty: recv_ty.clone(),
+                index: zero,
+                idx_ty: idx_ty.clone(),
+                elem_ty: (**elem_ty).clone(),
+            });
+            let m0_d = self.fresh_val();
+            let m0 = self.emit(IrInst::CallIndirect {
+                slot: None,
+                mut_out: None,
+                dst: m0_d,
+                callee: func_v,
+                callee_ty: func_ty.clone(),
+                args: vec![e0],
+                arg_tys: vec![(**elem_ty).clone()],
+                ret_ty: out_elem_ty.clone(),
+            });
+            let seed_d = self.fresh_val();
+            let seed_out = self.emit(IrInst::CtorCall {
+                dst: seed_d,
+                op: CtorOp::DynArrayNew,
+                args: vec![len_v, m0],
+                arg_tys: vec![idx_ty.clone(), out_elem_ty.clone()],
+                ret_ty: result_ty.clone(),
+            });
+            let i_p = self.add_block_param(hdr_bb, idx_ty.clone());
+            let out_p = self.add_block_param(hdr_bb, result_ty.clone());
+            self.terminate(IrTerminator::Jump {
+                target: hdr_bb,
+                args: vec![one, seed_out],
+            });
+
+            self.switch_to(hdr_bb);
+            let cond_d = self.fresh_val();
+            let cond = self.emit(IrInst::Cmp {
+                dst: cond_d,
+                op: IrCmpOp::Lt,
+                ty: idx_ty.clone(),
+                lhs: i_p,
+                rhs: len_v,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond,
+                then_bb: body_bb,
+                then_args: Vec::new(),
+                else_bb: exit_bb,
+                else_args: vec![out_p],
+            });
+
+            self.switch_to(body_bb);
+            let el_d = self.fresh_val();
+            let el = self.emit(IrInst::IndexRead {
+                dst: el_d,
+                receiver: recv_v,
+                recv_ty: recv_ty.clone(),
+                index: i_p,
+                idx_ty: idx_ty.clone(),
+                elem_ty: (**elem_ty).clone(),
+            });
+            let mv_d = self.fresh_val();
+            let mv = self.emit(IrInst::CallIndirect {
+                slot: None,
+                mut_out: None,
+                dst: mv_d,
+                callee: func_v,
+                callee_ty: func_ty,
+                args: vec![el],
+                arg_tys: vec![(**elem_ty).clone()],
+                ret_ty: out_elem_ty.clone(),
+            });
+            let next_out = self.fresh_val();
+            self.emit_raw(IrInst::IndexWrite {
+                new_recv: next_out,
+                receiver: out_p,
+                recv_ty: result_ty.clone(),
+                index: i_p,
+                idx_ty: idx_ty.clone(),
+                val: mv,
+                val_ty: out_elem_ty,
+            });
+            let next_i_d = self.fresh_val();
+            let next_i = self.emit(IrInst::Binary {
+                dst: next_i_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: idx_ty,
+                lhs: i_p,
+                rhs: one,
+            });
+            self.terminate(IrTerminator::Jump {
+                target: hdr_bb,
+                args: vec![next_i, next_out],
+            });
+
+            self.switch_to(exit_bb);
+            return Some(exit_out);
+        }
 
         // Fixed-size array `[T; N].map(f) -> [U; N]`
         if let IrType::Array(elem_ty, n) = &recv_ty {
@@ -4478,12 +4623,13 @@ impl<'a> FnBuilder<'a> {
             return Some(out_p);
         }
 
-        // Bounded Range `(a..b).map(f)` / `(a..=b).map(f) -> Vec[U]`
+        // Bounded Range `(a..b).map(f)` / `(a..=b).map(f) -> Array[U]`
         if let IrType::Range(kind @ (RangeKind::HalfOpen | RangeKind::Inclusive), Some(elem_ty)) =
             &recv_ty
         {
             let elem_ty = (**elem_ty).clone();
             let inclusive = *kind == RangeKind::Inclusive;
+            let idx_ty = IrType::Int(IntKind::Usize);
             let start_d = self.fresh_val();
             let start_v = self.emit(IrInst::RangeStart {
                 dst: start_d,
@@ -4498,287 +4644,253 @@ impl<'a> FnBuilder<'a> {
                 kind: *kind,
                 elem_ty: elem_ty.clone(),
             });
-            let init_d = self.fresh_val();
-            let init_out = self.emit(IrInst::CtorCall {
-                dst: init_d,
-                op: CtorOp::VecNew,
+
+            let empty_bb = self.new_block();
+            let non_empty_bb = self.new_block();
+            let body_bb = self.new_block();
+            let step_bb = self.new_block();
+            let exit_bb = self.new_block();
+            let exit_out = self.add_block_param(exit_bb, result_ty.clone());
+
+            let enter_d = self.fresh_val();
+            let enter = self.emit(IrInst::Cmp {
+                dst: enter_d,
+                op: if inclusive { IrCmpOp::Le } else { IrCmpOp::Lt },
+                ty: elem_ty.clone(),
+                lhs: start_v,
+                rhs: end_v,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: enter,
+                then_bb: non_empty_bb,
+                then_args: Vec::new(),
+                else_bb: empty_bb,
+                else_args: Vec::new(),
+            });
+
+            self.switch_to(empty_bb);
+            let empty_d = self.fresh_val();
+            let empty_arr = self.emit(IrInst::CtorCall {
+                dst: empty_d,
+                op: CtorOp::DynArrayEmpty,
                 args: Vec::new(),
                 arg_tys: Vec::new(),
                 ret_ty: result_ty.clone(),
             });
-            let one = self.emit_int_one(&elem_ty);
+            self.terminate(IrTerminator::Jump {
+                target: exit_bb,
+                args: vec![empty_arr],
+            });
 
-            if !inclusive {
-                let hdr_bb = self.new_block();
-                let body_bb = self.new_block();
-                let exit_bb = self.new_block();
-                let cur_p = self.add_block_param(hdr_bb, elem_ty.clone());
-                let out_p = self.add_block_param(hdr_bb, result_ty.clone());
-                self.terminate(IrTerminator::Jump {
-                    target: hdr_bb,
-                    args: vec![start_v, init_out],
-                });
+            self.switch_to(non_empty_bb);
+            let len_v = self.emit_range_len_usize(start_v, end_v, &elem_ty, inclusive);
+            let elem_one = self.emit_int_one(&elem_ty);
+            let idx_one = self.emit_int_one(&idx_ty);
 
-                self.switch_to(hdr_bb);
-                let cond_d = self.fresh_val();
-                let cond = self.emit(IrInst::Cmp {
-                    dst: cond_d,
-                    op: IrCmpOp::Lt,
-                    ty: elem_ty.clone(),
-                    lhs: cur_p,
-                    rhs: end_v,
-                });
-                self.terminate(IrTerminator::BrIf {
-                    cond,
-                    then_bb: body_bb,
-                    then_args: Vec::new(),
-                    else_bb: exit_bb,
-                    else_args: Vec::new(),
-                });
+            let first_d = self.fresh_val();
+            let first_mapped = self.emit(IrInst::CallIndirect {
+                slot: None,
+                mut_out: None,
+                dst: first_d,
+                callee: func_v,
+                callee_ty: func_ty.clone(),
+                args: vec![start_v],
+                arg_tys: vec![elem_ty.clone()],
+                ret_ty: out_elem_ty.clone(),
+            });
+            let init_d = self.fresh_val();
+            let init_out = self.emit(IrInst::CtorCall {
+                dst: init_d,
+                op: CtorOp::DynArrayNew,
+                args: vec![len_v, first_mapped],
+                arg_tys: vec![idx_ty.clone(), out_elem_ty.clone()],
+                ret_ty: result_ty.clone(),
+            });
 
-                self.switch_to(body_bb);
-                let mapped_d = self.fresh_val();
-                let mapped = self.emit(IrInst::CallIndirect {
-                    slot: None,
-                    mut_out: None,
-                    dst: mapped_d,
-                    callee: func_v,
-                    callee_ty: func_ty,
-                    args: vec![cur_p],
-                    arg_tys: vec![elem_ty.clone()],
-                    ret_ty: out_elem_ty.clone(),
-                });
-                let push_ret = self.fresh_val();
-                let next_out = self.fresh_val();
-                self.emit_raw(IrInst::MutMethod {
-                    dst: push_ret,
-                    new_recv: next_out,
-                    op: MutMethodOp::VecPush,
-                    receiver: out_p,
-                    recv_ty: result_ty.clone(),
-                    args: vec![mapped],
-                    arg_tys: vec![out_elem_ty],
-                    ret_ty: IrType::Unit,
-                });
-                let next_cur_d = self.fresh_val();
-                let next_cur = self.emit(IrInst::Binary {
-                    dst: next_cur_d,
-                    op: IrBinOp::Add,
-                    ty: elem_ty,
-                    lhs: cur_p,
-                    rhs: one,
-                    checked: false,
-                });
-                self.terminate(IrTerminator::Jump {
-                    target: hdr_bb,
-                    args: vec![next_cur, next_out],
-                });
+            let has_more_d = self.fresh_val();
+            let has_more = self.emit(IrInst::Cmp {
+                dst: has_more_d,
+                op: IrCmpOp::Lt,
+                ty: idx_ty.clone(),
+                lhs: idx_one,
+                rhs: len_v,
+            });
+            let start_next_bb = self.new_block();
+            self.terminate(IrTerminator::BrIf {
+                cond: has_more,
+                then_bb: start_next_bb,
+                then_args: Vec::new(),
+                else_bb: exit_bb,
+                else_args: vec![init_out],
+            });
 
-                self.switch_to(exit_bb);
-                return Some(out_p);
-            } else {
-                let body_bb = self.new_block();
-                let step_bb = self.new_block();
-                let exit_bb = self.new_block();
-                let cur_p = self.add_block_param(body_bb, elem_ty.clone());
-                let out_p = self.add_block_param(body_bb, result_ty.clone());
-                let exit_out = self.add_block_param(exit_bb, result_ty.clone());
+            self.switch_to(start_next_bb);
+            let cur1_d = self.fresh_val();
+            let cur1 = self.emit(IrInst::Binary {
+                dst: cur1_d,
+                op: IrBinOp::Add,
+                ty: elem_ty.clone(),
+                lhs: start_v,
+                rhs: elem_one,
+                checked: false,
+            });
+            let i_p = self.add_block_param(body_bb, idx_ty.clone());
+            let cur_p = self.add_block_param(body_bb, elem_ty.clone());
+            let out_p = self.add_block_param(body_bb, result_ty.clone());
+            self.terminate(IrTerminator::Jump {
+                target: body_bb,
+                args: vec![idx_one, cur1, init_out],
+            });
 
-                let enter_d = self.fresh_val();
-                let enter = self.emit(IrInst::Cmp {
-                    dst: enter_d,
-                    op: IrCmpOp::Le,
-                    ty: elem_ty.clone(),
-                    lhs: start_v,
-                    rhs: end_v,
-                });
-                self.terminate(IrTerminator::BrIf {
-                    cond: enter,
-                    then_bb: body_bb,
-                    then_args: vec![start_v, init_out],
-                    else_bb: exit_bb,
-                    else_args: vec![init_out],
-                });
+            self.switch_to(body_bb);
+            let mapped_d = self.fresh_val();
+            let mapped = self.emit(IrInst::CallIndirect {
+                slot: None,
+                mut_out: None,
+                dst: mapped_d,
+                callee: func_v,
+                callee_ty: func_ty,
+                args: vec![cur_p],
+                arg_tys: vec![elem_ty.clone()],
+                ret_ty: out_elem_ty.clone(),
+            });
+            let next_out = self.fresh_val();
+            self.emit_raw(IrInst::IndexWrite {
+                new_recv: next_out,
+                receiver: out_p,
+                recv_ty: result_ty.clone(),
+                index: i_p,
+                idx_ty: idx_ty.clone(),
+                val: mapped,
+                val_ty: out_elem_ty,
+            });
+            let next_i_d = self.fresh_val();
+            let next_i = self.emit(IrInst::Binary {
+                dst: next_i_d,
+                op: IrBinOp::Add,
+                ty: idx_ty.clone(),
+                lhs: i_p,
+                rhs: idx_one,
+                checked: false,
+            });
+            // Check `next_i < len_v` before incrementing `cur_p` so `end_v == T::MAX` never overflows.
+            let cont_d = self.fresh_val();
+            let cont = self.emit(IrInst::Cmp {
+                dst: cont_d,
+                op: IrCmpOp::Lt,
+                ty: idx_ty,
+                lhs: next_i,
+                rhs: len_v,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: cont,
+                then_bb: step_bb,
+                then_args: Vec::new(),
+                else_bb: exit_bb,
+                else_args: vec![next_out],
+            });
 
-                self.switch_to(body_bb);
-                let mapped_d = self.fresh_val();
-                let mapped = self.emit(IrInst::CallIndirect {
-                    slot: None,
-                    mut_out: None,
-                    dst: mapped_d,
-                    callee: func_v,
-                    callee_ty: func_ty,
-                    args: vec![cur_p],
-                    arg_tys: vec![elem_ty.clone()],
-                    ret_ty: out_elem_ty.clone(),
-                });
-                let push_ret = self.fresh_val();
-                let next_out = self.fresh_val();
-                self.emit_raw(IrInst::MutMethod {
-                    dst: push_ret,
-                    new_recv: next_out,
-                    op: MutMethodOp::VecPush,
-                    receiver: out_p,
-                    recv_ty: result_ty.clone(),
-                    args: vec![mapped],
-                    arg_tys: vec![out_elem_ty],
-                    ret_ty: IrType::Unit,
-                });
-                // Check end before incrementing so `end_v == T::MAX` does not overflow.
-                let done_d = self.fresh_val();
-                let at_end = self.emit(IrInst::Cmp {
-                    dst: done_d,
-                    op: IrCmpOp::Eq,
-                    ty: elem_ty.clone(),
-                    lhs: cur_p,
-                    rhs: end_v,
-                });
-                self.terminate(IrTerminator::BrIf {
-                    cond: at_end,
-                    then_bb: exit_bb,
-                    then_args: vec![next_out],
-                    else_bb: step_bb,
-                    else_args: Vec::new(),
-                });
+            self.switch_to(step_bb);
+            let next_cur_d = self.fresh_val();
+            let next_cur = self.emit(IrInst::Binary {
+                dst: next_cur_d,
+                op: IrBinOp::Add,
+                ty: elem_ty,
+                lhs: cur_p,
+                rhs: elem_one,
+                checked: false,
+            });
+            self.terminate(IrTerminator::Jump {
+                target: body_bb,
+                args: vec![next_i, next_cur, next_out],
+            });
 
-                self.switch_to(step_bb);
-                let next_cur_d = self.fresh_val();
-                let next_cur = self.emit(IrInst::Binary {
-                    dst: next_cur_d,
-                    op: IrBinOp::Add,
-                    ty: elem_ty,
-                    lhs: cur_p,
-                    rhs: one,
-                    checked: false,
-                });
-                self.terminate(IrTerminator::Jump {
-                    target: body_bb,
-                    args: vec![next_cur, next_out],
-                });
-
-                self.switch_to(exit_bb);
-                return Some(exit_out);
-            }
+            self.switch_to(exit_bb);
+            return Some(exit_out);
         }
 
-        // `Vec[T].map(f)` or `Bytes.map(f) -> Vec[U]` (pre-sized with `VecWithCapacity`)
-        let idx_ty = IrType::Int(IntKind::Usize);
-        let (elem_ty, len_op) = match &recv_ty {
-            IrType::Vec(e) => ((**e).clone(), ReadMethodOp::VecLen),
-            IrType::Bytes => (IrType::Int(IntKind::U8), ReadMethodOp::BytesLen),
-            _ => return Some(self.emit_unit()),
-        };
-        let len_d = self.fresh_val();
-        let len_v = self.emit(IrInst::ReadMethod {
-            dst: len_d,
-            op: len_op,
-            receiver: recv_v,
-            recv_ty: recv_ty.clone(),
-            args: Vec::new(),
-            arg_tys: Vec::new(),
-            ret_ty: idx_ty.clone(),
-        });
-        let init_d = self.fresh_val();
-        let init_out = self.emit(IrInst::CtorCall {
-            dst: init_d,
-            op: CtorOp::VecWithCapacity,
-            args: vec![len_v],
-            arg_tys: vec![idx_ty.clone()],
-            ret_ty: result_ty.clone(),
-        });
-        let zero = {
-            let d = self.fresh_val();
-            self.emit(IrInst::ConstUint {
-                dst: d,
-                ty: idx_ty.clone(),
-                val: 0,
-            })
-        };
-        let one = self.emit_int_one(&idx_ty);
-
-        let hdr_bb = self.new_block();
-        let body_bb = self.new_block();
-        let exit_bb = self.new_block();
-        let i_p = self.add_block_param(hdr_bb, idx_ty.clone());
-        let out_p = self.add_block_param(hdr_bb, result_ty.clone());
-
-        self.terminate(IrTerminator::Jump {
-            target: hdr_bb,
-            args: vec![zero, init_out],
-        });
-
-        self.switch_to(hdr_bb);
-        let cond_d = self.fresh_val();
-        let cond = self.emit(IrInst::Cmp {
-            dst: cond_d,
-            op: IrCmpOp::Lt,
-            ty: idx_ty.clone(),
-            lhs: i_p,
-            rhs: len_v,
-        });
-        self.terminate(IrTerminator::BrIf {
-            cond,
-            then_bb: body_bb,
-            then_args: Vec::new(),
-            else_bb: exit_bb,
-            else_args: Vec::new(),
-        });
-
-        self.switch_to(body_bb);
-        let elem_d = self.fresh_val();
-        let elem = self.emit(IrInst::IndexRead {
-            dst: elem_d,
-            receiver: recv_v,
-            recv_ty,
-            index: i_p,
-            idx_ty: idx_ty.clone(),
-            elem_ty: elem_ty.clone(),
-        });
-        let mapped_d = self.fresh_val();
-        let mapped = self.emit(IrInst::CallIndirect {
-            slot: None,
-            mut_out: None,
-            dst: mapped_d,
-            callee: func_v,
-            callee_ty: func_ty,
-            args: vec![elem],
-            arg_tys: vec![elem_ty],
-            ret_ty: out_elem_ty.clone(),
-        });
-        let push_ret = self.fresh_val();
-        let next_out = self.fresh_val();
-        self.emit_raw(IrInst::MutMethod {
-            dst: push_ret,
-            new_recv: next_out,
-            op: MutMethodOp::VecPush,
-            receiver: out_p,
-            recv_ty: result_ty.clone(),
-            args: vec![mapped],
-            arg_tys: vec![out_elem_ty],
-            ret_ty: IrType::Unit,
-        });
-        let next_i_d = self.fresh_val();
-        let next_i = self.emit(IrInst::Binary {
-            dst: next_i_d,
-            op: IrBinOp::Add,
-            ty: idx_ty,
-            lhs: i_p,
-            rhs: one,
-            checked: false,
-        });
-        self.terminate(IrTerminator::Jump {
-            target: hdr_bb,
-            args: vec![next_i, next_out],
-        });
-
-        self.switch_to(exit_bb);
-        Some(out_p)
+        Some(self.emit_unit())
     }
 
-    /// Lowers `.filter(pred)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]` -> `Vec[T]`.
+    /// Computes exact element count `usize` for a proven non-empty bounded integer range.
+    fn emit_range_len_usize(
+        &mut self,
+        start_v: ValueId,
+        end_v: ValueId,
+        elem_ty: &IrType,
+        inclusive: bool,
+    ) -> ValueId {
+        let idx_ty = IrType::Int(IntKind::Usize);
+        let diff_d = self.fresh_val();
+        let diff = self.emit(IrInst::Binary {
+            dst: diff_d,
+            op: IrBinOp::Sub,
+            ty: elem_ty.clone(),
+            lhs: end_v,
+            rhs: start_v,
+            checked: false,
+        });
+        let diff_usize = match elem_ty {
+            IrType::Int(IntKind::Usize) => diff,
+            IrType::Int(
+                IntKind::I64 | IntKind::U64 | IntKind::Isize | IntKind::I128 | IntKind::U128,
+            ) => {
+                let d = self.fresh_val();
+                self.emit(IrInst::TruncCast {
+                    dst: d,
+                    val: diff,
+                    from_ty: elem_ty.clone(),
+                    to_ty: idx_ty.clone(),
+                })
+            }
+            IrType::Int(k) => {
+                let u_kind = match k {
+                    IntKind::I8 | IntKind::U8 => IntKind::U8,
+                    IntKind::I16 | IntKind::U16 => IntKind::U16,
+                    IntKind::I32 | IntKind::U32 => IntKind::U32,
+                    _ => IntKind::Usize,
+                };
+                let as_u = if *k == u_kind {
+                    diff
+                } else {
+                    let d = self.fresh_val();
+                    self.emit(IrInst::TruncCast {
+                        dst: d,
+                        val: diff,
+                        from_ty: elem_ty.clone(),
+                        to_ty: IrType::Int(u_kind),
+                    })
+                };
+                let d = self.fresh_val();
+                self.emit(IrInst::Widen {
+                    dst: d,
+                    val: as_u,
+                    from_ty: IrType::Int(u_kind),
+                    to_ty: idx_ty.clone(),
+                })
+            }
+            _ => diff,
+        };
+        if inclusive {
+            let one = self.emit_int_one(&idx_ty);
+            let d = self.fresh_val();
+            self.emit(IrInst::Binary {
+                dst: d,
+                op: IrBinOp::Add,
+                ty: idx_ty,
+                lhs: diff_usize,
+                rhs: one,
+                checked: false,
+            })
+        } else {
+            diff_usize
+        }
+    }
+
+    /// Lowers `.filter(pred)` on `[T; N]`, `Array[T]`, or bounded `Range[T]` -> `Array[T]`.
     ///
-    /// Uses overflow-safe entry/end checks for inclusive ranges and threads the growing output
-    /// `Vec` through `step_bb`/`after_bb` block parameters across keep/skip branches.
+    /// Evaluates `pred` once per element into a `Bool` mask and packs kept elements into an
+    /// exact-length `Array[T]` (overflow-safe at `T::MAX` for inclusive ranges).
     fn lower_collection_filter(
         &mut self,
         receiver: &HirExpr,
@@ -4790,23 +4902,372 @@ impl<'a> FnBuilder<'a> {
         let recv_v = self.lower_expr(receiver)?;
         let func_v = self.lower_expr(func)?;
         let elem_ty = match result_ty {
-            IrType::Vec(e) => (**e).clone(),
+            IrType::DynArray(e) => (**e).clone(),
             _ => IrType::Unit,
         };
 
-        let init_d = self.fresh_val();
-        let init_out = self.emit(IrInst::CtorCall {
-            dst: init_d,
-            op: CtorOp::VecNew,
-            args: Vec::new(),
-            arg_tys: Vec::new(),
-            ret_ty: result_ty.clone(),
-        });
+        // `Array[T].filter(f) -> Array[T]` and `[T; N].filter(f) -> Array[T]`:
+        // evaluates `f` once per element into a Bool mask, then packs kept elements
+        // into an exact-length `Array[T]` (zero `Vec` dependency).
+        if matches!(
+            (&recv_ty, result_ty),
+            (IrType::DynArray(_) | IrType::Array(_, _), IrType::DynArray(_))
+        ) {
+            let idx_ty = IrType::Int(IntKind::Usize);
+            let mask_ty = IrType::DynArray(Box::new(IrType::Bool));
+            let len_v = match &recv_ty {
+                IrType::Array(_, n) => {
+                    let len_d = self.fresh_val();
+                    self.emit(IrInst::ConstUint {
+                        dst: len_d,
+                        ty: idx_ty.clone(),
+                        val: *n as u128,
+                    })
+                }
+                IrType::DynArray(_) => {
+                    let len_d = self.fresh_val();
+                    self.emit(IrInst::ReadMethod {
+                        dst: len_d,
+                        op: ReadMethodOp::DynArrayLen,
+                        receiver: recv_v,
+                        recv_ty: recv_ty.clone(),
+                        args: Vec::new(),
+                        arg_tys: Vec::new(),
+                        ret_ty: idx_ty.clone(),
+                    })
+                }
+                _ => unreachable!(),
+            };
+            let zero = {
+                let d = self.fresh_val();
+                self.emit(IrInst::ConstUint {
+                    dst: d,
+                    ty: idx_ty.clone(),
+                    val: 0,
+                })
+            };
+            let one = self.emit_int_one(&idx_ty);
+            let false_v = {
+                let d = self.fresh_val();
+                self.emit(IrInst::ConstBool { dst: d, val: false })
+            };
+            let true_v = {
+                let d = self.fresh_val();
+                self.emit(IrInst::ConstBool { dst: d, val: true })
+            };
+            let mask_init_d = self.fresh_val();
+            let mask_init = self.emit(IrInst::CtorCall {
+                dst: mask_init_d,
+                op: CtorOp::DynArrayNew,
+                args: vec![len_v, false_v],
+                arg_tys: vec![idx_ty.clone(), IrType::Bool],
+                ret_ty: mask_ty.clone(),
+            });
+
+            // Pass 1: evaluate `f(arr[i])` once per element, recording mask, count, and first_idx.
+            let p1_hdr = self.new_block();
+            let p1_body = self.new_block();
+            let p1_keep = self.new_block();
+            let p1_is_first = self.new_block();
+            let p1_not_first = self.new_block();
+            let p1_step = self.new_block();
+            let p1_done = self.new_block();
+
+            let i1 = self.add_block_param(p1_hdr, idx_ty.clone());
+            let mask1 = self.add_block_param(p1_hdr, mask_ty.clone());
+            let cnt1 = self.add_block_param(p1_hdr, idx_ty.clone());
+            let first1 = self.add_block_param(p1_hdr, idx_ty.clone());
+
+            self.terminate(IrTerminator::Jump {
+                target: p1_hdr,
+                args: vec![zero, mask_init, zero, zero],
+            });
+
+            self.switch_to(p1_hdr);
+            let c1_d = self.fresh_val();
+            let c1 = self.emit(IrInst::Cmp {
+                dst: c1_d,
+                op: IrCmpOp::Lt,
+                ty: idx_ty.clone(),
+                lhs: i1,
+                rhs: len_v,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: c1,
+                then_bb: p1_body,
+                then_args: Vec::new(),
+                else_bb: p1_done,
+                else_args: Vec::new(),
+            });
+
+            self.switch_to(p1_body);
+            let el1_d = self.fresh_val();
+            let el1 = self.emit(IrInst::IndexRead {
+                dst: el1_d,
+                receiver: recv_v,
+                recv_ty: recv_ty.clone(),
+                index: i1,
+                idx_ty: idx_ty.clone(),
+                elem_ty: elem_ty.clone(),
+            });
+            let pred_d = self.fresh_val();
+            let pred = self.emit(IrInst::CallIndirect {
+                slot: None,
+                mut_out: None,
+                dst: pred_d,
+                callee: func_v,
+                callee_ty: func_ty,
+                args: vec![el1],
+                arg_tys: vec![elem_ty.clone()],
+                ret_ty: IrType::Bool,
+            });
+            let next_mask_p = self.add_block_param(p1_step, mask_ty.clone());
+            let next_cnt_p = self.add_block_param(p1_step, idx_ty.clone());
+            let next_first_p = self.add_block_param(p1_step, idx_ty.clone());
+            self.terminate(IrTerminator::BrIf {
+                cond: pred,
+                then_bb: p1_keep,
+                then_args: Vec::new(),
+                else_bb: p1_step,
+                else_args: vec![mask1, cnt1, first1],
+            });
+
+            self.switch_to(p1_keep);
+            let mask_upd = self.fresh_val();
+            self.emit_raw(IrInst::IndexWrite {
+                new_recv: mask_upd,
+                receiver: mask1,
+                recv_ty: mask_ty.clone(),
+                index: i1,
+                idx_ty: idx_ty.clone(),
+                val: true_v,
+                val_ty: IrType::Bool,
+            });
+            let cnt_is_zero_d = self.fresh_val();
+            let cnt_is_zero = self.emit(IrInst::Cmp {
+                dst: cnt_is_zero_d,
+                op: IrCmpOp::Eq,
+                ty: idx_ty.clone(),
+                lhs: cnt1,
+                rhs: zero,
+            });
+            let cnt_inc_d = self.fresh_val();
+            let cnt_inc = self.emit(IrInst::Binary {
+                dst: cnt_inc_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: idx_ty.clone(),
+                lhs: cnt1,
+                rhs: one,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: cnt_is_zero,
+                then_bb: p1_is_first,
+                then_args: Vec::new(),
+                else_bb: p1_not_first,
+                else_args: Vec::new(),
+            });
+
+            self.switch_to(p1_is_first);
+            self.terminate(IrTerminator::Jump {
+                target: p1_step,
+                args: vec![mask_upd, cnt_inc, i1],
+            });
+
+            self.switch_to(p1_not_first);
+            self.terminate(IrTerminator::Jump {
+                target: p1_step,
+                args: vec![mask_upd, cnt_inc, first1],
+            });
+
+            self.switch_to(p1_step);
+            let i1_next_d = self.fresh_val();
+            let i1_next = self.emit(IrInst::Binary {
+                dst: i1_next_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: idx_ty.clone(),
+                lhs: i1,
+                rhs: one,
+            });
+            self.terminate(IrTerminator::Jump {
+                target: p1_hdr,
+                args: vec![i1_next, next_mask_p, next_cnt_p, next_first_p],
+            });
+
+            // Pass 2: if count == 0 return Array.empty(); else seed with arr[first1] and pack.
+            self.switch_to(p1_done);
+            let empty_bb = self.new_block();
+            let pack_init_bb = self.new_block();
+            let p2_hdr = self.new_block();
+            let p2_body = self.new_block();
+            let p2_write = self.new_block();
+            let p2_step = self.new_block();
+            let exit_bb = self.new_block();
+            let exit_out = self.add_block_param(exit_bb, result_ty.clone());
+
+            let none_kept_d = self.fresh_val();
+            let none_kept = self.emit(IrInst::Cmp {
+                dst: none_kept_d,
+                op: IrCmpOp::Eq,
+                ty: idx_ty.clone(),
+                lhs: cnt1,
+                rhs: zero,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: none_kept,
+                then_bb: empty_bb,
+                then_args: Vec::new(),
+                else_bb: pack_init_bb,
+                else_args: Vec::new(),
+            });
+
+            self.switch_to(empty_bb);
+            let emp_d = self.fresh_val();
+            let emp = self.emit(IrInst::CtorCall {
+                dst: emp_d,
+                op: CtorOp::DynArrayEmpty,
+                args: Vec::new(),
+                arg_tys: Vec::new(),
+                ret_ty: result_ty.clone(),
+            });
+            self.terminate(IrTerminator::Jump {
+                target: exit_bb,
+                args: vec![emp],
+            });
+
+            self.switch_to(pack_init_bb);
+            let first_val_d = self.fresh_val();
+            let first_val = self.emit(IrInst::IndexRead {
+                dst: first_val_d,
+                receiver: recv_v,
+                recv_ty: recv_ty.clone(),
+                index: first1,
+                idx_ty: idx_ty.clone(),
+                elem_ty: elem_ty.clone(),
+            });
+            let out_init_d = self.fresh_val();
+            let out_init = self.emit(IrInst::CtorCall {
+                dst: out_init_d,
+                op: CtorOp::DynArrayNew,
+                args: vec![cnt1, first_val],
+                arg_tys: vec![idx_ty.clone(), elem_ty.clone()],
+                ret_ty: result_ty.clone(),
+            });
+            let start_i2_d = self.fresh_val();
+            let start_i2 = self.emit(IrInst::Binary {
+                dst: start_i2_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: idx_ty.clone(),
+                lhs: first1,
+                rhs: one,
+            });
+
+            let i2 = self.add_block_param(p2_hdr, idx_ty.clone());
+            let w2 = self.add_block_param(p2_hdr, idx_ty.clone());
+            let out2 = self.add_block_param(p2_hdr, result_ty.clone());
+            self.terminate(IrTerminator::Jump {
+                target: p2_hdr,
+                args: vec![start_i2, one, out_init],
+            });
+
+            self.switch_to(p2_hdr);
+            let c2_d = self.fresh_val();
+            let c2 = self.emit(IrInst::Cmp {
+                dst: c2_d,
+                op: IrCmpOp::Lt,
+                ty: idx_ty.clone(),
+                lhs: i2,
+                rhs: len_v,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: c2,
+                then_bb: p2_body,
+                then_args: Vec::new(),
+                else_bb: exit_bb,
+                else_args: vec![out2],
+            });
+
+            self.switch_to(p2_body);
+            let kept_d = self.fresh_val();
+            let kept = self.emit(IrInst::IndexRead {
+                dst: kept_d,
+                receiver: mask1,
+                recv_ty: mask_ty,
+                index: i2,
+                idx_ty: idx_ty.clone(),
+                elem_ty: IrType::Bool,
+            });
+            let next_w2_p = self.add_block_param(p2_step, idx_ty.clone());
+            let next_out2_p = self.add_block_param(p2_step, result_ty.clone());
+            self.terminate(IrTerminator::BrIf {
+                cond: kept,
+                then_bb: p2_write,
+                then_args: Vec::new(),
+                else_bb: p2_step,
+                else_args: vec![w2, out2],
+            });
+
+            self.switch_to(p2_write);
+            let el2_d = self.fresh_val();
+            let el2 = self.emit(IrInst::IndexRead {
+                dst: el2_d,
+                receiver: recv_v,
+                recv_ty: recv_ty.clone(),
+                index: i2,
+                idx_ty: idx_ty.clone(),
+                elem_ty: elem_ty.clone(),
+            });
+            let out2_upd = self.fresh_val();
+            self.emit_raw(IrInst::IndexWrite {
+                new_recv: out2_upd,
+                receiver: out2,
+                recv_ty: result_ty.clone(),
+                index: w2,
+                idx_ty: idx_ty.clone(),
+                val: el2,
+                val_ty: elem_ty,
+            });
+            let w2_next_d = self.fresh_val();
+            let w2_next = self.emit(IrInst::Binary {
+                dst: w2_next_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: idx_ty.clone(),
+                lhs: w2,
+                rhs: one,
+            });
+            self.terminate(IrTerminator::Jump {
+                target: p2_step,
+                args: vec![w2_next, out2_upd],
+            });
+
+            self.switch_to(p2_step);
+            let i2_next_d = self.fresh_val();
+            let i2_next = self.emit(IrInst::Binary {
+                dst: i2_next_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: idx_ty,
+                lhs: i2,
+                rhs: one,
+            });
+            self.terminate(IrTerminator::Jump {
+                target: p2_hdr,
+                args: vec![i2_next, next_w2_p, next_out2_p],
+            });
+
+            self.switch_to(exit_bb);
+            return Some(exit_out);
+        }
 
         if let IrType::Range(kind @ (RangeKind::HalfOpen | RangeKind::Inclusive), Some(_)) =
             &recv_ty
         {
             let inclusive = *kind == RangeKind::Inclusive;
+            let idx_ty = IrType::Int(IntKind::Usize);
+            let mask_ty = IrType::DynArray(Box::new(IrType::Bool));
             let start_d = self.fresh_val();
             let start_v = self.emit(IrInst::RangeStart {
                 dst: start_d,
@@ -4821,362 +5282,352 @@ impl<'a> FnBuilder<'a> {
                 kind: *kind,
                 elem_ty: elem_ty.clone(),
             });
-            let one = self.emit_int_one(&elem_ty);
 
-            if !inclusive {
-                let hdr_bb = self.new_block();
-                let body_bb = self.new_block();
-                let keep_bb = self.new_block();
-                let skip_bb = self.new_block();
-                let step_bb = self.new_block();
-                let exit_bb = self.new_block();
-                let cur_p = self.add_block_param(hdr_bb, elem_ty.clone());
-                let out_p = self.add_block_param(hdr_bb, result_ty.clone());
-                let next_out_p = self.add_block_param(step_bb, result_ty.clone());
-                self.terminate(IrTerminator::Jump {
-                    target: hdr_bb,
-                    args: vec![start_v, init_out],
-                });
+            let empty_bb = self.new_block();
+            let non_empty_bb = self.new_block();
+            let exit_bb = self.new_block();
+            let exit_out = self.add_block_param(exit_bb, result_ty.clone());
 
-                self.switch_to(hdr_bb);
-                let cond_d = self.fresh_val();
-                let cond = self.emit(IrInst::Cmp {
-                    dst: cond_d,
-                    op: IrCmpOp::Lt,
-                    ty: elem_ty.clone(),
-                    lhs: cur_p,
-                    rhs: end_v,
-                });
-                self.terminate(IrTerminator::BrIf {
-                    cond,
-                    then_bb: body_bb,
-                    then_args: Vec::new(),
-                    else_bb: exit_bb,
-                    else_args: Vec::new(),
-                });
+            let enter_d = self.fresh_val();
+            let enter = self.emit(IrInst::Cmp {
+                dst: enter_d,
+                op: if inclusive { IrCmpOp::Le } else { IrCmpOp::Lt },
+                ty: elem_ty.clone(),
+                lhs: start_v,
+                rhs: end_v,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: enter,
+                then_bb: non_empty_bb,
+                then_args: Vec::new(),
+                else_bb: empty_bb,
+                else_args: Vec::new(),
+            });
 
-                self.switch_to(body_bb);
-                let keep_d = self.fresh_val();
-                let keep = self.emit(IrInst::CallIndirect {
-                    slot: None,
-                    mut_out: None,
-                    dst: keep_d,
-                    callee: func_v,
-                    callee_ty: func_ty,
-                    args: vec![cur_p],
-                    arg_tys: vec![elem_ty.clone()],
-                    ret_ty: IrType::Bool,
-                });
-                self.terminate(IrTerminator::BrIf {
-                    cond: keep,
-                    then_bb: keep_bb,
-                    then_args: Vec::new(),
-                    else_bb: skip_bb,
-                    else_args: Vec::new(),
-                });
+            self.switch_to(empty_bb);
+            let empty_d = self.fresh_val();
+            let empty_arr = self.emit(IrInst::CtorCall {
+                dst: empty_d,
+                op: CtorOp::DynArrayEmpty,
+                args: Vec::new(),
+                arg_tys: Vec::new(),
+                ret_ty: result_ty.clone(),
+            });
+            self.terminate(IrTerminator::Jump {
+                target: exit_bb,
+                args: vec![empty_arr],
+            });
 
-                self.switch_to(keep_bb);
-                let pr = self.fresh_val();
-                let pushed = self.fresh_val();
-                self.emit_raw(IrInst::MutMethod {
-                    dst: pr,
-                    new_recv: pushed,
-                    op: MutMethodOp::VecPush,
-                    receiver: out_p,
-                    recv_ty: result_ty.clone(),
-                    args: vec![cur_p],
-                    arg_tys: vec![elem_ty.clone()],
-                    ret_ty: IrType::Unit,
-                });
-                self.terminate(IrTerminator::Jump {
-                    target: step_bb,
-                    args: vec![pushed],
-                });
-
-                self.switch_to(skip_bb);
-                self.terminate(IrTerminator::Jump {
-                    target: step_bb,
-                    args: vec![out_p],
-                });
-
-                self.switch_to(step_bb);
-                let nc_d = self.fresh_val();
-                let next_cur = self.emit(IrInst::Binary {
-                    dst: nc_d,
-                    op: IrBinOp::Add,
-                    ty: elem_ty,
-                    lhs: cur_p,
-                    rhs: one,
-                    checked: false,
-                });
-                self.terminate(IrTerminator::Jump {
-                    target: hdr_bb,
-                    args: vec![next_cur, next_out_p],
-                });
-
-                self.switch_to(exit_bb);
-                return Some(out_p);
-            } else {
-                let body_bb = self.new_block();
-                let keep_bb = self.new_block();
-                let skip_bb = self.new_block();
-                let after_bb = self.new_block();
-                let step_bb = self.new_block();
-                let exit_bb = self.new_block();
-                let cur_p = self.add_block_param(body_bb, elem_ty.clone());
-                let out_p = self.add_block_param(body_bb, result_ty.clone());
-                let after_out_p = self.add_block_param(after_bb, result_ty.clone());
-                let exit_out = self.add_block_param(exit_bb, result_ty.clone());
-
-                let enter_d = self.fresh_val();
-                let enter = self.emit(IrInst::Cmp {
-                    dst: enter_d,
-                    op: IrCmpOp::Le,
-                    ty: elem_ty.clone(),
-                    lhs: start_v,
-                    rhs: end_v,
-                });
-                self.terminate(IrTerminator::BrIf {
-                    cond: enter,
-                    then_bb: body_bb,
-                    then_args: vec![start_v, init_out],
-                    else_bb: exit_bb,
-                    else_args: vec![init_out],
-                });
-
-                self.switch_to(body_bb);
-                let keep_d = self.fresh_val();
-                let keep = self.emit(IrInst::CallIndirect {
-                    slot: None,
-                    mut_out: None,
-                    dst: keep_d,
-                    callee: func_v,
-                    callee_ty: func_ty,
-                    args: vec![cur_p],
-                    arg_tys: vec![elem_ty.clone()],
-                    ret_ty: IrType::Bool,
-                });
-                self.terminate(IrTerminator::BrIf {
-                    cond: keep,
-                    then_bb: keep_bb,
-                    then_args: Vec::new(),
-                    else_bb: skip_bb,
-                    else_args: Vec::new(),
-                });
-
-                self.switch_to(keep_bb);
-                let pr = self.fresh_val();
-                let pushed = self.fresh_val();
-                self.emit_raw(IrInst::MutMethod {
-                    dst: pr,
-                    new_recv: pushed,
-                    op: MutMethodOp::VecPush,
-                    receiver: out_p,
-                    recv_ty: result_ty.clone(),
-                    args: vec![cur_p],
-                    arg_tys: vec![elem_ty.clone()],
-                    ret_ty: IrType::Unit,
-                });
-                self.terminate(IrTerminator::Jump {
-                    target: after_bb,
-                    args: vec![pushed],
-                });
-
-                self.switch_to(skip_bb);
-                self.terminate(IrTerminator::Jump {
-                    target: after_bb,
-                    args: vec![out_p],
-                });
-
-                self.switch_to(after_bb);
-                let done_d = self.fresh_val();
-                let at_end = self.emit(IrInst::Cmp {
-                    dst: done_d,
-                    op: IrCmpOp::Eq,
-                    ty: elem_ty.clone(),
-                    lhs: cur_p,
-                    rhs: end_v,
-                });
-                self.terminate(IrTerminator::BrIf {
-                    cond: at_end,
-                    then_bb: exit_bb,
-                    then_args: vec![after_out_p],
-                    else_bb: step_bb,
-                    else_args: Vec::new(),
-                });
-
-                self.switch_to(step_bb);
-                let nc_d = self.fresh_val();
-                let next_cur = self.emit(IrInst::Binary {
-                    dst: nc_d,
-                    op: IrBinOp::Add,
-                    ty: elem_ty,
-                    lhs: cur_p,
-                    rhs: one,
-                    checked: false,
-                });
-                self.terminate(IrTerminator::Jump {
-                    target: body_bb,
-                    args: vec![next_cur, after_out_p],
-                });
-
-                self.switch_to(exit_bb);
-                return Some(exit_out);
-            }
-        }
-
-        // Indexed collection: `[T; N]`, `Vec[T]`, `Bytes`
-        let idx_ty = IrType::Int(IntKind::Usize);
-        let len_v = match &recv_ty {
-            IrType::Array(_, n) => {
+            self.switch_to(non_empty_bb);
+            let len_v = self.emit_range_len_usize(start_v, end_v, &elem_ty, inclusive);
+            let zero = {
                 let d = self.fresh_val();
                 self.emit(IrInst::ConstUint {
                     dst: d,
                     ty: idx_ty.clone(),
-                    val: *n as u128,
+                    val: 0,
                 })
-            }
-            IrType::Vec(_) => {
+            };
+            let idx_one = self.emit_int_one(&idx_ty);
+            let elem_one = self.emit_int_one(&elem_ty);
+            let false_v = {
                 let d = self.fresh_val();
-                self.emit(IrInst::ReadMethod {
-                    dst: d,
-                    op: ReadMethodOp::VecLen,
-                    receiver: recv_v,
-                    recv_ty: recv_ty.clone(),
-                    args: Vec::new(),
-                    arg_tys: Vec::new(),
-                    ret_ty: idx_ty.clone(),
-                })
-            }
-            IrType::Bytes => {
+                self.emit(IrInst::ConstBool { dst: d, val: false })
+            };
+            let true_v = {
                 let d = self.fresh_val();
-                self.emit(IrInst::ReadMethod {
-                    dst: d,
-                    op: ReadMethodOp::BytesLen,
-                    receiver: recv_v,
-                    recv_ty: recv_ty.clone(),
-                    args: Vec::new(),
-                    arg_tys: Vec::new(),
-                    ret_ty: idx_ty.clone(),
-                })
-            }
-            _ => return Some(init_out),
-        };
-        let zero = {
-            let d = self.fresh_val();
-            self.emit(IrInst::ConstUint {
-                dst: d,
+                self.emit(IrInst::ConstBool { dst: d, val: true })
+            };
+            let mask_init_d = self.fresh_val();
+            let mask_init = self.emit(IrInst::CtorCall {
+                dst: mask_init_d,
+                op: CtorOp::DynArrayNew,
+                args: vec![len_v, false_v],
+                arg_tys: vec![idx_ty.clone(), IrType::Bool],
+                ret_ty: mask_ty.clone(),
+            });
+
+            // Pass 1: evaluate `pred(cur)` once per element, building `mask`, `count`, and `first_val`.
+            let p1_body = self.new_block();
+            let p1_keep = self.new_block();
+            let p1_is_first = self.new_block();
+            let p1_not_first = self.new_block();
+            let p1_after = self.new_block();
+            let p1_inc = self.new_block();
+            let p1_done = self.new_block();
+
+            let i1 = self.add_block_param(p1_body, idx_ty.clone());
+            let cur1 = self.add_block_param(p1_body, elem_ty.clone());
+            let mask1 = self.add_block_param(p1_body, mask_ty.clone());
+            let cnt1 = self.add_block_param(p1_body, idx_ty.clone());
+            let first1 = self.add_block_param(p1_body, elem_ty.clone());
+
+            let next_mask1_p = self.add_block_param(p1_after, mask_ty.clone());
+            let next_cnt1_p = self.add_block_param(p1_after, idx_ty.clone());
+            let next_first1_p = self.add_block_param(p1_after, elem_ty.clone());
+
+            let final_mask = self.add_block_param(p1_done, mask_ty.clone());
+            let final_cnt = self.add_block_param(p1_done, idx_ty.clone());
+            let final_first = self.add_block_param(p1_done, elem_ty.clone());
+
+            self.terminate(IrTerminator::Jump {
+                target: p1_body,
+                args: vec![zero, start_v, mask_init, zero, start_v],
+            });
+
+            self.switch_to(p1_body);
+            let keep_d = self.fresh_val();
+            let keep = self.emit(IrInst::CallIndirect {
+                slot: None,
+                mut_out: None,
+                dst: keep_d,
+                callee: func_v,
+                callee_ty: func_ty,
+                args: vec![cur1],
+                arg_tys: vec![elem_ty.clone()],
+                ret_ty: IrType::Bool,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: keep,
+                then_bb: p1_keep,
+                then_args: Vec::new(),
+                else_bb: p1_after,
+                else_args: vec![mask1, cnt1, first1],
+            });
+
+            self.switch_to(p1_keep);
+            let mask_upd = self.fresh_val();
+            self.emit_raw(IrInst::IndexWrite {
+                new_recv: mask_upd,
+                receiver: mask1,
+                recv_ty: mask_ty.clone(),
+                index: i1,
+                idx_ty: idx_ty.clone(),
+                val: true_v,
+                val_ty: IrType::Bool,
+            });
+            let cnt_inc_d = self.fresh_val();
+            let cnt_inc = self.emit(IrInst::Binary {
+                dst: cnt_inc_d,
+                op: IrBinOp::Add,
+                checked: false,
                 ty: idx_ty.clone(),
-                val: 0,
-            })
-        };
-        let one = self.emit_int_one(&idx_ty);
+                lhs: cnt1,
+                rhs: idx_one,
+            });
+            let is_zero_d = self.fresh_val();
+            let is_zero = self.emit(IrInst::Cmp {
+                dst: is_zero_d,
+                op: IrCmpOp::Eq,
+                ty: idx_ty.clone(),
+                lhs: cnt1,
+                rhs: zero,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: is_zero,
+                then_bb: p1_is_first,
+                then_args: Vec::new(),
+                else_bb: p1_not_first,
+                else_args: Vec::new(),
+            });
 
-        let hdr_bb = self.new_block();
-        let body_bb = self.new_block();
-        let keep_bb = self.new_block();
-        let skip_bb = self.new_block();
-        let step_bb = self.new_block();
-        let exit_bb = self.new_block();
-        let i_p = self.add_block_param(hdr_bb, idx_ty.clone());
-        let out_p = self.add_block_param(hdr_bb, result_ty.clone());
-        let next_out_p = self.add_block_param(step_bb, result_ty.clone());
+            self.switch_to(p1_is_first);
+            self.terminate(IrTerminator::Jump {
+                target: p1_after,
+                args: vec![mask_upd, cnt_inc, cur1],
+            });
 
-        self.terminate(IrTerminator::Jump {
-            target: hdr_bb,
-            args: vec![zero, init_out],
-        });
+            self.switch_to(p1_not_first);
+            self.terminate(IrTerminator::Jump {
+                target: p1_after,
+                args: vec![mask_upd, cnt_inc, first1],
+            });
 
-        self.switch_to(hdr_bb);
-        let cond_d = self.fresh_val();
-        let cond = self.emit(IrInst::Cmp {
-            dst: cond_d,
-            op: IrCmpOp::Lt,
-            ty: idx_ty.clone(),
-            lhs: i_p,
-            rhs: len_v,
-        });
-        self.terminate(IrTerminator::BrIf {
-            cond,
-            then_bb: body_bb,
-            then_args: Vec::new(),
-            else_bb: exit_bb,
-            else_args: Vec::new(),
-        });
+            self.switch_to(p1_after);
+            let i1_next_d = self.fresh_val();
+            let i1_next = self.emit(IrInst::Binary {
+                dst: i1_next_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: idx_ty.clone(),
+                lhs: i1,
+                rhs: idx_one,
+            });
+            let p1_cont_d = self.fresh_val();
+            let p1_cont = self.emit(IrInst::Cmp {
+                dst: p1_cont_d,
+                op: IrCmpOp::Lt,
+                ty: idx_ty.clone(),
+                lhs: i1_next,
+                rhs: len_v,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: p1_cont,
+                then_bb: p1_inc,
+                then_args: Vec::new(),
+                else_bb: p1_done,
+                else_args: vec![next_mask1_p, next_cnt1_p, next_first1_p],
+            });
 
-        self.switch_to(body_bb);
-        let elem_d = self.fresh_val();
-        let elem = self.emit(IrInst::IndexRead {
-            dst: elem_d,
-            receiver: recv_v,
-            recv_ty,
-            index: i_p,
-            idx_ty: idx_ty.clone(),
-            elem_ty: elem_ty.clone(),
-        });
-        let keep_d = self.fresh_val();
-        let keep = self.emit(IrInst::CallIndirect {
-            slot: None,
-            mut_out: None,
-            dst: keep_d,
-            callee: func_v,
-            callee_ty: func_ty,
-            args: vec![elem],
-            arg_tys: vec![elem_ty.clone()],
-            ret_ty: IrType::Bool,
-        });
-        self.terminate(IrTerminator::BrIf {
-            cond: keep,
-            then_bb: keep_bb,
-            then_args: Vec::new(),
-            else_bb: skip_bb,
-            else_args: Vec::new(),
-        });
+            self.switch_to(p1_inc);
+            let cur1_next_d = self.fresh_val();
+            let cur1_next = self.emit(IrInst::Binary {
+                dst: cur1_next_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: elem_ty.clone(),
+                lhs: cur1,
+                rhs: elem_one,
+            });
+            self.terminate(IrTerminator::Jump {
+                target: p1_body,
+                args: vec![i1_next, cur1_next, next_mask1_p, next_cnt1_p, next_first1_p],
+            });
 
-        self.switch_to(keep_bb);
-        let pr = self.fresh_val();
-        let pushed = self.fresh_val();
-        self.emit_raw(IrInst::MutMethod {
-            dst: pr,
-            new_recv: pushed,
-            op: MutMethodOp::VecPush,
-            receiver: out_p,
-            recv_ty: result_ty.clone(),
-            args: vec![elem],
-            arg_tys: vec![elem_ty],
-            ret_ty: IrType::Unit,
-        });
-        self.terminate(IrTerminator::Jump {
-            target: step_bb,
-            args: vec![pushed],
-        });
+            // Pass 2: if `final_cnt == 0` return empty; else allocate `Array.new(final_cnt, final_first)` and pack.
+            self.switch_to(p1_done);
+            let p2_init_bb = self.new_block();
+            let none_kept_d = self.fresh_val();
+            let none_kept = self.emit(IrInst::Cmp {
+                dst: none_kept_d,
+                op: IrCmpOp::Eq,
+                ty: idx_ty.clone(),
+                lhs: final_cnt,
+                rhs: zero,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: none_kept,
+                then_bb: empty_bb,
+                then_args: Vec::new(),
+                else_bb: p2_init_bb,
+                else_args: Vec::new(),
+            });
 
-        self.switch_to(skip_bb);
-        self.terminate(IrTerminator::Jump {
-            target: step_bb,
-            args: vec![out_p],
-        });
+            self.switch_to(p2_init_bb);
+            let out_init_d = self.fresh_val();
+            let out_init = self.emit(IrInst::CtorCall {
+                dst: out_init_d,
+                op: CtorOp::DynArrayNew,
+                args: vec![final_cnt, final_first],
+                arg_tys: vec![idx_ty.clone(), elem_ty.clone()],
+                ret_ty: result_ty.clone(),
+            });
 
-        self.switch_to(step_bb);
-        let ni_d = self.fresh_val();
-        let next_i = self.emit(IrInst::Binary {
-            dst: ni_d,
-            op: IrBinOp::Add,
-            ty: idx_ty,
-            lhs: i_p,
-            rhs: one,
-            checked: false,
-        });
-        self.terminate(IrTerminator::Jump {
-            target: hdr_bb,
-            args: vec![next_i, next_out_p],
-        });
+            let p2_body = self.new_block();
+            let p2_write = self.new_block();
+            let p2_after = self.new_block();
+            let p2_inc = self.new_block();
+            let i2 = self.add_block_param(p2_body, idx_ty.clone());
+            let cur2 = self.add_block_param(p2_body, elem_ty.clone());
+            let w2 = self.add_block_param(p2_body, idx_ty.clone());
+            let out2 = self.add_block_param(p2_body, result_ty.clone());
+            let next_w2_p = self.add_block_param(p2_after, idx_ty.clone());
+            let next_out2_p = self.add_block_param(p2_after, result_ty.clone());
 
-        self.switch_to(exit_bb);
-        Some(out_p)
+            self.terminate(IrTerminator::Jump {
+                target: p2_body,
+                args: vec![zero, start_v, zero, out_init],
+            });
+
+            self.switch_to(p2_body);
+            let m2_d = self.fresh_val();
+            let m2 = self.emit(IrInst::IndexRead {
+                dst: m2_d,
+                receiver: final_mask,
+                recv_ty: mask_ty,
+                index: i2,
+                idx_ty: idx_ty.clone(),
+                elem_ty: IrType::Bool,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: m2,
+                then_bb: p2_write,
+                then_args: Vec::new(),
+                else_bb: p2_after,
+                else_args: vec![w2, out2],
+            });
+
+            self.switch_to(p2_write);
+            let out2_upd = self.fresh_val();
+            self.emit_raw(IrInst::IndexWrite {
+                new_recv: out2_upd,
+                receiver: out2,
+                recv_ty: result_ty.clone(),
+                index: w2,
+                idx_ty: idx_ty.clone(),
+                val: cur2,
+                val_ty: elem_ty.clone(),
+            });
+            let w2_next_d = self.fresh_val();
+            let w2_next = self.emit(IrInst::Binary {
+                dst: w2_next_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: idx_ty.clone(),
+                lhs: w2,
+                rhs: idx_one,
+            });
+            self.terminate(IrTerminator::Jump {
+                target: p2_after,
+                args: vec![w2_next, out2_upd],
+            });
+
+            self.switch_to(p2_after);
+            let i2_next_d = self.fresh_val();
+            let i2_next = self.emit(IrInst::Binary {
+                dst: i2_next_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: idx_ty.clone(),
+                lhs: i2,
+                rhs: idx_one,
+            });
+            let p2_cont_d = self.fresh_val();
+            let p2_cont = self.emit(IrInst::Cmp {
+                dst: p2_cont_d,
+                op: IrCmpOp::Lt,
+                ty: idx_ty,
+                lhs: i2_next,
+                rhs: len_v,
+            });
+            self.terminate(IrTerminator::BrIf {
+                cond: p2_cont,
+                then_bb: p2_inc,
+                then_args: Vec::new(),
+                else_bb: exit_bb,
+                else_args: vec![next_out2_p],
+            });
+
+            self.switch_to(p2_inc);
+            let cur2_next_d = self.fresh_val();
+            let cur2_next = self.emit(IrInst::Binary {
+                dst: cur2_next_d,
+                op: IrBinOp::Add,
+                checked: false,
+                ty: elem_ty,
+                lhs: cur2,
+                rhs: elem_one,
+            });
+            self.terminate(IrTerminator::Jump {
+                target: p2_body,
+                args: vec![i2_next, cur2_next, next_w2_p, next_out2_p],
+            });
+
+            self.switch_to(exit_bb);
+            return Some(exit_out);
+        }
+
+        let empty_d = self.fresh_val();
+        Some(self.emit(IrInst::CtorCall {
+            dst: empty_d,
+            op: CtorOp::DynArrayEmpty,
+            args: Vec::new(),
+            arg_tys: Vec::new(),
+            ret_ty: result_ty.clone(),
+        }))
     }
 
-    /// Lowers `.fold(init, f)` on `[T; N]`, `Vec[T]`, `Bytes`, or bounded `Range[T]` -> `Acc`.
+    /// Lowers `.fold(init, f)` on `[T; N]`, `Array[T]`, or bounded `Range[T]` -> `Acc`.
     ///
     /// Threads the accumulator SSA value through the loop header and returns the final
     /// accumulator from the exit block (with overflow-safe handling for inclusive ranges).
@@ -5353,11 +5804,11 @@ impl<'a> FnBuilder<'a> {
                 });
                 ((**e).clone(), lv)
             }
-            IrType::Vec(e) => {
+            IrType::DynArray(e) => {
                 let d = self.fresh_val();
                 let lv = self.emit(IrInst::ReadMethod {
                     dst: d,
-                    op: ReadMethodOp::VecLen,
+                    op: ReadMethodOp::DynArrayLen,
                     receiver: recv_v,
                     recv_ty: recv_ty.clone(),
                     args: Vec::new(),
@@ -5365,19 +5816,6 @@ impl<'a> FnBuilder<'a> {
                     ret_ty: idx_ty.clone(),
                 });
                 ((**e).clone(), lv)
-            }
-            IrType::Bytes => {
-                let d = self.fresh_val();
-                let lv = self.emit(IrInst::ReadMethod {
-                    dst: d,
-                    op: ReadMethodOp::BytesLen,
-                    receiver: recv_v,
-                    recv_ty: recv_ty.clone(),
-                    args: Vec::new(),
-                    arg_tys: Vec::new(),
-                    ret_ty: idx_ty.clone(),
-                });
-                (IrType::Int(IntKind::U8), lv)
             }
             _ => return Some(init_v),
         };

@@ -29,7 +29,7 @@ fn test_invalid_frames() {
     let v: Sample = {code: 0, name: "payload"}
     let bytes = framed.to_value(v)?
     for i in 0..bytes.len() {
-        let short = bytes.slice(0..i)?
+        let short = bytes.slice(0..i)
         match framed.from_value[Sample](short) {
             #FrameError(_) => ()
             #Ok(_) => { return testing.fail("truncated frame accepted") }
@@ -41,17 +41,17 @@ fn test_invalid_frames() {
 opaque type PacketId = u64
 
 impl ToWire for PacketId {
-    fn pack(self) -> Bytes {
-        let mut bytes = Bytes.with_capacity(8)
+    fn pack(self) -> Array[u8] {
+        let mut bytes = Buffer.with_capacity(8)
         bytes.write_u64_be(self.inner())
-        bytes
+        bytes.to_array()
     }
 }
 
 impl FromWire for PacketId {
-    fn unpack(raw: Bytes) -> [#Ok(Self) | #FrameError(Str)] {
+    fn unpack(raw: Array[u8]) -> [#Ok(Self) | #FrameError(Str)] {
         if raw.len() != 8 { return #FrameError("invalid id length") }
-        match raw.read_u64_be(0) {
+        match Buffer.from(raw).read_u64_be(0) {
             #Ok(n) => #Ok(PacketId(n))
             #OutOfBounds => #FrameError("invalid id")
         }
@@ -75,7 +75,7 @@ fn test_binary_record_stress() {
     #Ok(())
 }
 
-fn frame_error(bytes: Bytes, expected: Str) -> [#Ok(()) | #Fail(Str)] {
+fn frame_error(bytes: Array[u8], expected: Str) -> [#Ok(()) | #Fail(Str)] {
     match framed.from_value[Sample](bytes) {
         #FrameError(e) => testing.assert_eq(e, expected)
         #Ok(_) => testing.fail("invalid frame accepted")

@@ -15,7 +15,7 @@ Blowfish lowers `extern "C"` imports and `pub extern "C" fn` exports **directly 
 | `[T; N]` (`N > 0`, inside `repr(C)`) | `T[N]` | `[T; N]` | Inline C layout even when `> 32` bytes |
 
 - `p: T` passes by value per platform C ABI; `ref p: T` passes `const T *` zero-copy; `mut p: T` passes `T *` with CoW isolation for aliases.
-- Reference-counted types (`Str`, `Bytes`, `Vec`, `Map`, `Weak`, closures) cannot cross `extern "C"` directly — use [Rust crate interop](rust.md) for managed buffers.
+- Reference-counted types (`Str`, `Array[T]`, `Vec`, `Map`, `Buffer`, `Weak`, closures) cannot cross `extern "C"` directly — use [Rust crate interop](rust.md) for managed buffers.
 
 ## Exporting a Static Library (`bf build --staticlib`)
 

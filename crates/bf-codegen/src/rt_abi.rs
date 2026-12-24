@@ -167,134 +167,6 @@ pub struct RuntimeFuncs {
     /// Parses a `Str` into an integer written via out-pointer, returning `1` on success (`bf_rt_int_parse`).
     pub int_parse: FuncId,
 
-    // Bytes view and buffer operations.
-    /// Initializes an empty `Bytes` view (`bf_rt_bytes_new`).
-    pub bytes_new: FuncId,
-    /// Initializes an empty `Bytes` view backed by a buffer with reserved capacity (`bf_rt_bytes_with_capacity`).
-    pub bytes_with_capacity: FuncId,
-    /// Consumes an owned buffer zero-copy into a `Bytes` view (`bf_rt_bytes_from_buf_owned`).
-    pub bytes_from_buf_owned: FuncId,
-    /// Copies a `Bytes` slice into an exact-size unique buffer starting at offset 0 (`bf_rt_bytes_compact`).
-    pub bytes_compact: FuncId,
-    /// Fallibly reads a byte at `idx`, writing it to an out-pointer and returning `1` on success (`bf_rt_bytes_get`).
-    pub bytes_get: FuncId,
-    /// Reads a byte at `idx`, panicking if out of bounds (`bf_rt_bytes_index`).
-    pub bytes_index: FuncId,
-    /// Sets a byte at `idx` with copy-on-write uniqueness enforcement (`bf_rt_bytes_set`).
-    pub bytes_set: FuncId,
-    /// Appends a single byte with copy-on-write uniqueness enforcement (`bf_rt_bytes_push`).
-    pub bytes_push: FuncId,
-    /// Appends all bytes from another `Bytes` view (`bf_rt_bytes_append`).
-    pub bytes_append: FuncId,
-    /// Clears a `Bytes` view to length 0 (`bf_rt_bytes_clear`).
-    pub bytes_clear: FuncId,
-    /// Truncates a `Bytes` view to at most the specified length (`bf_rt_bytes_truncate`).
-    pub bytes_truncate: FuncId,
-    /// Fallibly reads a big-endian `u16` at an offset (`bf_rt_bytes_read_u16_be`).
-    pub bytes_read_u16_be: FuncId,
-    /// Fallibly reads a little-endian `u16` at an offset (`bf_rt_bytes_read_u16_le`).
-    pub bytes_read_u16_le: FuncId,
-    /// Fallibly reads a big-endian `u32` at an offset (`bf_rt_bytes_read_u32_be`).
-    pub bytes_read_u32_be: FuncId,
-    /// Fallibly reads a little-endian `u32` at an offset (`bf_rt_bytes_read_u32_le`).
-    pub bytes_read_u32_le: FuncId,
-    /// Fallibly reads a big-endian `u64` at an offset (`bf_rt_bytes_read_u64_be`).
-    pub bytes_read_u64_be: FuncId,
-    /// Fallibly reads a little-endian `u64` at an offset (`bf_rt_bytes_read_u64_le`).
-    pub bytes_read_u64_le: FuncId,
-    /// Fallibly reads a big-endian `f32` at an offset (`bf_rt_bytes_read_f32_be`).
-    pub bytes_read_f32_be: FuncId,
-    /// Fallibly reads a little-endian `f32` at an offset (`bf_rt_bytes_read_f32_le`).
-    pub bytes_read_f32_le: FuncId,
-    /// Fallibly reads a big-endian `f64` at an offset (`bf_rt_bytes_read_f64_be`).
-    pub bytes_read_f64_be: FuncId,
-    /// Fallibly reads a little-endian `f64` at an offset (`bf_rt_bytes_read_f64_le`).
-    pub bytes_read_f64_le: FuncId,
-    /// Appends a big-endian `u16` (`bf_rt_bytes_write_u16_be`).
-    pub bytes_write_u16_be: FuncId,
-    /// Appends a little-endian `u16` (`bf_rt_bytes_write_u16_le`).
-    pub bytes_write_u16_le: FuncId,
-    /// Appends a big-endian `u32` (`bf_rt_bytes_write_u32_be`).
-    pub bytes_write_u32_be: FuncId,
-    /// Appends a little-endian `u32` (`bf_rt_bytes_write_u32_le`).
-    pub bytes_write_u32_le: FuncId,
-    /// Appends a big-endian `u64` (`bf_rt_bytes_write_u64_be`).
-    pub bytes_write_u64_be: FuncId,
-    /// Appends a little-endian `u64` (`bf_rt_bytes_write_u64_le`).
-    pub bytes_write_u64_le: FuncId,
-    /// Compares two `Bytes` views for byte-wise equality (`bf_rt_bytes_eq`).
-    pub bytes_eq: FuncId,
-    /// Computes the SipHash of a `Bytes` view (`bf_rt_bytes_hash`).
-    pub bytes_hash: FuncId,
-    /// Formats a `Bytes` view as a Blowfish `Str` (`bf_rt_bytes_to_str`).
-    pub bytes_to_str: FuncId,
-
-    // Generic Vec operations (parameterized by element `TypeOps`).
-    /// Allocates an empty `Vec` (`bf_rt_vec_new`).
-    pub vec_new: FuncId,
-    /// Allocates an empty `Vec` with reserved element capacity (`bf_rt_vec_with_capacity`).
-    pub vec_with_capacity: FuncId,
-    /// Returns the element count of a `Vec` (`bf_rt_vec_len`).
-    pub vec_len: FuncId,
-    /// Returns the allocated element capacity of a `Vec` (`bf_rt_vec_cap`).
-    pub vec_cap: FuncId,
-    /// Decrements a `Vec`'s reference count and drops elements when freed (`bf_rt_vec_drop`).
-    pub vec_drop: FuncId,
-    /// Appends an element to a `Vec` with copy-on-write uniqueness (`bf_rt_vec_push`).
-    pub vec_push: FuncId,
-    /// Pops the last element into an out-pointer, returning `1` if non-empty (`bf_rt_vec_pop`).
-    pub vec_pop: FuncId,
-    /// Removes the element at an index by swapping with the last element (`bf_rt_vec_swap_remove`).
-    pub vec_swap_remove: FuncId,
-    /// Drops all elements and resets length to 0 (`bf_rt_vec_clear`).
-    pub vec_clear: FuncId,
-    /// Shrinks a `Vec`'s backing capacity to match its length (`bf_rt_vec_shrink_to_fit`).
-    pub vec_shrink_to_fit: FuncId,
-    /// Fallibly clones an element at an index into an out-pointer (`bf_rt_vec_get`).
-    pub vec_get: FuncId,
-    /// Clones an element at an index into an out-pointer, panicking if out of bounds (`bf_rt_vec_index`).
-    pub vec_index: FuncId,
-    /// Replaces the element at an index with copy-on-write uniqueness (`bf_rt_vec_set`).
-    pub vec_set: FuncId,
-    /// Moves an element out of a slot for in-place `mut` access, paired with `vec_restore` (`bf_rt_vec_take`).
-    pub vec_take: FuncId,
-    /// Moves a potentially updated element back into a slot previously opened by `vec_take` (`bf_rt_vec_restore`).
-    pub vec_restore: FuncId,
-    /// Compares two `Vec` values for element-wise equality (`bf_rt_vec_eq`).
-    pub vec_eq: FuncId,
-    /// Hashes a `Vec` over its elements (`bf_rt_vec_hash`).
-    pub vec_hash: FuncId,
-    /// Formats a `Vec` as a Blowfish `Str` (`bf_rt_vec_to_str`).
-    pub vec_to_str: FuncId,
-
-    // Generic Map operations (parameterized by key/value `TypeOps`).
-    /// Allocates an empty `Map` (`bf_rt_map_new`).
-    pub map_new: FuncId,
-    /// Returns the entry count of a `Map` (`bf_rt_map_len`).
-    pub map_len: FuncId,
-    /// Decrements a `Map`'s reference count and drops entries when freed (`bf_rt_map_drop`).
-    pub map_drop: FuncId,
-    /// Inserts or replaces a key-value entry with copy-on-write uniqueness (`bf_rt_map_insert`).
-    pub map_insert: FuncId,
-    /// Removes a key's entry, writing the removed value to an out-pointer if present (`bf_rt_map_remove`).
-    pub map_remove: FuncId,
-    /// Fallibly looks up a key and copies its value into an out-pointer (`bf_rt_map_get`).
-    pub map_get: FuncId,
-    /// Specialized fast-path lookup for `Bytes` keys mapped to plain 64-bit integer values (`bf_rt_map_get_bytes_word`).
-    pub map_get_bytes_word: FuncId,
-    /// Reports whether a key exists in a `Map` (`bf_rt_map_contains_key`).
-    pub map_contains_key: FuncId,
-    /// Looks up a key and writes its value to an out-pointer, panicking if missing (`bf_rt_map_index`).
-    pub map_index: FuncId,
-    /// Removes all entries from a `Map` (`bf_rt_map_clear`).
-    pub map_clear: FuncId,
-    /// Compares two `Map` values for structural equality (`bf_rt_map_eq`).
-    pub map_eq: FuncId,
-    /// Computes an order-independent hash of a `Map` (`bf_rt_map_hash`).
-    pub map_hash: FuncId,
-    /// Formats a `Map` as a Blowfish `Str` (`bf_rt_map_to_str`).
-    pub map_to_str: FuncId,
-
     // RawVal cells and Functional But In-Place (FBIP) reuse hooks.
     /// Allocates a new `RawVal` cell containing the value in `slot` (`bf_rt_rawval_alloc`).
     pub rawval_alloc: FuncId,
@@ -345,9 +217,7 @@ pub struct RuntimeFuncs {
     /// Writes to a boxed array element with copy-on-write cloning when shared (`bf_rt_boxed_array_cow_write`).
     pub boxed_array_cow_write: FuncId,
 
-    // Sprint 4 arrays, `Bytes.from([u8; N])`, closures, and startup (declared after user fns).
-    /// Copies raw bytes from a pointer/length pair into a fresh unique `Bytes` view (`bf_rt_bytes_from_raw`).
-    pub bytes_from_raw: FuncId,
+    // Sprint 4 arrays, closures, and startup (declared after user fns).
     /// Allocates a boxed array filled by cloning a prototype element (`bf_rt_boxed_array_repeat`).
     pub boxed_array_repeat: FuncId,
     /// Allocates a boxed array from a sub-slice of an existing array (`bf_rt_boxed_array_slice`).
@@ -358,6 +228,38 @@ pub struct RuntimeFuncs {
     pub fn_to_str: FuncId,
     /// Initializes process-global runtime state such as the SipHash seed (`bf_rt_init`).
     pub rt_init: FuncId,
+
+    // Runtime-sized `Array[T]` and FBIP array reuse helpers (appended after `rt_init` to preserve existing FuncIds).
+    /// Returns the immortal empty `Array[T]` sentinel (`bf_rt_array_empty`).
+    pub array_empty: FuncId,
+    /// Allocates a length-`len` `Array[T]` filled with a prototype value (`bf_rt_array_new`).
+    pub array_new: FuncId,
+    /// Copies elements from a raw fixed-size array buffer into a new `Array[T]` (`bf_rt_array_from_raw`).
+    pub array_from_raw: FuncId,
+    /// Returns the element count of an `Array[T]` (`bf_rt_array_len`).
+    pub array_len: FuncId,
+    /// Decrements an `Array[T]`'s RC and drops its elements on zero (`bf_rt_array_drop`).
+    pub array_drop: FuncId,
+    /// Fallibly copies an `Array[T]` element into an out-slot (`bf_rt_array_get`).
+    pub array_get: FuncId,
+    /// Bounds-checked `Array[T]` element read (`bf_rt_array_index`).
+    pub array_index: FuncId,
+    /// Slices an `Array[T]` range into a fresh `Array[T]` (`bf_rt_array_slice`).
+    pub array_slice: FuncId,
+    /// Moves an element out of a unique `Array[T]` slot for nested `mut` access (`bf_rt_array_take`).
+    pub array_take: FuncId,
+    /// Restores an owned element back into a vacated `Array[T]` slot (`bf_rt_array_restore`).
+    pub array_restore: FuncId,
+    /// FBIP `DropReuse` prepare for `Array[T]` assignment (`bf_rt_array_reuse_prepare`).
+    pub array_reuse_prepare: FuncId,
+    /// FBIP `AllocReuseArray` write for `Array[T]` assignment (`bf_rt_array_write_reuse`).
+    pub array_write_reuse: FuncId,
+    /// FBIP `DropReuse` prepare for heap-boxed `[T; N]` assignment (`bf_rt_boxed_array_reuse_prepare`).
+    pub boxed_array_reuse_prepare: FuncId,
+    /// FBIP `AllocReuseArray` write for heap-boxed `[T; N]` assignment (`bf_rt_boxed_array_write_reuse`).
+    pub boxed_array_write_reuse: FuncId,
+    /// Copies a `Str`'s UTF-8 payload into an `Array[u8]` (`bf_rt_str_as_bytes`).
+    pub str_as_bytes: FuncId,
 }
 
 /// Registers every `libbf_rt` C-ABI symbol pointer with a Cranelift [`JITBuilder`].
@@ -463,70 +365,6 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     // Registered eagerly for JIT resolution, but declared lazily via `declare_float_parse`.
     sym!(bf_rt_float_parse);
 
-    sym!(bf_rt_bytes_new);
-    sym!(bf_rt_bytes_with_capacity);
-    sym!(bf_rt_bytes_from_buf_owned);
-    sym!(bf_rt_bytes_compact);
-    sym!(bf_rt_bytes_get);
-    sym!(bf_rt_bytes_index);
-    sym!(bf_rt_bytes_set);
-    sym!(bf_rt_bytes_push);
-    sym!(bf_rt_bytes_append);
-    sym!(bf_rt_bytes_clear);
-    sym!(bf_rt_bytes_truncate);
-    sym!(bf_rt_bytes_read_u16_be);
-    sym!(bf_rt_bytes_read_u16_le);
-    sym!(bf_rt_bytes_read_u32_be);
-    sym!(bf_rt_bytes_read_u32_le);
-    sym!(bf_rt_bytes_read_u64_be);
-    sym!(bf_rt_bytes_read_u64_le);
-    sym!(bf_rt_bytes_read_f32_be);
-    sym!(bf_rt_bytes_read_f32_le);
-    sym!(bf_rt_bytes_read_f64_be);
-    sym!(bf_rt_bytes_read_f64_le);
-    sym!(bf_rt_bytes_write_u16_be);
-    sym!(bf_rt_bytes_write_u16_le);
-    sym!(bf_rt_bytes_write_u32_be);
-    sym!(bf_rt_bytes_write_u32_le);
-    sym!(bf_rt_bytes_write_u64_be);
-    sym!(bf_rt_bytes_write_u64_le);
-    sym!(bf_rt_bytes_eq);
-    sym!(bf_rt_bytes_hash);
-    sym!(bf_rt_bytes_to_str);
-
-    sym!(bf_rt_vec_new);
-    sym!(bf_rt_vec_with_capacity);
-    sym!(bf_rt_vec_len);
-    sym!(bf_rt_vec_cap);
-    sym!(bf_rt_vec_drop);
-    sym!(bf_rt_vec_push);
-    sym!(bf_rt_vec_pop);
-    sym!(bf_rt_vec_swap_remove);
-    sym!(bf_rt_vec_clear);
-    sym!(bf_rt_vec_shrink_to_fit);
-    sym!(bf_rt_vec_get);
-    sym!(bf_rt_vec_index);
-    sym!(bf_rt_vec_set);
-    sym!(bf_rt_vec_take);
-    sym!(bf_rt_vec_restore);
-    sym!(bf_rt_vec_eq);
-    sym!(bf_rt_vec_hash);
-    sym!(bf_rt_vec_to_str);
-
-    sym!(bf_rt_map_new);
-    sym!(bf_rt_map_len);
-    sym!(bf_rt_map_drop);
-    sym!(bf_rt_map_insert);
-    sym!(bf_rt_map_remove);
-    sym!(bf_rt_map_get);
-    sym!(bf_rt_map_get_bytes_word);
-    sym!(bf_rt_map_contains_key);
-    sym!(bf_rt_map_index);
-    sym!(bf_rt_map_clear);
-    sym!(bf_rt_map_eq);
-    sym!(bf_rt_map_hash);
-    sym!(bf_rt_map_to_str);
-
     sym!(bf_rt_rawval_alloc);
     sym!(bf_rt_rawval_alloc_reuse);
     sym!(bf_rt_rawval_drop_reuse);
@@ -551,12 +389,27 @@ pub fn register_runtime_symbols(builder: &mut JITBuilder) {
     sym!(bf_rt_boxed_variant_drop_reuse);
     sym!(bf_rt_array_oob_trap);
     sym!(bf_rt_boxed_array_cow_write);
-    sym!(bf_rt_bytes_from_raw);
     sym!(bf_rt_boxed_array_repeat);
     sym!(bf_rt_boxed_array_slice);
     sym!(bf_rt_closure_drop);
     sym!(bf_rt_fn_to_str);
     sym!(bf_rt_init);
+
+    sym!(bf_rt_array_empty);
+    sym!(bf_rt_array_new);
+    sym!(bf_rt_array_from_raw);
+    sym!(bf_rt_array_len);
+    sym!(bf_rt_array_drop);
+    sym!(bf_rt_array_get);
+    sym!(bf_rt_array_index);
+    sym!(bf_rt_array_slice);
+    sym!(bf_rt_array_take);
+    sym!(bf_rt_array_restore);
+    sym!(bf_rt_array_reuse_prepare);
+    sym!(bf_rt_array_write_reuse);
+    sym!(bf_rt_boxed_array_reuse_prepare);
+    sym!(bf_rt_boxed_array_write_reuse);
+    sym!(bf_rt_str_as_bytes);
 }
 
 /// Lazily declares `bf_rt_float_parse` (`(ptr, ptr) -> i8`) in `module`.
@@ -788,76 +641,6 @@ where
         str_from_utf8: decl_ext(module, "bf_rt_str_from_utf8", c_conv, &[p, p, p, p, p], &[I8])?,
         int_parse: decl_ext(module, "bf_rt_int_parse", c_conv, &[p, p], &[I8])?,
 
-        bytes_new: decl_ext(module, "bf_rt_bytes_new", c_conv, &[p], &[])?,
-        bytes_with_capacity: decl_ext(module, "bf_rt_bytes_with_capacity", c_conv, &[p, p], &[])?,
-        bytes_from_buf_owned: decl_ext(module, "bf_rt_bytes_from_buf_owned", c_conv, &[p, p], &[])?,
-        bytes_compact: decl_ext(module, "bf_rt_bytes_compact", c_conv, &[p, p], &[])?,
-        bytes_get: decl_ext(module, "bf_rt_bytes_get", c_conv, &[p, p, p], &[I8])?,
-        bytes_index: decl_ext(module, "bf_rt_bytes_index", c_conv, &[p, p], &[I8])?,
-        bytes_set: decl_ext(module, "bf_rt_bytes_set", c_conv, &[p, p, I8], &[])?,
-        bytes_push: decl_ext(module, "bf_rt_bytes_push", c_conv, &[p, I8], &[])?,
-        bytes_append: decl_ext(module, "bf_rt_bytes_append", c_conv, &[p, p], &[])?,
-        bytes_clear: decl_ext(module, "bf_rt_bytes_clear", c_conv, &[p], &[])?,
-        bytes_truncate: decl_ext(module, "bf_rt_bytes_truncate", c_conv, &[p, p], &[])?,
-        bytes_read_u16_be: decl_ext(module, "bf_rt_bytes_read_u16_be", c_conv, &[p, p, p], &[I8])?,
-        bytes_read_u16_le: decl_ext(module, "bf_rt_bytes_read_u16_le", c_conv, &[p, p, p], &[I8])?,
-        bytes_read_u32_be: decl_ext(module, "bf_rt_bytes_read_u32_be", c_conv, &[p, p, p], &[I8])?,
-        bytes_read_u32_le: decl_ext(module, "bf_rt_bytes_read_u32_le", c_conv, &[p, p, p], &[I8])?,
-        bytes_read_u64_be: decl_ext(module, "bf_rt_bytes_read_u64_be", c_conv, &[p, p, p], &[I8])?,
-        bytes_read_u64_le: decl_ext(module, "bf_rt_bytes_read_u64_le", c_conv, &[p, p, p], &[I8])?,
-        bytes_read_f32_be: decl_ext(module, "bf_rt_bytes_read_f32_be", c_conv, &[p, p, p], &[I8])?,
-        bytes_read_f32_le: decl_ext(module, "bf_rt_bytes_read_f32_le", c_conv, &[p, p, p], &[I8])?,
-        bytes_read_f64_be: decl_ext(module, "bf_rt_bytes_read_f64_be", c_conv, &[p, p, p], &[I8])?,
-        bytes_read_f64_le: decl_ext(module, "bf_rt_bytes_read_f64_le", c_conv, &[p, p, p], &[I8])?,
-        bytes_write_u16_be: decl_ext(module, "bf_rt_bytes_write_u16_be", c_conv, &[p, I16], &[])?,
-        bytes_write_u16_le: decl_ext(module, "bf_rt_bytes_write_u16_le", c_conv, &[p, I16], &[])?,
-        bytes_write_u32_be: decl_ext(module, "bf_rt_bytes_write_u32_be", c_conv, &[p, I32], &[])?,
-        bytes_write_u32_le: decl_ext(module, "bf_rt_bytes_write_u32_le", c_conv, &[p, I32], &[])?,
-        bytes_write_u64_be: decl_ext(module, "bf_rt_bytes_write_u64_be", c_conv, &[p, I64], &[])?,
-        bytes_write_u64_le: decl_ext(module, "bf_rt_bytes_write_u64_le", c_conv, &[p, I64], &[])?,
-        bytes_eq: decl_ext(module, "bf_rt_bytes_eq", c_conv, &[p, p], &[I8])?,
-        bytes_hash: decl_ext(module, "bf_rt_bytes_hash", c_conv, &[p], &[I64])?,
-        bytes_to_str: decl_ext(module, "bf_rt_bytes_to_str", c_conv, &[p], &[p])?,
-
-        vec_new: decl_ext(module, "bf_rt_vec_new", c_conv, &[], &[p])?,
-        vec_with_capacity: decl_ext(module, "bf_rt_vec_with_capacity", c_conv, &[p, p], &[p])?,
-        vec_len: decl_ext(module, "bf_rt_vec_len", c_conv, &[p], &[p])?,
-        vec_cap: decl_ext(module, "bf_rt_vec_cap", c_conv, &[p], &[p])?,
-        vec_drop: decl_ext(module, "bf_rt_vec_drop", c_conv, &[p, p], &[])?,
-        vec_push: decl_ext(module, "bf_rt_vec_push", c_conv, &[p, p, p], &[p])?,
-        vec_pop: decl_ext(module, "bf_rt_vec_pop", c_conv, &[p, p, p], &[I8])?,
-        vec_swap_remove: decl_ext(module, "bf_rt_vec_swap_remove", c_conv, &[p, p, p, p], &[I8])?,
-        vec_clear: decl_ext(module, "bf_rt_vec_clear", c_conv, &[p, p], &[p])?,
-        vec_shrink_to_fit: decl_ext(module, "bf_rt_vec_shrink_to_fit", c_conv, &[p, p], &[p])?,
-        vec_get: decl_ext(module, "bf_rt_vec_get", c_conv, &[p, p, p, p], &[I8])?,
-        vec_index: decl_ext(module, "bf_rt_vec_index", c_conv, &[p, p, p, p], &[])?,
-        vec_set: decl_ext(module, "bf_rt_vec_set", c_conv, &[p, p, p, p], &[p])?,
-        vec_take: decl_ext(module, "bf_rt_vec_take", c_conv, &[p, p, p, p], &[p])?,
-        vec_restore: decl_ext(module, "bf_rt_vec_restore", c_conv, &[p, p, p, p], &[p])?,
-        vec_eq: decl_ext(module, "bf_rt_vec_eq", c_conv, &[p, p, p], &[I8])?,
-        vec_hash: decl_ext(module, "bf_rt_vec_hash", c_conv, &[p, p], &[I64])?,
-        vec_to_str: decl_ext(module, "bf_rt_vec_to_str", c_conv, &[p, p], &[p])?,
-
-        map_new: decl_ext(module, "bf_rt_map_new", c_conv, &[], &[p])?,
-        map_len: decl_ext(module, "bf_rt_map_len", c_conv, &[p], &[p])?,
-        map_drop: decl_ext(module, "bf_rt_map_drop", c_conv, &[p, p, p], &[])?,
-        map_insert: decl_ext(module, "bf_rt_map_insert", c_conv, &[p, p, p, p, p], &[p])?,
-        map_remove: decl_ext(module, "bf_rt_map_remove", c_conv, &[p, p, p, p, p], &[I8])?,
-        map_get_bytes_word: decl_ext(
-            module,
-            "bf_rt_map_get_bytes_word",
-            c_conv,
-            &[p, p, p],
-            &[I8],
-        )?,
-        map_get: decl_ext(module, "bf_rt_map_get", c_conv, &[p, p, p, p, p], &[I8])?,
-        map_contains_key: decl_ext(module, "bf_rt_map_contains_key", c_conv, &[p, p, p, p], &[I8])?,
-        map_index: decl_ext(module, "bf_rt_map_index", c_conv, &[p, p, p, p, p], &[])?,
-        map_clear: decl_ext(module, "bf_rt_map_clear", c_conv, &[p, p, p], &[p])?,
-        map_eq: decl_ext(module, "bf_rt_map_eq", c_conv, &[p, p, p, p], &[I8])?,
-        map_hash: decl_ext(module, "bf_rt_map_hash", c_conv, &[p, p, p], &[I64])?,
-        map_to_str: decl_ext(module, "bf_rt_map_to_str", c_conv, &[p, p, p], &[p])?,
-
         rawval_alloc: decl_ext(module, "bf_rt_rawval_alloc", c_conv, &[p, p], &[p])?,
         rawval_alloc_reuse: decl_ext(module, "bf_rt_rawval_alloc_reuse", c_conv, &[p, p, p], &[p])?,
         rawval_drop_reuse: decl_ext(module, "bf_rt_rawval_drop_reuse", c_conv, &[p, p], &[p])?,
@@ -925,7 +708,6 @@ where
             &[p],
         )?,
 
-        bytes_from_raw: decl_ext(module, "bf_rt_bytes_from_raw", c_conv, &[p, p, p], &[])?,
         boxed_array_repeat: decl_ext(module, "bf_rt_boxed_array_repeat", c_conv, &[p, p], &[p])?,
         boxed_array_slice: decl_ext(
             module,
@@ -937,6 +719,46 @@ where
         closure_drop: decl_ext(module, "bf_rt_closure_drop", c_conv, &[p], &[])?,
         fn_to_str: decl_ext(module, "bf_rt_fn_to_str", c_conv, &[p], &[p])?,
         rt_init: decl_ext(module, "bf_rt_init", c_conv, &[], &[])?,
+
+        array_empty: decl_ext(module, "bf_rt_array_empty", c_conv, &[], &[p])?,
+        array_new: decl_ext(module, "bf_rt_array_new", c_conv, &[p, p, p], &[p])?,
+        array_from_raw: decl_ext(module, "bf_rt_array_from_raw", c_conv, &[p, p, p, p], &[p])?,
+        array_len: decl_ext(module, "bf_rt_array_len", c_conv, &[p], &[p])?,
+        array_drop: decl_ext(module, "bf_rt_array_drop", c_conv, &[p, p], &[])?,
+        array_get: decl_ext(module, "bf_rt_array_get", c_conv, &[p, p, p, p], &[types::I8])?,
+        array_index: decl_ext(module, "bf_rt_array_index", c_conv, &[p, p, p, p], &[])?,
+        array_slice: decl_ext(module, "bf_rt_array_slice", c_conv, &[p, p, p, p], &[p])?,
+        array_take: decl_ext(module, "bf_rt_array_take", c_conv, &[p, p, p, p], &[p])?,
+        array_restore: decl_ext(module, "bf_rt_array_restore", c_conv, &[p, p, p, p], &[p])?,
+        array_reuse_prepare: decl_ext(
+            module,
+            "bf_rt_array_reuse_prepare",
+            c_conv,
+            &[p, p],
+            &[p],
+        )?,
+        array_write_reuse: decl_ext(
+            module,
+            "bf_rt_array_write_reuse",
+            c_conv,
+            &[p, p, p, p],
+            &[p],
+        )?,
+        boxed_array_reuse_prepare: decl_ext(
+            module,
+            "bf_rt_boxed_array_reuse_prepare",
+            c_conv,
+            &[p, p],
+            &[p],
+        )?,
+        boxed_array_write_reuse: decl_ext(
+            module,
+            "bf_rt_boxed_array_write_reuse",
+            c_conv,
+            &[p, p, p, p],
+            &[p],
+        )?,
+        str_as_bytes: decl_ext(module, "bf_rt_str_as_bytes", c_conv, &[p], &[p])?,
     };
     Ok((rt, user_val))
 }

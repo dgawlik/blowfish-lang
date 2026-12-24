@@ -67,7 +67,7 @@ fn inspect[T](name: Str, index: usize, value: T) -> [#Ok(Str) | #Invalid(usize)]
     #Ok("ok-{name}")
 }
 
-fn validate(row: Item) -> [#Ok(Vec[Str]) | #Invalid(usize)] {
+fn validate(row: Item) -> [#Ok(Array[Str]) | #Invalid(usize)] {
     #Ok(meta.try_map_fields[Str](row, inspect))
 }
 

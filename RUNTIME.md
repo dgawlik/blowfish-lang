@@ -42,7 +42,7 @@ The Blowfish Runtime is a single integrated toolchain and execution environment 
 
 ### 2.1 Bundle Kinds (`app` vs `lib`)
 Every Blowfish project is a **bundle** defined by a root `bundle.json` manifest:
-- **`app` bundle:** An executable bundle with an explicit `main` entry file (`fn main()`, `effect fn main()`, or `(effect) fn main(args: Vec[Str])`, returning `Unit`, `i32`/`Int` exit code `0..=99`, or `[#Ok(()) | ..]`—CLI arguments pass explicitly to `main(args)` rather than ambient globals). An `app` cannot be imported as a library dependency by another bundle.
+- **`app` bundle:** An executable bundle with an explicit `main` entry file (`fn main()`, `effect fn main()`, or `(effect) fn main(args: Array[Str])`, returning `Unit`, `i32`/`Int` exit code `0..=99`, or `[#Ok(()) | ..]`—CLI arguments pass explicitly to `main(args)` rather than ambient globals). An `app` cannot be imported as a library dependency by another bundle.
 - **`lib` bundle:** A reusable library bundle exporting its public module tree (rooted at `src/lib.bf` or explicit `src/` modules). Libraries cannot define a runnable `main` entry point.
 
 ### 2.2 Standard Bundle Layout
@@ -367,7 +367,7 @@ To debug Perceus RC placement, FBIP reuse, `Weak` sidecar lowering, `mark_shared
 - **`bf dump <stage> [path] [--locked] [--fn <glob>] [--pass <pass>] [--json] [-o <out>]`:**
   - `ast` — Parsed AST with source spans and attached `///` doc comments.
   - `hir` — Stage 3 monomorphized Typed HIR (showing inferred types, inferred effect rows, and resolved `interface`/UFCS dispatch targets).
-  - `perceus` — Stage 4 Custom Perceus SSA Block-Parameter IR showing `owned`/`borrowed` parameter modes and explicit `dup`, `drop`, `is_unique`, `drop_reuse`, `alloc_reuse`, `weak_*`, and `mark_shared` instructions.
+  - `perceus` — Stage 4 Custom Perceus SSA Block-Parameter IR showing `owned`/`borrowed` parameter modes and explicit `dup`, `drop`, `is_unique`, `drop_reuse`, `alloc_reuse`, `alloc_reuse_array`, `weak_*`, and `mark_shared` instructions.
     - `--pass=pre-rc | post-borrow | post-rc | post-fbip` (default `post-fbip`) lets developers diff Perceus IR before and after each optimization pass!
   - `clif` — Stage 5 Cranelift IR (`--pass=pre-opt | post-opt`, default `post-opt`).
   - `asm` — Capstone disassembly of Cranelift's optimized native object code before linking. JSON includes the architecture, per-function assembly, machine code size in bytes and CLIF instruction count. `bf dump clif` uses the JIT layout to preserve snapshots. Neither inspection path loads a foreign library.
@@ -404,14 +404,15 @@ The compiler publishes entries with an atomic rename and verifies a checksum bef
 ### 7.1 Process Startup Lifecycle (`bf_rt_init`)
 Every AOT executable, JIT session, and `--staticlib` host executes a minimal 2-step runtime bootstrap (`bf_rt_init`):
 1. **Initialize Allocator & Hash Seed:** Initializes `mimalloc` and seeds the per-process SipHash-1-3 random key (for intra-process pure `hash`).
-2. **Enter `bf_main`:** Invokes the compiled Blowfish entry point (passing CLI `args: Vec[Str]` if `main` declares it).
+2. **Enter `bf_main`:** Invokes the compiled Blowfish entry point (passing CLI `args: Array[Str]` if `main` declares it).
 
 ### 7.2 Core Runtime C-ABI Hooks (`libbf_rt`)
 
 | Runtime Symbol | Purpose |
 | :--- | :--- |
 | `bf_rt_init()` | Initializes `mimalloc` and per-process SipHash-1-3 seed (also exported for `--staticlib` hosts) |
-| `bf_alloc_str(ptr, len)` / `bf_alloc_bytes(ptr, len)` | Allocates fresh `header = 1` Perceus byte buffers for runtime & `blowfish-ffi` returns (exposed via `BfRtVtable` in JIT `cdylib` mode) |
+| `bf_alloc_str(ptr, len)` / `bf_alloc_bytes(ptr, len)` | Allocates fresh `header = 1` Perceus `Str` / `Array[u8]` buffers for runtime & `blowfish-ffi` returns (exposed via `BfRtVtable` in JIT `cdylib` mode) |
+| `bf_rt_array_reuse_prepare` / `bf_rt_array_write_reuse` / `bf_rt_boxed_array_reuse_prepare` / `bf_rt_boxed_array_write_reuse` | Linear FBIP reuse-token runtime hooks backing `drop_reuse` + `alloc_reuse_array` on `Array[T]` and heap-boxed `[T; N]` |
 | `bf_rt_side_dup(obj)` / `bf_rt_side_drop(obj, drop_fields_fn)` | The field destructor returns the allocation size in bytes so the runtime can free and account for the payload. Slow-path biased strong RC hooks for objects with an attached `SideTableEntry` (`header < 0 && (header & 1) == 1`); `bf_rt_side_drop` drops fields and calls `mi_free(obj)` immediately when `strong_rc` reaches `0`, clears `side->obj_ptr = 0x0`, and releases the object's `+1` implicit weak ref (freeing `SideTableEntry` if `weak_rc` hits `0`) |
 | `bf_rt_weak_new(obj)` / `bf_rt_weak_dup(w)` / `bf_rt_weak_drop(w)` / `bf_rt_weak_upgrade(w)` / `bf_rt_weak_is_alive(w)` | Separate Swift-style sidecar weak-pointer hooks: lazily allocates/attaches `SideTableEntry` with `+1` implicit object weak ref (CAS loop if already shared-immutable; zero-alloc bit-0 tag for `.rodata`), maintains biased `weak_rc` (freeing `SideTableEntry` race-free when `weak_rc == 0`), and atomically CAS-upgrades live shared referents |
 | `bf_rt_conc_spawn(entry, code, env, cap, ret, out, fallible, lease, mailbox)` | Launches a worker through a C ABI adapter. The lease keeps type descriptors alive through detached execution and result destruction. |
@@ -433,33 +434,33 @@ Use `use std::fs`, `use std::net`, `use std::proc`, `use std::time`, `use std::r
 | `io.read_line()`, `io.stdin()` | `Str` | Read one line and remove its line ending. EOF yields an empty string. |
 | `io.print(text)`, `io.stdout(text)`, `io.eprint(text)`, `io.stderr(text)` | `Unit` | Write and flush without a newline. Existing `println` and `eprintln` return `Unit` directly. |
 | `io.env_get(key)` | `Str` | Read a Unicode environment variable. |
-| `fs.read_text(path)`, `fs.read_bytes(path)` | `Str`, `Bytes` | Read a whole file. Text must be UTF-8. |
+| `fs.read_text(path)`, `fs.read_bytes(path)` | `Str`, `Array[u8]` | Read a whole file. Text must be UTF-8. |
 | `fs.write_text(path, text)`, `fs.append_text(path, text)`, `fs.write_bytes(path, bytes)` | `Unit` | Create or write a file. |
 | `fs.mkdir(path)`, `fs.rename(from, to)`, `fs.delete(path)` | `Unit` | Make directories including parents, move a path, remove a file or empty directory. |
-| `fs.list(path)`, `fs.stat(path)`, `fs.exists(path)` | `Vec[Str]`, `u64`, direct `Bool` | Sorted entry names, byte length, existence. |
+| `fs.list(path)`, `fs.stat(path)`, `fs.exists(path)` | `Array[Str]`, `u64`, direct `Bool` | Sorted entry names, byte length, existence. |
 | `fs.open(path)`, `fs.create(path)` | `File` | Open for reading, or truncate and open for reading and writing. |
-| `net.dns(host)`, `net.connect(addr)`, `net.tcp_bind(addr)`, `net.udp_bind(addr)` | `Vec[Str]`, `TcpStream`, `TcpListener`, `UdpSocket` | Addresses include a port, for example `"127.0.0.1:0"` for an ephemeral local port. |
+| `net.dns(host)`, `net.connect(addr)`, `net.tcp_bind(addr)`, `net.udp_bind(addr)` | `Array[Str]`, `TcpStream`, `TcpListener`, `UdpSocket` | Addresses include a port, for example `"127.0.0.1:0"` for an ephemeral local port. |
 | `listener.accept()`, `socket.local_addr()` | `TcpStream`, `Str` | Accept one connection or query the current local endpoint. |
-| `file.read(limit)`, `stream.read(limit)`, `file.write(bytes)`, `stream.write(bytes)` | `Bytes`, `Unit` for writes | A read consumes up to `limit: usize` bytes. Writes send the entire buffer. |
-| `udp.send_to(addr, bytes)`, `udp.recv_from(limit)` | `usize`, `Bytes` | Sent byte count or one datagram payload. The sender address is discarded. |
+| `file.read(limit)`, `stream.read(limit)`, `file.write(bytes)`, `stream.write(bytes)` | `Array[u8]`, `Unit` for writes | A read consumes up to `limit: usize` bytes. Writes send the entire `Array[u8]`. |
+| `udp.send_to(addr, bytes)`, `udp.recv_from(limit)` | `usize`, `Array[u8]` | Sent byte count or one datagram payload. The sender address is discarded. |
 | `socket.set_read_timeout(ms)` | `Unit` | Set a read deadline in milliseconds for TCP streams and UDP sockets. |
-| `proc.spawn(cmd, args)`, `child.wait()`, `child.kill()` | `ChildProcess`, `Int`, `Unit` | Pass optional `Vec[Str]` as individual arguments. Wait returns the process exit code or -1 if unavailable. |
+| `proc.spawn(cmd, args)`, `child.wait()`, `child.kill()` | `ChildProcess`, `Int`, `Unit` | Pass optional `Array[Str]` as individual arguments. Wait returns the process exit code or -1 if unavailable. |
 | `handle.close()` | `Unit` | Close for all local aliases. Dropping the final handle releases it automatically. |
 | `time.now()`, `time.monotonic()`, `time.sleep(ms)` | direct `u64`, `u64`, `Unit` | Milliseconds since Unix epoch or first monotonic reading. Sleep takes `u64` milliseconds. |
-| `rand.u64()`, `rand.fill(len)` | direct `u64`, fallible `Bytes` | OS entropy. `len` is a `usize`. Failure to obtain a direct random word traps. |
+| `rand.u64()`, `rand.fill(len)` | direct `u64`, fallible `Array[u8]` | OS entropy. `len` is a `usize`. Failure to obtain a direct random word traps. |
 
 ```blowfish
 use std::fs
 use std::io
 
-effect fn main(args: Vec[Str]) {
+effect fn main(args: Array[Str]) {
     let text = fs.read_text(args[0])?
     io.println(text)
     #Ok(())
 }
 ```
 
-Run with `bf run example.bf -- README.md`. Only arguments following `--` are passed to the program. The trampoline creates an owned vector and releases it after a borrowed call. An owned parameter transfers this responsibility to the compiled function.
+Run with `bf run example.bf -- README.md`. Only arguments following `--` are passed to the program. The trampoline creates an owned `Array[Str]` and releases it after a borrowed call. An owned parameter transfers this responsibility to the compiled function.
 
 ### 7.4 Standard Process Exit Codes
 

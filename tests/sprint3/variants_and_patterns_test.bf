@@ -137,6 +137,13 @@ fn test_open_variant_row_narrowing() {
     #Ok(())
 }
 
+fn pop_tag(mut s: Vec[Str]) -> [#Ok(Str) | #Empty] {
+    match s.pop() {
+        null => #Empty,
+        v => #Ok(v),
+    }
+}
+
 fn test_if_let_while_let_and_let_destructuring() {
     // Irrefutable `let` destructuring (tuple, record, array with `..rest`, `mut`)
     let (mut a, b) = (10, "hi")
@@ -175,7 +182,7 @@ fn test_if_let_while_let_and_let_destructuring() {
     stack.push("second")
     stack.push("third")
     let mut acc = ""
-    while let #Ok(item) = stack.pop() {
+    while let #Ok(item) = pop_tag(mut stack) {
         acc = acc + item + ","
     }
     testing.assert_eq(acc, "third,second,first,")?

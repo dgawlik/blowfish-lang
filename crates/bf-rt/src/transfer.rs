@@ -37,14 +37,11 @@ use std::sync::atomic::Ordering::{Acquire, Release};
 pub enum Trace {
     /// Immediate or opaque value containing no managed heap references; skipped during traversal.
     Plain,
-    /// Raw backing buffer (`Str` or `Bytes`) whose leading pointer refers to a [`BfBufHeader`]
+    /// Raw backing buffer (`Str`) whose leading pointer refers to a [`BfBufHeader`]
     /// with no traced child values.
     Buffer,
-    /// Growable `Vec[T]` buffer ([`BfBufHeader`]) with element descriptor in `inner_a`.
-    Vector,
-    /// Open-addressed `Map[K, V]` buffer ([`BfBufHeader`]) laid out via [`map_layout`], with key
-    /// and value descriptors in `inner_a` and `inner_b`.
-    Map,
+    /// Runtime-sized `Array[T]` buffer ([`BfBufHeader`]) with element descriptor in `inner_a`.
+    DynArray,
     /// Single-value boxed cell (`BfHeader` followed by aligned `inner_a` payload, used by
     /// `make_rawval_ops`).
     Cell,
@@ -329,7 +326,7 @@ impl Transfer {
                 Buffer => {}
                 Exclusive => self.exclusive.push(parent),
                 Cell => child(base.add(align_up(8, (*ops.inner_a).align)), ops.inner_a),
-                Vector => {
+                DynArray => {
                     let elem = &*ops.inner_a;
                     if elem.trace == Plain {
                         return;
@@ -337,17 +334,6 @@ impl Transfer {
                     let data = base.add(align_up(size_of::<BfBufHeader>(), elem.align));
                     for i in 0..(*base.cast::<BfBufHeader>()).len {
                         child(data.add(i * elem.size), elem);
-                    }
-                }
-                Map => {
-                    let m = base.cast::<BfBufHeader>();
-                    let (k, v) = (&*ops.inner_a, &*ops.inner_b);
-                    let lay = map_layout((*m).cap, k, v);
-                    for i in 0..(*m).cap {
-                        if *state_ptr(m, i, &lay) != 0 {
-                            child(key_ptr(m, i, &lay, k), k);
-                            child(val_ptr(m, i, &lay, v), v);
-                        }
                     }
                 }
                 Function | Dynamic => {

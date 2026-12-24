@@ -97,53 +97,29 @@ fn propagate(call: HirExpr, ok: T, ret: &T) -> HirExpr {
 }
 
 impl Monomorphizer<'_, '_> {
-    /// Emits a block that builds a `Vec<elem>` from `items` in layout order.
+    /// Emits an expression that builds an `Array[elem]` from `items` in layout order.
     ///
-    /// Shared by `FieldNames`, `TagNames`, and product `Map` projection. Pre-allocating
-    /// exact capacity once and pushing into a single local keeps the vector unique
-    /// throughout construction for Perceus RC and reuse analysis.
-    fn reflect_vec(&mut self, elem: T, items: Vec<HirExpr>, span: Span) -> HirExpr {
-        let ty = T::Vec(Box::new(elem));
-        let id = self.alloc_synth_local();
-        let name = format!("fields_{}", id.0);
-        let value = expr(
-            E::CtorCall {
-                op: CtorOp::VecWithCapacity,
-                args: vec![length(items.len(), span)],
-            },
-            ty.clone(),
-            span,
-        );
-        let mut stmts = vec![HirStmt::Let {
-            id,
-            name: name.clone(),
-            is_mut: true,
-            ty: ty.clone(),
-            value,
-            span,
-        }];
-        for item in items {
-            stmts.push(HirStmt::Expr(expr(
-                E::MutMethodCall {
-                    place: None,
-                    target_id: id,
-                    target_name: name.clone(),
-                    target_ty: ty.clone(),
-                    op: MutMethodOp::VecPush,
-                    args: vec![item],
+    /// Shared by `FieldNames`, `TagNames`, and product `Map` projection. Uses `DynArrayEmpty`
+    /// when empty and `DynArrayFromFixed(MakeArray(items))` otherwise (zero `Vec` dependency).
+    fn reflect_array(&mut self, elem: T, items: Vec<HirExpr>, span: Span) -> HirExpr {
+        let ty = T::DynArray(Box::new(elem.clone()));
+        if items.is_empty() {
+            return expr(
+                E::CtorCall {
+                    op: CtorOp::DynArrayEmpty,
+                    args: Vec::new(),
                 },
-                T::Unit,
+                ty,
                 span,
-            )));
+            );
         }
-        let tail = Some(Box::new(expr(E::Local(id, name), ty.clone(), span)));
+        let n = items.len();
+        let fixed = expr(E::MakeArray(items), T::Array(Box::new(elem), n), span);
         expr(
-            E::Block(HirBlock {
-                stmts,
-                tail,
-                ty: ty.clone(),
-                span,
-            }),
+            E::CtorCall {
+                op: CtorOp::DynArrayFromFixed,
+                args: vec![fixed],
+            },
             ty,
             span,
         )
@@ -555,11 +531,9 @@ impl Monomorphizer<'_, '_> {
             T::Variant(_) => "variant",
             T::Tuple(_) => "tuple",
             T::Array(..) => "array",
-            T::Vec(_) => "vec",
-            T::Map(..) => "map",
+            T::DynArray(_) => "dyn_array",
             T::Weak(_) => "weak",
             T::Nullable(_) => "nullable",
-            T::Bytes => "bytes",
             T::Str => "str",
             T::Unit => "unit",
             T::Bool => "bool",
@@ -607,7 +581,7 @@ impl Monomorphizer<'_, '_> {
         }
         let (name, generic, n) = if let Some(name) = cases.get(&kind) {
             let (generic, n) = match shape {
-                T::Vec(t) | T::Nullable(t) | T::Weak(t) => (t.as_ref(), None),
+                T::DynArray(t) | T::Nullable(t) | T::Weak(t) => (t.as_ref(), None),
                 T::Array(t, n) if kind == "array" => (t.as_ref(), Some(*n)),
                 _ => (shape, None),
             };
@@ -652,7 +626,7 @@ impl Monomorphizer<'_, '_> {
     /// - **`Build`**: passes `(input, [field_name], index, [is_nullable])` to `visitor` and
     ///   assembles a `MakeTuple` or `MakeRecord` of type `target`.
     /// - **`Map`**: reads the field/element from `input`, passes `([field_name], index, value)`
-    ///   to `visitor`, and collects results into a `Vec<target>` via [`Self::reflect_vec`].
+    ///   to `visitor`, and collects results into an `Array[target]` via [`Self::reflect_array`].
     fn reflect_product(&mut self, site: &Site, op: &R, input: &HirExpr, target: &T) -> HirExpr {
         let span = site.span;
         let (build, tuple, fallible, visitor) = match op {
@@ -725,7 +699,7 @@ impl Monomorphizer<'_, '_> {
             }
         }
         if !build {
-            return self.reflect_vec(target.clone(), items, span);
+            return self.reflect_array(target.clone(), items, span);
         }
         let kind = if tuple {
             E::MakeTuple(items)
@@ -809,7 +783,7 @@ impl Monomorphizer<'_, '_> {
                 .into_iter()
                 .map(|name| expr(E::StrLit(name), T::Str, span))
                 .collect();
-            return self.reflect_vec(T::Str, items, span);
+            return self.reflect_array(T::Str, items, span);
         }
         let ret = self.tc.fn_sigs[self.active_idx].ret_ty.clone();
         // Dispatch visitors return the reflection expression's own output type rather

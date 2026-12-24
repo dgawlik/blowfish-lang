@@ -1,15 +1,13 @@
 //! TCP, TLS, UDP, and DNS networking.
 use std::ascii::{find_byte, parse_uint}
 
-fn ipv4_tail(data: Bytes, start: usize) -> Bool {
+fn ipv4_tail(data: Array[u8], start: usize) -> Bool {
     let mut pos = start
     for i in 0..4 {
         let end = data.find_byte(pos, 46)
         if (i == 3) != (end == data.len()) or pos == end { return false }
         if end - pos > 1 and data[pos] == 48 { return false }
-        if let #Ok(octet) = data.slice(pos..end) {
-            if octet.parse_uint(10, 255) == null { return false }
-        } else { return false }
+        if data.slice(pos..end).parse_uint(10, 255) == null { return false }
         pos = end + 1
     }
     true
@@ -18,7 +16,7 @@ fn ipv4_tail(data: Bytes, start: usize) -> Bool {
 /// Validate a bare IPv6 literal, including compressed and IPv4-mapped
 /// addresses. Brackets, zone identifiers and ports are not part of it.
 pub fn is_ipv6(address: Str) -> Bool {
-    let data = Bytes.from(address)
+    let data = address.as_bytes()
     let n = data.len()
     if n < 2 { return false }
     let mut compressed = data[0] == 58
@@ -34,9 +32,7 @@ pub fn is_ipv6(address: Str) -> Bool {
             break
         }
         if end - pos > 4 { return false }
-        if let #Ok(group) = data.slice(pos..end) {
-            if group.parse_uint(16, 65535) == null { return false }
-        } else { return false }
+        if data.slice(pos..end).parse_uint(16, 65535) == null { return false }
         groups = groups + 1
         if end == n { break }
         pos = end + 1
@@ -52,12 +48,12 @@ pub fn is_ipv6(address: Str) -> Bool {
 }
 
 /// Resolve a hostname or `host:port` into socket address strings.
-pub effect fn dns(host: Str) -> [#Ok(Vec[Str]) | #IoError(Str)] {
+pub effect fn dns(host: Str) -> [#Ok(Array[Str]) | #IoError(Str)] {
     std::__os::net_dns(host)
 }
 
 /// Resolve a hostname or `host:port` into socket address strings.
-pub effect fn resolve(host: Str) -> [#Ok(Vec[Str]) | #IoError(Str)] {
+pub effect fn resolve(host: Str) -> [#Ok(Array[Str]) | #IoError(Str)] {
     dns(host)
 }
 
@@ -73,13 +69,13 @@ pub effect fn tcp_connect(addr: Str) -> [#Ok(TcpStream) | #IoError(Str) | #Timeo
 
 /// Open verified TLS to host:port with HTTP/1.1 ALPN. An empty CA bundle
 /// selects the default roots. A PEM bundle replaces them for this call.
-pub effect fn connect_tls(addr: Str, timeout_ms: u64, ca: Bytes) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout] {
+pub effect fn connect_tls(addr: Str, timeout_ms: u64, ca: Array[u8]) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout] {
     std::__os::net_tls_connect(addr, timeout_ms, ca)
 }
 
 /// Accept TLS with HTTP/1.1 ALPN, a leaf-first PEM chain and unencrypted
 /// PEM key. Handshake I/O and subsequent reads and writes default to 5 s.
-pub effect fn accept_tls(listener: TcpListener, chain: Bytes, key: Bytes) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout | #Closed] {
+pub effect fn accept_tls(listener: TcpListener, chain: Array[u8], key: Array[u8]) -> [#Ok(TcpStream) | #IoError(Str) | #Timeout | #Closed] {
     std::__os::net_tls_accept(listener, chain, key)
 }
 
@@ -99,6 +95,6 @@ pub effect fn udp_bind(addr: Str) -> [#Ok(UdpSocket) | #IoError(Str)] {
 }
 
 /// Send a datagram to `addr` over `sock`, returning the number of bytes written.
-pub effect fn send_to(sock: UdpSocket, addr: Str, data: Bytes) -> [#Ok(usize) | #IoError(Str) | #Timeout | #Closed] {
+pub effect fn send_to(sock: UdpSocket, addr: Str, data: Array[u8]) -> [#Ok(usize) | #IoError(Str) | #Timeout | #Closed] {
     std::__os::net_send_to(sock, addr, data)
 }

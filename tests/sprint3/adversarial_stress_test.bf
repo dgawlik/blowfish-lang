@@ -205,6 +205,13 @@ fn test_stress_row_polymorphism_fanout_eight_shapes() {
     #Ok(())
 }
 
+fn pop_res[T](mut v: Vec[T]) -> [#Ok(T) | #Empty] {
+    match v.pop() {
+        null => #Empty,
+        x => #Ok(x),
+    }
+}
+
 fn test_adversarial_while_let_mutating_scrutinee_break_continue() {
     let mut v: Vec[Str] = Vec.new()
     v.push("a")
@@ -214,7 +221,7 @@ fn test_adversarial_while_let_mutating_scrutinee_break_continue() {
     v.push("c")
 
     let mut kept = ""
-    while let #Ok(s) = v.pop() {
+    while let #Ok(s) = pop_res(mut v) {
         if s == "skip" {
             continue
         }
@@ -229,7 +236,7 @@ fn test_adversarial_while_let_mutating_scrutinee_break_continue() {
 
     // Drain remainder with `while let` verifying post-failure state of `v`
     let mut count = 0
-    while let #Ok(s) = v.pop() {
+    while let #Ok(s) = pop_res(mut v) {
         if s == "skip" {
             continue
         }

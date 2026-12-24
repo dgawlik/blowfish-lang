@@ -136,7 +136,7 @@ effect fn test_http_method_helpers() {
 }
 
 // Send raw bytes to an accepted peer so neither parser relies on our writer.
-effect fn feed(data: Bytes) {
+effect fn feed(data: Array[u8]) {
     let listener = net.bind("127.0.0.1:0")?
     let sender = net.connect(listener.local_addr()?)?
     let receiver = listener.accept()?
@@ -150,7 +150,7 @@ effect fn feed(data: Bytes) {
 effect fn test_http_text_boundaries() {
     let value = "\u{a0}日:🙂\u{2003}"
     let wire = "GET /%C3%A9 HTTP/1.1\r\nHost: test\r\nNote:\t {value} \t\r\nEmpty:\t \r\n\r\n"
-    let req = http.read_request(feed(Bytes.from(wire))?)?
+    let req = http.read_request(feed(wire.as_bytes())?)?
     testing.assert_eq(req.target, "/%C3%A9")?
     testing.assert_eq(http.header(req.headers, "note") ?? "", value)?
     testing.assert_eq(http.header(req.headers, "empty") ?? "absent", "")?
@@ -213,15 +213,15 @@ effect fn test_http_generated_field_count() {
 
 effect fn test_http_chunk_extensions() {
     let prefix = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-    let valid = feed(Bytes.from(prefix + "1 ; a = \"x;\\\"y\";flag\r\nx\r\n0\r\n\r\n"))?
+    let valid = feed((prefix + "1 ; a = \"x;\\\"y\";flag\r\nx\r\n0\r\n\r\n").as_bytes())?
     let res = http.read_response(valid, "GET")?
     testing.assert_eq(res.body, b"x")?
     for suffix in ["1;", "1;=x", "1;a=", "1;a=\"x", "1;a=\"x\"y", "1;bad name", "1;a=\\"] {
-        let bad = feed(Bytes.from(prefix + suffix + "\r\nx\r\n0\r\n\r\n"))?
+        let bad = feed((prefix + suffix + "\r\nx\r\n0\r\n\r\n").as_bytes())?
         if let #HttpError(_) = http.read_response(bad, "GET") { continue }
         return testing.fail("accepted malformed chunk extension")
     }
-    let trailer = feed(Bytes.from(prefix + "0\r\nConnection: close\r\n\r\n"))?
+    let trailer = feed((prefix + "0\r\nConnection: close\r\n\r\n").as_bytes())?
     if let #HttpError(_) = http.read_response(trailer, "GET") { return #Ok(()) }
     testing.fail("accepted forbidden trailer")
 }
@@ -229,10 +229,10 @@ effect fn test_http_chunk_extensions() {
 effect fn test_http_metadata_budgets() {
     let start = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 Empty\r\nX: "
     let exact = start + str.repeat("a", 32768 - start.byte_len() - 4)
-    let peer = feed(Bytes.from(exact + "\r\n\r\n"))?
+    let peer = feed((exact + "\r\n\r\n").as_bytes())?
     let reply = http.read_response(peer, "GET")?
     testing.assert_eq(reply.status, 204)?
-    let over = feed(Bytes.from(exact + "x\r\n\r\n"))?
+    let over = feed((exact + "x\r\n\r\n").as_bytes())?
     if let #HttpError(_) = http.read_response(over, "GET") { return #Ok(()) }
     testing.fail("interim response reset header budget")
 }
@@ -290,7 +290,7 @@ effect fn test_http_rejects_bad_outgoing_headers() {
     for (name, value) in [("A", "line\r\nInjected: v"), ("bad key", "ok"), ("hoSt", "other"), ("Content-Length", "42"), ("transfer-encoding", "chunked")] {
         let mut fields = http.headers()
         fields.push((name, value))
-        if let #HttpError(_) = http.request("GET", "http://127.0.0.1:1/", fields, Bytes.new()) { continue }
+        if let #HttpError(_) = http.request("GET", "http://127.0.0.1:1/", fields, b"") { continue }
         return testing.fail("invalid header reached the network")
     }
     #Ok(())
@@ -313,13 +313,14 @@ effect fn test_http_split_reads_and_large_binary() {
     let req = http.read_request(peer)?
     testing.assert_eq(req.method, "GET")?
     testing.assert_eq(req.body.len(), 0)?
-    let mut block = Bytes.with_capacity(4096)
+    let mut block = Buffer.with_capacity(4096)
     for i in 0..4096 { block.push(i.trunc_to_u8()) }
+    let block_arr = block.to_array()
     peer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r")?
     peer.write(b"\n\r\n")?
     for i in 0..64 {
         peer.write(b"1000\r\n")?
-        peer.write(block)?
+        peer.write(block_arr)?
         peer.write(b"\r\n")?
     }
     peer.write(b"0\r\n\r\n")?
@@ -340,7 +341,7 @@ effect fn test_http_chunk_budget() {
         let addr = listener.local_addr()?
         let sender = spawn {
             let socket = net.connect(addr)?
-            socket.write(Bytes.from(chunks + ending + "\r\n\r\n"))?
+            socket.write((chunks + ending + "\r\n\r\n").as_bytes())?
             socket.close()
         }
         let peer = listener.accept()?
@@ -361,7 +362,7 @@ effect fn test_http_chunk_budget() {
 effect fn test_http_max_binary_body() {
     let listener = net.bind("127.0.0.1:0")?
     let addr = listener.local_addr()?
-    let payload = Bytes.from(str.repeat("01234567", 1048576))
+    let payload = str.repeat("01234567", 1048576).as_bytes()
     let client = spawn {
         let reply = http.put("http://{addr}/", "application/octet-stream", payload)?
         testing.assert_eq(reply.body, payload)?
@@ -389,10 +390,10 @@ effect fn test_http_limits_and_timeout() {
     } else { return testing.fail("expected timeout on incomplete headers") }
     sender.close()?
     listener.close()?
-    let mut data = Bytes.from("GET / HTTP/1.1\r\nHost: x\r\n")
-    for i in 0..100 { data.append(b"X: 1\r\n") }
-    data.append(b"\r\n")
-    let overflow = feed(data)?
+    let mut data = Buffer.from_str("GET / HTTP/1.1\r\nHost: x\r\n")
+    for i in 0..100 { data.extend_from_array(b"X: 1\r\n") }
+    data.extend_from_array(b"\r\n")
+    let overflow = feed(data.to_array())?
     if let #HttpError(_) = http.read_request(overflow) { return #Ok(()) }
     testing.fail("accepted too many headers")
 }

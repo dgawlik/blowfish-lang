@@ -1,4 +1,4 @@
-effect fn run_hasher(payload: Bytes) {
+effect fn run_hasher(payload: Array[u8]) {
     let worker = spawn(inbox, cap: 64) {
         let mut processed = 0
         loop {

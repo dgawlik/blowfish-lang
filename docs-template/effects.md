@@ -47,7 +47,7 @@ item=12
 
 Postfix `?` operates strictly on `[#Ok(T) | ..r]` variants: it unwraps `#Ok(v)` and forwards every other tag directly into the enclosing function's return row. Two `?` sites forwarding the same tag name must unify their payload types, so prefer descriptive tag names (`#InvalidInt(Str)`, `#OutOfRange(Int)`).
 
-An `app` entry point `main` may be pure (`fn main`) or effectful (`effect fn main`), optionally take `(args: Vec[Str])`, and return `Unit`, `Never`, `i32`/`Int` (exit code `0..=99`), or `[#Ok(()) | ..]` (unhandled error variants print to `stderr` and exit `1`). Reserve `panic(msg)` for broken internal invariants (aborts immediately with exit `101`).
+An `app` entry point `main` may be pure (`fn main`) or effectful (`effect fn main`), optionally take `(args: Array[Str])`, and return `Unit`, `Never`, `i32`/`Int` (exit code `0..=99`), or `[#Ok(()) | ..]` (unhandled error variants print to `stderr` and exit `1`). Reserve `panic(msg)` for broken internal invariants (aborts immediately with exit `101`).
 
 ```blowfish errors_demo.bf
 use std::io

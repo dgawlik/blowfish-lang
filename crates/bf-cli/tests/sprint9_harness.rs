@@ -75,7 +75,7 @@ fn exe(dir: &Path) -> PathBuf {
 fn rust_bridge() {
     let d = tempfile::tempdir().unwrap();
     let p = fixtures().join("bridge");
-    let expected = "Hello world\nb\"cba\"\n#Ok(HELLO)\n#Err(empty)\n42\n7\ntrue\n";
+    let expected = "Hello world\n[99, 98, 97]\n#Ok(HELLO)\n#Err(empty)\n42\n7\ntrue\n";
     assert_eq!(run(bf("run", &p).arg("--locked"), 0), expected);
     // Exit code 101 confirms the Rust panic aborts/exits as expected instead of corrupting state.
     run(bf("run", &p).args(["--locked", "--", "panic"]), 101);

@@ -206,7 +206,7 @@ effect fn test_higher_order_effect_polymorphism_and_combinators() {
     testing.assert_eq(lens[1], 3)?
     testing.assert_eq(lens[2], 4)?
 
-    let raw = Bytes.from("abc")
+    let raw = b"abc"
     let zero_i64: Int = 0
     let bsum = raw.fold(zero_i64, fn(acc, b) { acc + b })
     testing.assert_eq(bsum, 97 + 98 + 99)?

@@ -72,7 +72,7 @@ invoking Cargo (with a dev-only Cargo fallback). In AOT builds without Rust
 imports, plain C libraries are linked directly into the final artifact.</li>
 <li><code>extern "rust"</code> imports synthesize an isolated, content-addressed Cargo shim
 crate per package using <a href="../abi/struct.Emitter.html" title="struct bf::abi::Emitter"><code>abi::Emitter</code></a> slot adapters and the runtime
-vtable ([<code>bf_rt::FFI_API</code>]), producing a <code>cdylib</code> for JIT or a <code>staticlib</code>
+vtable (<a href="../../bf_rt/static.FFI_API.html" title="static bf_rt::FFI_API"><code>bf_rt::FFI_API</code></a>), producing a <code>cdylib</code> for JIT or a <code>staticlib</code>
 for AOT linking.</li>
 </ul>
 <p>For JIT runs, all loaded dynamic libraries and temporary build directories

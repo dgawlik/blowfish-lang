@@ -143,7 +143,7 @@ fn reject_invalid_programs() {
             "interface A[T] {}\ninterface B: A[Str] {}\nimpl A[Int] for Bool {}\nimpl B for Bool {}",
         ),
         (
-            "E_IMMUTABLE_MUT_METHOD",
+            "E_MUT_REQUIRED",
             "fn bad(v: Vec[Vec[Int]]) { v[0].push(1) }",
         ),
         (

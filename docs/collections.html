@@ -61,36 +61,37 @@
   <main id="main">
     <div class="kicker"><span class="part-badge">Data modeling</span><span class="sep">/</span><span class="num">Chapter 08 of 23</span></div>
     <article><h1 id="arrays-vectors-maps-and-iteration">Arrays, Vectors, Maps and Iteration</h1>
-<p>Blowfish ships three core collection shapes — fixed-size arrays <code>[T; N]</code>, growable CoW vectors <code>Vec[T]</code>, and CoW hash maps <code>Map[K, V]</code> — alongside first-class ranges, effect-polymorphic combinators, and a lightweight UFCS iterator protocol.</p>
-<h2 id="fixed-size-arrays-t-n-and-vec-t">Fixed-Size Arrays <code>[T; N]</code> and <code>Vec[T]</code></h2>
+<p>Blowfish keeps <strong>arrays</strong> (<code>[T; N]</code> and <code>Array[T]</code>) as the <strong>sole built-in collection primitives</strong> — with explicit Perceus <strong>FBIP reuse tokens</strong> on element writes — and builds resizable <code>Vec[T]</code>, <code>Map[K, V]</code>, and <code>Buffer</code> cleanly in pure Blowfish (auto-imported in the prelude and re-exported from <code>std::collections</code>).</p>
+<h2 id="built-in-arrays-t-n-array-t-and-vec-t">Built-in Arrays (<code>[T; N]</code> &amp; <code>Array[T]</code>) and <code>Vec[T]</code></h2>
 <ul>
-<li><strong>Arrays (<code>[T; N]</code>):</strong> Length <code>N</code> is part of the type (<code>[0; 4]</code> repeats <code>0</code> four times). Arrays up to <strong>32 bytes</strong> live inline on the stack; larger arrays are Perceus-boxed on the heap with O(1) passing and CoW updates.</li>
-<li><strong>Vectors (<code>Vec[T]</code>):</strong> Contiguous Perceus CoW buffer (<code>std::collections::Vec</code>, also in prelude) with 1.5x growth. Preallocate with <code>Vec.with_capacity[T](n)</code> when the size is known.</li>
-<li><strong>Safe access:</strong> <code>items[i]</code> traps out of bounds, <code>.get(i)</code> returns <code>T?</code>, and <code>.try_get(i)</code> returns <code>[#Ok(T) | #OutOfBounds]</code>. <code>pop()</code> returns <code>[#Ok(T) | #Empty]</code>, and <code>swap_remove(i)</code> removes in O(1) without preserving order.</li>
-<li><strong>CoW snapshot iteration:</strong> <code>for item in v</code> snapshots <code>v</code>'s handle, so mutating <code>v</code> inside the loop safely CoW-clones <code>v</code> while the loop finishes over the original snapshot.</li>
+<li><strong>Fixed-size arrays (<code>[T; N]</code>):</strong> Length <code>N</code> is part of the type (<code>[0; 4]</code> repeats <code>0</code> four times). Arrays up to <strong>32 bytes</strong> live inline on the stack; larger arrays are Perceus-boxed on the heap with O(1) passing and FBIP CoW element writes.</li>
+<li><strong>Runtime-sized arrays (<code>Array[T]</code>):</strong> Fixed-length-at-creation Perceus-RC heap array (<code>Array.empty[T]()</code>, <code>Array.new[T](len, fill)</code>, <code>Array.from(fixed)</code>, <code>b&quot;...&quot; -&gt; Array[u8]</code>). Element assignment <code>arr[i] = v</code> lowers in Perceus IR to an explicit linear reuse token (<code>drop_reuse</code> → <code>alloc_reuse_array</code>), updating in place when uniquely owned (<code>header == 1</code>) and CoW-cloning when aliased.</li>
+<li><strong>Vectors (<code>Vec[T]</code>):</strong> Pure-Blowfish resizable vector (<code>std::vec::Vec</code>, auto-imported in the prelude) built on <code>Array[Slot[T]]</code> with geometric growth (<code>0 -&gt; 4 -&gt; 8 -&gt; ...</code>) and Rust-<code>Vec</code> parity (<code>push</code>, <code>pop</code>, <code>try_pop</code>, <code>insert</code>, <code>remove</code>, <code>swap_remove</code>, <code>reserve</code>, <code>retain</code>, <code>dedup</code>, <code>sort</code>, <code>binary_search</code>, <code>to_array</code>). Preallocate with <code>Vec.with_capacity[T](n)</code> when the size is known.</li>
+<li><strong>Safe access:</strong> <code>items[i]</code> traps out of bounds, <code>.get(i)</code> returns <code>T?</code>, and <code>.try_get(i)</code> returns <code>[#Ok(T) | #OutOfBounds]</code> (unambiguous for <code>Vec[T?]</code>). <code>pop()</code> returns <code>T?</code>, <code>try_pop()</code> returns <code>[#Ok(T) | #Empty]</code>, and <code>swap_remove(i)</code> removes in O(1) without preserving order.</li>
+<li><strong>CoW snapshot iteration:</strong> <code>for item in v</code> snapshots <code>v</code>'s backing array, so mutating <code>v</code> inside the loop safely CoW-clones <code>v</code> while the loop finishes over the original snapshot.</li>
 </ul>
 <figure class="code blowfish"><figcaption><span>sequences.bf</span><a download href="examples/collections/sequences.bf" aria-label="Download sequences.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">iter</span>, <span class="n">math</span>}
-<span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">collections</span><span class="o">::</span><span class="nc">Vec</span>
 
 <span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
     <span class="k">let</span> <span class="n">offsets</span>: [<span class="nc">Int</span>; <span class="m">3</span>] <span class="o">=</span> [<span class="o">-</span><span class="m">1</span>, <span class="m">0</span>, <span class="m">1</span>]
-    <span class="k">let</span> <span class="n">scaled</span> <span class="o">=</span> <span class="n">offsets</span>.<span class="nf">map</span>(<span class="k">fn</span>(<span class="n">x</span>) { <span class="n">x</span> <span class="o">*</span> <span class="m">10</span> })
+    <span class="k">let</span> <span class="k">mut</span> <span class="n">fixed_heap</span> <span class="o">=</span> <span class="nc">Array</span>.<span class="nf">from</span>(<span class="n">offsets</span>.<span class="nf">map</span>(<span class="k">fn</span>(<span class="n">x</span>) { <span class="n">x</span> <span class="o">*</span> <span class="m">10</span> }))
+    <span class="n">fixed_heap</span>[<span class="m">1</span>] <span class="o">=</span> <span class="m">5</span>   <span class="c1">// FBIP in-place update when uniquely owned</span>
 
     <span class="k">let</span> <span class="k">mut</span> <span class="n">readings</span> <span class="o">=</span> <span class="nc">Vec</span>.<span class="n">with_capacity</span>[<span class="nc">Int</span>](<span class="m">4</span>)
-    <span class="k">for</span> <span class="n">d</span> <span class="k">in</span> <span class="n">scaled</span> { <span class="n">readings</span>.<span class="nf">push</span>(<span class="m">20</span> <span class="o">+</span> <span class="n">d</span>) }
+    <span class="k">for</span> <span class="n">d</span> <span class="k">in</span> <span class="n">fixed_heap</span> { <span class="n">readings</span>.<span class="nf">push</span>(<span class="m">20</span> <span class="o">+</span> <span class="n">d</span>) }
     <span class="n">readings</span>.<span class="nf">push</span>(<span class="n">math</span>.<span class="nf">clamp</span>(<span class="m">99</span>, <span class="m">0</span>, <span class="m">50</span>))
 
-    <span class="k">let</span> <span class="n">last</span> <span class="o">=</span> <span class="n">readings</span>.<span class="nf">pop</span>()<span class="o">?</span>
+    <span class="k">let</span> <span class="n">last</span> <span class="o">=</span> <span class="n">readings</span>.<span class="nf">try_pop</span>()<span class="o">?</span>
     <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;sum=</span><span class="si">{</span><span class="n">iter</span>.<span class="nf">sum</span>(<span class="n">readings</span>)<span class="si">}</span><span class="s"> popped=</span><span class="si">{</span><span class="n">last</span><span class="si">}</span><span class="s"> first=</span><span class="si">{</span><span class="n">readings</span>.<span class="nf">try_get</span>(<span class="m">0</span>)<span class="o">?</span><span class="si">}</span><span class="s">&quot;</span>)
     <span class="n">io</span>.<span class="nf">println</span>(<span class="s">&quot;missing=</span><span class="si">{</span><span class="n">readings</span>.<span class="nf">get</span>(<span class="m">9</span>) <span class="o">??</span> <span class="o">-</span><span class="m">1</span><span class="si">}</span><span class="s"> rev0=</span><span class="si">{</span><span class="n">iter</span>.<span class="nf">reverse</span>(<span class="n">readings</span>)[<span class="m">0</span>]<span class="si">}</span><span class="s">&quot;</span>)
     <span class="nt">#Ok</span>(())
 }
 </code></pre></figure>
-<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>sum=60 popped=50 first=10
+<figure class="code text"><figcaption><span>Expected output</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>sum=65 popped=50 first=10
 missing=-1 rev0=30
 </code></pre></figure>
 <h2 id="hash-maps-map-k-v-and-deterministic-ordering">Hash Maps (<code>Map[K, V]</code>) and Deterministic Ordering</h2>
-<p><code>Map[K, V]</code> uses Blowfish's intra-process SipHash-1-3 (<code>hash</code>) and structural <code>==</code> (<code>Eq</code>). Keys use a per-process random hash seed and <code>Map</code> does not expose <code>.iter()</code> — track keys in a companion <code>Vec[K]</code> (or store ordered <code>Vec[(K, V)]</code> pairs) whenever you need deterministic iteration order.</p>
+<p><code>Map[K, V]</code> (<code>std::map::Map</code>, auto-imported in the prelude) is a pure-Blowfish open-addressed hash table over <code>Array[Bucket[K, V]]</code> using Blowfish's intra-process SipHash-1-3 (<code>hash</code>) and structural <code>==</code> (<code>Eq</code>). Although <code>Map</code> supports <code>keys()</code>, <code>values()</code>, <code>entries()</code>, and <code>for (k, v) in m</code>, bucket order depends on the per-process random hash seed — track keys in a companion <code>Vec[K]</code> (or sort keys) whenever you need deterministic iteration order.</p>
 <div class="table" tabindex="0"><table>
 <thead>
 <tr>
@@ -118,7 +119,6 @@ missing=-1 rev0=30
 </tbody>
 </table></div>
 <figure class="code blowfish"><figcaption><span>maps.bf</span><a download href="examples/collections/maps.bf" aria-label="Download maps.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
-<span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">collections</span><span class="o">::</span>{<span class="nc">Map</span>, <span class="nc">Vec</span>}
 
 <span class="k">effect</span> <span class="k">fn</span> <span class="nf">main</span>() {
     <span class="k">let</span> <span class="k">mut</span> <span class="n">counts</span> <span class="o">=</span> <span class="nc">Map</span>.<span class="n">new</span>[<span class="nc">Str</span>, <span class="nc">Int</span>]()
@@ -129,7 +129,7 @@ missing=-1 rev0=30
             <span class="n">order</span>.<span class="nf">push</span>(<span class="n">city</span>)
         }
         <span class="k">let</span> <span class="n">prev</span> <span class="o">=</span> <span class="n">counts</span>.<span class="nf">get</span>(<span class="n">city</span>) <span class="o">??</span> <span class="m">0</span>
-        <span class="n">counts</span>.<span class="nf">insert</span>(<span class="n">city</span>, <span class="n">prev</span> <span class="o">+</span> <span class="m">1</span>)
+        <span class="k">let</span> <span class="n">_</span> <span class="o">=</span> <span class="n">counts</span>.<span class="nf">insert</span>(<span class="n">city</span>, <span class="n">prev</span> <span class="o">+</span> <span class="m">1</span>)
     }
 
     <span class="k">for</span> <span class="n">city</span> <span class="k">in</span> <span class="n">order</span> {
@@ -146,7 +146,7 @@ Lima: 1
 removed Lima=1 remaining=2
 </code></pre></figure>
 <h2 id="ranges-combinators-and-custom-ufcs-iterators">Ranges, Combinators and Custom UFCS Iterators</h2>
-<p>Bounded ranges (<code>a..b</code>, <code>a..=b</code>), arrays, <code>Vec[T]</code>, <code>Bytes</code>, and iterators all support <code>.map(f)</code>, <code>.filter(f)</code>, and <code>.fold(init, f)</code>. To make any custom type iterable in <code>for</code> loops (and eligible for <code>.map</code>/<code>.filter</code>/<code>.fold</code>), define <code>iter(self)</code> and <code>next(mut self) -&gt; [#Next(T) | #Done]</code> — no special interface is needed.</p>
+<p>Bounded ranges (<code>a..b</code>, <code>a..=b</code>), <code>[T; N]</code>, <code>Array[T]</code>, <code>Vec[T]</code>, <code>Buffer</code>, and iterators all support <code>.map(f)</code>, <code>.filter(f)</code>, and <code>.fold(init, f)</code>. To make any custom type iterable in <code>for</code> loops (and eligible for <code>.map</code>/<code>.filter</code>/<code>.fold</code>), define <code>iter(self)</code> and <code>next(mut self) -&gt; [#Next(T) | #Done]</code> — no special interface is needed.</p>
 <figure class="code blowfish"><figcaption><span>custom_iter.bf</span><a download href="examples/collections/custom_iter.bf" aria-label="Download custom_iter.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
 
 <span class="k">type</span> <span class="nc">Countdown</span> <span class="o">=</span> { <span class="n">current</span>: <span class="nc">Int</span> }
@@ -179,7 +179,7 @@ removed Lima=1 remaining=2
     <nav class="pager" aria-label="Adjacent chapters"><a href="nullable.html"><small>← Previous</small>Nullability & narrowing</a><a href="functions.html"><small>Next →</small>Functions, mut & closures</a></nav>
   </main>
   <aside>
-    <nav aria-label="On this page"><h2>On this page</h2><a href="#fixed-size-arrays-t-n-and-vec-t">Fixed-Size Arrays `[T; N]` and `Vec[T]`</a><a href="#hash-maps-map-k-v-and-deterministic-ordering">Hash Maps (`Map[K, V]`) and Deterministic Ordering</a><a href="#ranges-combinators-and-custom-ufcs-iterators">Ranges, Combinators and Custom UFCS Iterators</a></nav>
+    <nav aria-label="On this page"><h2>On this page</h2><a href="#built-in-arrays-t-n-array-t-and-vec-t">Built-in Arrays (`[T; N]` &amp; `Array[T]`) and `Vec[T]`</a><a href="#hash-maps-map-k-v-and-deterministic-ordering">Hash Maps (`Map[K, V]`) and Deterministic Ordering</a><a href="#ranges-combinators-and-custom-ufcs-iterators">Ranges, Combinators and Custom UFCS Iterators</a></nav>
     <a class="up" href="#main">Back to top ↑</a>
   </aside>
 </div>

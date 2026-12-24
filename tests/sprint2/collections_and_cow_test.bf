@@ -34,20 +34,16 @@ fn test_vec_operations_and_cow_nested() {
     testing.assert_eq(outer[0][0], "three!")?
 
     // `pop`, `swap_remove`, `shrink_to_fit`, `clear`
-    let popped = v.pop()?
+    let popped = v.pop() ?? -1
     testing.assert_eq(popped, 90)?
-    let swapped = v.swap_remove(1)?
+    let swapped = v.swap_remove(1)
     testing.assert_eq(swapped, 10)?
     testing.assert_eq(v[1], 80)?
     v.shrink_to_fit()
     testing.assert_eq(v.cap(), v.len())?
     v.clear()
     testing.assert(v.is_empty())?
-    let empty_pop = match v.pop() {
-        #Empty => true,
-        _ => false,
-    }
-    testing.assert(empty_pop)?
+    testing.assert(v.pop() == null)?
     #Ok(())
 }
 
@@ -179,8 +175,8 @@ fn test_cow_snapshot_mutation_during_iteration() {
     testing.assert_eq(joined, "first_s,second_s,third_s,")?
     testing.assert(vs.is_empty())?
 
-    // Mutating `Bytes` during `for b in buf`
-    let mut buf = Bytes.from("abc")
+    // Mutating `Buffer` during `for b in buf`
+    let mut buf = Buffer.from_str("abc")
     let mut bsum: u64 = 0
     for byte in buf {
         bsum = bsum + byte

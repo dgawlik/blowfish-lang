@@ -80,5 +80,5 @@ effect fn main() {
 
 When pure data crosses a thread boundary (`spawn`, `send`, `ask`, `reply.send`, or thread return):
 - **Unique (`header == 1`):** transfers zero-copy staying thread-local non-atomic.
-- **Aliased (`header > 1`):** promotes once to shared-immutable atomic (`header < 0`). Broadcasting a large `Bytes` or `Vec` to many workers copies **0 bytes**; if a worker mutates a `mut` copy, Perceus CoW-clones lazily on write.
+- **Aliased (`header > 1`):** promotes once to shared-immutable atomic (`header < 0`). Broadcasting a large `Array[u8]` or `Vec` to many workers copies **0 bytes**; if a worker mutates a `mut` copy, Perceus CoW-clones lazily on write.
 - **OS handles (`File`, `TcpStream`, `TcpListener`, `UdpSocket`, `ChildProcess`) and `RawPtr[T]`:** require exclusive unique ownership on transfer — passing an aliased handle across threads traps fail-fast with `AliasedHandleError` (exit `101`).

@@ -215,9 +215,10 @@ pub fn mem_layout(ty: &HirType) -> (usize, usize) {
         HirType::Char => (4, 4),
         HirType::Handle(..) => (8, 8),
         HirType::Weak(target) => mem_layout(target),
-        HirType::Str | HirType::Vec(_) | HirType::Map(_, _) | HirType::RawVal(_) => (8, 8),
+        HirType::Str
+        | HirType::DynArray(_)
+        | HirType::RawVal(_) => (8, 8),
         HirType::Dyn(_) | HirType::Fn { .. } => (16, 8),
-        HirType::Bytes => (24, 8),
         HirType::RcStats => (48, 8),
         HirType::Unit | HirType::Never => (0, 1),
         HirType::Nominal(n) => (n.size as usize, n.align as usize),
@@ -487,7 +488,7 @@ pub fn is_boxed_type(ty: &HirType) -> bool {
 /// reference-counted heap allocations requiring retain/release tracking.
 ///
 /// Boxed composites always return `true` because the outer box itself is RC-managed. Built-in
-/// reference types (`Str`, `Bytes`, `Vec`, `Map`, `Handle`, `Weak`, `RawVal`, `Dyn`, `Fn`) also
+/// reference types (`Str`, `Array[T]`, `Handle`, `Weak`, `RawVal`, `Dyn`, `Fn`) also
 /// return `true`, while zero-length arrays ignore the element type because no elements exist to
 /// retain or drop.
 ///
@@ -501,9 +502,7 @@ pub fn is_boxed_type(ty: &HirType) -> bool {
 pub fn type_has_rc(ty: &HirType) -> bool {
     match ty {
         HirType::Str
-        | HirType::Bytes
-        | HirType::Vec(_)
-        | HirType::Map(_, _)
+        | HirType::DynArray(_)
         | HirType::Handle(..)
         | HirType::Weak(_)
         | HirType::RawVal(_)
@@ -528,7 +527,7 @@ pub fn type_has_rc(ty: &HirType) -> bool {
 ///
 /// Runs in three phases:
 /// 1. **Inline dependency graph**: records direct inline edges between nominal types while
-///    ignoring heap-indirected containers (`Vec`, `Map`, `RawVal`, etc.) that already break
+///    ignoring heap-indirected containers (`Array[T]`, `RawVal`, etc.) that already break
 ///    value-size cycles.
 /// 2. **Cycle detection**: runs DFS from each type; any type reachable from itself in at least one
 ///    inline step is marked `is_recursive`, `is_boxed`, `has_rc`, and `uses_null_niche`, with
@@ -707,7 +706,7 @@ pub fn finalize_nominal_layouts(type_defs: &mut [HirTypeDef]) {
 /// Collects indices of nominal types reachable by direct inline containment inside `ty`.
 ///
 /// Only traverses value-embedding containers (`Nullable`, `CheckedOverflow`, `Array`, `Range`,
-/// `Record`, `Tuple`, `Variant`). Pointer-indirected types (`Vec`, `Map`, `RawVal`, `Weak`,
+/// `Record`, `Tuple`, `Variant`). Pointer-indirected types (`Array[T]`, `RawVal`, `Weak`,
 /// `Handle`, `Fn`, `Dyn`) already break inline-size cycles and are intentionally skipped.
 fn collect_direct_nominal_deps(ty: &HirType, out: &mut HashSet<usize>) {
     match ty {
@@ -735,7 +734,7 @@ fn collect_direct_nominal_deps(ty: &HirType, out: &mut HashSet<usize>) {
                 }
             }
         }
-        // `Vec`, `Map`, `RawVal`, etc. already break inline-size cycles with an explicit heap pointer.
+        // `Array[T]`, `RawVal`, etc. already break inline-size cycles with an explicit heap pointer.
         _ => {}
     }
 }
@@ -757,13 +756,13 @@ pub fn patch_type_refs(ty: &mut HirType, refs_map: &HashMap<HirNominalId, crate:
                 *n = *updated;
             }
         }
-        HirType::Vec(e)
+        HirType::DynArray(e)
         | HirType::Weak(e)
         | HirType::RawVal(e)
         | HirType::Nullable(e)
         | HirType::CheckedOverflow(e)
         | HirType::Array(e, _) => patch_type_refs(e, refs_map),
-        HirType::Handle(_, k, v) | HirType::Map(k, v) => {
+        HirType::Handle(_, k, v) => {
             patch_type_refs(k, refs_map);
             patch_type_refs(v, refs_map);
         }

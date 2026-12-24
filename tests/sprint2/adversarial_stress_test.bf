@@ -35,15 +35,15 @@ fn conditional_loop_mut(mut s: Str, limit: Int, bail: Bool) {
 }
 
 // 4. Callee & caller with DIFFERENT variant tag alphabets for `?` remapping
-fn inner_err(which: Int) -> [#Ok(Bytes) | #Boom(Str)] {
+fn inner_err(which: Int) -> [#Ok(Buffer) | #Boom(Str)] {
     if which == 0 {
-        #Ok(Bytes.from("payload_" + "bytes"))
+        #Ok(Buffer.from_str("payload_" + "bytes"))
     } else {
         #Boom("inner_" + "boom")
     }
 }
 
-fn outer_remap(which: Int) -> [#Alpha(Int) | #Boom(Str) | #Ok(Bytes) | #Zeta(Vec[Str])] {
+fn outer_remap(which: Int) -> [#Alpha(Int) | #Boom(Str) | #Ok(Buffer) | #Zeta(Vec[Str])] {
     if which == 2 {
         return #Alpha(99)
     }
@@ -134,7 +134,7 @@ fn test_short_circuit_and_or_coalesce_heap_temps() {
 fn test_variant_remapping_and_multi_qword_payloads() {
     let r0 = outer_remap(0)
     let ok0 = match r0 {
-        #Ok(b) => Str.from_utf8(b)?,
+        #Ok(b) => Str.from_utf8(b.to_array())?,
         _ => "wrong",
     }
     testing.assert_eq(ok0, "payload_bytes")?
@@ -190,18 +190,18 @@ fn test_i128_alignment_and_nested_bytes_collections() {
     testing.assert_eq(stats.allocs, 0)?
     testing.assert(stats.fbip_reuses >= 10)?
 
-    // 24-byte `Bytes` elements inside `Vec[Bytes]` and `Map[Bytes, RawVal[Str]]`
-    let mut vb = Vec.new[Bytes]()
-    vb.push(Bytes.from("alpha_" + "1"))
-    vb.push(Bytes.from("beta_" + "2"))
+    // `Buffer` elements inside `Vec[Buffer]` and `Map[Buffer, RawVal[Str]]`
+    let mut vb = Vec.new[Buffer]()
+    vb.push(Buffer.from_str("alpha_" + "1"))
+    vb.push(Buffer.from_str("beta_" + "2"))
     let vb_copy = vb
-    vb[0] = Bytes.from("gamma_" + "3")
-    testing.assert_eq(vb_copy[0], b"alpha_1")?
-    testing.assert_eq(vb[0], b"gamma_3")?
+    vb[0] = Buffer.from_str("gamma_" + "3")
+    testing.assert_eq(vb_copy[0].to_array(), b"alpha_1")?
+    testing.assert_eq(vb[0].to_array(), b"gamma_3")?
 
-    let mut mb = Map.new[Bytes, RawVal[Str]]()
-    mb.insert(Bytes.from("k1_" + "x"), RawVal.alloc("v1_" + "y"))
-    let got_rv = mb[b"k1_x"]
+    let mut mb = Map.new[Buffer, RawVal[Str]]()
+    mb.insert(Buffer.from_str("k1_" + "x"), RawVal.alloc("v1_" + "y"))
+    let got_rv = mb[Buffer.from(b"k1_x")]
     testing.assert_eq(got_rv.read(), "v1_y")?
     #Ok(())
 }
@@ -220,26 +220,26 @@ fn test_empty_ranges_and_bytes_float_endian() {
     }
     testing.assert_eq(ran, 0)?
 
-    // IEEE-754 big-endian & little-endian float reads (`1.0f32` = 0x3F80_0000, `1.0f64` = 0x3FF0_0000_0000_0000)
-    let f32_be = b"\x3F\x80\x00\x00"
-    let f32_le = b"\x00\x00\x80\x3F"
-    testing.assert_eq(f32_be.read_f32_be(0)?, 1.0)?
-    testing.assert_eq(f32_le.read_f32_le(0)?, 1.0)?
+    // Big-endian & little-endian 32-bit and 64-bit integer reads on `Buffer`
+    let u32_be = Buffer.from(b"\x3F\x80\x00\x00")
+    let u32_le = Buffer.from(b"\x00\x00\x80\x3F")
+    testing.assert_eq(u32_be.read_u32_be(0)?, 0x3F80_0000)?
+    testing.assert_eq(u32_le.read_u32_le(0)?, 0x3F80_0000)?
 
-    let f64_be = b"\x3F\xF0\x00\x00\x00\x00\x00\x00"
-    let f64_le = b"\x00\x00\x00\x00\x00\x00\xF0\x3F"
-    testing.assert_eq(f64_be.read_f64_be(0)?, 1.0)?
-    testing.assert_eq(f64_le.read_f64_le(0)?, 1.0)?
+    let u64_be = Buffer.from(b"\x3F\xF0\x00\x00\x00\x00\x00\x00")
+    let u64_le = Buffer.from(b"\x00\x00\x00\x00\x00\x00\xF0\x3F")
+    testing.assert_eq(u64_be.read_u64_be(0)?, 0x3FF0_0000_0000_0000)?
+    testing.assert_eq(u64_le.read_u64_le(0)?, 0x3FF0_0000_0000_0000)?
     #Ok(())
 }
 
 fn test_rc_stats_with_nested_collections_and_cow_reassignment() {
-    // Stress: reassigning a `mut` local to a slice/clone of itself (`b = b.slice(1..)?`)
-    let mut b = Bytes.from("0123456789")
+    // Stress: reassigning a `mut` local to a slice/clone of itself (`b = b.slice(1, b.len())?`)
+    let mut b = Buffer.from_str("0123456789")
     for _i in 0..5 {
-        b = b.slice(1..)?
+        b = b.slice(1, b.len())?
     }
-    testing.assert_eq(b, b"56789")?
+    testing.assert_eq(b.to_array(), b"56789")?
 
     // Stress: `Map[Str, Vec[Int]]` updated via read -> mutate -> reinsert
     let mut groups = Map.new[Str, Vec[Int]]()
@@ -272,8 +272,8 @@ fn test_zst_collections_if_let_unused_rc_and_read_alias() {
     vu.push(())
     vu.push(())
     testing.assert_eq(vu.len(), 2)?
-    let popped_u = vu.pop()?
-    testing.assert_eq(popped_u, ())?
+    let popped_u = vu.pop()
+    testing.assert(popped_u != null)?
 
     let mut mu = Map.new[Str, Unit]()
     mu.insert("k_" + "1", ())
@@ -290,7 +290,7 @@ fn test_zst_collections_if_let_unused_rc_and_read_alias() {
     // 2. `if let` on heap-carrying variants (both matching and non-matching paths)
     let mut got_ok = ""
     if let #Ok(b) = inner_err(0) {
-        got_ok = Str.from_utf8(b)?
+        got_ok = Str.from_utf8(b.to_array())?
     } else {
         got_ok = "unexpected"
     }
@@ -319,13 +319,13 @@ fn test_zst_collections_if_let_unused_rc_and_read_alias() {
     testing.assert_eq(vs[3], "y_2")?
 
     // 5. Empty sub-slice CoW + sub-slice invalid UTF-8 offset
-    let mut empty_sub = b"abc".slice(3..3)?
+    let mut empty_sub = Buffer.from(b"abc".slice(3..3))
     testing.assert(empty_sub.is_empty())?
     empty_sub.push(0x5A)
-    testing.assert_eq(empty_sub, b"Z")?
+    testing.assert_eq(empty_sub.to_array(), b"Z")?
 
     let bad_utf8_parent = b"XXok\xFFzz"
-    let bad_sub = bad_utf8_parent.slice(2..)?
+    let bad_sub = bad_utf8_parent.slice(2..)
     let rel_idx = match Str.from_utf8(bad_sub) {
         #Ok(_) => 999,
         #InvalidUtf8(idx) => idx,

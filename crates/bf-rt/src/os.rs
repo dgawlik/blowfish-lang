@@ -46,19 +46,15 @@ pub fn set_args(args: &[String]) {
 }
 
 /// Materializes an iterator of Rust `String` values into a newly allocated
-/// Blowfish `Vec[Str]` (`*mut BfBufHeader`).
+/// Blowfish `Array[Str]` (`*mut BfBufHeader`).
 fn strings(items: impl IntoIterator<Item = String>) -> *mut BfBufHeader {
-    let mut v = bf_rt_vec_new();
-    for s in items {
-        let ptr = alloc_str_from_rust(&s);
-        v = unsafe { bf_rt_vec_push(v, (&raw const ptr).cast(), &OPS_STR) }
-    }
-    v
+    let ptrs: Vec<*mut BfBufHeader> = items.into_iter().map(|s| alloc_str_from_rust(&s)).collect();
+    unsafe { crate::array_rt::alloc_str_array(&ptrs) }
 }
 
-/// C-ABI entry point returning the configured CLI arguments as a fresh `Vec[Str]`.
+/// C-ABI entry point returning the configured CLI arguments as a fresh `Array[Str]`.
 ///
-/// Returns an empty `Vec[Str]` if [`set_args`] has not been called.
+/// Returns an empty `Array[Str]` if [`set_args`] has not been called.
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_rt_args() -> *mut BfBufHeader {
     strings(ARGS.get().cloned().unwrap_or_default())
@@ -118,11 +114,11 @@ impl Drop for Resource {
 enum Output {
     /// UTF-8 string allocated as a Blowfish `Str`.
     Text(String),
-    /// Owned Rust byte buffer copied into a fresh `BfBytes` allocation on return.
+    /// Owned Rust byte buffer copied into a fresh `Array[u8]` allocation on return.
     Bytes(Vec<u8>),
-    /// Pre-built `BfBytes` value already backed by a final RC buffer (avoids an extra copy).
-    Buffer(BfBytes),
-    /// List of UTF-8 strings converted into a Blowfish `Vec[Str]`.
+    /// Pre-built `Array[u8]` (`*mut BfBufHeader`) already backed by a final RC buffer.
+    Buffer(*mut BfBufHeader),
+    /// List of UTF-8 strings converted into a Blowfish `Array[Str]`.
     List(Vec<String>),
     /// 64-bit unsigned scalar (timestamps, durations, byte counts, exit codes, RNG output).
     Num(u64),
@@ -133,10 +129,10 @@ enum Output {
 }
 
 /// Reads up to `cap` bytes from `file` directly into a final [`BfBufHeader`] RC
-/// allocation, returning a [`BfBytes`] view spanning the bytes actually read.
+/// allocation, returning an `Array[u8]` (`*mut BfBufHeader`) spanning the bytes actually read.
 ///
 /// On EOF (`len == 0`) or heavily under-filled reads (`len < cap / 4`), the
-/// bytes are compacted via [`bf_alloc_bytes`] (which returns the immortal empty
+/// bytes are compacted via [`crate::array_rt::alloc_u8_array`] (which returns the immortal empty
 /// sentinel at EOF) and the oversized temporary buffer is freed so short reads
 /// do not pin large allocations.
 ///
@@ -146,7 +142,7 @@ enum Output {
 /// if `file.read` fails (in which case the temporary allocation is freed).
 // Read directly into the final RC allocation. Read requires initialized
 // memory, even when the OS usually overwrites the entire destination.
-fn read_buffer(file: &mut fs::File, cap: usize) -> io::Result<BfBytes> {
+fn read_buffer(file: &mut fs::File, cap: usize) -> io::Result<*mut BfBufHeader> {
     let header = size_of::<BfBufHeader>();
     let size = cap
         .checked_add(header)
@@ -166,7 +162,7 @@ fn read_buffer(file: &mut fs::File, cap: usize) -> io::Result<BfBytes> {
         };
         // Keep EOF immortal and avoid pinning large allocations on short reads.
         let buf = if len == 0 || len < cap / 4 {
-            let compact = bf_alloc_bytes(data, len);
+            let compact = crate::array_rt::alloc_u8_array(data, len);
             bf_free(raw, size);
             compact
         } else {
@@ -178,11 +174,7 @@ fn read_buffer(file: &mut fs::File, cap: usize) -> io::Result<BfBytes> {
             });
             buf
         };
-        Ok(BfBytes {
-            buf,
-            offset: 0,
-            len,
-        })
+        Ok(buf)
     }
 }
 
@@ -241,7 +233,14 @@ pub unsafe extern "C" fn bf_rt_os_call(
     use Output::{Bytes, Handle, Num, Text, Unit};
     unsafe {
         let text = |p: *const u8| str_as_rust(*p.cast());
-        let data = |p: *const u8| bytes_as_slice(&*p.cast());
+        let data = |p: *const u8| {
+            let hdr = *p.cast::<*const BfBufHeader>();
+            if hdr.is_null() || (*hdr).len == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(hdr.add(1).cast::<u8>(), (*hdr).len)
+            }
+        };
         let number = |p: *const u8| *p.cast::<usize>();
         let run = || -> io::Result<Output> {
             Ok(match op {
@@ -534,13 +533,7 @@ pub unsafe extern "C" fn bf_rt_os_call(
         match v {
             Text(s) => *ptr.cast() = alloc_str_from_rust(&s),
             Output::Buffer(b) => *ptr.cast() = b,
-            Bytes(b) => {
-                *ptr.cast() = BfBytes {
-                    buf: bf_alloc_bytes(b.as_ptr(), b.len()),
-                    offset: 0,
-                    len: b.len(),
-                }
-            }
+            Bytes(b) => *ptr.cast() = crate::array_rt::alloc_u8_array(b.as_ptr(), b.len()),
             Output::List(v) => *ptr.cast() = strings(v),
             Num(n) => *ptr.cast::<u64>() = n,
             Handle(obj) => {

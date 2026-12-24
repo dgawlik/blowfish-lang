@@ -57,44 +57,76 @@ fn optimize_fbip_in_fn(f: &mut IrFunction) {
     let mut next_val = f.next_value_id();
 
     for bb in &mut f.blocks {
-        // Phase 1: Lower explicit `RawValWrite` operations before general drop/alloc pairing.
-        // Keeping the receiver explicit through RC insertion ensures only a write to that exact
-        // cell may preserve and reuse an observed, thread-local strong-unique cell (via
-        // `bf_rt_rawval_write_prepare`). An unrelated allocation of the same `RawVal[T]` type
-        // must never inherit another cell's weak observers.
+        // Phase 1: Lower explicit `RawValWrite` and heap-array `IndexWrite` operations before
+        // general drop/alloc pairing.
+        // - For `RawValWrite`, keeping the receiver explicit through RC insertion ensures only a
+        //   write to that exact cell may preserve and reuse an observed, thread-local
+        //   strong-unique cell (`observer_write: true`).
+        // - For heap-allocated arrays (`DynArray(T)` and boxed `[T; N]`), emitting
+        //   `DropReuse -> AllocReuseArray` produces a verified linear FBIP update token that
+        //   mutates uniquely owned arrays in place and clones only on aliased/shared handles.
         let mut expanded = Vec::with_capacity(bb.insts.len());
         for inst in std::mem::take(&mut bb.insts) {
-            if let IrInst::MutMethod {
-                op: bf_hir::MutMethodOp::RawValWrite,
-                receiver,
-                recv_ty,
-                new_recv,
-                args,
-                dst,
-                ..
-            } = inst
-            {
-                let IrType::RawVal(elem) = &recv_ty else {
-                    unreachable!()
-                };
-                let elem_ty = (**elem).clone();
-                let token = ValueId(next_val);
-                next_val += 1;
-                expanded.push(IrInst::DropReuse {
-                    dst: token,
-                    val: receiver,
-                    ty: recv_ty,
-                    observer_write: true,
-                });
-                expanded.push(IrInst::AllocReuse {
-                    dst: new_recv,
-                    token,
-                    elem_ty,
-                    val: args[0],
-                });
-                expanded.push(IrInst::ConstUnit { dst });
-            } else {
-                expanded.push(inst);
+            match inst {
+                IrInst::MutMethod {
+                    op: bf_hir::MutMethodOp::RawValWrite,
+                    receiver,
+                    recv_ty,
+                    new_recv,
+                    args,
+                    dst,
+                    ..
+                } => {
+                    let IrType::RawVal(elem) = &recv_ty else {
+                        unreachable!()
+                    };
+                    let elem_ty = (**elem).clone();
+                    let token = ValueId(next_val);
+                    next_val += 1;
+                    expanded.push(IrInst::DropReuse {
+                        dst: token,
+                        val: receiver,
+                        ty: recv_ty,
+                        observer_write: true,
+                    });
+                    expanded.push(IrInst::AllocReuse {
+                        dst: new_recv,
+                        token,
+                        elem_ty,
+                        val: args[0],
+                    });
+                    expanded.push(IrInst::ConstUnit { dst });
+                }
+                IrInst::IndexWrite {
+                    new_recv,
+                    receiver,
+                    recv_ty,
+                    index,
+                    idx_ty,
+                    val,
+                    val_ty,
+                } if matches!(recv_ty, IrType::DynArray(_))
+                    || (matches!(recv_ty, IrType::Array(_, _)) && recv_ty.is_boxed()) =>
+                {
+                    let token = ValueId(next_val);
+                    next_val += 1;
+                    expanded.push(IrInst::DropReuse {
+                        dst: token,
+                        val: receiver,
+                        ty: recv_ty.clone(),
+                        observer_write: false,
+                    });
+                    expanded.push(IrInst::AllocReuseArray {
+                        dst: new_recv,
+                        token,
+                        ty: recv_ty,
+                        index,
+                        idx_ty,
+                        val,
+                        val_ty,
+                    });
+                }
+                other => expanded.push(other),
             }
         }
         bb.insts = expanded;

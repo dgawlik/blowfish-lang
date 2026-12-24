@@ -1,6 +1,6 @@
-# Numbers, Strings and Bytes
+# Numbers, Strings and Byte Buffers
 
-Blowfish's primitive types match Rust's scalar widths 1:1 while separating validated UTF-8 text (`Str`) from raw sliceable binary buffers (`Bytes`).
+Blowfish's primitive types match Rust's scalar widths 1:1 while separating validated UTF-8 text (`Str`) from raw byte arrays (`Array[u8]`) and growable binary buffers (`Buffer`).
 
 ## Numeric Widths, Lossless Widening and Explicit Casts
 
@@ -92,34 +92,33 @@ a | b | c
 found_c=4 parsed=42
 ```
 
-## Bytes: Zero-Copy Views, Endianness and Fixed Arrays
+## `Array[u8]` Literals and Growable `Buffer`
 
-Use `Bytes` for binary protocols, files, and sockets. A `Bytes` value is a 24-byte view (`{ buf, offset, len }`) over a Perceus-managed byte buffer:
-- `b"..."` creates an immortal `.rodata` byte buffer with no interpolation and supports `\x00`–`\xFF`.
-- `Bytes.new()` returns a zero-allocation empty buffer; `Bytes.with_capacity(n)` preallocates a unique writable buffer.
-- `b.slice(range)` is O(1) zero-copy across all six range forms (`lo..hi`, `lo..=hi`, `lo..`, `..hi`, `..=hi`, `..`). Call `b.compact()` before storing a small slice long-term so it does not pin a large parent buffer.
-- Big- and little-endian readers (`read_u16_be/le` .. `read_f64_be/le`) return `[#Ok(T) | #OutOfBounds]`; writers (`write_u16_be/le` .. `write_u64_be/le`) append in place when unique or copy-on-write when shared.
-- `b.try_to_array[N]()` copies into a fixed `[u8; N]` array when `b.len() == N` (or returns `#LengthMismatch`), and `Bytes.from(arr)` / `arr.to[Bytes]()` converts back.
-- `std::ascii` provides pure ASCII byte helpers (`lower`, `is_digit`, `is_hex_digit`, `is_letter`, `equal_ignore_case`, `find_byte`, `parse_uint`).
+Use `Array[u8]` for immutable/fixed-length binary payloads (files, sockets, HTTP bodies) and `Buffer` (`std::buffer::Buffer`, auto-imported in the prelude and built on `Vec[u8]`) for incremental binary encoding and decoding:
+- `b"..."` creates an immortal `.rodata` `Array[u8]` with no interpolation and supports `\x00`–`\xFF`.
+- `s.as_bytes()` yields a string's UTF-8 `Array[u8]`, and `Str.from_utf8(arr)` validates an `Array[u8]` back into a `Str`.
+- `Buffer.new()` creates a zero-allocation empty buffer; `Buffer.with_capacity(n)` preallocates capacity; `Buffer.from(arr)` / `Buffer.from_str(s)` initialize from existing bytes or text.
+- `buf.slice(start, end)` returns `[#Ok(Buffer) | #OutOfBounds]`; `arr.slice(range)` slices an `Array[u8]` over any range form (`lo..hi`, `lo..=hi`, `lo..`, `..hi`, `..=hi`, `..`) into a compact `Array[u8]`.
+- Big- and little-endian integer readers (`read_u16_be/le`, `read_u32_be/le`, `read_u64_be/le`) return `[#Ok(T) | #OutOfBounds]`; writers (`write_u16_be/le`, `write_u32_be/le`, `write_u64_be/le`) append in place via FBIP when unique or copy-on-write when shared.
+- `std::ascii` provides pure ASCII byte helpers (`lower`, `is_digit`, `is_hex_digit`, `is_letter`, `equal_ignore_case`, `find_byte`, `parse_uint`) operating on `Array[u8]`.
 
 ```blowfish bytes_demo.bf
 use std::{ascii, io}
 
 effect fn main() {
-    let mut frame = Bytes.with_capacity(16)
+    let mut frame = Buffer.with_capacity(16)
     frame.write_u16_be(3)
-    frame.append(b"sun")
+    frame.extend_from_array(b"sun")
     frame.write_u32_le(0x01020304)
 
     let size: usize = frame.read_u16_be(0)?
-    let view = frame.slice(2..(2 + size))?
-    let payload = view.compact()
+    let payload = frame.slice(2, 2 + size)?
     let tag = frame.read_u32_le(5)?
-    let text = Str.from_utf8(payload)?
+    let text = payload.to_str_utf8()?
 
-    let mut arr: [u8; 3] = payload.try_to_array[3]()?
-    arr[0] = 83 // 'S'
-    let upper = Str.from_utf8(arr.to[Bytes]())?
+    let mut arr = payload.to_array()
+    arr[0] = 83 // 'S' (FBIP in-place array write)
+    let upper = Str.from_utf8(arr)?
     let num = ascii.parse_uint(b"ff", 16, 1000) ?? 0
 
     io.println("text={text} upper={upper} tag={tag} hex={num}")

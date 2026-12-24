@@ -217,12 +217,8 @@ pub enum IrType {
     Char,
     /// Perceus RC `Str` pointer (`[ header: i64 | cap | len | utf8... ]`).
     Str,
-    /// 24-byte `Bytes` view `{ buf: ptr, offset: usize, len: usize }`.
-    Bytes,
-    /// Perceus RC `Vec[T]` pointer.
-    Vec(Box<IrType>),
-    /// Perceus RC `Map[K, V]` pointer.
-    Map(Box<IrType>, Box<IrType>),
+    /// Runtime-sized, fixed-length Perceus-RC heap array `Array[T]`.
+    DynArray(Box<IrType>),
     /// One weak handle plus any slice or dispatch words from the target.
     Weak(Box<IrType>),
     /// Concurrency or runtime handle (such as threads, channels, or exclusive handles).
@@ -327,8 +323,7 @@ impl IrType {
             IrType::Bool => (1, 1),
             IrType::Char => (4, 4),
             IrType::Str
-            | IrType::Vec(_)
-            | IrType::Map(_, _)
+            | IrType::DynArray(_)
             | IrType::RawVal(_)
             | IrType::ReuseToken(_)
             | IrType::RawPtr(_)
@@ -338,7 +333,6 @@ impl IrType {
             IrType::Handle(..) => (8, 8),
             // Weak handles mirror the target word layout so extra slice/vtable words stay intact.
             IrType::Weak(target) => target.mem_layout(),
-            IrType::Bytes => (24, 8),
             IrType::RcStats => (48, 8),
             IrType::RcRawSnapshot => (56, 8),
             IrType::Unit | IrType::Never => (0, 1),
@@ -503,15 +497,12 @@ impl IrType {
     /// Returns `true` if this type owns or transitively contains a Perceus RC heap handle
     /// requiring `dup`/`drop` management.
     ///
-    /// Note that `Bytes` owns an underlying RC buffer handle, `Dyn`/`Fn` may carry a heap
-    /// environment pointer, and any heap-boxed composite requires RC management even when its
-    /// fields are plain scalars.
+    /// Note that `Dyn`/`Fn` may carry a heap environment pointer, and any heap-boxed composite
+    /// requires RC management even when its fields are plain scalars.
     pub fn is_rc(&self) -> bool {
         match self {
             IrType::Str
-            | IrType::Bytes
-            | IrType::Vec(_)
-            | IrType::Map(_, _)
+            | IrType::DynArray(_)
             | IrType::Handle(..)
             | IrType::Weak(_)
             | IrType::RawVal(_)
@@ -546,9 +537,7 @@ impl IrType {
         match self {
             IrType::RawPtr(_) => true,
             IrType::Str
-            | IrType::Bytes
-            | IrType::Vec(_)
-            | IrType::Map(_, _)
+            | IrType::DynArray(_)
             | IrType::Handle(..)
             | IrType::Weak(_)
             | IrType::RawVal(_)
@@ -608,9 +597,7 @@ impl fmt::Display for IrType {
             IrType::Bool => f.write_str("bool"),
             IrType::Char => f.write_str("char"),
             IrType::Str => f.write_str("str"),
-            IrType::Bytes => f.write_str("bytes"),
-            IrType::Vec(elem) => write!(f, "vec<{elem}>"),
-            IrType::Map(k, v) => write!(f, "map<{k}, {v}>"),
+            IrType::DynArray(elem) => write!(f, "array<{elem}>"),
             IrType::Handle(HandleKind::Thread, msg, ret) => write!(f, "Thread[{msg}, {ret}]"),
             IrType::Handle(kind, ..) if kind.is_exclusive() => write!(f, "{kind:?}"),
             IrType::Handle(kind, msg, _) => write!(f, "{kind:?}[{msg}]"),
@@ -1049,6 +1036,17 @@ pub enum IrInst {
         ty: IrType,
         fields: Vec<(ValueId, IrType)>,
     },
+    /// Perceus FBIP `alloc_reuse_array`: consumes a linear array reuse `%token` produced by
+    /// `DropReuse` on `DynArray(T)` or heap-boxed `Array(T, N)` and writes `val` at `index`.
+    AllocReuseArray {
+        dst: ValueId,
+        token: ValueId,
+        ty: IrType,
+        index: ValueId,
+        idx_ty: IrType,
+        val: ValueId,
+        val_ty: IrType,
+    },
     /// Reads field `field_idx` from a structural or nominal record (boxed or unboxed), returning an owned value.
     RecordField {
         dst: ValueId,
@@ -1213,7 +1211,7 @@ pub enum IrInst {
         arg_tys: Vec<IrType>,
         ret_ty: IrType,
     },
-    /// Reads an element from a container (`Vec`, `Map`, `Bytes`, etc.) at `index`.
+    /// Reads an element from a built-in array (`[T; N]` or `Array[T]`) at `index`.
     IndexRead {
         dst: ValueId,
         receiver: ValueId,
@@ -1423,7 +1421,9 @@ impl IrInst {
             IrInst::ConstStr { dst, .. } | IrInst::StrConcat { dst, .. } | IrInst::ToStr { dst, .. } => {
                 (*dst, IrType::Str)
             }
-            IrInst::ConstBytes { dst, .. } => (*dst, IrType::Bytes),
+            IrInst::ConstBytes { dst, .. } => {
+                (*dst, IrType::DynArray(Box::new(IrType::Int(IntKind::U8))))
+            }
             IrInst::ConstData { dst, ty, .. } => (*dst, ty.clone()),
             IrInst::ConstNull { dst, inner_ty } | IrInst::MakeSome { dst, inner_ty, .. } => {
                 (*dst, IrType::Nullable(Box::new(inner_ty.clone())))
@@ -1454,6 +1454,7 @@ impl IrInst {
             | IrInst::MakeRecord { dst, ty, .. }
             | IrInst::AllocBoxedRecord { dst, ty, .. }
             | IrInst::AllocReuseRecord { dst, ty, .. }
+            | IrInst::AllocReuseArray { dst, ty, .. }
             | IrInst::MakeTuple { dst, ty, .. }
             | IrInst::MakeArray { dst, ty, .. }
             | IrInst::MakeArrayRepeat { dst, ty, .. }
@@ -1596,6 +1597,9 @@ impl IrInst {
                 }
                 v
             }
+            IrInst::AllocReuseArray {
+                token, index, val, ..
+            } => vec![(*token, Owned), (*index, Borrowed), (*val, Owned)],
             IrInst::MakeTuple { elems, .. } => elems.iter().map(|(e, _)| (*e, Owned)).collect(),
             IrInst::MakeArray { elems, .. } => elems.iter().map(|&e| (e, Owned)).collect(),
             IrInst::MakeArrayRepeat { elem, .. } => vec![(*elem, Owned)],
@@ -1654,7 +1658,7 @@ impl IrInst {
             }
             IrInst::CtorCall { op, args, .. } => {
                 let mode = match op {
-                    CtorOp::BytesFromStr | CtorOp::BytesFromVecU8 | CtorOp::RawValAlloc => Owned,
+                    CtorOp::DynArrayNew | CtorOp::RawValAlloc => Owned,
                     _ => Borrowed,
                 };
                 args.iter().map(|&a| (a, mode)).collect()
@@ -1687,10 +1691,7 @@ impl IrInst {
                 v.push((*receiver, Owned));
                 for &a in args {
                     let arg_mode = match op {
-                        MutMethodOp::VecRestore
-                        | MutMethodOp::VecPush
-                        | MutMethodOp::MapInsert
-                        | MutMethodOp::RawValWrite => Owned,
+                        MutMethodOp::DynArrayRestore | MutMethodOp::RawValWrite => Owned,
                         _ => Borrowed,
                     };
                     v.push((a, arg_mode));
@@ -1700,22 +1701,12 @@ impl IrInst {
             IrInst::IndexRead {
                 receiver, index, ..
             } => vec![(*receiver, Borrowed), (*index, Borrowed)],
-            // Map writes store the key inside the table and therefore consume `index`;
-            // integer-indexed containers only borrow `index`.
             IrInst::IndexWrite {
                 receiver,
-                recv_ty,
                 index,
                 val,
                 ..
-            } => {
-                let idx_mode = if matches!(recv_ty, IrType::Map(_, _)) {
-                    Owned
-                } else {
-                    Borrowed
-                };
-                vec![(*receiver, Owned), (*index, idx_mode), (*val, Owned)]
-            }
+            } => vec![(*receiver, Owned), (*index, Borrowed), (*val, Owned)],
             IrInst::TestingAssert { cond, msg, .. } => {
                 let mut v = vec![(*cond, Borrowed)];
                 if let Some(m) = msg {
@@ -1846,6 +1837,9 @@ impl IrInst {
                 }
                 v
             }
+            IrInst::AllocReuseArray {
+                token, index, val, ..
+            } => vec![*token, *index, *val],
             IrInst::MakeTuple { elems, .. } => elems.iter().map(|(e, _)| *e).collect(),
             IrInst::MakeArray { elems, .. } => elems.clone(),
             IrInst::MakeArrayRepeat { elem, .. } => vec![*elem],
@@ -2011,7 +2005,8 @@ impl IrFunction {
                     | IrInst::Drop { .. } => stats.drop_count += 1,
                     IrInst::AllocReuse { .. }
                     | IrInst::AllocReuseRecord { .. }
-                    | IrInst::AllocReuseVariant { .. } => stats.fbip_reuse_count += 1,
+                    | IrInst::AllocReuseVariant { .. }
+                    | IrInst::AllocReuseArray { .. } => stats.fbip_reuse_count += 1,
                     _ => {}
                 }
             }

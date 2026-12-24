@@ -6,7 +6,7 @@ Blowfish's `std::json` module is written in pure Blowfish on top of `std::meta` 
 
 | Call | Return type | Use when |
 | --- | --- | --- |
-| `json.decode[T](text)` / `json.decode_bytes[T](buf)` | `CodecResult[T]` | Parsing JSON text or UTF-8 `Bytes` straight into `T` |
+| `json.decode[T](text)` / `json.decode_bytes[T](buf)` | `CodecResult[T]` | Parsing JSON text or UTF-8 `Array[u8]` straight into `T` |
 | `json.from_value[T](tree)` / `json.to_value(val)` | `CodecResult[...]` | Converting to/from an existing `Json` tree with recoverable errors |
 | `json.try_encode(val)` | `CodecResult[Str]` | Compact JSON encoding when floats could be non-finite or integers exceed `i64` |
 | `json.encode(val)` / `json.encode_pretty(val, 2)` | `Str` | Convenient encoding when values are guaranteed JSON-representable (panics on error) |
@@ -97,7 +97,7 @@ use std::{io, meta}
 
 alias WireResult[T] = [#Ok(T) | #WireError(Str)]
 
-fn pack[T](value: T) -> WireResult[Bytes] {
+fn pack[T](value: T) -> WireResult[Buffer] {
     meta.dispatch[T](value, {
         bool: pack_bool,
         u32: pack_u32,
@@ -106,30 +106,30 @@ fn pack[T](value: T) -> WireResult[Bytes] {
     })
 }
 
-fn pack_bool(b: Bool) -> WireResult[Bytes] {
-    #Ok(if b { b"\x01" } else { b"\x00" })
+fn pack_bool(b: Bool) -> WireResult[Buffer] {
+    #Ok(Buffer.from(if b { b"\x01" } else { b"\x00" }))
 }
 
-fn pack_u32(n: u32) -> WireResult[Bytes] {
-    let mut buf = Bytes.with_capacity(4)
+fn pack_u32(n: u32) -> WireResult[Buffer] {
+    let mut buf = Buffer.with_capacity(4)
     buf.write_u32_be(n)
     #Ok(buf)
 }
 
-fn pack_field[F](name: Str, index: usize, value: F) -> WireResult[Bytes] {
+fn pack_field[F](name: Str, index: usize, value: F) -> WireResult[Buffer] {
     let _ = name
     let _ = index
     pack[F](value)
 }
 
-fn pack_record[T](rec: T) -> WireResult[Bytes] {
-    let parts = meta.try_map_fields[Bytes](rec, pack_field)
-    let mut out = Bytes.with_capacity(16)
+fn pack_record[T](rec: T) -> WireResult[Buffer] {
+    let parts = meta.try_map_fields[Buffer](rec, pack_field)
+    let mut out = Buffer.with_capacity(16)
     for part in parts { out.append(part) }
     #Ok(out)
 }
 
-fn pack_unsupported[T](_: T) -> WireResult[Bytes] {
+fn pack_unsupported[T](_: T) -> WireResult[Buffer] {
     #WireError("unsupported wire type")
 }
 

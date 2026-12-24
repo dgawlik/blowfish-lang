@@ -3,7 +3,7 @@
 //! This submodule extends [`TypeChecker`] with the language's built-in surface syntax and
 //! standard container APIs:
 //!
-//! - **Collections & memory handles**: `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `[T; N]`,
+//! - **Collections & memory handles**: `Str`, `Array[T]`, `[T; N]`,
 //!   `RawVal[T]`, and `Weak[T]` (associated constructors, read/`mut self` methods, slicing,
 //!   indexing, and target validity via [`TypeChecker::check_weak_target`]).
 //! - **Iteration & loops**: range loops, direct collection loops, built-in snapshot iterators
@@ -13,7 +13,7 @@
 //!   access, string interpolation, first-class ranges, right-associative `??` coalescing,
 //!   structural `#Tag` construction, and postfix `?` error propagation.
 //! - **Universal & testing helpers**: `.to_str()`, `.hash()`, nominal `.inner()`,
-//!   explicit `.to[Bytes]()`, `std::testing` assertions/probes, and shared call-site checks
+//!   `std::testing` assertions/probes, and shared call-site checks
 //!   ([`TypeChecker::check_arity`], [`TypeChecker::reject_mut_args`],
 //!   [`TypeChecker::require_mut_receiver`]) reused across `bf-types` (`concurrency`, `os`,
 //!   `meta`, `interfaces`, and `lib`).
@@ -27,12 +27,10 @@ use super::*;
 /// computes length, reads the next element, and advances the cursor `idx`.
 #[derive(Debug, Clone)]
 pub(super) enum BuiltinIterKind {
-    /// Cursor over a `Vec[T]`, indexing by element count and yielding `T`.
-    Vec,
+    /// Cursor over a runtime-sized `Array[T]`, indexing by element count and yielding `T`.
+    DynArray,
     /// Cursor over a fixed-length array `[T; N]`, bounded by the compile-time dimension `N`.
     Array(ConstDim),
-    /// Cursor over a `Bytes` buffer, indexing by byte offset and yielding `u8`.
-    Bytes,
     /// Cursor over a UTF-8 `Str`, advancing `idx` by each decoded scalar's UTF-8 byte length.
     Str,
     /// Cursor over a UTF-8 `Str` yielding `(byte_offset, char)` pairs.
@@ -65,19 +63,18 @@ impl<'a> TypeChecker<'a> {
     /// Validates that `ty` is an eligible target for a non-null `Weak[T]` reference.
     ///
     /// Permits unresolved type variables (deferred until inference completes) and heap-managed
-    /// or handle types (`RawVal`, `Vec`, `Map`, `Thread`, `Str`, `Bytes`, `dyn`). Emits
+    /// or handle types (`RawVal`, `Array`, `Thread`, `Str`, `dyn`). Emits
     /// `E_WEAK_TARGET` at `span` for any other resolved type.
     pub(super) fn check_weak_target(&mut self, ty: &Ty, span: Span) {
         match self.subst.resolve(ty) {
             Ty::Var(_)
             | Ty::RawVal(_)
-            | Ty::Vec(_)
-            | Ty::Map(_, _)
+            | Ty::DynArray(_)
             | Ty::Handle(HandleKind::Thread, ..)
-            | Ty::Concrete(HirType::Str | HirType::Bytes | HirType::Dyn(_)) => {}
+            | Ty::Concrete(HirType::Str | HirType::Dyn(_)) => {}
             _ => self.diags.error(
                 "E_WEAK_TARGET",
-                "Weak requires non-null Str, Bytes, Vec, Map, RawVal, Thread or dyn",
+                "Weak requires non-null Str, Array, RawVal, Thread or dyn",
                 span,
             ),
         }
@@ -88,7 +85,7 @@ impl<'a> TypeChecker<'a> {
     /// Dispatch follows three tiers:
     /// 1. Direct bounded range literals (`a..b`, `a..=b`) lower to [`TypedStmt::ForRange`],
     ///    requiring matching integer bounds.
-    /// 2. Built-in collections and bounded first-class ranges (`[T; N]`, `Vec[T]`, `Bytes`,
+    /// 2. Built-in collections and bounded first-class ranges (`[T; N]`, `Array[T]`,
     ///    `Range[T]`) lower to [`TypedStmt::ForCollection`].
     /// 3. Built-in iterators (`Str`, `*Iter`) and user UFCS `iter(self)` / `next(mut self)`
     ///    protocols desugar into a `let mut __for_it` + `while let #Next(...)` block via
@@ -130,12 +127,11 @@ impl<'a> TypeChecker<'a> {
             };
         }
 
-        // 2. Built-in collections & bounded first-class ranges (`[T; N]`, `Vec[T]`, `Bytes`, `Range[T]`).
+        // 2. Built-in collections & bounded first-class ranges (`[T; N]`, `Array[T]`, `Range[T]`).
         let iter_t = self.check_expr(iter, None);
         let resolved = self.subst.resolve(&iter_t.ty);
         let builtin_elem = match &resolved {
-            Ty::Vec(inner) | Ty::Array(inner, _) => Some((**inner).clone()),
-            Ty::Concrete(HirType::Bytes) => Some(Ty::int(IntKind::U8)),
+            Ty::DynArray(inner) | Ty::Array(inner, _) => Some((**inner).clone()),
             Ty::Range(RangeKind::HalfOpen | RangeKind::Inclusive, Some(elem)) => {
                 Some((**elem).clone())
             }
@@ -162,7 +158,7 @@ impl<'a> TypeChecker<'a> {
         self.diags.error(
             "E_NOT_ITERABLE",
             format!(
-                "cannot iterate over `{}` in `for` loop (expected bounded range, `[T; N]`, `Vec[T]`, `Bytes`, `Str`, or a type implementing `iter(self)` / `next(mut self) -> [#Next(T) | #Done]`)",
+                "cannot iterate over `{}` in `for` loop (expected bounded range, `[T; N]`, `Array[T]`, `Str`, or a type implementing `iter(self)` / `next(mut self) -> [#Next(T) | #Done]`)",
                 self.subst.format_ty_with_defs(&resolved, &self.nominal_defs)
             ),
             iter.span,
@@ -280,15 +276,13 @@ impl<'a> TypeChecker<'a> {
                 args,
                 const_args,
             } => {
-                if def_id == defs.vec_iter && args.len() == 1 {
-                    Some((BuiltinIterKind::Vec, args[0].clone()))
+                if def_id == defs.dyn_array_iter && args.len() == 1 {
+                    Some((BuiltinIterKind::DynArray, args[0].clone()))
                 } else if def_id == defs.array_iter && args.len() == 1 && const_args.len() == 1 {
                     Some((
                         BuiltinIterKind::Array(const_args[0].clone()),
                         args[0].clone(),
                     ))
-                } else if def_id == defs.bytes_iter {
-                    Some((BuiltinIterKind::Bytes, Ty::int(IntKind::U8)))
                 } else if def_id == defs.str_iter {
                     Some((BuiltinIterKind::Str, Ty::char()))
                 } else if def_id == defs.char_indices {
@@ -343,9 +337,8 @@ impl<'a> TypeChecker<'a> {
         };
         let is_str = matches!(kind, BuiltinIterKind::Str | BuiltinIterKind::CharIndices);
         let data_ty = match &kind {
-            BuiltinIterKind::Vec => Ty::Vec(Box::new(elem_ty.clone())),
+            BuiltinIterKind::DynArray => Ty::DynArray(Box::new(elem_ty.clone())),
             BuiltinIterKind::Array(dim) => Ty::Array(Box::new(elem_ty.clone()), dim.clone()),
-            BuiltinIterKind::Bytes => Ty::bytes(),
             BuiltinIterKind::Str | BuiltinIterKind::CharIndices => Ty::str(),
         };
         let data_expr = TypedExpr {
@@ -357,10 +350,10 @@ impl<'a> TypeChecker<'a> {
             span,
         };
         let len_expr = match &kind {
-            BuiltinIterKind::Vec => TypedExpr {
+            BuiltinIterKind::DynArray => TypedExpr {
                 kind: TypedExprKind::MethodCall {
                     receiver: Box::new(data_expr.clone()),
-                    op: ReadMethodOp::VecLen,
+                    op: ReadMethodOp::DynArrayLen,
                     args: Vec::new(),
                 },
                 ty: usize_ty.clone(),
@@ -371,21 +364,15 @@ impl<'a> TypeChecker<'a> {
                 ty: usize_ty.clone(),
                 span,
             },
-            BuiltinIterKind::Bytes | BuiltinIterKind::Str | BuiltinIterKind::CharIndices => {
-                TypedExpr {
-                    kind: TypedExprKind::MethodCall {
-                        receiver: Box::new(data_expr.clone()),
-                        op: if is_str {
-                            ReadMethodOp::StrByteLen
-                        } else {
-                            ReadMethodOp::BytesLen
-                        },
-                        args: Vec::new(),
-                    },
-                    ty: usize_ty.clone(),
-                    span,
-                }
-            }
+            BuiltinIterKind::Str | BuiltinIterKind::CharIndices => TypedExpr {
+                kind: TypedExprKind::MethodCall {
+                    receiver: Box::new(data_expr.clone()),
+                    op: ReadMethodOp::StrByteLen,
+                    args: Vec::new(),
+                },
+                ty: usize_ty.clone(),
+                span,
+            },
         };
 
         let idx_tmp_id = self.alloc_local();
@@ -563,7 +550,7 @@ impl<'a> TypeChecker<'a> {
         {
             src
         } else {
-            let iter_cands = self.lookup_fn_candidates("iter");
+            let iter_cands = self.lookup_fn_candidates_for_receiver("iter", &src.ty);
             let chosen = match self.resolve_fn_overload(&iter_cands, &src.ty) {
                 crate::overload::OverloadResolution::Unique(id) => id,
                 _ => return None,
@@ -654,7 +641,7 @@ impl<'a> TypeChecker<'a> {
     /// Returns `None` if no `next` candidate exists, overload resolution is ambiguous or
     /// unmatched, or the resolved function's lone parameter is not `mut`.
     fn find_user_next_fn(&self, recv_ty: &Ty) -> Option<FnId> {
-        let cands = self.lookup_fn_candidates("next");
+        let cands = self.lookup_fn_candidates_for_receiver("next", recv_ty);
         if cands.is_empty() {
             return None;
         }
@@ -859,34 +846,153 @@ impl<'a> TypeChecker<'a> {
             }
         };
 
+        // Check whether any step in `target.projections` indexes into a user/nominal `IndexMut`
+        // receiver (e.g. `v[i] = x`, `state.v[i] = x`, `grid[i][j] = x`, `v[i].field = x`).
+        // Single-step `parent[idx] = val` dispatches to `index_set`; deeper chains dispatch to
+        // `parent.index_modify(idx, fn(mut $slot) { $slot<rest> = val })` recursively.
+        {
+            let mut probe_ty = target_ty.clone();
+            let mut prefix_expr = ast::Expr {
+                kind: ast::ExprKind::Ident(target.base.node.clone()),
+                span: target.base.span,
+            };
+            for (k, proj) in target.projections.iter().enumerate() {
+                match proj {
+                    ast::PlaceProj::Index(idx_ast) => {
+                        if matches!(
+                            self.subst.resolve(&probe_ty),
+                            Ty::Nominal { .. } | Ty::Var(_)
+                        ) {
+                            let recv = self.check_expr_inner(&prefix_expr, None);
+                            let is_last = k + 1 == target.projections.len();
+                            if is_last {
+                                let args = [idx_ast, value].map(|a| ast::CallArg {
+                                    expr: a.clone(),
+                                    span: a.span,
+                                    is_mut: false,
+                                });
+                                if let Some(call) = self.interface_call(
+                                    &prefix_expr,
+                                    &recv,
+                                    "index_set",
+                                    &[],
+                                    &args,
+                                    span,
+                                ) {
+                                    self.smart_casts.invalidate_local(target_id);
+                                    return TypedStmt::Expr(call);
+                                }
+                            } else {
+                                let slot_name = format!("$slot_{}", self.alloc_local().0);
+                                let param = ast::Param {
+                                    is_mut: true,
+                                    name: bf_diagnostics::Spanned::new(slot_name.clone(), span),
+                                    ty: None,
+                                    span,
+                                };
+                                let inner_place = ast::Place {
+                                    base: bf_diagnostics::Spanned::new(slot_name, span),
+                                    projections: target.projections[k + 1..].to_vec(),
+                                    span,
+                                };
+                                let inner_stmt = ast::Stmt {
+                                    kind: ast::StmtKind::Assign {
+                                        target: inner_place,
+                                        value: value.clone(),
+                                    },
+                                    span,
+                                };
+                                let callback = ast::Expr {
+                                    kind: ast::ExprKind::Closure {
+                                        effect: None,
+                                        params: vec![param],
+                                        ret_type: None,
+                                        body: ast::Block {
+                                            stmts: vec![inner_stmt],
+                                            tail_expr: None,
+                                            span,
+                                        },
+                                    },
+                                    span,
+                                };
+                                let call_args = [
+                                    ast::CallArg {
+                                        expr: idx_ast.clone(),
+                                        span: idx_ast.span,
+                                        is_mut: false,
+                                    },
+                                    ast::CallArg {
+                                        expr: callback,
+                                        span,
+                                        is_mut: false,
+                                    },
+                                ];
+                                if let Some(call) = self.interface_call(
+                                    &prefix_expr,
+                                    &recv,
+                                    "index_modify",
+                                    &[],
+                                    &call_args,
+                                    span,
+                                ) {
+                                    self.smart_casts.invalidate_local(target_id);
+                                    return TypedStmt::Expr(call);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    ast::PlaceProj::Field(fname) => {
+                        let next_ty = match self.subst.resolve(&probe_ty) {
+                            Ty::Record { fields, .. } => fields
+                                .get(&fname.node)
+                                .map(|rf| rf.ty.clone()),
+                            Ty::Nominal {
+                                def_id,
+                                args,
+                                const_args,
+                            } => match self.instantiate_nominal_body(def_id, &args, &const_args) {
+                                NominalBodyKind::Record(fs) => fs
+                                    .into_iter()
+                                    .find(|(n, _)| n == &fname.node)
+                                    .map(|(_, rf)| rf.ty),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let Some(nt) = next_ty else { break };
+                        probe_ty = nt;
+                        prefix_expr = ast::Expr {
+                            kind: ast::ExprKind::FieldAccess {
+                                receiver: Box::new(prefix_expr),
+                                field: fname.clone(),
+                            },
+                            span: fname.span,
+                        };
+                    }
+                    ast::PlaceProj::TupleIndex(tidx) => {
+                        let next_ty = match self.subst.resolve(&probe_ty) {
+                            Ty::Tuple(elems) => elems.get(tidx.node).cloned(),
+                            _ => None,
+                        };
+                        let Some(nt) = next_ty else { break };
+                        probe_ty = nt;
+                        prefix_expr = ast::Expr {
+                            kind: ast::ExprKind::TupleIndex {
+                                receiver: Box::new(prefix_expr),
+                                index: tidx.clone(),
+                            },
+                            span: tidx.span,
+                        };
+                    }
+                }
+            }
+        }
+
         // Single-step `target[idx] = val` preserves the dedicated `IndexAssign` fast-path.
         if target.projections.len() == 1
             && let ast::PlaceProj::Index(idx_ast) = &target.projections[0]
         {
-            if matches!(
-                self.subst.resolve(&target_ty),
-                Ty::Nominal { .. } | Ty::Var(_)
-            ) {
-                let receiver = ast::Expr {
-                    kind: ast::ExprKind::Ident(target.base.node.clone()),
-                    span: target.base.span,
-                };
-                let recv = TypedExpr {
-                    kind: TypedExprKind::Local(target_id, target.base.node.clone()),
-                    ty: target_ty.clone(),
-                    span,
-                };
-                let args = [idx_ast, value].map(|a| ast::CallArg {
-                    expr: a.clone(),
-                    span: a.span,
-                    is_mut: false,
-                });
-                if let Some(call) =
-                    self.interface_call(&receiver, &recv, "index_set", &[], &args, span)
-                {
-                    return TypedStmt::Expr(call);
-                }
-            }
             let (idx_expected, val_expected) =
                 self.resolve_index_elem_ty(&target_ty, target.span, true);
             let idx_t = self.check_expr(idx_ast, Some(&idx_expected));
@@ -970,19 +1076,17 @@ impl<'a> TypeChecker<'a> {
 
     /// Resolves the `(index_ty, element_ty)` pair for indexing into `container_ty`.
     ///
-    /// Supports `Vec[T]`, `[T; N]`, `Bytes`, and `Map[K, V]`. Emits `E_TYPE_MISMATCH` tailored
+    /// Supports `Array[T]` and `[T; N]`. Emits `E_TYPE_MISMATCH` tailored
     /// by `for_write` and returns fresh type variables for non-indexable types.
     fn resolve_index_elem_ty(&mut self, container_ty: &Ty, span: Span, for_write: bool) -> (Ty, Ty) {
         match self.subst.resolve(container_ty) {
-            Ty::Vec(elem) | Ty::Array(elem, _) => (Ty::int(IntKind::Usize), *elem),
-            Ty::Concrete(HirType::Bytes) => (Ty::int(IntKind::Usize), Ty::int(IntKind::U8)),
-            Ty::Map(k, v) => (*k, *v),
+            Ty::DynArray(elem) | Ty::Array(elem, _) => (Ty::int(IntKind::Usize), *elem),
             other => {
                 let verb = if for_write { "index-assign into" } else { "index into" };
                 self.diags.error(
                     "E_TYPE_MISMATCH",
                     format!(
-                        "cannot {verb} `{}` (expected `[T; N]`, `Vec[T]`, `Bytes`, or `Map[K, V]`)",
+                        "cannot {verb} `{}` (expected `[T; N]`, `Array[T]`, or a type implementing `Index`)",
                         self.subst.format_ty_with_defs(&other, &self.nominal_defs)
                     ),
                     span,
@@ -996,7 +1100,7 @@ impl<'a> TypeChecker<'a> {
     ///
     /// `Str` indexing lowers to [`ReadMethodOp::StrIndex`] yielding `char`. User types
     /// implementing the `index` interface dispatch via [`Self::interface_call`] before falling
-    /// back to built-in container indexing (`[T; N]`, `Vec[T]`, `Bytes`, `Map[K, V]`).
+    /// back to built-in array indexing (`[T; N]` and `Array[T]`).
     pub(super) fn check_index_expr(
         &mut self,
         receiver: &ast::Expr,
@@ -1593,10 +1697,10 @@ impl<'a> TypeChecker<'a> {
     /// Type-checks associated function and constructor calls (`Type.func(...)`).
     ///
     /// Resolves user-defined flat associated functions (`fn Type.func(...)`) on nominal types
-    /// first, then dispatches built-in constructors for `Bytes` (`new`, `with_capacity`, `from`),
-    /// `Str` (`from_utf8`), `Int`/`Float` (`parse`), `Vec` (`new`, `with_capacity`), `Map`
-    /// (`new`), `Weak` (`new`, validated via [`Self::check_weak_target`]), and `RawVal`
-    /// (`alloc`). Emits `E_UNKNOWN_METHOD` if neither matches.
+    /// first, then dispatches built-in constructors for `Array` (`empty`, `new`, `from`),
+    /// `Str` (`from_utf8`), `Int`/`Float` (`parse`), `Weak` (`new`, validated via
+    /// [`Self::check_weak_target`]), and `RawVal` (`alloc`). Emits `E_UNKNOWN_METHOD` if
+    /// neither matches.
     pub(super) fn check_assoc_call(
         &mut self,
         type_path: &[String],
@@ -1613,110 +1717,18 @@ impl<'a> TypeChecker<'a> {
             return self.check_user_fn_call(fn_id, &disp, type_args, args, span);
         }
 
-        // 2. Built-in associated constructors (`Bytes.*`, `Str.*`, `Int.*`, `Vec.*`, `Map.*`, `RawVal.*`).
+        // 2. Built-in associated constructors (`Str.*`, `Int.*`, `Float.*`, `Array.*`, `Weak.*`, `RawVal.*`).
         self.reject_mut_args(args);
         let type_name = type_path.last().map(|s| s.as_str()).unwrap_or("");
         match (type_name, method.node.as_str()) {
-            ("Bytes", "new") => {
-                self.check_arity("Bytes.new", args.len(), 0, span);
-                TypedExpr {
-                    kind: TypedExprKind::CtorCall {
-                        op: CtorOp::BytesNew,
-                        args: Vec::new(),
-                    },
-                    ty: Ty::bytes(),
-                    span,
-                }
-            }
-            ("Bytes", "with_capacity") => {
-                self.check_arity("Bytes.with_capacity", args.len(), 1, span);
-                let mut targs = Vec::new();
-                if let Some(a) = args.first() {
-                    let cap = self.check_expr(&a.expr, Some(&Ty::int(IntKind::Usize)));
-                    self.coerce_or_error(&cap.ty, &Ty::int(IntKind::Usize), a.span);
-                    targs.push((cap, Ty::int(IntKind::Usize)));
-                }
-                TypedExpr {
-                    kind: TypedExprKind::CtorCall {
-                        op: CtorOp::BytesWithCapacity,
-                        args: targs,
-                    },
-                    ty: Ty::bytes(),
-                    span,
-                }
-            }
-            ("Bytes", "from") => {
-                self.check_arity("Bytes.from", args.len(), 1, span);
-                if let Some(a) = args.first() {
-                    let src = self.check_expr(&a.expr, None);
-                    match self.subst.resolve(&src.ty) {
-                        Ty::Concrete(HirType::Str) => {
-                            return TypedExpr {
-                                kind: TypedExprKind::CtorCall {
-                                    op: CtorOp::BytesFromStr,
-                                    args: vec![(src, Ty::str())],
-                                },
-                                ty: Ty::bytes(),
-                                span,
-                            };
-                        }
-                        Ty::Vec(elem)
-                            if matches!(
-                                self.subst.resolve(&elem),
-                                Ty::Concrete(HirType::Int(IntKind::U8))
-                            ) =>
-                        {
-                            let vty = Ty::Vec(Box::new(Ty::int(IntKind::U8)));
-                            return TypedExpr {
-                                kind: TypedExprKind::CtorCall {
-                                    op: CtorOp::BytesFromVecU8,
-                                    args: vec![(src, vty)],
-                                },
-                                ty: Ty::bytes(),
-                                span,
-                            };
-                        }
-                        Ty::Array(elem, dim) => {
-                            let u8_ty = Ty::int(IntKind::U8);
-                            self.coerce_or_error(&elem, &u8_ty, a.span);
-                            let aty = Ty::Array(Box::new(u8_ty), dim);
-                            return TypedExpr {
-                                kind: TypedExprKind::CtorCall {
-                                    op: CtorOp::BytesFromArrayU8,
-                                    args: vec![(src, aty)],
-                                },
-                                ty: Ty::bytes(),
-                                span,
-                            };
-                        }
-                        other => {
-                            self.diags.error(
-                                "E_TYPE_MISMATCH",
-                                format!(
-                                    "`Bytes.from` expects `Str`, `Vec[u8]`, or `[u8; N]`, found `{}`",
-                                    self.subst.format_ty(&other)
-                                ),
-                                a.span,
-                            );
-                        }
-                    }
-                }
-                TypedExpr {
-                    kind: TypedExprKind::CtorCall {
-                        op: CtorOp::BytesNew,
-                        args: Vec::new(),
-                    },
-                    ty: Ty::bytes(),
-                    span,
-                }
-            }
             ("Str", "from_utf8") => {
                 self.check_arity("Str.from_utf8", args.len(), 1, span);
+                let arr_u8 = Ty::DynArray(Box::new(Ty::int(IntKind::U8)));
                 let mut targs = Vec::new();
                 if let Some(a) = args.first() {
-                    let b = self.check_expr(&a.expr, Some(&Ty::bytes()));
-                    self.coerce_or_error(&b.ty, &Ty::bytes(), a.span);
-                    targs.push((b, Ty::bytes()));
+                    let b = self.check_expr(&a.expr, Some(&arr_u8));
+                    self.coerce_or_error(&b.ty, &arr_u8, a.span);
+                    targs.push((b, arr_u8));
                 }
                 TypedExpr {
                     kind: TypedExprKind::CtorCall {
@@ -1749,8 +1761,8 @@ impl<'a> TypeChecker<'a> {
                     span,
                 }
             }
-            ("Vec", "new") => {
-                self.check_arity("Vec.new", args.len(), 0, span);
+            ("Array", "empty") => {
+                self.check_arity("Array.empty", args.len(), 0, span);
                 let elem_ty = if type_args.len() == 1 {
                     self.resolve_type_arg_as_type(&type_args[0])
                 } else if type_args.is_empty() {
@@ -1759,7 +1771,7 @@ impl<'a> TypeChecker<'a> {
                     self.diags.error(
                         "E_TYPE_ARITY",
                         format!(
-                            "`Vec.new` takes at most 1 type argument, found {}",
+                            "`Array.empty` takes at most 1 type argument, found {}",
                             type_args.len()
                         ),
                         span,
@@ -1768,15 +1780,15 @@ impl<'a> TypeChecker<'a> {
                 };
                 TypedExpr {
                     kind: TypedExprKind::CtorCall {
-                        op: CtorOp::VecNew,
+                        op: CtorOp::DynArrayEmpty,
                         args: Vec::new(),
                     },
-                    ty: Ty::Vec(Box::new(elem_ty)),
+                    ty: Ty::DynArray(Box::new(elem_ty)),
                     span,
                 }
             }
-            ("Vec", "with_capacity") => {
-                self.check_arity("Vec.with_capacity", args.len(), 1, span);
+            ("Array", "new") => {
+                self.check_arity("Array.new", args.len(), 2, span);
                 let elem_ty = if type_args.len() == 1 {
                     self.resolve_type_arg_as_type(&type_args[0])
                 } else if type_args.is_empty() {
@@ -1785,7 +1797,7 @@ impl<'a> TypeChecker<'a> {
                     self.diags.error(
                         "E_TYPE_ARITY",
                         format!(
-                            "`Vec.with_capacity` takes at most 1 type argument, found {}",
+                            "`Array.new` takes at most 1 type argument, found {}",
                             type_args.len()
                         ),
                         span,
@@ -1793,46 +1805,319 @@ impl<'a> TypeChecker<'a> {
                     self.subst.fresh_var()
                 };
                 let mut targs = Vec::new();
-                if let Some(a) = args.first() {
-                    let cap = self.check_expr(&a.expr, Some(&Ty::int(IntKind::Usize)));
-                    self.coerce_or_error(&cap.ty, &Ty::int(IntKind::Usize), a.span);
-                    targs.push((cap, Ty::int(IntKind::Usize)));
+                if let Some(a0) = args.first() {
+                    let len = self.check_expr(&a0.expr, Some(&Ty::int(IntKind::Usize)));
+                    self.coerce_or_error(&len.ty, &Ty::int(IntKind::Usize), a0.span);
+                    targs.push((len, Ty::int(IntKind::Usize)));
                 }
+                let final_elem = if let Some(a1) = args.get(1) {
+                    let expected = if type_args.len() == 1 {
+                        Some(&elem_ty)
+                    } else {
+                        None
+                    };
+                    let fill = self.check_expr(&a1.expr, expected);
+                    if type_args.len() == 1 {
+                        self.coerce_or_error(&fill.ty, &elem_ty, a1.span);
+                        targs.push((fill, elem_ty.clone()));
+                        elem_ty
+                    } else {
+                        let ft = self.subst.resolve(&fill.ty);
+                        targs.push((fill, ft.clone()));
+                        ft
+                    }
+                } else {
+                    elem_ty
+                };
                 TypedExpr {
                     kind: TypedExprKind::CtorCall {
-                        op: CtorOp::VecWithCapacity,
+                        op: CtorOp::DynArrayNew,
                         args: targs,
                     },
-                    ty: Ty::Vec(Box::new(elem_ty)),
+                    ty: Ty::DynArray(Box::new(final_elem)),
                     span,
                 }
             }
-            ("Map", "new") => {
-                self.check_arity("Map.new", args.len(), 0, span);
-                let (k_ty, v_ty) = if type_args.len() == 2 {
-                    (
-                        self.resolve_type_arg_as_type(&type_args[0]),
-                        self.resolve_type_arg_as_type(&type_args[1]),
-                    )
+            ("Array", "from") => {
+                self.check_arity("Array.from", args.len(), 1, span);
+                let expected_elem = if type_args.len() == 1 {
+                    Some(self.resolve_type_arg_as_type(&type_args[0]))
+                } else {
+                    if !type_args.is_empty() {
+                        self.diags.error(
+                            "E_TYPE_ARITY",
+                            format!(
+                                "`Array.from` takes at most 1 type argument, found {}",
+                                type_args.len()
+                            ),
+                            span,
+                        );
+                    }
+                    None
+                };
+                let mut targs = Vec::new();
+                let mut out_elem = expected_elem
+                    .clone()
+                    .unwrap_or_else(|| self.subst.fresh_var());
+                if let Some(a0) = args.first() {
+                    let src = self.check_expr(&a0.expr, None);
+                    match self.subst.resolve(&src.ty) {
+                        Ty::Array(elem, dim) => {
+                            if let Some(exp) = &expected_elem {
+                                self.coerce_or_error(&elem, exp, a0.span);
+                                out_elem = exp.clone();
+                            } else {
+                                out_elem = *elem;
+                            }
+                            let src_ty = Ty::Array(Box::new(out_elem.clone()), dim);
+                            targs.push((src, src_ty));
+                        }
+                        other => {
+                            self.diags.error(
+                                "E_TYPE_MISMATCH",
+                                format!(
+                                    "`Array.from` expects a fixed-size array `[T; N]`, found `{}`",
+                                    self.subst.format_ty_with_defs(&other, &self.nominal_defs)
+                                ),
+                                a0.span,
+                            );
+                        }
+                    }
+                }
+                TypedExpr {
+                    kind: TypedExprKind::CtorCall {
+                        op: CtorOp::DynArrayFromFixed,
+                        args: targs,
+                    },
+                    ty: Ty::DynArray(Box::new(out_elem)),
+                    span,
+                }
+            }
+            ("Array", "from_fn") => {
+                self.check_arity("Array.from_fn", args.len(), 2, span);
+                let out_elem = if type_args.len() == 1 {
+                    self.resolve_type_arg_as_type(&type_args[0])
                 } else if type_args.is_empty() {
-                    (self.subst.fresh_var(), self.subst.fresh_var())
+                    self.subst.fresh_var()
                 } else {
                     self.diags.error(
                         "E_TYPE_ARITY",
                         format!(
-                            "`Map.new` expects 0 or 2 type arguments, found {}",
+                            "`Array.from_fn` takes at most 1 type argument, found {}",
                             type_args.len()
                         ),
                         span,
                     );
-                    (self.subst.fresh_var(), self.subst.fresh_var())
+                    self.subst.fresh_var()
+                };
+                let usize_ty = Ty::int(IntKind::Usize);
+                let len_expr = if let Some(a0) = args.first() {
+                    let e = self.check_expr(&a0.expr, Some(&usize_ty));
+                    self.coerce_or_error(&e.ty, &usize_ty, a0.span);
+                    e
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::IntLit { neg: false, raw: 0 },
+                        ty: usize_ty.clone(),
+                        span,
+                    }
+                };
+                let cb_eff = self.subst.fresh_effect_row_open(EffectSet::new());
+                let exp_cb = Ty::Fn {
+                    inout: false,
+                    params: vec![usize_ty.clone()],
+                    ret: Box::new(out_elem.clone()),
+                    effect: cb_eff,
+                };
+                let fn_expr = if let Some(a1) = args.get(1) {
+                    let ft = self.check_expr(&a1.expr, Some(&exp_cb));
+                    self.coerce_or_error(&ft.ty, &exp_cb, a1.span);
+                    self.enforce_callback_effects(&ft, "Array.from_fn", span);
+                    ft
+                } else {
+                    TypedExpr {
+                        kind: TypedExprKind::UnitLit,
+                        ty: exp_cb.clone(),
+                        span,
+                    }
+                };
+                let elem_ty = self.subst.resolve(&out_elem);
+                let arr_ty = Ty::DynArray(Box::new(elem_ty.clone()));
+                // Desugar into:
+                //   { let __n: usize = len; let __f = f;
+                //     if __n == 0 { Array.empty() } else {
+                //       let mut __out = Array.new(__n, __f(0));
+                //       for __i in 1..__n { __out[__i] = __f(__i) }
+                //       __out
+                //     } }
+                let n_id = self.alloc_local();
+                let n_name = format!("__arr_n_{}", n_id.0);
+                let f_id = self.alloc_local();
+                let f_name = format!("__arr_f_{}", f_id.0);
+                let out_id = self.alloc_local();
+                let out_name = format!("__arr_out_{}", out_id.0);
+                let i_id = self.alloc_local();
+                let i_name = format!("__arr_i_{}", i_id.0);
+
+                let n_ref = TypedExpr {
+                    kind: TypedExprKind::Local(n_id, n_name.clone()),
+                    ty: usize_ty.clone(),
+                    span,
+                };
+                let f_ref = TypedExpr {
+                    kind: TypedExprKind::Local(f_id, f_name.clone()),
+                    ty: fn_expr.ty.clone(),
+                    span,
+                };
+                let zero_expr = TypedExpr {
+                    kind: TypedExprKind::IntLit { neg: false, raw: 0 },
+                    ty: usize_ty.clone(),
+                    span,
+                };
+                let one_expr = TypedExpr {
+                    kind: TypedExprKind::IntLit { neg: false, raw: 1 },
+                    ty: usize_ty.clone(),
+                    span,
+                };
+                let call0 = TypedExpr {
+                    kind: TypedExprKind::CallIndirect {
+                        callee: Box::new(f_ref.clone()),
+                        args: vec![(zero_expr.clone(), usize_ty.clone())],
+                        mut_local: None,
+                    },
+                    ty: elem_ty.clone(),
+                    span,
+                };
+                let seed_out = TypedExpr {
+                    kind: TypedExprKind::CtorCall {
+                        op: CtorOp::DynArrayNew,
+                        args: vec![
+                            (n_ref.clone(), usize_ty.clone()),
+                            (call0, elem_ty.clone()),
+                        ],
+                    },
+                    ty: arr_ty.clone(),
+                    span,
+                };
+                let i_ref = TypedExpr {
+                    kind: TypedExprKind::Local(i_id, i_name.clone()),
+                    ty: usize_ty.clone(),
+                    span,
+                };
+                let call_i = TypedExpr {
+                    kind: TypedExprKind::CallIndirect {
+                        callee: Box::new(f_ref),
+                        args: vec![(i_ref.clone(), usize_ty.clone())],
+                        mut_local: None,
+                    },
+                    ty: elem_ty.clone(),
+                    span,
+                };
+                let loop_body = TypedBlock {
+                    stmts: vec![TypedStmt::IndexAssign {
+                        target_id: out_id,
+                        target_name: out_name.clone(),
+                        target_ty: arr_ty.clone(),
+                        index: i_ref,
+                        index_expected: usize_ty.clone(),
+                        value: call_i,
+                        value_expected: elem_ty,
+                        span,
+                    }],
+                    tail: None,
+                    ty: Ty::unit(),
+                    span,
+                };
+                let else_block = TypedBlock {
+                    stmts: vec![
+                        TypedStmt::Let {
+                            id: out_id,
+                            name: out_name.clone(),
+                            is_mut: true,
+                            ty: arr_ty.clone(),
+                            value: seed_out,
+                            span,
+                        },
+                        TypedStmt::ForRange {
+                            var_id: i_id,
+                            var_name: i_name,
+                            var_ty: usize_ty.clone(),
+                            start: one_expr,
+                            end: n_ref.clone(),
+                            inclusive: false,
+                            body: loop_body,
+                            span,
+                        },
+                    ],
+                    tail: Some(Box::new(TypedExpr {
+                        kind: TypedExprKind::Local(out_id, out_name),
+                        ty: arr_ty.clone(),
+                        span,
+                    })),
+                    ty: arr_ty.clone(),
+                    span,
+                };
+                let then_block = TypedBlock {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(TypedExpr {
+                        kind: TypedExprKind::CtorCall {
+                            op: CtorOp::DynArrayEmpty,
+                            args: Vec::new(),
+                        },
+                        ty: arr_ty.clone(),
+                        span,
+                    })),
+                    ty: arr_ty.clone(),
+                    span,
+                };
+                let cond = TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op: HirBinaryOp::Eq,
+                        lhs: Box::new(n_ref),
+                        rhs: Box::new(zero_expr),
+                        operand_ty: usize_ty.clone(),
+                    },
+                    ty: Ty::bool(),
+                    span,
+                };
+                let if_expr = TypedExpr {
+                    kind: TypedExprKind::If {
+                        cond: Box::new(cond),
+                        then_block,
+                        else_branch: Some(Box::new(TypedExpr {
+                            kind: TypedExprKind::Block(else_block),
+                            ty: arr_ty.clone(),
+                            span,
+                        })),
+                    },
+                    ty: arr_ty.clone(),
+                    span,
                 };
                 TypedExpr {
-                    kind: TypedExprKind::CtorCall {
-                        op: CtorOp::MapNew,
-                        args: Vec::new(),
-                    },
-                    ty: Ty::Map(Box::new(k_ty), Box::new(v_ty)),
+                    kind: TypedExprKind::Block(TypedBlock {
+                        stmts: vec![
+                            TypedStmt::Let {
+                                id: n_id,
+                                name: n_name,
+                                is_mut: false,
+                                ty: usize_ty,
+                                value: len_expr,
+                                span,
+                            },
+                            TypedStmt::Let {
+                                id: f_id,
+                                name: f_name,
+                                is_mut: false,
+                                ty: fn_expr.ty.clone(),
+                                value: fn_expr,
+                                span,
+                            },
+                        ],
+                        tail: Some(Box::new(if_expr)),
+                        ty: arr_ty.clone(),
+                        span,
+                    }),
+                    ty: arr_ty,
                     span,
                 }
             }
@@ -1925,12 +2210,12 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Type-checks `.map(f)`, `.filter(f)`, and `.fold(init, f)` directly on built-in
-    /// collections and bounded ranges (`Vec[T]`, `Bytes`, `[T; N]`, `Range[T]`).
+    /// arrays and bounded ranges (`[T; N]`, `Array[T]`, `Range[T]`).
     ///
     /// Emits dedicated [`TypedExprKind::CollectionMap`], [`TypedExprKind::CollectionFilter`],
-    /// and [`TypedExprKind::CollectionFold`] nodes. Mapping an array preserves its compile-time
-    /// length `array_len`; filtering always produces a `Vec[elem_ty]`. Returns `None` for any
-    /// method name other than `map`, `filter`, or `fold`.
+    /// and [`TypedExprKind::CollectionFold`] nodes. Mapping a fixed-size array preserves its
+    /// compile-time length `array_len`; filtering always produces an `Array[elem_ty]`. Returns
+    /// `None` for any method name other than `map`, `filter`, or `fold`.
     fn check_collection_hof(
         &mut self,
         recv: TypedExpr,
@@ -1967,7 +2252,7 @@ impl<'a> TypeChecker<'a> {
                 let resolved_out = self.subst.resolve(&out_elem);
                 let ret_ty = match array_len {
                     Some(dim) => Ty::Array(Box::new(resolved_out), dim),
-                    None => Ty::Vec(Box::new(resolved_out)),
+                    None => Ty::DynArray(Box::new(resolved_out)),
                 };
                 Some(TypedExpr {
                     kind: TypedExprKind::CollectionMap {
@@ -2005,7 +2290,7 @@ impl<'a> TypeChecker<'a> {
                         receiver: Box::new(recv),
                         func: Box::new(func_t),
                     },
-                    ty: Ty::Vec(Box::new(elem_ty)),
+                    ty: Ty::DynArray(Box::new(elem_ty)),
                     span,
                 })
             }
@@ -2060,7 +2345,102 @@ impl<'a> TypeChecker<'a> {
     /// into a `while let #Next(x) = step` loop block.
     ///
     /// Evaluates the iterator and callback once into synthetic locals before looping, checks
-    /// callback effects via [`Self::enforce_callback_effects`], and eagerly materializes
+    /// Builds `(vec_ty, vec_new_expr, push_stmt)` for iterator `.map` / `.filter` HOF lowering
+    /// backed by pure-Blowfish `std::vec::Vec[T]` (`Vec.new` + `std::vec::push`).
+    fn build_hof_vec_ops(
+        &mut self,
+        out_id: LocalId,
+        out_name: &str,
+        elem_ty: Ty,
+        item_expr: TypedExpr,
+        span: Span,
+    ) -> (Ty, TypedExpr, TypedStmt) {
+        if let Some(&vec_mod) = self.mod_by_name.get("std::vec")
+            && let Some(&vec_def_id) = self.nominal_by_mod_name.get(&(vec_mod, "Vec".to_string()))
+            && let Some(&vec_new_id) = self.assoc_fns.get(&(vec_def_id, "new".to_string()))
+            && let Some(push_id) = self
+                .fn_by_mod_name
+                .get(&(vec_mod, "push".to_string()))
+                .and_then(|v| v.first().copied())
+            && self.fn_sigs[vec_new_id.0 as usize].is_polymorphic
+            && self.fn_sigs[push_id.0 as usize].is_polymorphic
+        {
+            let vec_ty = Ty::Nominal {
+                def_id: vec_def_id,
+                args: vec![elem_ty.clone()],
+                const_args: Vec::new(),
+            };
+            let (_new_params, new_ret, new_inst) =
+                self.instantiate_fn_scheme(vec_new_id.0 as usize, &[], span);
+            let _ = self.unify_types(&new_ret, &vec_ty, span);
+            self.record_call_edge(vec_new_id, span);
+            let vec_new_expr = TypedExpr {
+                kind: TypedExprKind::Call {
+                    callee: vec_new_id,
+                    callee_name: "Vec.new".to_string(),
+                    args: Vec::new(),
+                    call_inst: new_inst,
+                },
+                ty: vec_ty.clone(),
+                span,
+            };
+            let (push_params, _push_ret, push_inst) =
+                self.instantiate_fn_scheme(push_id.0 as usize, &[], span);
+            if push_params.len() == 2 {
+                let _ = self.unify_types(&push_params[0].1, &vec_ty, span);
+                let _ = self.unify_types(&push_params[1].1, &elem_ty, span);
+            }
+            self.record_call_edge(push_id, span);
+            let push_stmt = TypedStmt::Expr(TypedExpr {
+                kind: TypedExprKind::Call {
+                    callee: push_id,
+                    callee_name: "push".to_string(),
+                    args: vec![
+                        TypedCallArg {
+                            expr: TypedExpr {
+                                kind: TypedExprKind::Local(out_id, out_name.to_string()),
+                                ty: vec_ty.clone(),
+                                span,
+                            },
+                            param_ty: vec_ty.clone(),
+                            mut_local: Some(out_id),
+                        },
+                        TypedCallArg {
+                            expr: item_expr,
+                            param_ty: elem_ty,
+                            mut_local: None,
+                        },
+                    ],
+                    call_inst: push_inst,
+                },
+                ty: Ty::unit(),
+                span,
+            });
+            return (vec_ty, vec_new_expr, push_stmt);
+        }
+
+        self.diags.error(
+            "E_UNKNOWN_TYPE",
+            "iterator `.map`/`.filter` requires `std::vec::Vec` to be loaded",
+            span,
+        );
+        let fallback_ty = Ty::DynArray(Box::new(elem_ty));
+        let fallback_new = TypedExpr {
+            kind: TypedExprKind::CtorCall {
+                op: CtorOp::DynArrayEmpty,
+                args: Vec::new(),
+            },
+            ty: fallback_ty.clone(),
+            span,
+        };
+        let fallback_push = TypedStmt::Expr(TypedExpr {
+            kind: TypedExprKind::UnitLit,
+            ty: Ty::unit(),
+            span,
+        });
+        (fallback_ty, fallback_new, fallback_push)
+    }
+
     /// results into a `Vec` for `map`/`filter` or a mutable accumulator for `fold`. Returns
     /// `None` if `m` is not one of those three combinators.
     fn check_iterator_hof(
@@ -2140,7 +2520,6 @@ impl<'a> TypeChecker<'a> {
                 let fn_name = format!("__hof_fn_{}", fn_id.0);
                 let fn_ty = func_t.ty.clone();
                 let out_elem_res = self.subst.resolve(&out_elem);
-                let vec_ty = Ty::Vec(Box::new(out_elem_res.clone()));
                 let out_id = self.alloc_local();
                 let out_name = format!("__hof_out_{}", out_id.0);
 
@@ -2157,18 +2536,8 @@ impl<'a> TypeChecker<'a> {
                     ty: out_elem_res.clone(),
                     span,
                 };
-                let push_stmt = TypedStmt::Expr(TypedExpr {
-                    kind: TypedExprKind::MutMethodCall {
-                        place: None,
-                        target_id: out_id,
-                        target_name: out_name.clone(),
-                        target_ty: vec_ty.clone(),
-                        op: MutMethodOp::VecPush,
-                        args: vec![(call_f, out_elem_res)],
-                    },
-                    ty: Ty::unit(),
-                    span,
-                });
+                let (vec_ty, vec_new_expr, push_stmt) =
+                    self.build_hof_vec_ops(out_id, &out_name, out_elem_res, call_f, span);
                 let while_stmt = TypedStmt::WhileLet {
                     pattern: next_pat,
                     scrutinee: next_expr,
@@ -2197,14 +2566,7 @@ impl<'a> TypeChecker<'a> {
                                 name: out_name.clone(),
                                 is_mut: true,
                                 ty: vec_ty.clone(),
-                                value: TypedExpr {
-                                    kind: TypedExprKind::CtorCall {
-                                        op: CtorOp::VecNew,
-                                        args: Vec::new(),
-                                    },
-                                    ty: vec_ty.clone(),
-                                    span,
-                                },
+                                value: vec_new_expr,
                                 span,
                             },
                             while_stmt,
@@ -2246,7 +2608,6 @@ impl<'a> TypeChecker<'a> {
                 let fn_id = self.alloc_local();
                 let fn_name = format!("__hof_fn_{}", fn_id.0);
                 let fn_ty = func_t.ty.clone();
-                let vec_ty = Ty::Vec(Box::new(elem_ty.clone()));
                 let out_id = self.alloc_local();
                 let out_name = format!("__hof_out_{}", out_id.0);
 
@@ -2263,18 +2624,8 @@ impl<'a> TypeChecker<'a> {
                     ty: Ty::bool(),
                     span,
                 };
-                let push_stmt = TypedStmt::Expr(TypedExpr {
-                    kind: TypedExprKind::MutMethodCall {
-                        place: None,
-                        target_id: out_id,
-                        target_name: out_name.clone(),
-                        target_ty: vec_ty.clone(),
-                        op: MutMethodOp::VecPush,
-                        args: vec![(elem_local, elem_ty)],
-                    },
-                    ty: Ty::unit(),
-                    span,
-                });
+                let (vec_ty, vec_new_expr, push_stmt) =
+                    self.build_hof_vec_ops(out_id, &out_name, elem_ty, elem_local, span);
                 let if_stmt = TypedStmt::Expr(TypedExpr {
                     kind: TypedExprKind::If {
                         cond: Box::new(call_pred),
@@ -2317,14 +2668,7 @@ impl<'a> TypeChecker<'a> {
                                 name: out_name.clone(),
                                 is_mut: true,
                                 ty: vec_ty.clone(),
-                                value: TypedExpr {
-                                    kind: TypedExprKind::CtorCall {
-                                        op: CtorOp::VecNew,
-                                        args: Vec::new(),
-                                    },
-                                    ty: vec_ty.clone(),
-                                    span,
-                                },
+                                value: vec_new_expr,
                                 span,
                             },
                             while_stmt,
@@ -2466,11 +2810,10 @@ impl<'a> TypeChecker<'a> {
     ///    for hashing).
     /// 2. Container indexing protocol methods (`index`, `index_set`, `index_modify`).
     /// 3. Nominal `.inner()` unwrapping for accessible newtypes and ADTs.
-    /// 4. `Bytes.try_to_array[N]()` and explicit `.to[Bytes]()` conversions.
-    /// 5. Built-in iterator `.next()` and `.map`/`.filter`/`.fold` combinators.
-    /// 6. Per-type methods for `Char`, `Str`, `Bytes`, `Vec[T]`, `Map[K, V]`, `Weak[T]`,
-    ///    `RawVal[T]`, `[T; N]`, and bounded `Range[T]`.
-    /// 7. Fallback `.map`/`.filter`/`.fold` desugaring for user `Iterable`/`Iterator` types
+    /// 4. Built-in iterator `.next()` and `.map`/`.filter`/`.fold` combinators.
+    /// 5. Per-type methods for `Char`, `Str`, `Array[T]`, `Weak[T]`, `RawVal[T]`, `[T; N]`,
+    ///    and bounded `Range[T]`.
+    /// 6. Fallback `.map`/`.filter`/`.fold` desugaring for user `Iterable`/`Iterator` types
     ///    when no user UFCS function with that name is in scope.
     ///
     /// Returns `None` when the receiver/method combination is not handled as a built-in so the
@@ -2510,10 +2853,7 @@ impl<'a> TypeChecker<'a> {
 
         let resolved_recv = self.subst.resolve(&recv.ty);
 
-        if matches!(
-            resolved_recv,
-            Ty::Vec(_) | Ty::Array(..) | Ty::Map(..) | Ty::Concrete(HirType::Bytes)
-        ) {
+        if matches!(resolved_recv, Ty::DynArray(_) | Ty::Array(..)) {
             match (m, args) {
                 ("index", [a]) => return Some(self.check_index_expr(receiver_ast, &a.expr, span)),
                 ("index_set", [index, value]) => {
@@ -2626,57 +2966,6 @@ impl<'a> TypeChecker<'a> {
                 return Some(TypedExpr {
                     kind: TypedExprKind::UnwrapNominal(Box::new(recv)),
                     ty: inner_ty,
-                    span,
-                });
-            }
-        }
-
-        if m == "try_to_array" && matches!(resolved_recv, Ty::Concrete(HirType::Bytes)) {
-            self.reject_mut_args(args);
-            self.check_arity("Bytes.try_to_array", args.len(), 0, span);
-            let dim = if let [arg] = type_args {
-                self.resolve_type_arg_as_const(arg)
-            } else {
-                self.diags.error(
-                    "E_TYPE_ARITY",
-                    "`Bytes.try_to_array[N]()` requires one compile-time length",
-                    span,
-                );
-                self.subst.fresh_const_var()
-            };
-            let array = Ty::Array(Box::new(Ty::int(IntKind::U8)), dim);
-            return Some(TypedExpr {
-                kind: TypedExprKind::MethodCall {
-                    receiver: Box::new(recv),
-                    op: ReadMethodOp::BytesTryToArray,
-                    args: Vec::new(),
-                },
-                ty: Ty::ok_err(array, "LengthMismatch", None),
-                span,
-            });
-        }
-
-        // Reuse the Bytes.from constructors for explicit conversions.
-        if m == "to" && type_args.len() == 1 {
-            self.reject_mut_args(args);
-            self.check_arity("to", args.len(), 0, span);
-            let target = self.resolve_type_arg_as_type(&type_args[0]);
-            if matches!(self.subst.resolve(&target), Ty::Concrete(HirType::Bytes)) {
-                let (op, source) = match &resolved_recv {
-                    Ty::Concrete(HirType::Str) => (CtorOp::BytesFromStr, Ty::str()),
-                    Ty::Array(elem, dim) => {
-                        let byte = Ty::int(IntKind::U8);
-                        self.coerce_or_error(elem, &byte, receiver_ast.span);
-                        (CtorOp::BytesFromArrayU8, Ty::Array(Box::new(byte), dim.clone()))
-                    }
-                    _ => return None,
-                };
-                return Some(TypedExpr {
-                    kind: TypedExprKind::CtorCall {
-                        op,
-                        args: vec![(recv, source)],
-                    },
-                    ty: Ty::bytes(),
                     span,
                 });
             }
@@ -2797,25 +3086,51 @@ impl<'a> TypeChecker<'a> {
                         self.reject_mut_args(args);
                         self.check_arity(&format!("Str.{m}"), args.len(), 0, span);
                         let defs = self.builtin_iters.unwrap();
-                        let (data, id) = match m {
-                            "bytes" => (
-                                TypedExpr {
-                                    kind: TypedExprKind::CtorCall {
-                                        op: CtorOp::BytesFromStr,
-                                        args: vec![(recv, Ty::str())],
-                                    },
-                                    ty: Ty::bytes(),
-                                    span,
+                        if m == "bytes" {
+                            let arr_u8 = Ty::DynArray(Box::new(Ty::int(IntKind::U8)));
+                            let data = TypedExpr {
+                                kind: TypedExprKind::MethodCall {
+                                    receiver: Box::new(recv),
+                                    op: ReadMethodOp::StrAsBytes,
+                                    args: Vec::new(),
                                 },
-                                defs.bytes_iter,
-                            ),
-                            "char_indices" => (recv, defs.char_indices),
-                            _ => (recv, defs.str_iter),
+                                ty: arr_u8,
+                                span,
+                            };
+                            return Some(TypedExpr {
+                                kind: TypedExprKind::MakeRecord {
+                                    fields: vec![
+                                        ("data".to_string(), data),
+                                        (
+                                            "idx".to_string(),
+                                            TypedExpr {
+                                                kind: TypedExprKind::IntLit { neg: false, raw: 0 },
+                                                ty: Ty::int(IntKind::Usize),
+                                                span,
+                                            },
+                                        ),
+                                    ],
+                                },
+                                ty: Ty::Nominal {
+                                    def_id: defs.dyn_array_iter,
+                                    args: vec![Ty::int(IntKind::U8)],
+                                    const_args: Vec::new(),
+                                },
+                                span,
+                            });
+                        }
+                        let id = match m {
+                            "char_indices" => defs.char_indices,
+                            _ => defs.str_iter,
                         };
-                        return Some(self.buffer_iterator(data, id, span));
+                        return Some(self.buffer_iterator(recv, id, span));
                     }
-                    "slice" => return Some(self.check_buffer_slice(recv, args, span, true)),
+                    "slice" => return Some(self.check_str_slice(recv, args, span)),
                     "len" | "char_count" => (ReadMethodOp::StrLen, Ty::int(IntKind::Usize)),
+                    "as_bytes" => (
+                        ReadMethodOp::StrAsBytes,
+                        Ty::DynArray(Box::new(Ty::int(IntKind::U8))),
+                    ),
                     "is_char_boundary" => (ReadMethodOp::StrIsCharBoundary, Ty::bool()),
                     "to_lowercase" => (ReadMethodOp::StrLowercase, Ty::str()),
                     "to_uppercase" => (ReadMethodOp::StrUppercase, Ty::str()),
@@ -2848,67 +3163,149 @@ impl<'a> TypeChecker<'a> {
                     span,
                 })
             }
-            Ty::Concrete(HirType::Bytes) => {
-                if m == "iter" {
-                    self.reject_mut_args(args);
-                    self.check_arity("Bytes.iter", args.len(), 0, span);
-                    return Some(self.buffer_iterator(
-                        recv,
-                        self.builtin_iters.unwrap().bytes_iter,
-                        span,
-                    ));
-                }
-                if m == "slice" {
-                    return Some(self.check_buffer_slice(recv, args, span, false));
-                }
-                if let Some(res) = self.check_collection_hof(
-                    recv.clone(),
-                    Ty::int(IntKind::U8),
-                    None,
-                    m,
-                    args,
-                    span,
-                ) {
-                    return Some(res);
-                }
-                self.check_bytes_method(receiver_ast, recv, m, args, span)
-            }
-            Ty::Vec(elem_ty) => {
-                if m == "iter" {
-                    self.reject_mut_args(args);
-                    self.check_arity("Vec.iter", args.len(), 0, span);
-                    let def_id = self.builtin_iters.unwrap().vec_iter;
-                    return Some(TypedExpr {
-                        kind: TypedExprKind::MakeRecord {
-                            fields: vec![
-                                ("data".to_string(), recv),
-                                (
-                                    "idx".to_string(),
-                                    TypedExpr {
-                                        kind: TypedExprKind::IntLit { neg: false, raw: 0 },
-                                        ty: Ty::int(IntKind::Usize),
-                                        span,
-                                    },
-                                ),
-                            ],
-                        },
-                        ty: Ty::Nominal {
-                            def_id,
-                            args: vec![*elem_ty],
-                            const_args: Vec::new(),
-                        },
-                        span,
-                    });
-                }
+            Ty::DynArray(elem_ty) => {
                 if let Some(res) =
                     self.check_collection_hof(recv.clone(), (*elem_ty).clone(), None, m, args, span)
                 {
                     return Some(res);
                 }
-                self.check_vec_method(receiver_ast, recv, *elem_ty, m, args, span)
-            }
-            Ty::Map(k_ty, v_ty) => {
-                self.check_map_method(receiver_ast, recv, *k_ty, *v_ty, m, args, span)
+                match m {
+                    "len" => {
+                        self.reject_mut_args(args);
+                        self.check_arity("Array.len", args.len(), 0, span);
+                        Some(TypedExpr {
+                            kind: TypedExprKind::MethodCall {
+                                receiver: Box::new(recv),
+                                op: ReadMethodOp::DynArrayLen,
+                                args: Vec::new(),
+                            },
+                            ty: Ty::int(IntKind::Usize),
+                            span,
+                        })
+                    }
+                    "is_empty" => {
+                        self.reject_mut_args(args);
+                        self.check_arity("Array.is_empty", args.len(), 0, span);
+                        Some(TypedExpr {
+                            kind: TypedExprKind::MethodCall {
+                                receiver: Box::new(recv),
+                                op: ReadMethodOp::DynArrayIsEmpty,
+                                args: Vec::new(),
+                            },
+                            ty: Ty::bool(),
+                            span,
+                        })
+                    }
+                    "get" => {
+                        self.reject_mut_args(args);
+                        self.check_arity("Array.get", args.len(), 1, span);
+                        let mut targs = Vec::new();
+                        if let Some(a) = args.first() {
+                            let idx = self.check_expr(&a.expr, Some(&Ty::int(IntKind::Usize)));
+                            self.coerce_or_error(&idx.ty, &Ty::int(IntKind::Usize), a.span);
+                            targs.push((idx, Ty::int(IntKind::Usize)));
+                        }
+                        Some(TypedExpr {
+                            kind: TypedExprKind::MethodCall {
+                                receiver: Box::new(recv),
+                                op: ReadMethodOp::DynArrayGet,
+                                args: targs,
+                            },
+                            ty: Ty::nullable(*elem_ty),
+                            span,
+                        })
+                    }
+                    "try_get" => {
+                        self.reject_mut_args(args);
+                        self.check_arity("Array.try_get", args.len(), 1, span);
+                        let mut targs = Vec::new();
+                        if let Some(a) = args.first() {
+                            let idx = self.check_expr(&a.expr, Some(&Ty::int(IntKind::Usize)));
+                            self.coerce_or_error(&idx.ty, &Ty::int(IntKind::Usize), a.span);
+                            targs.push((idx, Ty::int(IntKind::Usize)));
+                        }
+                        Some(TypedExpr {
+                            kind: TypedExprKind::MethodCall {
+                                receiver: Box::new(recv),
+                                op: ReadMethodOp::DynArrayTryGet,
+                                args: targs,
+                            },
+                            ty: Ty::ok_err(*elem_ty, "OutOfBounds", None),
+                            span,
+                        })
+                    }
+                    "slice" => {
+                        self.reject_mut_args(args);
+                        self.check_arity("Array.slice", args.len(), 1, span);
+                        let mut targs = Vec::new();
+                        if let Some(a) = args.first() {
+                            let ra = self.check_expr(&a.expr, None);
+                            match self.subst.resolve(&ra.ty) {
+                                Ty::Range(kind, elem) => {
+                                    if let Some(et) = elem {
+                                        self.coerce_or_error(
+                                            &et,
+                                            &Ty::int(IntKind::Usize),
+                                            a.span,
+                                        );
+                                    }
+                                    let target_range = if kind == RangeKind::Full {
+                                        Ty::Range(RangeKind::Full, None)
+                                    } else {
+                                        Ty::Range(kind, Some(Box::new(Ty::int(IntKind::Usize))))
+                                    };
+                                    targs.push((ra, target_range));
+                                }
+                                other => {
+                                    self.diags.error(
+                                        "E_TYPE_MISMATCH",
+                                        format!(
+                                            "`Array.slice` expects a range (`lo..hi`, `lo..=hi`, `lo..`, `..hi`, `..=hi`, `..`), found `{}`",
+                                            self.subst.format_ty(&other)
+                                        ),
+                                        a.span,
+                                    );
+                                }
+                            }
+                        }
+                        Some(TypedExpr {
+                            kind: TypedExprKind::MethodCall {
+                                receiver: Box::new(recv),
+                                op: ReadMethodOp::DynArraySlice,
+                                args: targs,
+                            },
+                            ty: Ty::DynArray(elem_ty),
+                            span,
+                        })
+                    }
+                    "iter" => {
+                        self.reject_mut_args(args);
+                        self.check_arity("Array.iter", args.len(), 0, span);
+                        let def_id = self.builtin_iters.unwrap().dyn_array_iter;
+                        Some(TypedExpr {
+                            kind: TypedExprKind::MakeRecord {
+                                fields: vec![
+                                    ("data".to_string(), recv),
+                                    (
+                                        "idx".to_string(),
+                                        TypedExpr {
+                                            kind: TypedExprKind::IntLit { neg: false, raw: 0 },
+                                            ty: Ty::int(IntKind::Usize),
+                                            span,
+                                        },
+                                    ),
+                                ],
+                            },
+                            ty: Ty::Nominal {
+                                def_id,
+                                args: vec![*elem_ty],
+                                const_args: Vec::new(),
+                            },
+                            span,
+                        })
+                    }
+                    _ => None,
+                }
             }
             Ty::Weak(target) if matches!(m, "upgrade" | "is_alive") => {
                 self.reject_mut_args(args);
@@ -3036,7 +3433,9 @@ impl<'a> TypeChecker<'a> {
             _ => {
                 // Only fall back to protocol HOF desugaring when no user UFCS fn shadows the name.
                 if matches!(m, "map" | "filter" | "fold")
-                    && self.lookup_fn_candidates(m).is_empty()
+                    && self
+                        .lookup_fn_candidates_for_receiver(m, &recv.ty)
+                        .is_empty()
                     && let Some((it_init, step, elem_ty)) =
                         self.resolve_protocol_iterator(recv, span)
                 {
@@ -3091,8 +3490,7 @@ impl<'a> TypeChecker<'a> {
         (LocalId(u32::MAX), "<temp>".to_string())
     }
 
-    /// Constructs a synthetic `{ data: recv, idx: 0 }` nominal iterator record for a buffer
-    /// type (`Str` or `Bytes`).
+    /// Constructs a synthetic `{ data: recv, idx: 0 }` nominal iterator record for `Str`.
     fn buffer_iterator(&self, recv: TypedExpr, def_id: NominalDefId, span: Span) -> TypedExpr {
         let zero = TypedExpr {
             kind: TypedExprKind::IntLit { neg: false, raw: 0 },
@@ -3112,22 +3510,16 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Type-checks `Str.slice(range)` (`is_str == true`) and `Bytes.slice(range)`
-    /// (`is_str == false`), returning `[#Ok(Str | Bytes) | #OutOfBounds]`.
+    /// Type-checks `Str.slice(range)`, returning `[#Ok(Str) | #OutOfBounds]`.
     ///
     /// Accepts any range form whose bound element type (if present) coerces to `usize`.
-    fn check_buffer_slice(
+    fn check_str_slice(
         &mut self,
         recv: TypedExpr,
         args: &[ast::CallArg],
         span: Span,
-        is_str: bool,
     ) -> TypedExpr {
-        let (name, op, ty) = if is_str {
-            ("Str.slice", ReadMethodOp::StrSlice, Ty::str())
-        } else {
-            ("Bytes.slice", ReadMethodOp::BytesSlice, Ty::bytes())
-        };
+        let (name, op, ty) = ("Str.slice", ReadMethodOp::StrSlice, Ty::str());
         self.reject_mut_args(args);
         self.check_arity(name, args.len(), 1, span);
         let mut targs = Vec::new();
@@ -3166,353 +3558,6 @@ impl<'a> TypeChecker<'a> {
             ty: Ty::ok_err(ty, "OutOfBounds", None),
             span,
         }
-    }
-
-    /// Type-checks read-only and `mut self` methods on `Bytes`.
-    ///
-    /// Covers length/emptiness/compaction, checked indexing, endian integer/float readers
-    /// (`read_{u16,u32,u64,f32,f64}_{be,le}`), and mutating appenders/writers
-    /// (`push`, `append`, `clear`, `truncate`, `write_{u16,u32,u64}_{be,le}`). Preserves
-    /// nested `place` expressions on [`TypedExprKind::MutMethodCall`] for aliasing checks.
-    fn check_bytes_method(
-        &mut self,
-        receiver_ast: &ast::Expr,
-        recv: TypedExpr,
-        m: &str,
-        args: &[ast::CallArg],
-        span: Span,
-    ) -> Option<TypedExpr> {
-        self.reject_mut_args(args);
-        // Read-only Bytes methods
-        let read_res = match m {
-            "len" => Some((ReadMethodOp::BytesLen, vec![], Ty::int(IntKind::Usize))),
-            "is_empty" => Some((ReadMethodOp::BytesIsEmpty, vec![], Ty::bool())),
-            "compact" => Some((ReadMethodOp::BytesCompact, vec![], Ty::bytes())),
-            "get" => Some((
-                ReadMethodOp::BytesGet,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::nullable(Ty::int(IntKind::U8)),
-            )),
-            "read_u16_be" => Some((
-                ReadMethodOp::BytesReadU16Be,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(Ty::int(IntKind::U16), "OutOfBounds", None),
-            )),
-            "read_u16_le" => Some((
-                ReadMethodOp::BytesReadU16Le,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(Ty::int(IntKind::U16), "OutOfBounds", None),
-            )),
-            "read_u32_be" => Some((
-                ReadMethodOp::BytesReadU32Be,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(Ty::int(IntKind::U32), "OutOfBounds", None),
-            )),
-            "read_u32_le" => Some((
-                ReadMethodOp::BytesReadU32Le,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(Ty::int(IntKind::U32), "OutOfBounds", None),
-            )),
-            "read_u64_be" => Some((
-                ReadMethodOp::BytesReadU64Be,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(Ty::int(IntKind::U64), "OutOfBounds", None),
-            )),
-            "read_u64_le" => Some((
-                ReadMethodOp::BytesReadU64Le,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(Ty::int(IntKind::U64), "OutOfBounds", None),
-            )),
-            "read_f32_be" => Some((
-                ReadMethodOp::BytesReadF32Be,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(Ty::float(FloatKind::F32), "OutOfBounds", None),
-            )),
-            "read_f32_le" => Some((
-                ReadMethodOp::BytesReadF32Le,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(Ty::float(FloatKind::F32), "OutOfBounds", None),
-            )),
-            "read_f64_be" => Some((
-                ReadMethodOp::BytesReadF64Be,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(Ty::float(FloatKind::F64), "OutOfBounds", None),
-            )),
-            "read_f64_le" => Some((
-                ReadMethodOp::BytesReadF64Le,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(Ty::float(FloatKind::F64), "OutOfBounds", None),
-            )),
-            _ => None,
-        };
-        if let Some((op, expected_args, ret_ty)) = read_res {
-            self.check_arity(&format!("Bytes.{m}"), args.len(), expected_args.len(), span);
-            let mut targs = Vec::new();
-            for (a, exp) in args.iter().zip(expected_args) {
-                let ta = self.check_expr(&a.expr, Some(&exp));
-                self.coerce_or_error(&ta.ty, &exp, a.span);
-                targs.push((ta, exp));
-            }
-            return Some(TypedExpr {
-                kind: TypedExprKind::MethodCall {
-                    receiver: Box::new(recv),
-                    op,
-                    args: targs,
-                },
-                ty: ret_ty,
-                span,
-            });
-        }
-
-        // `mut self` Bytes methods
-        let mut_spec = match m {
-            "push" => Some((MutMethodOp::BytesPush, vec![Ty::int(IntKind::U8)], Ty::unit())),
-            "append" => Some((MutMethodOp::BytesAppend, vec![Ty::bytes()], Ty::unit())),
-            "clear" => Some((MutMethodOp::BytesClear, vec![], Ty::unit())),
-            "truncate" => Some((
-                MutMethodOp::BytesTruncate,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::unit(),
-            )),
-            "write_u16_be" => Some((
-                MutMethodOp::BytesWriteU16Be,
-                vec![Ty::int(IntKind::U16)],
-                Ty::unit(),
-            )),
-            "write_u16_le" => Some((
-                MutMethodOp::BytesWriteU16Le,
-                vec![Ty::int(IntKind::U16)],
-                Ty::unit(),
-            )),
-            "write_u32_be" => Some((
-                MutMethodOp::BytesWriteU32Be,
-                vec![Ty::int(IntKind::U32)],
-                Ty::unit(),
-            )),
-            "write_u32_le" => Some((
-                MutMethodOp::BytesWriteU32Le,
-                vec![Ty::int(IntKind::U32)],
-                Ty::unit(),
-            )),
-            "write_u64_be" => Some((
-                MutMethodOp::BytesWriteU64Be,
-                vec![Ty::int(IntKind::U64)],
-                Ty::unit(),
-            )),
-            "write_u64_le" => Some((
-                MutMethodOp::BytesWriteU64Le,
-                vec![Ty::int(IntKind::U64)],
-                Ty::unit(),
-            )),
-            _ => None,
-        };
-        if let Some((op, expected_args, ret_ty)) = mut_spec {
-            let (target_id, target_name) = self.require_mut_receiver(receiver_ast, m, span);
-            self.check_arity(&format!("Bytes.{m}"), args.len(), expected_args.len(), span);
-            let mut targs = Vec::new();
-            for (a, exp) in args.iter().zip(expected_args) {
-                let ta = self.check_expr(&a.expr, Some(&exp));
-                self.coerce_or_error(&ta.ty, &exp, a.span);
-                targs.push((ta, exp));
-            }
-            return Some(TypedExpr {
-                kind: TypedExprKind::MutMethodCall {
-                    target_id,
-                    target_name,
-                    place: (!matches!(recv.kind, TypedExprKind::Local(..)))
-                        .then(|| Box::new(recv.clone())),
-                    target_ty: recv.ty,
-                    op,
-                    args: targs,
-                },
-                ty: ret_ty,
-                span,
-            });
-        }
-        None
-    }
-
-    /// Type-checks read-only (`len`, `cap`, `is_empty`, `get`, `try_get`) and `mut self`
-    /// (`push`, `pop`, `swap_remove`, `clear`, `shrink_to_fit`) methods on `Vec[T]`.
-    ///
-    /// Preserves nested `place` expressions on [`TypedExprKind::MutMethodCall`] for aliasing
-    /// verification. Returns `None` for unrecognized method names.
-    fn check_vec_method(
-        &mut self,
-        receiver_ast: &ast::Expr,
-        recv: TypedExpr,
-        elem_ty: Ty,
-        m: &str,
-        args: &[ast::CallArg],
-        span: Span,
-    ) -> Option<TypedExpr> {
-        self.reject_mut_args(args);
-        let read_spec = match m {
-            "len" => Some((ReadMethodOp::VecLen, vec![], Ty::int(IntKind::Usize))),
-            "cap" => Some((ReadMethodOp::VecCap, vec![], Ty::int(IntKind::Usize))),
-            "is_empty" => Some((ReadMethodOp::VecIsEmpty, vec![], Ty::bool())),
-            "get" => Some((
-                ReadMethodOp::VecGet,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::nullable(elem_ty.clone()),
-            )),
-            "try_get" => Some((
-                ReadMethodOp::VecTryGet,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(elem_ty.clone(), "OutOfBounds", None),
-            )),
-            _ => None,
-        };
-        if let Some((op, expected_args, ret_ty)) = read_spec {
-            self.check_arity(&format!("Vec.{m}"), args.len(), expected_args.len(), span);
-            let mut targs = Vec::new();
-            for (a, exp) in args.iter().zip(expected_args) {
-                let ta = self.check_expr(&a.expr, Some(&exp));
-                self.coerce_or_error(&ta.ty, &exp, a.span);
-                targs.push((ta, exp));
-            }
-            return Some(TypedExpr {
-                kind: TypedExprKind::MethodCall {
-                    receiver: Box::new(recv),
-                    op,
-                    args: targs,
-                },
-                ty: ret_ty,
-                span,
-            });
-        }
-
-        let mut_spec = match m {
-            "push" => Some((MutMethodOp::VecPush, vec![elem_ty.clone()], Ty::unit())),
-            "pop" => Some((
-                MutMethodOp::VecPop,
-                vec![],
-                Ty::ok_err(elem_ty.clone(), "Empty", None),
-            )),
-            "swap_remove" => Some((
-                MutMethodOp::VecSwapRemove,
-                vec![Ty::int(IntKind::Usize)],
-                Ty::ok_err(elem_ty.clone(), "OutOfBounds", None),
-            )),
-            "clear" => Some((MutMethodOp::VecClear, vec![], Ty::unit())),
-            "shrink_to_fit" => Some((MutMethodOp::VecShrinkToFit, vec![], Ty::unit())),
-            _ => None,
-        };
-        if let Some((op, expected_args, ret_ty)) = mut_spec {
-            let (target_id, target_name) = self.require_mut_receiver(receiver_ast, m, span);
-            self.check_arity(&format!("Vec.{m}"), args.len(), expected_args.len(), span);
-            let mut targs = Vec::new();
-            for (a, exp) in args.iter().zip(expected_args) {
-                let ta = self.check_expr(&a.expr, Some(&exp));
-                self.coerce_or_error(&ta.ty, &exp, a.span);
-                targs.push((ta, exp));
-            }
-            return Some(TypedExpr {
-                kind: TypedExprKind::MutMethodCall {
-                    target_id,
-                    target_name,
-                    place: (!matches!(recv.kind, TypedExprKind::Local(..)))
-                        .then(|| Box::new(recv.clone())),
-                    target_ty: recv.ty,
-                    op,
-                    args: targs,
-                },
-                ty: ret_ty,
-                span,
-            });
-        }
-        None
-    }
-
-    /// Type-checks read-only (`len`, `is_empty`, `contains_key`, `get`, `try_get`) and
-    /// `mut self` (`insert`, `remove`, `clear`) methods on `Map[K, V]`.
-    ///
-    /// Preserves nested `place` expressions on [`TypedExprKind::MutMethodCall`] for aliasing
-    /// verification. Returns `None` for unrecognized method names.
-    fn check_map_method(
-        &mut self,
-        receiver_ast: &ast::Expr,
-        recv: TypedExpr,
-        k_ty: Ty,
-        v_ty: Ty,
-        m: &str,
-        args: &[ast::CallArg],
-        span: Span,
-    ) -> Option<TypedExpr> {
-        self.reject_mut_args(args);
-        let read_spec = match m {
-            "len" => Some((ReadMethodOp::MapLen, vec![], Ty::int(IntKind::Usize))),
-            "is_empty" => Some((ReadMethodOp::MapIsEmpty, vec![], Ty::bool())),
-            "contains_key" => Some((ReadMethodOp::MapContainsKey, vec![k_ty.clone()], Ty::bool())),
-            "get" => Some((
-                ReadMethodOp::MapGet,
-                vec![k_ty.clone()],
-                Ty::nullable(v_ty.clone()),
-            )),
-            "try_get" => Some((
-                ReadMethodOp::MapTryGet,
-                vec![k_ty.clone()],
-                Ty::ok_err(v_ty.clone(), "Missing", None),
-            )),
-            _ => None,
-        };
-        if let Some((op, expected_args, ret_ty)) = read_spec {
-            self.check_arity(&format!("Map.{m}"), args.len(), expected_args.len(), span);
-            let mut targs = Vec::new();
-            for (a, exp) in args.iter().zip(expected_args) {
-                let ta = self.check_expr(&a.expr, Some(&exp));
-                self.coerce_or_error(&ta.ty, &exp, a.span);
-                targs.push((ta, exp));
-            }
-            return Some(TypedExpr {
-                kind: TypedExprKind::MethodCall {
-                    receiver: Box::new(recv),
-                    op,
-                    args: targs,
-                },
-                ty: ret_ty,
-                span,
-            });
-        }
-
-        let mut_spec = match m {
-            "insert" => Some((
-                MutMethodOp::MapInsert,
-                vec![k_ty.clone(), v_ty.clone()],
-                Ty::unit(),
-            )),
-            "remove" => Some((
-                MutMethodOp::MapRemove,
-                vec![k_ty.clone()],
-                Ty::ok_err(v_ty.clone(), "Missing", None),
-            )),
-            "clear" => Some((MutMethodOp::MapClear, vec![], Ty::unit())),
-            _ => None,
-        };
-        if let Some((op, expected_args, ret_ty)) = mut_spec {
-            let (target_id, target_name) = self.require_mut_receiver(receiver_ast, m, span);
-            self.check_arity(&format!("Map.{m}"), args.len(), expected_args.len(), span);
-            let mut targs = Vec::new();
-            for (a, exp) in args.iter().zip(expected_args) {
-                let ta = self.check_expr(&a.expr, Some(&exp));
-                self.coerce_or_error(&ta.ty, &exp, a.span);
-                targs.push((ta, exp));
-            }
-            return Some(TypedExpr {
-                kind: TypedExprKind::MutMethodCall {
-                    target_id,
-                    target_name,
-                    place: (!matches!(recv.kind, TypedExprKind::Local(..)))
-                        .then(|| Box::new(recv.clone())),
-                    target_ty: recv.ty,
-                    op,
-                    args: targs,
-                },
-                ty: ret_ty,
-                span,
-            });
-        }
-        None
     }
 
     /// Type-checks `RawVal[T]` methods: read-only `read`, `into_inner`, and `clone`, plus
@@ -3648,6 +3693,37 @@ impl<'a> TypeChecker<'a> {
                 let actual = self.check_expr(&args[0].expr, None);
                 let expected = self.check_expr(&args[1].expr, Some(&actual.ty));
                 let joined = self.join_types(&actual.ty, &expected.ty, span);
+                if self.select_impl("Eq", &[joined.clone()], span).is_some()
+                    && let Some(eq_call) = self.interface_call(
+                        &args[0].expr,
+                        &actual,
+                        "eq",
+                        &[],
+                        &args[1..2],
+                        span,
+                    )
+                {
+                    let cond = if method == "assert_ne" {
+                        TypedExpr {
+                            kind: TypedExprKind::Unary {
+                                op: HirUnaryOp::Not,
+                                expr: Box::new(eq_call),
+                            },
+                            ty: Ty::bool(),
+                            span,
+                        }
+                    } else {
+                        eq_call
+                    };
+                    return TypedExpr {
+                        kind: TypedExprKind::TestingAssert {
+                            cond: Box::new(cond),
+                            msg: None,
+                        },
+                        ty: Ty::testing_result(),
+                        span,
+                    };
+                }
                 self.check_not_foreign_opaque_for_op(
                     &joined,
                     span,

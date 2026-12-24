@@ -1,4 +1,4 @@
 // @error E_TYPE_MISMATCH
-fn bad(values: [u16; 3]) -> Bytes {
-    values.to[Bytes]()
+fn bad(values: [u16; 3]) -> Array[u8] {
+    Array.from[u8](values)
 }

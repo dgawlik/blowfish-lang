@@ -7,7 +7,7 @@ Conditionals, loops, and `match` are all expressions in Blowfish. Diverging keyw
 - `if cond { a } else { b }` yields a value when both arms have compatible types; an `if` without `else` performs a side effect or mutation and yields `Unit`.
 - `if let pat = expr { ... }` and `while let pat = expr { ... }` match a single refutable pattern without writing a full `match`.
 - `loop { ... break value }` repeats until `break` delivers a result.
-- `for pat in source { ... }` iterates half-open (`0..n`) and inclusive (`1..=n`) ranges, fixed arrays `[T; N]`, `Vec[T]`, `Bytes`, `Str` (`Char`), built-in iterators, and user-defined UFCS iterators.
+- `for pat in source { ... }` iterates half-open (`0..n`) and inclusive (`1..=n`) ranges, fixed arrays `[T; N]`, runtime-sized arrays `Array[T]`, `Vec[T]`, `Map[K, V]`, `Buffer`, `Str` (`Char`), built-in iterators, and user-defined UFCS iterators.
 
 ```blowfish loops.bf
 use std::io
@@ -34,7 +34,7 @@ effect fn main() {
     hits.push(10)
     hits.push(20)
     let mut popped = 0
-    while let #Ok(v) = hits.pop() {
+    while let #Ok(v) = hits.try_pop() {
         popped = popped + v
     }
 

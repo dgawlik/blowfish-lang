@@ -63,12 +63,12 @@ effect fn test_tcp() {
     let addr = listener.local_addr()?
     let child = spawn {
         let sock = net.connect(addr)?
-        sock.write(Bytes.from("ping"))?
+        sock.write(b"ping")?
         #Ok(())
     }
     let peer = listener.accept()?
     peer.set_read_timeout(2000)?
-    testing.assert_eq(peer.read(4)?, Bytes.from("ping"))?
+    testing.assert_eq(peer.read(4)?, b"ping")?
     child.join()?
     #Ok(())
 }
@@ -78,8 +78,8 @@ effect fn test_udp() {
     let writer = net.udp_bind("127.0.0.1:0")?
     reader.set_read_timeout(20)?
     testing.assert_eq(reader.recv_from(32), #Timeout)?
-    writer.send_to(reader.local_addr()?, Bytes.from("hello"))?
-    testing.assert_eq(reader.recv_from(32)?, Bytes.from("hello"))?
+    writer.send_to(reader.local_addr()?, b"hello")?
+    testing.assert_eq(reader.recv_from(32)?, b"hello")?
     #Ok(())
 }
 

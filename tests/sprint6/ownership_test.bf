@@ -23,20 +23,18 @@ fn test_weak_in_containers() {
 }
 
 fn test_collection_detach() {
-    let mut v = Vec.with_capacity[Str](4)
-    v.push("a" + "b")
-    let w = Weak.new(v)
-    v.push("next")
+    let mut arr = Array.new[Str](2, "a" + "b")
+    let w = Weak.new(arr)
+    arr[1] = "next"
     testing.assert(not w.is_alive())?
-    testing.assert_eq(v.len(), 2)?
-    let mut m = Map.new[Str, Str]()
-    m.insert("key", "a" + "b")
-    let old = Weak.new(m)
-    let snapshot = old.upgrade() ?? Map.new[Str, Str]()
-    m.insert("key", "next")
+    testing.assert_eq(arr.len(), 2)?
+    let mut arr2 = Array.new[Str](1, "a" + "b")
+    let old = Weak.new(arr2)
+    let snapshot = old.upgrade() ?? Array.empty[Str]()
+    arr2[0] = "next"
     testing.assert(old.is_alive())?
-    testing.assert_eq(snapshot["key"], "ab")?
-    testing.assert_eq(m["key"], "next")?
+    testing.assert_eq(snapshot[0], "ab")?
+    testing.assert_eq(arr2[0], "next")?
     #Ok(())
 }
 

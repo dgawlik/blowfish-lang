@@ -23,9 +23,9 @@ A single-page lookup for Blowfish **0.4.0** syntax, CLI commands, standard libra
 
 | Module | Purity | Highlights |
 | --- | --- | --- |
-| **Prelude** | Pure | `Int`/`Float`/`i8..u128`/`f32`/`f64`/`Bool`/`Char`/`Str`/`Bytes`/`[T; N]`/`Range`, `From`/`Eq`/`Ord`/`Display`/`Hashable`/`Index`/`IndexMut`, `panic`, `to_str`, `hash`, `bit_*`/`shl`/`shr` |
+| **Prelude** | Pure | `Int`/`Float`/`i8..u128`/`f32`/`f64`/`Bool`/`Char`/`Str`/`[T; N]`/`Array[T]`/`Range`, auto-imported `Vec`/`Map`/`Buffer`, `From`/`Eq`/`Ord`/`Display`/`Hashable`/`Index`/`IndexMut`, `panic`, `to_str`, `hash`, `bit_*`/`shl`/`shr` |
 | `std::io` *(pre-imported)* | `io` | `println`, `eprintln`, `print`, `eprint`, `read_line`, `env_get`, `exit` |
-| `std::collections` | Pure | `Vec[T]`, `Map[K, V]` |
+| `std::vec`, `std::map`, `std::buffer`, `std::collections` | Pure | Pure-Blowfish `Vec[T]`, `Map[K, V]`, and `Buffer` built on `Array[T]` (auto-imported in prelude and re-exported from `std::collections`) |
 | `std::mem` | Pure | `RawVal[T]`, `Weak[T]` |
 | `std::ffi` | Pure | `RawPtr[T]` / `RawPtr[T]?` |
 | `std::meta` | Pure | `info`/`name`/`type_name`/`doc`/`module_info`/`field_info`, plus structural reflection (`kind`, `arity`, `field_names`, `tag_names`, `field`, `dispatch`, `map_fields`/`fold_fields`/`build_fields`, `map_tuple`/`build_tuple`, `visit_variant`/`build_variant`, `visit_inner`/`build_inner` + `try_*`) |

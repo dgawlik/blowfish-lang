@@ -95,9 +95,9 @@ fn test_string_iterators() {
     testing.assert(not text.is_char_boundary(2))?
     testing.assert(not text.is_char_boundary(7))?
     testing.assert(not text.is_char_boundary(18446744073709551615))?
-    let mut copy = Bytes.new()
+    let mut copy = Buffer.new()
     for b in text.bytes() { copy.push(b) }
-    testing.assert_eq(copy, Bytes.from(text))?
+    testing.assert_eq(copy.to_array(), text.as_bytes())?
     let mut it = text.char_indices()
     if let #Next((i, c)) = it.next() {
         testing.assert_eq(i, 0)?

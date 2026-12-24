@@ -262,7 +262,7 @@ pub fn push(mut arr: Json, value: Json) -> Bool {
 
 // Byte positions refer to the original input, including when a string
 // contains escapes. All JSON syntax outside a quoted string is ASCII.
-type Parser = { src: Bytes, pos: usize }
+type Parser = { src: Array[u8], pos: usize }
 
 fn consume(mut p: Parser, expected: u8) -> Bool {
     if p.src.get(p.pos) != expected { return false }
@@ -280,14 +280,14 @@ fn skip_ws(mut p: Parser) {
     }
 }
 
-fn section(src: Bytes, start: usize, end: usize) -> Bytes {
-    match src.slice(start..end) {
-        #Ok(view) => view
-        #OutOfBounds => panic("invalid JSON cursor")
+fn section(src: Array[u8], start: usize, end: usize) -> Array[u8] {
+    if start > end or end > src.len() {
+        panic("invalid JSON cursor")
     }
+    src.slice(start..end)
 }
 
-fn decode_text(src: Bytes, start: usize, end: usize) -> CodecResult[Str] {
+fn decode_text(src: Array[u8], start: usize, end: usize) -> CodecResult[Str] {
     match Str.from_utf8(src.section(start, end)) {
         #Ok(s) => #Ok(s)
         #InvalidUtf8(offset) => #JsonError("invalid UTF-8 at byte {start + offset}")
@@ -328,7 +328,7 @@ fn unicode_escape(mut p: Parser) -> CodecResult[u32] {
 }
 
 // Encode a validated Unicode scalar value (0..=0x10FFFF, non-surrogate) as UTF-8.
-fn push_utf8(mut out: Bytes, cp: u32) {
+fn push_utf8(mut out: Buffer, cp: u32) {
     if cp <= 0x7F {
         out.push(cp.trunc_to_u8())
     } else if cp <= 0x7FF {
@@ -346,7 +346,7 @@ fn push_utf8(mut out: Bytes, cp: u32) {
     }
 }
 
-fn read_escape(mut p: Parser, mut out: Bytes) -> CodecResult[()] {
+fn read_escape(mut p: Parser, mut out: Buffer) -> CodecResult[()] {
     if p.pos == p.src.len() { return #JsonError("unterminated escape at byte {p.pos}") }
     let esc = p.src[p.pos]
     p.pos = p.pos + 1
@@ -369,7 +369,7 @@ fn parse_string(mut p: Parser) -> CodecResult[Str] {
     if not p.consume(BYTE_QUOTE) { return #JsonError("expected string at byte {p.pos}") }
     let start = p.pos
     let mut run = start
-    let mut out = Bytes.new()
+    let mut out = Buffer.new()
     while p.pos < p.src.len() {
         let at = p.pos
         let b = p.src[at]
@@ -377,8 +377,8 @@ fn parse_string(mut p: Parser) -> CodecResult[Str] {
         if b < BYTE_SPACE { return #JsonError("unescaped control character at byte {at}") }
         if b == BYTE_QUOTE {
             if run == start { return p.src.decode_text(start, at) }
-            out.append(p.src.section(run, at))
-            return match Str.from_utf8(out) {
+            out.extend_from_array(p.src.section(run, at))
+            return match out.to_str_utf8() {
                 #Ok(s) => #Ok(s)
                 // Escapes produce valid scalars. Recover the original byte offset
                 // only on malformed input, before escape decoding changed it.
@@ -389,7 +389,7 @@ fn parse_string(mut p: Parser) -> CodecResult[Str] {
             }
         }
         if b == BYTE_BACKSLASH {
-            out.append(p.src.section(run, at))
+            out.extend_from_array(p.src.section(run, at))
             p.read_escape(mut out)?
             run = p.pos
         }
@@ -468,7 +468,7 @@ fn parse_object(mut p: Parser, depth: usize) -> ParseResult {
         let value = p.parse_value(depth)?
         let index = positions.get(key)
         if index == null {
-            positions.insert(key, entries.len())
+            let _ = positions.insert(key, entries.len())
             entries.push((key, value))
         } else {
             entries[index] = (key, value)
@@ -502,8 +502,8 @@ fn parse_value(mut p: Parser, depth: usize) -> ParseResult {
     }
 }
 
-/// Parse an RFC 8259 JSON byte buffer. Errors report original UTF-8 byte positions.
-pub fn parse_bytes(src: Bytes) -> ParseResult {
+/// Parse an RFC 8259 JSON byte array. Errors report original UTF-8 byte positions.
+pub fn parse_bytes(src: Array[u8]) -> ParseResult {
     let mut p = Parser { src: src, pos: 0 }
     let value = p.parse_value(0)?
     p.skip_ws()
@@ -512,38 +512,38 @@ pub fn parse_bytes(src: Bytes) -> ParseResult {
 }
 
 /// Parse an RFC 8259 JSON string into a `Json` value.
-pub fn parse(input: Str) -> ParseResult { parse_bytes(Bytes.from(input)) }
+pub fn parse(input: Str) -> ParseResult { parse_bytes(input.as_bytes()) }
 
 // Serializer
 
 // char_indices gives byte offsets for copying whole UTF-8 runs. Every
 // character requiring an escape is ASCII and occupies exactly one byte.
-fn write_string(mut out: Bytes, value: Str) {
+fn write_string(mut out: Buffer, value: Str) {
     out.push(BYTE_QUOTE)
-    let data = Bytes.from(value)
+    let data = value.as_bytes()
     let mut run: usize = 0
     for (i, c) in value.char_indices() {
         if c >= ' ' and c != '"' and c != '\\' { continue }
-        if i > run { out.append(data.section(run, i)) }
+        if i > run { out.extend_from_array(data.section(run, i)) }
         match c {
-            '"' => out.append(b"\\\"")
-            '\\' => out.append(b"\\\\")
-            '\u{8}' => out.append(b"\\b")
-            '\u{c}' => out.append(b"\\f")
-            '\n' => out.append(b"\\n")
-            '\r' => out.append(b"\\r")
-            '\t' => out.append(b"\\t")
+            '"' => out.extend_from_array(b"\\\"")
+            '\\' => out.extend_from_array(b"\\\\")
+            '\u{8}' => out.extend_from_array(b"\\b")
+            '\u{c}' => out.extend_from_array(b"\\f")
+            '\n' => out.extend_from_array(b"\\n")
+            '\r' => out.extend_from_array(b"\\r")
+            '\t' => out.extend_from_array(b"\\t")
             _ => {
                 let hex = b"0123456789abcdef"
                 let byte: usize = data[i]
-                out.append(b"\\u00")
+                out.extend_from_array(b"\\u00")
                 out.push(hex[byte / 16])
                 out.push(hex[byte % 16])
             }
         }
         run = i + 1
     }
-    if run < data.len() { out.append(data.section(run, data.len())) }
+    if run < data.len() { out.extend_from_array(data.section(run, data.len())) }
     out.push(BYTE_QUOTE)
 }
 
@@ -552,31 +552,31 @@ fn finite(x: f64) -> Bool {
 }
 
 // Keep whole-valued floats distinguishable from integers on a round trip.
-fn write_float(mut out: Bytes, x: f64) {
+fn write_float(mut out: Buffer, x: f64) {
     if not x.finite() {
-        out.append(b"null")
+        out.extend_from_array(b"null")
         return
     }
     let text = x.to_str()
-    out.append(Bytes.from(text))
+    out.push_str(text)
     for c in text {
         if c == '.' or c == 'e' or c == 'E' { return }
     }
-    out.append(b".0")
+    out.extend_from_array(b".0")
 }
 
-fn newline(mut out: Bytes, indent: usize, level: usize) {
+fn newline(mut out: Buffer, indent: usize, level: usize) {
     if indent == 0 { return }
     out.push(BYTE_LF)
     for _ in 0..(indent * level) { out.push(BYTE_SPACE) }
 }
 
-fn write_value(mut out: Bytes, value: Json, indent: usize, level: usize) {
+fn write_value(mut out: Buffer, value: Json, indent: usize, level: usize) {
     match value {
-        Json(#Null) => out.append(b"null")
-        Json(#Bool(true)) => out.append(b"true")
-        Json(#Bool(false)) => out.append(b"false")
-        Json(#Int(n)) => out.append(Bytes.from(n.to_str()))
+        Json(#Null) => out.extend_from_array(b"null")
+        Json(#Bool(true)) => out.extend_from_array(b"true")
+        Json(#Bool(false)) => out.extend_from_array(b"false")
+        Json(#Int(n)) => out.push_str(n.to_str())
         Json(#Float(x)) => out.write_float(x)
         Json(#Str(s)) => out.write_string(s)
         Json(#Array(items)) => {
@@ -612,9 +612,9 @@ pub fn stringify(val: Json) -> Str { stringify_pretty(val, 0) }
 /// Indent each level by `indent` spaces. Zero selects compact output.
 /// Non-finite floats serialize as `null`.
 pub fn stringify_pretty(val: Json, indent: usize) -> Str {
-    let mut out = Bytes.with_capacity(64)
+    let mut out = Buffer.with_capacity(64)
     out.write_value(val, indent, 0)
-    match Str.from_utf8(out) {
+    match out.to_str_utf8() {
         #Ok(s) => s
         #InvalidUtf8(_) => panic("invalid JSON writer output")
     }
@@ -626,12 +626,12 @@ pub fn stringify_pretty(val: Json, indent: usize) -> Str {
 pub fn to_value[T](value: T) -> CodecResult[Json] {
     meta.dispatch[T](value, {
         lift: ToJson, unit: encode_unit, bool: encode_bool,
-        str: encode_str, bytes: encode_buffer, i8: encode_i8,
+        str: encode_str, i8: encode_i8,
         i16: encode_i16, i32: encode_i32, i64: encode_i64,
         i128: encode_i128, isize: encode_isize, u8: encode_u8,
         u16: encode_u16, u32: encode_u32, u64: encode_u64,
         u128: encode_u128, usize: encode_usize, f32: encode_f32,
-        f64: encode_f64, nullable: encode_nullable, vec: encode_vec,
+        f64: encode_f64, nullable: encode_nullable, dyn_array: encode_dyn_array,
         array: encode_fixed, record: encode_record, tuple: encode_tuple,
         variant: encode_variant, newtype: encode_newtype
     })
@@ -641,12 +641,12 @@ pub fn to_value[T](value: T) -> CodecResult[Json] {
 pub fn from_value[T](value: Json) -> CodecResult[T] {
     meta.dispatch[T](value, {
         via: FromJson, unit: decode_unit, bool: decode_bool,
-        str: decode_str, bytes: decode_buffer, i8: decode_i8,
+        str: decode_str, i8: decode_i8,
         i16: decode_i16, i32: decode_i32, i64: decode_i64,
         i128: decode_i128, isize: decode_isize, u8: decode_u8,
         u16: decode_u16, u32: decode_u32, u64: decode_u64,
         u128: decode_u128, usize: decode_usize, f32: decode_f32,
-        f64: decode_f64, nullable: decode_nullable, vec: decode_vec,
+        f64: decode_f64, nullable: decode_nullable, dyn_array: decode_dyn_array,
         array: decode_fixed, record: decode_record, tuple: decode_tuple,
         variant: decode_variant, newtype: decode_newtype, empty_array: decode_tuple
     })
@@ -683,8 +683,8 @@ pub fn encode_pretty[T](value: T, indent: usize) -> Str {
     stringify_pretty(to_json[T](value), indent)
 }
 
-/// Decode a UTF-8 byte buffer using the same rules as decode.
-pub fn decode_bytes[T](src: Bytes) -> CodecResult[T] {
+/// Decode a UTF-8 byte array using the same rules as decode.
+pub fn decode_bytes[T](src: Array[u8]) -> CodecResult[T] {
     let tree = parse_bytes(src)?
     from_value[T](tree)
 }
@@ -698,6 +698,39 @@ impl FromJson for Json {
     fn from_json(value: Json) -> CodecResult[Self] { #Ok(value) }
 }
 
+impl[T] ToJson for Vec[T] {
+    fn to_json(self) -> Json {
+        let mut items = Vec.with_capacity[Json](self.len())
+        for i in 0..self.len() {
+            items.push(to_json[T](self[i]))
+        }
+        array_val(items)
+    }
+}
+
+impl[T] FromJson for Vec[T] {
+    fn from_json(value: Json) -> CodecResult[Self] {
+        decode_vec[T](value)
+    }
+}
+
+impl ToJson for Buffer {
+    fn to_json(self) -> Json {
+        let mut items = Vec.with_capacity[Json](self.len())
+        for i in 0..self.len() {
+            items.push(int_val(self[i]))
+        }
+        array_val(items)
+    }
+}
+
+impl FromJson for Buffer {
+    fn from_json(value: Json) -> CodecResult[Self] {
+        let items = decode_vec[u8](value)?
+        #Ok(Buffer.from_vec(items))
+    }
+}
+
 // Each field is visited at its concrete type. JSON chooses to retain its name.
 fn object_entry[T](name: Str, index: usize, value: T) -> CodecResult[(Str, Json)] {
     let _ = index
@@ -707,7 +740,7 @@ fn object_entry[T](name: Str, index: usize, value: T) -> CodecResult[(Str, Json)
 
 fn encode_record[T](value: T) -> CodecResult[Json] {
     let fields = meta.try_map_fields[(Str, Json)](value, object_entry)
-    #Ok(object_val(fields))
+    #Ok(object_val(Vec.from(fields)))
 }
 
 fn decode_record[T](value: Json) -> CodecResult[T] {
@@ -722,7 +755,7 @@ fn tuple_item[T](index: usize, value: T) -> CodecResult[Json] {
 
 fn encode_tuple[T](value: T) -> CodecResult[Json] {
     let items = meta.try_map_tuple[Json](value, tuple_item)
-    #Ok(array_val(items))
+    #Ok(array_val(Vec.from(items)))
 }
 
 fn decode_tuple[T](value: Json) -> CodecResult[T] {
@@ -823,7 +856,7 @@ fn decode_fixed[T, const N: usize](value: Json) -> CodecResult[[T; N]] {
     #Ok(items)
 }
 
-fn encode_vec[T](value: Vec[T]) -> CodecResult[Json] {
+fn encode_dyn_array[T](value: Array[T]) -> CodecResult[Json] {
     let mut items = Vec.with_capacity[Json](value.len())
     for i in 0..value.len() {
         match to_value[T](value[i]) {
@@ -832,6 +865,11 @@ fn encode_vec[T](value: Vec[T]) -> CodecResult[Json] {
         }
     }
     #Ok(array_val(items))
+}
+
+fn decode_dyn_array[T](value: Json) -> CodecResult[Array[T]] {
+    let items = decode_vec[T](value)?
+    #Ok(items.to_array())
 }
 
 fn decode_vec[T](value: Json) -> CodecResult[Vec[T]] {
@@ -878,17 +916,6 @@ fn encode_unit(value: ()) -> CodecResult[Json] {
 
 fn decode_unit(value: Json) -> CodecResult[()] {
     if is_null(value) { #Ok(()) } else { #JsonError("expected null") }
-}
-
-fn encode_buffer(value: Bytes) -> CodecResult[Json] {
-    let mut items = Vec.with_capacity[Json](value.len())
-    for i in 0..value.len() { items.push(int_val(value[i])) }
-    #Ok(array_val(items))
-}
-
-fn decode_buffer(value: Json) -> CodecResult[Bytes] {
-    let items = decode_vec[u8](value)?
-    #Ok(Bytes.from(items))
 }
 
 fn encode_str(value: Str) -> CodecResult[Json] { #Ok(str_val(value)) }

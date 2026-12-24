@@ -1,4 +1,4 @@
 // @error E_TYPE_ARITY
-fn bad(data: Bytes) {
-    data.try_to_array()
+fn bad(data: Array) -> usize {
+    data.len()
 }

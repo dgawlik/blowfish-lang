@@ -15,12 +15,12 @@ unsafe fn text<'a>(p:*mut u8)->&'a str{
 }
 unsafe fn bytes<'a>(p:*mut u8)->&'a [u8]{
     let b=read::<*mut u8>(p);
-    let v=BfBytes{ptr:b.add(24+read::<usize>(p.add(8))),len:read(p.add(16))};
-    std::slice::from_raw_parts(v.ptr,v.len)
+    let len=read::<usize>(b.add(16));
+    if len==0{&[]}else{std::slice::from_raw_parts(b.add(24),len)}
 }
 unsafe fn write_text(p:*mut u8,v:&str){put(p,(rt().alloc_str)(v.as_ptr(),v.len()))}
 unsafe fn write_bytes(p:*mut u8,v:&[u8]){
-    put(p,(rt().alloc_bytes)(v.as_ptr(),v.len()));put(p.add(8),0usize);put(p.add(16),v.len())
+    put(p,(rt().alloc_bytes)(v.as_ptr(),v.len()))
 }
 fn guard<T>(f:impl FnOnce()->T)->T{
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)){

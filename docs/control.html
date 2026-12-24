@@ -67,7 +67,7 @@
 <li><code>if cond { a } else { b }</code> yields a value when both arms have compatible types; an <code>if</code> without <code>else</code> performs a side effect or mutation and yields <code>Unit</code>.</li>
 <li><code>if let pat = expr { ... }</code> and <code>while let pat = expr { ... }</code> match a single refutable pattern without writing a full <code>match</code>.</li>
 <li><code>loop { ... break value }</code> repeats until <code>break</code> delivers a result.</li>
-<li><code>for pat in source { ... }</code> iterates half-open (<code>0..n</code>) and inclusive (<code>1..=n</code>) ranges, fixed arrays <code>[T; N]</code>, <code>Vec[T]</code>, <code>Bytes</code>, <code>Str</code> (<code>Char</code>), built-in iterators, and user-defined UFCS iterators.</li>
+<li><code>for pat in source { ... }</code> iterates half-open (<code>0..n</code>) and inclusive (<code>1..=n</code>) ranges, fixed arrays <code>[T; N]</code>, runtime-sized arrays <code>Array[T]</code>, <code>Vec[T]</code>, <code>Map[K, V]</code>, <code>Buffer</code>, <code>Str</code> (<code>Char</code>), built-in iterators, and user-defined UFCS iterators.</li>
 </ul>
 <figure class="code blowfish"><figcaption><span>loops.bf</span><a download href="examples/control/loops.bf" aria-label="Download loops.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span><span class="n">io</span>
 
@@ -93,7 +93,7 @@
     <span class="n">hits</span>.<span class="nf">push</span>(<span class="m">10</span>)
     <span class="n">hits</span>.<span class="nf">push</span>(<span class="m">20</span>)
     <span class="k">let</span> <span class="k">mut</span> <span class="n">popped</span> <span class="o">=</span> <span class="m">0</span>
-    <span class="k">while</span> <span class="k">let</span> <span class="nt">#Ok</span>(<span class="n">v</span>) <span class="o">=</span> <span class="n">hits</span>.<span class="nf">pop</span>() {
+    <span class="k">while</span> <span class="k">let</span> <span class="nt">#Ok</span>(<span class="n">v</span>) <span class="o">=</span> <span class="n">hits</span>.<span class="nf">try_pop</span>() {
         <span class="n">popped</span> <span class="o">=</span> <span class="n">popped</span> <span class="o">+</span> <span class="n">v</span>
     }
 

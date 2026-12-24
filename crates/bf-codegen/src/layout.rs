@@ -15,7 +15,7 @@
 //!
 //! # Target ABI Assumptions
 //!
-//! Multi-word runtime aggregates (`Dyn`, `Fn`, `Bytes`, `RcStats`,
+//! Multi-word runtime aggregates (`Dyn`, `Fn`, `RcStats`,
 //! `RcRawSnapshot`), `isize`/`usize`, and unboxed variant payload words assume
 //! a 64-bit target where pointer-sized fields occupy 8-byte aligned slots.
 //!
@@ -151,8 +151,8 @@ pub fn variant_payload_qwords(arms: &BTreeMap<String, Vec<IrType>>) -> usize {
 /// - **Zero-sized types** (`Unit`, `Never`, `RangeKind::Full`): empty `Vec`.
 /// - **Scalars & single-word handles**: one register (`Int`, `Float`, `Bool` as
 ///   `I8`, `Char` as `I32`, and pointer-sized handles/tokens as `ptr_ty`).
-/// - **Multi-word runtime structs**: `Dyn`/`Fn` (`2 * ptr_ty`), `Bytes`
-///   (`3 * ptr_ty`), `RcStats` (`6 * ptr_ty`), `RcRawSnapshot` (`7 * ptr_ty`).
+/// - **Multi-word runtime structs**: `Dyn`/`Fn` (`2 * ptr_ty`), `RcStats`
+///   (`6 * ptr_ty`), `RcRawSnapshot` (`7 * ptr_ty`).
 /// - **Null-niche optionals** (`Nullable(inner)` where `inner.uses_null_niche()`):
 ///   reuse `inner`'s register layout without a discriminant byte; otherwise
 ///   prepend an `I8` presence tag.
@@ -191,8 +191,7 @@ pub fn clif_types(ty: &IrType, type_defs: &[IrTypeDef], ptr_ty: Type) -> Vec<Typ
         IrType::Bool => vec![types::I8],
         IrType::Char => vec![types::I32],
         IrType::Str
-        | IrType::Vec(_)
-        | IrType::Map(_, _)
+        | IrType::DynArray(_)
         | IrType::Handle(..)
         | IrType::RawVal(_)
         | IrType::ReuseToken(_)
@@ -200,7 +199,6 @@ pub fn clif_types(ty: &IrType, type_defs: &[IrTypeDef], ptr_ty: Type) -> Vec<Typ
         | IrType::ClosureEnv => vec![ptr_ty],
         IrType::Dyn(_) | IrType::Fn { .. } => vec![ptr_ty, ptr_ty],
         IrType::Weak(target) => clif_types(target, type_defs, ptr_ty),
-        IrType::Bytes => vec![ptr_ty, ptr_ty, ptr_ty],
         IrType::RcStats => vec![ptr_ty; 6],
         IrType::RcRawSnapshot => vec![ptr_ty; 7],
         IrType::Unit | IrType::Never => Vec::new(),
@@ -359,8 +357,7 @@ pub fn store_val_to_mem(
         | IrType::Bool
         | IrType::Char
         | IrType::Str
-        | IrType::Vec(_)
-        | IrType::Map(_, _)
+        | IrType::DynArray(_)
         | IrType::Handle(..)
         | IrType::RawVal(_)
         | IrType::ReuseToken(_)
@@ -376,11 +373,6 @@ pub fn store_val_to_mem(
         }
         IrType::Weak(target) => {
             store_val_to_mem(fb, target, vals, base_ptr, offset, type_defs, ptr_ty)
-        }
-        IrType::Bytes => {
-            fb.ins().store(flags, vals[0], base_ptr, offset);
-            fb.ins().store(flags, vals[1], base_ptr, offset + 8);
-            fb.ins().store(flags, vals[2], base_ptr, offset + 16);
         }
         IrType::RcStats | IrType::RcRawSnapshot => {
             for (i, &v) in vals.iter().enumerate() {
@@ -603,8 +595,7 @@ pub fn load_val_from_mem(
         IrType::Bool => vec![fb.ins().load(types::I8, flags, base_ptr, offset)],
         IrType::Char => vec![fb.ins().load(types::I32, flags, base_ptr, offset)],
         IrType::Str
-        | IrType::Vec(_)
-        | IrType::Map(_, _)
+        | IrType::DynArray(_)
         | IrType::Handle(..)
         | IrType::RawVal(_)
         | IrType::ReuseToken(_)
@@ -615,11 +606,6 @@ pub fn load_val_from_mem(
             fb.ins().load(ptr_ty, flags, base_ptr, offset + 8),
         ],
         IrType::Weak(target) => load_val_from_mem(fb, target, base_ptr, offset, type_defs, ptr_ty),
-        IrType::Bytes => vec![
-            fb.ins().load(ptr_ty, flags, base_ptr, offset),
-            fb.ins().load(ptr_ty, flags, base_ptr, offset + 8),
-            fb.ins().load(ptr_ty, flags, base_ptr, offset + 16),
-        ],
         IrType::RcStats => (0..6)
             .map(|i| fb.ins().load(ptr_ty, flags, base_ptr, offset + i * 8))
             .collect(),

@@ -415,6 +415,16 @@ fn format_inst(
             }
             out.push(')');
         }
+        IrInst::AllocReuseArray {
+            dst,
+            token,
+            ty,
+            index,
+            val,
+            ..
+        } => {
+            let _ = write!(out, "{dst} = alloc_reuse_array {token}, {index}, {val} : {ty}");
+        }
         IrInst::RecordField {
             dst,
             val,

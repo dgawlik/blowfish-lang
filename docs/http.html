@@ -89,7 +89,7 @@
         <span class="k">let</span> <span class="n">reading</span>: <span class="nc">Reading</span> <span class="o">=</span> { <span class="n">degrees</span>: <span class="m">7</span>, <span class="n">name</span>: <span class="s">&quot;Oslo&quot;</span> }
         <span class="k">let</span> <span class="k">mut</span> <span class="n">fields</span> <span class="o">=</span> <span class="n">http</span>.<span class="nf">headers</span>()
         <span class="n">fields</span>.<span class="nf">push</span>((<span class="s">&quot;Content-Type&quot;</span>, <span class="s">&quot;application/json&quot;</span>))
-        <span class="k">let</span> <span class="n">body</span> <span class="o">=</span> <span class="nc">Bytes</span>.<span class="nf">from</span>(<span class="n">json</span>.<span class="nf">try_encode</span>(<span class="n">reading</span>)<span class="o">?</span>)
+        <span class="k">let</span> <span class="n">body</span> <span class="o">=</span> (<span class="n">json</span>.<span class="nf">try_encode</span>(<span class="n">reading</span>)<span class="o">?</span>).<span class="nf">as_bytes</span>()
         <span class="n">http</span>.<span class="nf">respond</span>(<span class="n">peer</span>, <span class="n">req</span>, <span class="m">200</span>, <span class="n">fields</span>, <span class="n">body</span>)<span class="o">?</span>
     } <span class="k">else</span> {
         <span class="n">http</span>.<span class="nf">respond</span>(<span class="n">peer</span>, <span class="n">req</span>, <span class="m">404</span>, <span class="n">http</span>.<span class="nf">headers</span>(), <span class="s">b&quot;Not found&quot;</span>)<span class="o">?</span>
@@ -117,7 +117,7 @@
 </tr>
 <tr>
 <td><code>http.post(url, content_type, body)</code> / <code>put</code> / <code>patch</code></td>
-<td>Requests carrying a <code>Bytes</code> body and <code>Content-Type</code></td>
+<td>Requests carrying an <code>Array[u8]</code> body and <code>Content-Type</code></td>
 </tr>
 <tr>
 <td><code>http.request(method, url, fields, body)</code></td>

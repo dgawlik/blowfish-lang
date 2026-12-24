@@ -103,7 +103,7 @@ fn operating_system() {
     write(
         dir.path(),
         "child.bf",
-        "use std::proc\neffect fn main(args: Vec[Str]) {\n let mut a = Vec.new[Str]()\n a.push(\"--help\")\n let p = proc.spawn(args[0], a)?\n let status = p.wait()?\n io.println(status)\n #Ok(())\n}",
+        "use std::proc\neffect fn main(args: Array[Str]) {\n let a = Array.from([\"--help\"])\n let p = proc.spawn(args[0], a)?\n let status = p.wait()?\n io.println(status)\n #Ok(())\n}",
     );
     assert_eq!(
         run(
@@ -278,7 +278,7 @@ fn typed_targets_and_receiver_resolution() {
         r#"use std::{net as sockets, io as console}
 effect fn main(){
  let socket = sockets.udp_bind("127.0.0.1:0")?
- socket.send_to("localhost:1234", Bytes.from("hello"))?
+ socket.send_to("localhost:1234", b"hello")?
  socket.close()?
  let value = console.env_get("PORT")
  #Ok(())

@@ -119,7 +119,7 @@
 </table></div>
 <ul>
 <li><code>p: T</code> passes by value per platform C ABI; <code>ref p: T</code> passes <code>const T *</code> zero-copy; <code>mut p: T</code> passes <code>T *</code> with CoW isolation for aliases.</li>
-<li>Reference-counted types (<code>Str</code>, <code>Bytes</code>, <code>Vec</code>, <code>Map</code>, <code>Weak</code>, closures) cannot cross <code>extern &quot;C&quot;</code> directly — use <a href="rust.html">Rust crate interop</a> for managed buffers.</li>
+<li>Reference-counted types (<code>Str</code>, <code>Array[T]</code>, <code>Vec</code>, <code>Map</code>, <code>Buffer</code>, <code>Weak</code>, closures) cannot cross <code>extern &quot;C&quot;</code> directly — use <a href="rust.html">Rust crate interop</a> for managed buffers.</li>
 </ul>
 <h2 id="exporting-a-static-library-bf-build-staticlib">Exporting a Static Library (<code>bf build --staticlib</code>)</h2>
 <figure class="code blowfish"><figcaption><span>geometry.bf</span><a download href="examples/c-abi/geometry.bf" aria-label="Download geometry.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="nf">repr</span>(<span class="nc">C</span>) <span class="k">type</span> <span class="nc">Point</span> <span class="o">=</span> { <span class="n">x</span>: <span class="kt">f64</span>, <span class="n">y</span>: <span class="kt">f64</span> }

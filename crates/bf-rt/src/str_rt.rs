@@ -2,7 +2,7 @@
 //!
 //! This module implements Blowfish's immutable, UTF-8-validated `Str` representation and
 //! the C-ABI entry points emitted by `bf-codegen::rt_abi`. Strings share the same
-//! [`BfBufHeader`] backing layout as `Bytes` (`crates/bf-rt/src/bytes_rt.rs`), allowing
+//! [`BfBufHeader`] backing layout as `Array[u8]` (`crates/bf-rt/src/array_rt.rs`), allowing
 //! zero-copy header/RC helpers to operate across both types.
 //!
 //! # Memory Layout & RC Encoding
@@ -45,7 +45,7 @@ const BUF_HDR_SIZE: usize = std::mem::size_of::<BfBufHeader>();
 
 /// Returns a read-only pointer to the inline payload bytes immediately following `s`.
 ///
-/// Shared by both `Str` (UTF-8 bytes) and `Bytes` backing buffers.
+/// Shared by both `Str` (UTF-8 bytes) and `Array[u8]` backing buffers.
 ///
 /// # Safety
 /// `s` must be a non-null pointer to a valid [`BfBufHeader`] allocation (or sentinel).
@@ -118,7 +118,7 @@ pub fn alloc_str_from_rust(s: &str) -> *mut BfBufHeader {
     unsafe { bf_alloc_str(s.as_ptr(), s.len()) }
 }
 
-/// Retains one strong reference to a `Str` (or `Bytes` backing buffer).
+/// Retains one strong reference to a `Str` (or `Array[u8]` backing buffer).
 ///
 /// Delegates to [`bf_rt_rc_dup`], so null pointers and immortal `.rodata` sentinels
 /// (`header == 0`) are no-ops, thread-local objects increment inline, and shared/sidecar
@@ -131,7 +131,7 @@ pub unsafe extern "C" fn bf_rt_str_dup(s: *mut BfBufHeader) {
     unsafe { bf_rt_rc_dup(s as *mut BfHeader) };
 }
 
-/// Drops one strong reference to a `Str` (or `Bytes` backing buffer).
+/// Drops one strong reference to a `Str` (or `Array[u8]` backing buffer).
 ///
 /// Delegates to [`crate::weak::release`], which handles thread-local, shared atomic,
 /// and sidecar-backed reference counts. When the last strong owner drops, frees
@@ -432,7 +432,24 @@ pub unsafe extern "C" fn bf_rt_str_hash(s: *const BfBufHeader) -> u64 {
     siphash_bytes(text.as_bytes())
 }
 
-/// Validates a `Bytes` slice as UTF-8 (`Str.from_utf8(b) -> [#Ok(Str) | #InvalidUtf8(usize)]`).
+/// Copies the UTF-8 byte sequence of `s` into a freshly allocated `Array[u8]` buffer
+/// (returning [`empty_buf_ptr`] without allocating when `s` is empty).
+///
+/// # Safety
+/// `s` must be a valid `Str` buffer pointer or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_rt_str_as_bytes(s: *const BfBufHeader) -> *mut BfBufHeader {
+    if s.is_null() {
+        return empty_buf_ptr();
+    }
+    let len = unsafe { (*s).len };
+    if len == 0 {
+        return empty_buf_ptr();
+    }
+    unsafe { crate::array_rt::alloc_u8_array(str_data_ptr(s), len) }
+}
+
+/// Validates a byte buffer slice as UTF-8 (`Str.from_utf8(b) -> [#Ok(Str) | #InvalidUtf8(usize)]`).
 ///
 /// Returns `1` on `#Ok` (writing an owned `Str`, or [`empty_buf_ptr`] when `len == 0`, to
 /// `*out_str`) or `0` on `#InvalidUtf8` (writing the byte index `valid_up_to` relative to

@@ -60,7 +60,7 @@ bf build greeting --locked --release -o greeting.exe
 | Blowfish type | Rust type |
 | --- | --- |
 | Input `Str` / Output `Str` | `&str` / `String` |
-| Input `Bytes` / Output `Bytes` | `&[u8]` / `Vec<u8>` |
+| Input `Array[u8]` / Output `Array[u8]` | `&[u8]` / `Vec<u8>` |
 | `T?` | `Option<T>` |
 | `[#Ok(T) \| #Err(E)]` | `Result<T, E>` |
 | Scalars, `Char`, `Unit`, `repr(C)` structs, `RawPtr[T]` | Matching Rust types |
