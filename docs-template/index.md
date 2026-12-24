@@ -1,11 +1,11 @@
 <section class="hero">
   <div class="hero-top">
     <div class="hero-copy">
-      <div class="hero-eyebrow"><span class="dot"></span>v0.4.0 · Cargo-free · Perceus RC · Cranelift</div>
+      <div class="hero-eyebrow"><span class="dot"></span>v0.5.0 · Cargo-free · Perceus RC · Cranelift</div>
       <h1>Blowfish Programming Language</h1>
       <p class="lead">A statically typed, compiled systems-to-application language with deterministic <strong>Perceus reference counting</strong>, <strong>inferred side effects</strong>, <strong>row polymorphism</strong>, and <strong>lock-free CoW concurrency</strong> — zero borrow checker, zero tracing GC.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary" href="#install-blowfish">Install v0.4.0</a>
+        <a class="btn btn-primary" href="#install-blowfish">Install v0.5.0</a>
         <a class="btn btn-ghost" href="syntax.html">Start the manual →</a>
         <a class="btn btn-ghost" href="reference.html">Quick reference</a>
       </div>
@@ -64,7 +64,7 @@ Modern compiled languages often force an awkward choice: wrestle with explicit l
 
 ## Install Blowfish
 
-Install the Cargo-free standalone Blowfish **0.4.0** toolchain (`bf`, `bf-analyzer`, bundled runtime and linker, and the matching VS Code extension) in one command. Each installer detects your platform (`win32-x64`, `win32-arm64`, `linux-x64`, `darwin-arm64`, `darwin-x64`), verifies the download against `SHA256SUMS`, and adds `bf` to your `PATH`.
+Install the Cargo-free standalone Blowfish **0.5.0** toolchain (`bf`, `bf-analyzer`, bundled runtime and linker, and the matching VS Code extension) in one command. Each installer detects your platform (`win32-x64`, `win32-arm64`, `linux-x64`, `darwin-arm64`, `darwin-x64`), verifies the download against `SHA256SUMS`, and adds `bf` to your `PATH`.
 
 <div class="install-grid">
 
@@ -78,7 +78,7 @@ curl -fsSL https://dgawlik.github.io/blowfish-lang/install.sh | bash
 
 </div>
 
-Prefer to inspect the scripts first? Download [install.ps1](install.ps1) or [install.sh](install.sh) directly, or grab platform archives manually from [GitHub releases v0.4.0](https://github.com/dgawlik/blowfish-lang/releases/tag/v0.4.0). Verify your installation:
+Prefer to inspect the scripts first? Download [install.ps1](install.ps1) or [install.sh](install.sh) directly, or grab platform archives manually from [GitHub releases v0.5.0](https://github.com/dgawlik/blowfish-lang/releases/tag/v0.5.0). Verify your installation:
 
 ```powershell
 bf --version
@@ -86,7 +86,7 @@ bf --version
 
 ## Your First Program
 
-Every Blowfish example in this manual is a **complete, self-contained file** compiled and verified against `bf 0.4.0`. Save `hello.bf` and run `bf run hello.bf` (or compile a standalone native binary with `bf build hello.bf --release -o hello.exe`):
+Every Blowfish example in this manual is a **complete, self-contained file** compiled and verified against `bf 0.5.0`. Save `hello.bf` and run `bf run hello.bf` (or compile a standalone native binary with `bf build hello.bf --release -o hello.exe`):
 
 ```blowfish hello.bf
 use std::{io, json}

@@ -63,11 +63,11 @@
     <article><section class="hero">
   <div class="hero-top">
     <div class="hero-copy">
-      <div class="hero-eyebrow"><span class="dot"></span>v0.4.0 · Cargo-free · Perceus RC · Cranelift</div>
+      <div class="hero-eyebrow"><span class="dot"></span>v0.5.0 · Cargo-free · Perceus RC · Cranelift</div>
       <h1>Blowfish Programming Language</h1>
       <p class="lead">A statically typed, compiled systems-to-application language with deterministic <strong>Perceus reference counting</strong>, <strong>inferred side effects</strong>, <strong>row polymorphism</strong>, and <strong>lock-free CoW concurrency</strong> — zero borrow checker, zero tracing GC.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary" href="#install-blowfish">Install v0.4.0</a>
+        <a class="btn btn-primary" href="#install-blowfish">Install v0.5.0</a>
         <a class="btn btn-ghost" href="syntax.html">Start the manual →</a>
         <a class="btn btn-ghost" href="reference.html">Quick reference</a>
       </div>
@@ -152,18 +152,18 @@
 </tbody>
 </table></div>
 <h2 id="install-blowfish">Install Blowfish</h2>
-<p>Install the Cargo-free standalone Blowfish <strong>0.4.0</strong> toolchain (<code>bf</code>, <code>bf-analyzer</code>, bundled runtime and linker, and the matching VS Code extension) in one command. Each installer detects your platform (<code>win32-x64</code>, <code>win32-arm64</code>, <code>linux-x64</code>, <code>darwin-arm64</code>, <code>darwin-x64</code>), verifies the download against <code>SHA256SUMS</code>, and adds <code>bf</code> to your <code>PATH</code>.</p>
+<p>Install the Cargo-free standalone Blowfish <strong>0.5.0</strong> toolchain (<code>bf</code>, <code>bf-analyzer</code>, bundled runtime and linker, and the matching VS Code extension) in one command. Each installer detects your platform (<code>win32-x64</code>, <code>win32-arm64</code>, <code>linux-x64</code>, <code>darwin-arm64</code>, <code>darwin-x64</code>), verifies the download against <code>SHA256SUMS</code>, and adds <code>bf</code> to your <code>PATH</code>.</p>
 <div class="install-grid">
 <figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="nb">irm </span><span class="n">https</span><span class="p">://</span><span class="n">dgawlik</span><span class="p">.</span><span class="n">github</span><span class="p">.</span><span class="n">io</span><span class="p">/</span><span class="n">blowfish-lang</span><span class="p">/</span><span class="n">install</span><span class="p">.</span><span class="n">ps1</span> <span class="p">|</span> <span class="nb">iex</span>
 </code></pre></figure>
 <figure class="code bash"><figcaption><span>Bash</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code>curl<span class="w"> </span>-fsSL<span class="w"> </span>https://dgawlik.github.io/blowfish-lang/install.sh<span class="w"> </span><span class="p">|</span><span class="w"> </span>bash
 </code></pre></figure>
 </div>
-<p>Prefer to inspect the scripts first? Download <a href="install.ps1">install.ps1</a> or <a href="install.sh">install.sh</a> directly, or grab platform archives manually from <a href="https://github.com/dgawlik/blowfish-lang/releases/tag/v0.4.0">GitHub releases v0.4.0</a>. Verify your installation:</p>
+<p>Prefer to inspect the scripts first? Download <a href="install.ps1">install.ps1</a> or <a href="install.sh">install.sh</a> directly, or grab platform archives manually from <a href="https://github.com/dgawlik/blowfish-lang/releases/tag/v0.5.0">GitHub releases v0.5.0</a>. Verify your installation:</p>
 <figure class="code powershell"><figcaption><span>PowerShell</span><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="n">bf</span> <span class="p">-</span><span class="n">-version</span>
 </code></pre></figure>
 <h2 id="your-first-program">Your First Program</h2>
-<p>Every Blowfish example in this manual is a <strong>complete, self-contained file</strong> compiled and verified against <code>bf 0.4.0</code>. Save <code>hello.bf</code> and run <code>bf run hello.bf</code> (or compile a standalone native binary with <code>bf build hello.bf --release -o hello.exe</code>):</p>
+<p>Every Blowfish example in this manual is a <strong>complete, self-contained file</strong> compiled and verified against <code>bf 0.5.0</code>. Save <code>hello.bf</code> and run <code>bf run hello.bf</code> (or compile a standalone native binary with <code>bf build hello.bf --release -o hello.exe</code>):</p>
 <figure class="code blowfish"><figcaption><span>hello.bf</span><a download href="examples/index/hello.bf" aria-label="Download hello.bf" title="Download file">↓</a><button class="copy" type="button" hidden>Copy</button></figcaption><pre tabindex="0"><code><span class="k">use</span> <span class="n">std</span><span class="o">::</span>{<span class="n">io</span>, <span class="n">json</span>}
 
 <span class="k">type</span> <span class="nc">Station</span> <span class="o">=</span> { <span class="n">city</span>: <span class="nc">Str</span>, <span class="n">degrees</span>: <span class="nc">Int</span>, <span class="n">note</span><span class="o">?</span>: <span class="nc">Str</span> }

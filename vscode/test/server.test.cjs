@@ -299,7 +299,7 @@ test("std imports, grouped aliases, qualified calls, I/O results and constructor
   );
   includes(await labels("fn f(s: Str){s[0].|@|}"), "is_whitespace");
   assert.match(await hover("fn f(s: Str){let c=s[0]\nc|@|}"), /Char/);
-  assert.match(await hover("fn f(v:Vec[Int]) {v.pu|@|sh(1)}"), /value: Int/);
+  assert.match(await hover("fn f(v:Vec[Int]) {v.pu|@|sh(1)}"), /pub fn push\[T\]\(mut self: Vec\[T\], val: T\)/);
 });
 
 // Verify lexical scoping across blocks/loops/match arms, variable shadowing,
@@ -579,17 +579,17 @@ test("inference powers generic calls, structural fields and hover on unsaved fil
   const prefix = "fn id[T](x:T) -> T { x }\nfn f(){\n";
   includes(
     await labels(prefix + 'id(b"hello").|@|}'),
-    "compact",
-    "read_u16_be",
-    "try_to_array",
+    "len",
+    "slice",
+    "try_get",
   );
   includes(
     await labels(prefix + 'let v = id({station:"Riga", temp:4})\nv.|@|'),
     "station",
     "temp",
   );
-  assert.match(await hover(prefix + 'let v = id(b"hi")\nv|@| }'), /v: Bytes/);
-  includes(await labels(prefix + 'let v = id(b"hi")\nv.co|@|}'), "compact");
+  assert.match(await hover(prefix + 'let v = id(b"hi")\nv|@| }'), /v: Array\[u8\]/);
+  includes(await labels(prefix + 'let v = id(b"hi")\nv.sl|@|}'), "slice");
 });
 
 // Verify cross-file diagnostic propagation across unsaved dependency edits, reverting
@@ -637,7 +637,7 @@ test("restricted and disabled analysis clears errors and retains syntax completi
     });
     await update("fn f(){ missing }");
     assert.deepEqual(await report(src), []);
-    includes(await labels("fn f(a: Bytes){ a.|@| }"), "compact");
+    includes(await labels("fn f(a: Array[u8]){ a.|@| }"), "slice");
   }
   await connection.sendNotification("workspace/didChangeConfiguration", {
     settings: { trusted: true },
@@ -659,7 +659,7 @@ test("compiler completion latency during repeated edits to the 1BRC sample", asy
         i +
         '").|@|}',
     );
-    includes(result, "compact", "try_to_array");
+    includes(result, "slice", "try_get");
     timings.push(performance.now() - start);
   }
   timings.sort((a, b) => a - b);

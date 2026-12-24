@@ -60,14 +60,14 @@ body > .bf-internals-bar {
 })();
 </script>
 
-</head><body class="rustdoc fn"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">build_main_trampoline</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../bf_codegen/index.html">bf_<wbr>codegen</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="index.html">bf_codegen</a></div><h1>Function <span class="fn">build_<wbr>main_<wbr>trampoline</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/bf_codegen/lib.rs.html#1586-1698">Source</a> </span></div><pre class="rust item-decl"><code>pub(crate) fn build_main_trampoline(
+</head><body class="rustdoc fn"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">build_main_trampoline</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../bf_codegen/index.html">bf_<wbr>codegen</a><span class="version">0.5.0</span></h2></div><div class="sidebar-elems"><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="index.html">bf_codegen</a></div><h1>Function <span class="fn">build_<wbr>main_<wbr>trampoline</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/bf_codegen/lib.rs.html#1586-1698">Source</a> </span></div><pre class="rust item-decl"><code>pub(crate) fn build_main_trampoline(
     func: &amp;mut Function,
     fb_ctx: &amp;mut FunctionBuilderContext,
     module: &amp;mut impl Module,
     main_id: FuncId,
-    args_mode: <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;ParamMode&gt;,
-    main_ret_ty: &amp;IrType,
-    type_defs: &amp;[IrTypeDef],
+    args_mode: <a class="enum" href="https://doc.rust-lang.org/1.100.1/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;<a class="enum" href="../bf_ir/ir/enum.ParamMode.html" title="enum bf_ir::ir::ParamMode">ParamMode</a>&gt;,
+    main_ret_ty: &amp;<a class="enum" href="../bf_ir/ir/enum.IrType.html" title="enum bf_ir::ir::IrType">IrType</a>,
+    type_defs: &amp;[<a class="struct" href="../bf_ir/ir/struct.IrTypeDef.html" title="struct bf_ir::ir::IrTypeDef">IrTypeDef</a>],
     rt: <a class="struct" href="rt_abi/struct.RuntimeFuncs.html" title="struct bf_codegen::rt_abi::RuntimeFuncs">RuntimeFuncs</a>,
     type_ops: &amp;mut <a class="struct" href="struct.Descriptors.html" title="struct bf_codegen::Descriptors">Descriptors</a>,
     ptr_ty: Type,
@@ -76,7 +76,7 @@ body > .bf-internals-bar {
   <a class="bf-brand" data-bf-href="index.html" href="index.html">
     <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
     <span>Blowfish Internals</span>
-    <span class="bf-pill">v0.4.0</span>
+    <span class="bf-pill">v0.5.0</span>
   </a>
   <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
   <span class="bf-sep" aria-hidden="true">/</span>

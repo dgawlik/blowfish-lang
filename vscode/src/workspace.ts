@@ -675,10 +675,10 @@ export class Workspace {
 
   /**
    * Collects top-level global bindings from the implicitly available stdlib
-   * modules (`prelude`, `collections`, `mem`, and `ffi`).
+   * modules (`prelude`, `vec`, `map`, `buffer`, `collections`, `mem`, and `ffi`).
    */
   get builtins() {
-    return ["prelude", "collections", "mem", "ffi"].flatMap(
+    return ["prelude", "vec", "map", "buffer", "collections", "mem", "ffi"].flatMap(
       (name) => this.file(path.join(stdlib, name + ".bf"))?.globals ?? [],
     );
   }

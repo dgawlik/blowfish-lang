@@ -1,7 +1,7 @@
 //! Child process management.
 pub opaque type ChildProcess = {}
-/// Start a process. The argument vector may be omitted.
-pub effect fn spawn(command: Str, args: Vec[Str]) -> [#Ok(ChildProcess) | #IoError(Str) | #NotFound]
+/// Start a process. The argument array may be omitted.
+pub effect fn spawn(command: Str, args: Array[Str]) -> [#Ok(ChildProcess) | #IoError(Str) | #NotFound]
 /// Wait for termination and read the exit code.
 pub effect fn ChildProcess.wait(self) -> [#Ok(Int) | #IoError(Str) | #Closed]
 /// Terminate the child.

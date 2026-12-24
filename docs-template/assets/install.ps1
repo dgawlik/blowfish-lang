@@ -10,7 +10,7 @@
         # Ignore on platforms where ServicePointManager is managed by the OS.
     }
 
-    $Version = if ($env:BF_VERSION) { $env:BF_VERSION.TrimStart('v') } else { '0.4.0' }
+    $Version = if ($env:BF_VERSION) { $env:BF_VERSION.TrimStart('v') } else { '0.5.0' }
     $Repo = 'dgawlik/blowfish-lang'
     $BaseUrl = "https://github.com/$Repo/releases/download/v$Version"
 

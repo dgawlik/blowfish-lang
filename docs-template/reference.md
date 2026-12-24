@@ -1,6 +1,6 @@
 # Quick Reference
 
-A single-page lookup for Blowfish **0.4.0** syntax, CLI commands, standard library modules, and common diagnostics. For exhaustive formal specifications, see `LANGUAGE.md`, `STDLIB.md`, and `Blowfish.ebnf` in the repository.
+A single-page lookup for Blowfish **0.5.0** syntax, CLI commands, standard library modules, and common diagnostics. For exhaustive formal specifications, see `LANGUAGE.md`, `STDLIB.md`, and `Blowfish.ebnf` in the repository.
 
 ## Syntax and Abstractions
 

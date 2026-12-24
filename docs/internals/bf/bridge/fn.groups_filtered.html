@@ -60,9 +60,9 @@ body > .bf-internals-bar {
 })();
 </script>
 
-</head><body class="rustdoc fn"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">groups_filtered</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf/index.html">bf</a><span class="version">0.4.0</span></h2></div><div class="sidebar-elems"><div id="rustdoc-modnav"><h2><a href="index.html">In bf::<wbr>bridge</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf</a>::<wbr><a href="index.html">bridge</a></div><h1>Function <span class="fn">groups_<wbr>filtered</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf/bridge.rs.html#72-84">Source</a> </span></div><pre class="rust item-decl"><code>fn groups_filtered(
+</head><body class="rustdoc fn"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">groups_filtered</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../bf/index.html">bf</a><span class="version">0.5.0</span></h2></div><div class="sidebar-elems"><div id="rustdoc-modnav"><h2><a href="index.html">In bf::<wbr>bridge</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">bf</a>::<wbr><a href="index.html">bridge</a></div><h1>Function <span class="fn">groups_<wbr>filtered</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/bf/bridge.rs.html#72-84">Source</a> </span></div><pre class="rust item-decl"><code>fn groups_filtered(
     path: &amp;<a class="struct" href="https://doc.rust-lang.org/1.100.1/std/path/struct.Path.html" title="struct std::path::Path">Path</a>,
-    ir: &amp;IrModule,
+    ir: &amp;<a class="struct" href="../../bf_ir/ir/struct.IrModule.html" title="struct bf_ir::ir::IrModule">IrModule</a>,
     rust_only: <a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.bool.html">bool</a>,
 ) -&gt; <a class="struct" href="https://doc.rust-lang.org/1.100.1/alloc/collections/btree/map/struct.BTreeMap.html" title="struct alloc::collections::btree::map::BTreeMap">BTreeMap</a>&lt;<a class="struct" href="https://doc.rust-lang.org/1.100.1/std/path/struct.PathBuf.html" title="struct std::path::PathBuf">PathBuf</a>, <a class="struct" href="https://doc.rust-lang.org/1.100.1/alloc/vec/struct.Vec.html" title="struct alloc::vec::Vec">Vec</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/1.100.1/std/primitive.usize.html">usize</a>&gt;&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Groups non-export foreign import function indices by their owning package
 directory.</p>
@@ -72,7 +72,7 @@ are included; when <code>false</code>, only <code>extern "C"</code> imports are 
   <a class="bf-brand" data-bf-href="index.html" href="index.html">
     <img data-bf-src="fish.svg" src="fish.svg" alt="" width="24" height="21">
     <span>Blowfish Internals</span>
-    <span class="bf-pill">v0.4.0</span>
+    <span class="bf-pill">v0.5.0</span>
   </a>
   <a data-bf-href="index.html" href="index.html">Overview &amp; Crates</a>
   <span class="bf-sep" aria-hidden="true">/</span>

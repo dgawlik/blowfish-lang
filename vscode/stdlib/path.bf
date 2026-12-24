@@ -4,17 +4,17 @@ fn is_sep(b: u8) -> Bool {
     b == 47 or b == 92
 }
 
-fn slice_utf8(bytes: Bytes, start: usize, end: usize) -> Str {
-    match bytes.slice(start..end) {
-        #Ok(view) => match Str.from_utf8(view) {
-            #Ok(text) => text
-            _ => ""
-        }
+fn slice_utf8(bytes: Array[u8], start: usize, end: usize) -> Str {
+    if start > end or end > bytes.len() {
+        return ""
+    }
+    match Str.from_utf8(bytes.slice(start..end)) {
+        #Ok(text) => text
         _ => ""
     }
 }
 
-fn trim_trailing_seps(b: Bytes) -> usize {
+fn trim_trailing_seps(b: Array[u8]) -> usize {
     let mut end = b.len()
     while end > 1 and is_sep(b[end - 1]) {
         end = end - 1
@@ -22,7 +22,7 @@ fn trim_trailing_seps(b: Bytes) -> usize {
     end
 }
 
-fn last_sep_pos(b: Bytes, end: usize) -> usize? {
+fn last_sep_pos(b: Array[u8], end: usize) -> usize? {
     let mut found: usize? = null
     for i in 0..end {
         if is_sep(b[i]) {
@@ -34,7 +34,7 @@ fn last_sep_pos(b: Bytes, end: usize) -> usize? {
 
 /// Return `true` when `path` is absolute (Unix `/...` or Windows `C:\...` / `\\...`).
 pub fn is_absolute(path: Str) -> Bool {
-    let b = Bytes.from(path)
+    let b = path.as_bytes()
     let n = b.len()
     if n == 0 {
         return false
@@ -56,7 +56,7 @@ pub fn join(base: Str, child: Str) -> Str {
     if base.is_empty() or is_absolute(child) {
         return child
     }
-    let bb = Bytes.from(base)
+    let bb = base.as_bytes()
     if is_sep(bb[bb.len() - 1]) {
         base + child
     } else {
@@ -66,7 +66,7 @@ pub fn join(base: Str, child: Str) -> Str {
 
 /// Return the final component of `path`, or `null` if `path` is empty or root.
 pub fn file_name(path: Str) -> Str? {
-    let b = Bytes.from(path)
+    let b = path.as_bytes()
     let end = trim_trailing_seps(b)
     if end == 0 {
         return null
@@ -84,7 +84,7 @@ pub fn file_name(path: Str) -> Str? {
 
 /// Return the parent directory of `path`, or `null` when there is none.
 pub fn parent(path: Str) -> Str? {
-    let b = Bytes.from(path)
+    let b = path.as_bytes()
     let end = trim_trailing_seps(b)
     if end == 0 {
         return null
@@ -105,7 +105,7 @@ pub fn extension(path: Str) -> Str? {
     if name == null {
         return null
     }
-    let nb = Bytes.from(name)
+    let nb = name.as_bytes()
     let n = nb.len()
     let mut dot: usize? = null
     for i in 0..n {
@@ -125,7 +125,7 @@ pub fn stem(path: Str) -> Str? {
     if name == null {
         return null
     }
-    let nb = Bytes.from(name)
+    let nb = name.as_bytes()
     let n = nb.len()
     let mut dot: usize? = null
     for i in 0..n {

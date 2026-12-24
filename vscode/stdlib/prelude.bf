@@ -31,80 +31,40 @@ pub fn Str.iter(self) -> Iterator[Char]
 pub fn Str.chars(self) -> Iterator[Char]
 /// Iterate over UTF-8 byte offsets paired with Unicode scalars.
 pub fn Str.char_indices(self) -> Iterator[(usize, Char)]
+/// Return the UTF-8 bytes of the string as an Array[u8].
+pub fn Str.as_bytes(self) -> Array[u8]
 /// Iterate over the UTF-8 encoding without copying it.
 pub fn Str.bytes(self) -> Iterator[u8]
 /// True if the string contains no bytes.
 pub fn Str.is_empty(self) -> Bool
-/// Validate and decode a byte view as UTF-8.
-pub fn Str.from_utf8(bytes: Bytes) -> [#Ok(Str) | #InvalidUtf8(usize)]
+/// Validate and decode a byte array as UTF-8.
+pub fn Str.from_utf8(bytes: Array[u8]) -> [#Ok(Str) | #InvalidUtf8(usize)]
 
 /// Signed 64-bit integer.
 pub opaque type Int = {}
 /// Parse a decimal integer, returning the invalid input on failure.
 pub fn Int.parse(text: Str) -> [#Ok(Int) | #InvalidInt(Str)]
 
-/// A sliceable byte buffer with copy-on-write mutation.
-pub opaque type Bytes = {}
-/// Create an empty byte buffer.
-pub fn Bytes.new() -> Bytes
-/// Reserve storage for at least capacity bytes.
-pub fn Bytes.with_capacity(capacity: usize) -> Bytes
-/// Construct a byte view from a string, byte vector or byte array.
-pub fn Bytes.from(value) -> Bytes
-/// Number of bytes in this view.
-pub fn Bytes.len(self) -> usize
-/// True for a zero-length view.
-pub fn Bytes.is_empty(self) -> Bool
+/// Runtime-sized, fixed-length Perceus-RC heap array with FBIP element updates.
+pub opaque type Array[T] = {}
+/// Return the zero-allocation empty array sentinel.
+pub fn Array.empty[T]() -> Array[T]
+/// Allocate a length-`len` array initialized with `fill`.
+pub fn Array.new[T](len: usize, fill: T) -> Array[T]
+/// Copy a fixed-size `[T; N]` array into a heap `Array[T]`.
+pub fn Array.from[T, const N: usize](fixed: [T; N]) -> Array[T]
+/// Number of elements in the array.
+pub fn Array.len(self) -> usize
+/// True for a zero-length array.
+pub fn Array.is_empty(self) -> Bool
 /// Return null for an out-of-bounds index.
-pub fn Bytes.get(self, index: usize) -> u8?
-/// Create a shared view of the selected range without copying bytes.
-pub fn Bytes.slice(self, range) -> [#Ok(Bytes) | #OutOfBounds]
-/// Copy only the bytes visible in this view.
-pub fn Bytes.compact(self) -> Bytes
-/// Copy the visible bytes into an array, returning #LengthMismatch unless the length is exactly N.
-pub fn Bytes.try_to_array[const N: usize](self) -> [#Ok([u8; N]) | #LengthMismatch]
-/// Append one byte.
-pub fn Bytes.push(mut self, byte: u8) -> Unit
-/// Append the contents of another view.
-pub fn Bytes.append(mut self, bytes: Bytes) -> Unit
-/// Remove all bytes.
-pub fn Bytes.clear(mut self) -> Unit
-/// Shorten the buffer to at most length bytes.
-pub fn Bytes.truncate(mut self, length: usize) -> Unit
-/// Iterate over bytes in order.
-pub fn Bytes.iter(self) -> Iterator[u8]
-/// Read a big-endian u16 at a byte offset.
-pub fn Bytes.read_u16_be(self, offset: usize) -> [#Ok(u16) | #OutOfBounds]
-/// Append a big-endian u16.
-pub fn Bytes.write_u16_be(mut self, value: u16) -> Unit
-/// Read a little-endian u16 at a byte offset.
-pub fn Bytes.read_u16_le(self, offset: usize) -> [#Ok(u16) | #OutOfBounds]
-/// Append a little-endian u16.
-pub fn Bytes.write_u16_le(mut self, value: u16) -> Unit
-/// Read a big-endian u32 at a byte offset.
-pub fn Bytes.read_u32_be(self, offset: usize) -> [#Ok(u32) | #OutOfBounds]
-/// Append a big-endian u32.
-pub fn Bytes.write_u32_be(mut self, value: u32) -> Unit
-/// Read a little-endian u32 at a byte offset.
-pub fn Bytes.read_u32_le(self, offset: usize) -> [#Ok(u32) | #OutOfBounds]
-/// Append a little-endian u32.
-pub fn Bytes.write_u32_le(mut self, value: u32) -> Unit
-/// Read a big-endian u64 at a byte offset.
-pub fn Bytes.read_u64_be(self, offset: usize) -> [#Ok(u64) | #OutOfBounds]
-/// Append a big-endian u64.
-pub fn Bytes.write_u64_be(mut self, value: u64) -> Unit
-/// Read a little-endian u64 at a byte offset.
-pub fn Bytes.read_u64_le(self, offset: usize) -> [#Ok(u64) | #OutOfBounds]
-/// Append a little-endian u64.
-pub fn Bytes.write_u64_le(mut self, value: u64) -> Unit
-/// Read a big-endian f32 at a byte offset.
-pub fn Bytes.read_f32_be(self, offset: usize) -> [#Ok(f32) | #OutOfBounds]
-/// Read a little-endian f32 at a byte offset.
-pub fn Bytes.read_f32_le(self, offset: usize) -> [#Ok(f32) | #OutOfBounds]
-/// Read a big-endian f64 at a byte offset.
-pub fn Bytes.read_f64_be(self, offset: usize) -> [#Ok(f64) | #OutOfBounds]
-/// Read a little-endian f64 at a byte offset.
-pub fn Bytes.read_f64_le(self, offset: usize) -> [#Ok(f64) | #OutOfBounds]
+pub fn Array.get(self, index: usize) -> T?
+/// Distinguish an out-of-bounds index from a stored null.
+pub fn Array.try_get(self, index: usize) -> [#Ok(T) | #OutOfBounds]
+/// Copy the clamped sub-range into a fresh compact `Array[T]`.
+pub fn Array.slice(self, range) -> Array[T]
+/// Iterate over elements in order.
+pub fn Array.iter(self) -> Iterator[T]
 
 pub opaque type Bool = {}
 /// One Unicode scalar value, written in single quotes.

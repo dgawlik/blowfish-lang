@@ -143,9 +143,11 @@ def check(folder):
 
         root = Path(__file__).resolve().parents[1]
         examples = root / "docs/examples"
-        for src, expected in [(folder / "hello.bf", "Oslo reports 7 degrees"),
-                              (examples / "threads/worker.bf", "42"),
-                              (examples / "collections/counts.bf", "2\nfalse")]:
+        for src, expected in [
+            (folder / "hello.bf", 'Oslo reports 7 degrees\n{"city":"Oslo","degrees":7,"note":null}'),
+            (examples / "concurrency/worker.bf", "42"),
+            (examples / "collections/maps.bf", "Oslo: 2\nRiga: 2\nLima: 1\nremoved Lima=1 remaining=2"),
+        ]:
             shutil.copy(src, work)
             output = run(bf, "run", src.name)
             assert output.decode().strip().splitlines() == expected.splitlines()

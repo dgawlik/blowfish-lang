@@ -19,8 +19,8 @@ pub fn is_letter(c: u8) -> Bool {
 /// Compare UTF-8 strings ignoring only ASCII letter case.
 pub fn equal_ignore_case(left: Str, right: Str) -> Bool {
     if left.byte_len() != right.byte_len() { return false }
-    let a = Bytes.from(left)
-    let b = Bytes.from(right)
+    let a = left.as_bytes()
+    let b = right.as_bytes()
     for i in 0..a.len() {
         if lower(a[i]) != lower(b[i]) { return false }
     }
@@ -28,7 +28,7 @@ pub fn equal_ignore_case(left: Str, right: Str) -> Bool {
 }
 
 /// First index at or after start, or data.len() when absent.
-pub fn find_byte(data: Bytes, start: usize, byte: u8) -> usize {
+pub fn find_byte(data: Array[u8], start: usize, byte: u8) -> usize {
     for i in start..data.len() {
         if data[i] == byte { return i }
     }
@@ -37,7 +37,7 @@ pub fn find_byte(data: Bytes, start: usize, byte: u8) -> usize {
 
 /// Parse unsigned ASCII digits in base 2 through 36, without signs or
 /// separators. Return null for invalid input or values above limit.
-pub fn parse_uint(data: Bytes, base: usize, limit: usize) -> usize? {
+pub fn parse_uint(data: Array[u8], base: usize, limit: usize) -> usize? {
     if data.len() == 0 or base < 2 or base > 36 { return null }
     let mut value: usize = 0
     for i in 0..data.len() {

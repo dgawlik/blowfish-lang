@@ -11,7 +11,7 @@
 #   curl -fsSL https://dgawlik.github.io/blowfish-lang/install.sh | bash
 #
 # Environment variables:
-#   BF_VERSION         Release version to install (default: 0.4.0; optional leading 'v').
+#   BF_VERSION         Release version to install (default: 0.5.0; optional leading 'v').
 #   BF_INSTALL_DIR     Destination directory (default: "$HOME/.blowfish").
 #   BF_NO_MODIFY_PATH  Set to "1" to skip editing shell startup files.
 #
@@ -42,8 +42,8 @@ set -euo pipefail
 # Exits non-zero on unsupported platforms, missing tools, checksum mismatches,
 # or unexpected archive layouts.
 main() {
-    local version="${BF_VERSION:-0.4.0}"
-    # Accept both "0.4.0" and "v0.4.0" since release URLs prepend 'v'.
+    local version="${BF_VERSION:-0.5.0}"
+    # Accept both "0.5.0" and "v0.5.0" since release URLs prepend 'v'.
     version="${version#v}"
     local repo="dgawlik/blowfish-lang"
     local base_url="https://github.com/${repo}/releases/download/v${version}"

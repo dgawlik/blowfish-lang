@@ -11,13 +11,17 @@ pub fn doc(value) -> Str?
 /// Count fields in a structural record at compile time.
 pub fn field_count[T]() -> usize
 /// List structural field names in canonical layout order.
-pub fn field_names[T]() -> Vec[Str]
+pub fn field_names[T]() -> Array[Str]
+/// List canonical variant tag names (without `#`).
+pub fn tag_names[T]() -> Array[Str]
 /// Inspect a record field.
 pub fn field_info[T](field: Str) -> Meta?
 /// Inspect a module.
 pub fn module_info() -> Meta
 
-/// Generate a codec's to_value body using helpers defined in its module.
-pub fn project[Wire](value) -> [#Ok(Wire) | #Error(Str)]
-/// Generate a codec's from_value body, preserving its declared error tag.
-pub fn construct[T](value) -> [#Ok(T) | #Error(Str)]
+/// Dispatch statically on the concrete shape of `T`.
+pub fn dispatch[T](input, handlers)
+/// Map transparent record fields into an `Array[R]`.
+pub fn map_fields[R](record, visitor) -> Array[R]
+/// Build a transparent record by invoking `visitor` for each field.
+pub fn build_fields[T](source, visitor) -> T
